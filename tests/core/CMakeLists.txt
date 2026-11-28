@@ -238,6 +238,22 @@ if(SONICBOOM_USE_CUDA)
     SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS long)
 endif()
 
+# Unloading a model must return its pinned GGUF expert ranges: the expert pool
+# that owns them is dropped before the weights mapping goes, so VmLck returns
+# to its pre-load value and a following model still decodes. Loads Qwen3.6,
+# decodes and unloads it, checks VmLck within 1 MiB, then decodes 16 tokens on
+# Qwen2.5-7B. Skips (77) without a CUDA device or either model file.
+if(SONICBOOM_USE_CUDA)
+  add_executable(test_capi_expert_unpin test_capi_expert_unpin.c)
+  target_link_libraries(test_capi_expert_unpin PRIVATE sonicboom m
+                                                      CUDA::cudart)
+  target_compile_definitions(test_capi_expert_unpin PRIVATE
+    SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+  boom_add_cpp_test(test_capi_expert_unpin)
+  set_tests_properties(test_capi_expert_unpin PROPERTIES
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS long)
+endif()
+
 # The published inference guarantees (determinism, prefix reuse, KV-capacity
 # independence, speculative-decoding identity) on Qwen2.5-7B and Gemma 4 E4B,
 # greedy, with the decode chunk pinned. Skips (77) without a CUDA device or the

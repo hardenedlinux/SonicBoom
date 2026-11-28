@@ -70,7 +70,14 @@ void release_device_owner(uint64_t owner) {
   // lock makes that ordering explicit and waits out any operation still inside
   // the core. Recursive, so a caller may hold it already.
   std::lock_guard<std::recursive_mutex> lk(execution_mutex());
-  // The pool first: it synchronizes the device, then frees the owner's blocks
+  // The expert pool before anything else: its destructor drains its copy
+  // streams and unregisters the host pages it pinned out of this model's GGUF
+  // mapping. The caller runs this from the model bundle's destructor body, so
+  // the weights (and the pinned ranges inside them) are still mapped here;
+  // after the bundle goes there is no valid address left to unregister. A pool
+  // of another owner is untouched.
+  planner::clear_expert_pool_for_owner(owner);
+  // The pool next: it synchronizes the device, then frees the owner's blocks
   // (live and retained) and forgets its blocks for good. Nothing may allocate
   // for this owner after this point.
   planner::device::release_owner(owner);

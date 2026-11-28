@@ -1590,14 +1590,17 @@ std::expected<ExpertPool*, std::string> expert_pool_for(
   Registry& r = registry();
   std::lock_guard<std::mutex> lk(r.mutex);
   if (r.pool && r.key != &weights) {
+    if (stats_enabled()) snapshot_pool(r);
     r.pool.reset();
     r.key = nullptr;
+    r.owner = 0;
   }
   if (!r.pool) {
     auto created = ExpertPool::create(weights);
     if (!created) return std::unexpected(created.error());
     r.pool = std::move(*created);
     r.key = &weights;
+    r.owner = device::current_owner();
     if (stats_enabled()) std::atexit(print_stats_at_exit);
   }
   return r.pool.get();
@@ -1606,8 +1609,56 @@ std::expected<ExpertPool*, std::string> expert_pool_for(
 void clear_expert_pool() {
   Registry& r = registry();
   std::lock_guard<std::mutex> lk(r.mutex);
+  if (stats_enabled()) snapshot_pool(r);
   r.pool.reset();
   r.key = nullptr;
+  r.owner = 0;
+}
+
+void clear_expert_pool_for_owner(uint64_t owner) {
+  if (owner == 0) return;
+  Registry& r = registry();
+  std::lock_guard<std::mutex> lk(r.mutex);
+  if (r.owner != owner) return;
+  if (stats_enabled()) snapshot_pool(r);
+  r.pool.reset();
+  r.key = nullptr;
+  r.owner = 0;
+}
+
+void rebalance_expert_pool(const model::Gemma4Weights& weights,
+                           uint64_t kv_reserve_bytes) {
+  Registry& r = registry();
+  std::lock_guard<std::mutex> lk(r.mutex);
+  if (!r.pool || r.key != &weights) return;
+  auto ok = r.pool->rebalance(kv_reserve_bytes);
+  if (!ok && stats_enabled())
+    std::fprintf(stderr, "expert pool: rebalance failed: %s\n",
+                 ok.error().c_str());
+}
+
+void expert_pool_make_room(const model::Gemma4Weights& weights,
+                           uint64_t bytes) {
+  Registry& r = registry();
+  std::lock_guard<std::mutex> lk(r.mutex);
+  if (!r.pool || r.key != &weights) return;
+  auto ok = r.pool->make_room(bytes);
+  if (!ok && stats_enabled())
+    std::fprintf(stderr, "expert pool: make_room failed: %s\n",
+                 ok.error().c_str());
+}
+
+PoolRouting routing_for(const model::Gemma4Weights& weights) {
+  Registry& r = registry();
+  std::lock_guard<std::mutex> lk(r.mutex);
+  if (!r.pool || r.key != &weights) return {};
+  PoolRouting out;
+  out.valid = true;
+  out.routing = r.pool->routing();
+  out.expert_bytes = r.pool->slot_bytes(ExpertPool::kGate) +
+                     r.pool->slot_bytes(ExpertPool::kUp) +
+                     r.pool->slot_bytes(ExpertPool::kDown);
+  return out;
 }
 
 } // namespace sonicboom::planner

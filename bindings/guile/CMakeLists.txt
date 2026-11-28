@@ -368,6 +368,25 @@ if(GUILE_EXECUTABLE)
     set_tests_properties(guile-serve-images PROPERTIES
       WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
       RESOURCE_LOCK gpu_vram LABELS long)
+
+    # guile-serve-switch-vmlck drives the real chat model (Qwen3.6) and the
+    # real image model through /v1 requests so the residency manager switches
+    # twice: the chat model's unload must return the host pins its expert pool
+    # took (VmLck in /proc/<pid>/status). The script skips when the models or
+    # a CUDA device are absent; it loads a 35B model, so it holds the device
+    # lock.
+    add_test(
+      NAME guile-serve-switch-vmlck
+      COMMAND ${CMAKE_COMMAND} -E env
+              GUILE_AUTO_COMPILE=0
+              LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+              SONICBOOM_SRC_DIR=${CMAKE_SOURCE_DIR}
+              ${GUILE_EXECUTABLE} --no-auto-compile
+              -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/serve/test-serve-switch-vmlck.scm)
+    set_tests_properties(guile-serve-switch-vmlck PROPERTIES
+      WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+      RESOURCE_LOCK gpu_vram LABELS long)
   else()
     message(STATUS "GNU Artanis not found; skipping the guile-serve-http test")
   endif()
