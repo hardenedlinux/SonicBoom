@@ -24,6 +24,7 @@
              (sonicboom serve engine)
              (sonicboom serve residency)
              (sonicboom serve styles)
+             (sonicboom serve chat-client)
              (sonicboom serve openai))
 
 (define (msg role content) `(("role" . ,role) ("content" . ,content)))
@@ -674,6 +675,23 @@
 (test-assert "delete removes a style" (style-delete! style-registry "dry"))
 (test-assert "a second delete reports nothing to remove"
   (not (style-delete! style-registry "dry")))
+
+;;; --- the chat client's seed line ---------------------------------------------
+;;; Every shipped chat client prints this line after a reply: the seed, dim,
+;;; or "greedy" for a temperature-0 reply.
+(test-equal "chat client: a sampled reply prints its seed"
+  "seed 2871560934 · reproducible"
+  (chat-seed-line 2871560934 "bit-identical"))
+(test-equal "chat client: a greedy reply says greedy"
+  "greedy · reproducible"
+  (chat-seed-line 'null "bit-identical"))
+(test-equal "chat client: a fingerprint mismatch is reported, not hidden"
+  "seed 7 · fingerprint-mismatch"
+  (chat-seed-line 7 "fingerprint-mismatch"))
+(test-equal "chat client: the line is plain when the port is not a terminal"
+  "seed 2871560934 · reproducible\n"
+  (call-with-output-string
+   (lambda (port) (print-seed-line port 2871560934 "bit-identical"))))
 
 (define failures (test-runner-fail-count (test-runner-current)))
 (test-end "sonicboom-serve-units")

@@ -159,8 +159,9 @@ must still be served under the same model id.
 `GET /sonicboom/history` returns a minimal HTML page: the most recent 100
 stored replies, newest first, with time, model, seed (or "greedy") and two
 actions per row — **replay** (POSTs the replay endpoint and prints the JSON
-below) and **copy seed**. It reads only the files in the replay directory, so
-it is empty without `--replay-store`.
+below) and **copy seed**. It reads only the files in the replay directory; a
+server started without `--replay-store` has no store to describe, so the
+endpoint answers 404 `replay_store_disabled`.
 
 ## 5. Privacy
 
@@ -186,7 +187,8 @@ because it does. Specifically:
   reply, in the header, in the first and final SSE chunks; greedy replies carry
   `seed: null` and no header; the same request and seed are byte-identical
   twice and in a second server process; replay returns the same content, seed
-  and id; the history page lists the reply; a bad id is 404.
+  and id; the history page lists the reply; a bad id is 404; without
+  `--replay-store` the history page and replay are 404.
 - `tests/core/test_guarantees.cpp` holds the engine-level invariants the
   serving layer relies on, with real models: determinism across fresh
   processes, prefix reuse identity, KV-capacity independence and
@@ -194,3 +196,32 @@ because it does. Specifically:
 - `tools/repro-conformance` checks the same properties through any
   OpenAI-compatible HTTP server, including llama-server; it starts no server
   and prints one pass/fail count per property.
+- `bindings/guile/tests/serve/test-serve-units.scm`: the chat client's seed
+  line is `seed N · reproducible` for a sampled reply and
+  `greedy · reproducible` for a greedy one.
+
+## 7. Chat clients
+
+The clients SonicBoom ships print the seed on every turn, so a person using
+one can always ask for the same reply again. The line is the last line of a
+turn, dim on a terminal:
+
+```text
+seed 2871560934 · reproducible
+greedy · reproducible
+```
+
+- **CLI chat** — `tools/sonicboom-chat.scm` (with `--greedy`, a fixed
+  `--seed`, `--system` and `--no-history`). It streams each reply and prints
+  the line.
+- **Guile helper** — `(sonicboom serve chat-client)`:
+  `serve-chat-turn` returns the text with the reply's `seed`, guarantee,
+  fingerprint and `replay_id`, and `print-seed-line` writes the line.
+- When the guarantee is not `"bit-identical"` (a replay whose fingerprint
+  changed), the line says so instead of `reproducible`.
+- The benchmark clients (`tools/bench/serve-codeedit.scm` and the private
+  Output Decay `chat-client.scm`) record the seed in their per-turn line
+  rather than printing this one: their stdout is a machine-readable record.
+
+There is no HTML demo page in this tree; the history page (§4.2) is the only
+page the server serves.

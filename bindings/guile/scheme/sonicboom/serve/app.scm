@@ -1225,12 +1225,16 @@
           (apply error-emit (classify key args)))))))
 
 ;; The replay store as a minimal page: time, model, seed, and one link to
-;; regenerate each reply plus one to copy its seed. Empty without
-;; --replay-store.
+;; regenerate each reply plus one to copy its seed. Without --replay-store
+;; there is no store for the page to be about, so it is a 404.
 (logged-get "/sonicboom/history"
   (lambda (rc)
-    (response-emit (history-html)
-                   #:headers '((content-type . (text/html (charset . "utf-8")))))))
+    (if replay-dir
+        (response-emit (history-html)
+                       #:headers '((content-type . (text/html (charset . "utf-8")))))
+        (error-emit 404 "invalid_request_error"
+                    "the replay store is not enabled" 'null
+                    "replay_store_disabled"))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Style assets. A style is created here under the engine's queue: building

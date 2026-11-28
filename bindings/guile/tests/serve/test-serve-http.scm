@@ -50,19 +50,19 @@
 (when (file-exists? replay-dir)
   (system* "rm" "-rf" replay-dir))
 
-(define (spawn-server p rt log rlog rdir)
+(define* (spawn-server p rt log rlog #:optional rdir)
   (let ((pid (primitive-fork)))
     (if (zero? pid)
         (let ((out (open-output-file log)))
           (dup2 (fileno out) 1)
           (dup2 (fileno out) 2)
-          (execlp "guile" "guile" "-L" "bindings/guile/scheme"
-                  "bindings/guile/scheme/sonicboom/serve/app.scm"
-                  "--backend" (or (getenv "SONICBOOM_SERVE_BACKEND") "mock")
-                  "--port" (number->string p) "--queue" "1" "--step-delay" "0.01"
-                  "--request-log" rlog
-                  "--replay-store" rdir
-                  "--runtime-dir" rt))
+          (apply execlp "guile" "guile" "-L" "bindings/guile/scheme"
+                 "bindings/guile/scheme/sonicboom/serve/app.scm"
+                 "--backend" (or (getenv "SONICBOOM_SERVE_BACKEND") "mock")
+                 "--port" (number->string p) "--queue" "1" "--step-delay" "0.01"
+                 "--request-log" rlog
+                 (append (if rdir (list "--replay-store" rdir) '())
+                         (list "--runtime-dir" rt))))
         pid)))
 
 (define server-pid
@@ -453,6 +453,29 @@
     (let ((page (cdr (http 'GET "/sonicboom/history"))))
       (and (string? page) (string-contains page id)))))
 
+;; Without --replay-store there is no store for the page to describe: the
+;; history page and the replay endpoint both answer 404.
+(let* ((p3 (free-port))
+       (rt3 (format #f "~a/sonicboom-serve-test3-~a" tmp (getpid)))
+       (log3 (format #f "~a/sonicboom-serve-test3-~a.log" tmp (getpid)))
+       (rlog3 (format #f "~a/sonicboom-serve-requests3-~a.jsonl" tmp (getpid)))
+       (b3 (format #f "http://127.0.0.1:~a" p3))
+       (pid3 (spawn-server p3 rt3 log3 rlog3)))
+  (test-assert "no store: starts"
+    (let lp ((i 0))
+      (cond ((catch #t (lambda () (= 200 (car (http-at b3 'GET "/health"))))
+                    (lambda _ #f)) #t)
+            ((> i 240) #f)
+            (else (usleep 250000) (lp (1+ i))))))
+  (match (http-at b3 'GET "/sonicboom/history")
+    ((status . body)
+     (test-equal "no store: the history page is 404" 404 status)
+     (test-equal "no store: the history error names the store" "replay_store_disabled"
+       (jref body "error" "code"))))
+  (test-equal "no store: replay is 404" 404
+    (car (http-at b3 'POST "/sonicboom/replay/rp-0000000000000000")))
+  (kill pid3 SIGKILL) (waitpid pid3))
+
 ;; The same request and seed, byte for byte: on a second request (which reuses
 ;; the first one's prefix) and in a second server process.
 (let* ((body (request gemma (list (msg "user" "same bytes please"))
@@ -507,6 +530,24 @@
      (and (> (length chunks) 2) (jref (cadr chunks) "seed")))
    (test-equal "stream seed: the final chunk repeats it" 5
      (jref (last chunks) "seed"))))
+
+;; One sampled request, served as a whole JSON reply and over SSE: the same
+;; reply and the same seed either way. The transport must not change what the
+;; client sees.
+(let* ((body `(("model" . ,gemma)
+               ("messages" . #((("role" . "user")
+                                ("content" . "the same reply either way"))))
+               ("temperature" . 0.8) ("seed" . 6)))
+       (whole (chat body)))
+  (match (stream (append body '(("stream" . #t))))
+    ((_ chunks done?)
+     (test-assert "stream/non-stream: [DONE]" done?)
+     (test-equal "stream/non-stream: the same content"
+       (jref (cdr whole) "choices" 0 "message" "content")
+       (chunk-content chunks))
+     (test-equal "stream/non-stream: the same seed"
+       (jref (cdr whole) "seed")
+       (jref (car chunks) "seed")))))
 
 ;;; --- errors ------------------------------------------------------------------------
 

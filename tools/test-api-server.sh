@@ -85,6 +85,73 @@ ok()   { printf '  ok    %s\n' "$1"; }
 bad()  { printf '  FAIL  %s\n' "$1"; fail=1; }
 note() { printf '  note  %s\n' "$1"; }
 
+# The same request and seed across two server processes, with prefix reuse on
+# and off and with speculation on and off (A1 item 11). Two servers are run one
+# after the other — a second copy of the model need not fit beside the first —
+# with SONICBOOM_SPEC=off and =auto; each is asked the same body twice, so its
+# second reply reuses the first reply's prefix, and all four replies must be one
+# string. The request is sampled (temperature 0.8) so the seed is what makes it
+# reproducible; a fixed 12-token reply keeps the run short.
+repro_across_processes() { # MODEL MODEL_ID
+  local model=$1 mid=$2 spec port tmp log base up code r1 r2
+  local off_first="" auto_first=""
+  for spec in off auto; do
+    port=$(( 20000 + RANDOM % 20000 ))
+    tmp=$(mktemp -d)
+    log=$tmp/server.log
+    SONICBOOM_SPEC="$spec" \
+    LD_LIBRARY_PATH="$root/build/core${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    GUILE_AUTO_COMPILE=0 \
+      guile --no-auto-compile -L "$root/bindings/guile/scheme" \
+            "$root/bindings/guile/scheme/sonicboom/serve/app.scm" \
+            --port "$port" --model "$model" --model-id "$mid" \
+            --context-length 512 --max-sessions 1 \
+            --runtime-dir "$tmp/rt" > "$log" 2>&1 &
+    local server=$!
+    base="http://127.0.0.1:$port"
+    up=0
+    for _ in $(seq 1 600); do
+      if [ "$(curl -s -o /dev/null -w '%{http_code}' -m 2 "$base/health")" = 200 ]; then
+        up=1
+        break
+      fi
+      sleep 0.5
+    done
+    if [ "$up" != 1 ]; then
+      bad "spec $spec: a second server process did not come up"
+      tail -n 10 "$log" >&2
+      kill "$server" 2>/dev/null
+      wait "$server" 2>/dev/null
+      rm -rf "$tmp"
+      return
+    fi
+    local req
+    req=$(printf '{"model":"%s","messages":[{"role":"user","content":"Name one colour."}],"max_tokens":12,"temperature":0.8,"seed":424242}' "$mid")
+    jpost "$base/v1/chat/completions" "$req"
+    local code1=$code
+    r1=$(json_content "$body")
+    jpost "$base/v1/chat/completions" "$req"
+    r2=$(json_content "$body")
+    if [ "$code1" = 200 ] && [ "$code" = 200 ] && [ -n "$r1" ] && [ "$r1" = "$r2" ]; then
+      ok "spec $spec: a second process repeats the reply for the same seed (its second request reused the prefix)"
+    else
+      bad "spec $spec: a second process did not repeat its reply for the same seed (HTTP $code1/$code)"
+    fi
+    case "$spec" in
+      off)  off_first=$r1 ;;
+      auto) auto_first=$r1 ;;
+    esac
+    kill "$server" 2>/dev/null
+    wait "$server" 2>/dev/null
+    rm -rf "$tmp"
+  done
+  if [ -n "$off_first" ] && [ "$off_first" = "$auto_first" ]; then
+    ok "the reply is one string across processes, with prefix reuse on and off, spec on and off"
+  else
+    bad "the reply differs across processes or with speculation on/off (off: '$off_first' auto: '$auto_first')"
+  fi
+}
+
 # --- one model ---------------------------------------------------------------
 
 run_model() {
@@ -481,6 +548,12 @@ run_model() {
   else
     bad "tool_choice required should force one call of get_weather (HTTP $code)"
   fi
+
+  # --- the same seed across processes, prefix reuse and spec ------------------
+
+  kill "$server" 2>/dev/null
+  wait "$server" 2>/dev/null
+  repro_across_processes "$model" "$mid"
 
   echo
   if [ "$fail" = 0 ]; then
