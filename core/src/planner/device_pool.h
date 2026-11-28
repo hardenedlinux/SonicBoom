@@ -64,6 +64,9 @@ void release(uint64_t handle, uint64_t bytes);
 bool upload(const void* host, uint64_t handle, uint64_t bytes);      // H2D
 bool download(uint64_t handle, void* host, uint64_t bytes);          // D2H
 bool device_copy(uint64_t src, uint64_t dst, uint64_t bytes);        // D2D
+// D2D copy completed before return, for a caller that hands the source block
+// back immediately afterwards (the expert pool's growth step).
+bool device_copy_wait(uint64_t src, uint64_t dst, uint64_t bytes);
 
 // Host bytes pinned in place for the staging pipeline's direct copies. A range
 // registered here can be the source of an asynchronous H2D copy as it sits --
@@ -138,6 +141,14 @@ bool synchronize();
 // Free device memory right now (what a new allocation could take). False when
 // no device is present or the query fails.
 bool free_bytes(uint64_t* bytes);
+
+// What a new allocation can still obtain: the driver's free memory plus the
+// blocks the pool has parked, which acquire() hands back to the driver when a
+// request does not fit (see acquire). A parked block is therefore as available
+// as free memory for any later request, and a caller deciding whether a build
+// fits must look at this rather than at free_bytes, which cannot see them.
+// False when no device is present or the query fails.
+bool available_bytes(uint64_t* bytes);
 
 // Pool accounting. "live" is what callers currently hold (KV caches, staging,
 // activations); "retained" is what was released back to the pool and can be

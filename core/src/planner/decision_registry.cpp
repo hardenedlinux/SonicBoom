@@ -459,6 +459,15 @@ constexpr KnobRow kKnobRows[] = {
     {"expert-stats", "SONICBOOM_EXPERT_STATS", "off", "on|off",
      "print the expert pool counters at the end of the run",
      "none (reporting only)", 0, 0},
+    {"expert-pool.grow", "SONICBOOM_EXPERT_POOL_GROW", "on", "on|off",
+     "start an auto-sized expert pool at its floor and grow it in 64-slot "
+     "blocks at request boundaries (a named SONICBOOM_EXPERT_POOL_MB is taken "
+     "whole)",
+     "residency cannot change the arithmetic", 0, 0},
+    {"kv.pages", "SONICBOOM_KV_PAGES", "on", "on|off",
+     "allocate a session's global KV layers in 256-position pages sized to "
+     "the request and grow them at request boundaries",
+     "a position below capacity lands in the slot a full set would use", 0, 0},
     {"mem-ledger", "SONICBOOM_MEM_LEDGER", "off", "on|off",
      "print every device allocation by owner at the session phases",
      "none (reporting only)", 0, 0},

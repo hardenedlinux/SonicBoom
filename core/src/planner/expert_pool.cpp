@@ -404,8 +404,8 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
     pool_bytes = std::max(pool_bytes, slot_bytes * max_experts);
   }
 
-  pool->n_slots_ = pool_bytes / slot_bytes;
-  if (pool->n_slots_ < max_experts) {
+  pool->max_slots_ = pool_bytes / slot_bytes;
+  if (pool->max_slots_ < max_experts) {
     const uint64_t need = slot_bytes * max_experts;
     const uint64_t missing = need > pool_bytes ? need - pool_bytes : 0;
     char msg[512];
@@ -415,17 +415,51 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
         "the %u experts one block may select at once; %llu more bytes are "
         "needed (SONICBOOM_EXPERT_POOL_MB)",
         static_cast<unsigned long long>(pool_bytes),
-        static_cast<unsigned long long>(pool->n_slots_),
+        static_cast<unsigned long long>(pool->max_slots_),
         static_cast<unsigned long long>(slot_bytes), max_experts,
         static_cast<unsigned long long>(missing));
     return std::unexpected(std::string(msg));
   }
+
+  // Storage pruning: an auto-sized pool starts at one 64-slot block (raised to
+  // cover the block floor) and grows at request boundaries; a named budget is
+  // taken whole at creation. SONICBOOM_EXPERT_POOL_GROW=off keeps the whole
+  // budget too, so the ablation can compare the two.
+  const char* grow_env = std::getenv("SONICBOOM_EXPERT_POOL_GROW");
+  const bool grow_on =
+      !grow_env || !*grow_env ||
+      (std::strcmp(grow_env, "0") != 0 && std::strcmp(grow_env, "off") != 0);
+  pool->growable_ = grow_on && !(mb_env && *mb_env);
+  const uint64_t block = 64;
+  const uint64_t start = std::max<uint64_t>(max_experts, block);
+  pool->n_slots_ = pool->growable_
+                       ? std::min(pool->max_slots_, (start + block - 1) / block * block)
+                       : pool->max_slots_;
+  // What make_room() may not go below: a whole block, or the experts one block
+  // may select at once, whichever is larger; never more than the budget.
+  pool->floor_slots_ =
+      std::min(pool->max_slots_, (start + block - 1) / block * block);
+
+  // Hot-expert placement: the reserved region is a share of the slots, but
+  // the cache region must still hold every expert one block may select at
+  // once, so the share is capped at n_slots - max_experts (0 when the pool is
+  // exactly that floor).
+  auto pin_frac = pin_fraction();
+  if (!pin_frac) return std::unexpected(pin_frac.error());
+  pool->pin_frac_ = *pin_frac;
+  pool->max_experts_ = max_experts;
+  const uint64_t pin_cap =
+      pool->n_slots_ > max_experts ? pool->n_slots_ - max_experts : 0;
+  pool->pin_slots_ = std::min<uint64_t>(
+      uint64_t(double(pool->n_slots_) * pool->pin_frac_), pin_cap);
+  pool->pinned_.assign(pool->n_slots_, 0);
 
   pool->owner_.assign(pool->n_slots_, -1);
   pool->stamp_.assign(pool->n_slots_, 0);
   pool->slot_of_.assign(pool->total_keys_, -1);
   pool->uses_.assign(pool->total_keys_, 0);
   pool->prefetched_.assign(pool->total_keys_, 0);
+  device::PurposeScope purpose("expert-pool");
   pool->handles_[kGate] = device::acquire(pool->n_slots_ * pool->stride_[kGate]);
   pool->handles_[kUp] = device::acquire(pool->n_slots_ * pool->stride_[kUp]);
   pool->handles_[kDown] =
@@ -575,6 +609,7 @@ std::expected<void, std::string> ExpertPool::select(
                              std::to_string(block));
   }
   if (ids.empty()) return {};
+  entries_since_boundary_ += ids.size();
 
   if (std::FILE* f = trace_file()) {
     std::fprintf(f, "%u %zu", block, ids.size());
@@ -702,6 +737,7 @@ std::expected<void, std::string> ExpertPool::select(
           sel_host_[j] = -1;
           ++stats_.misses;
           ++stats_.cpu_misses;
+          ++misses_since_boundary_;
           continue;
         }
       }
@@ -733,6 +769,7 @@ std::expected<void, std::string> ExpertPool::select(
       owner_[victim] = key;
       slot_of_[key] = victim;
       ++stats_.misses;
+      ++misses_since_boundary_;
       slot = victim;
       // The mark goes after the expert's last copy (the tail zeros included),
       // so waiting on it means the whole slot is readable.
@@ -889,6 +926,479 @@ std::expected<void, std::string> ExpertPool::prefetch(
     return fail("cannot fence the prefetched copies");
   }
   prefetch_ready_ = true;
+  return {};
+}
+
+std::expected<void, std::string> ExpertPool::grow_to(uint64_t slots) {
+  if (slots <= n_slots_) return {};
+  slots = std::min(slots, max_slots_);
+  if (slots <= n_slots_) return {};
+  uint64_t fresh[3] = {0, 0, 0};
+  auto fail = [&]() -> std::expected<void, std::string> {
+    for (uint64_t& h : fresh)
+      if (h) device::release(h, 0);
+    return std::unexpected(
+        std::string("expert pool: cannot grow to ") + std::to_string(slots) +
+        " slots");
+  };
+  device::PurposeScope purpose("expert-pool");
+  for (uint32_t role = 0; role < 3; ++role) {
+    fresh[role] = device::acquire(slots * stride_[role]);
+    if (!fresh[role]) return fail();
+  }
+  // Zero the new arrays first (a slot's read-ahead tail relies on the zeros a
+  // fill does not write), then move the resident slots across. The copies are
+  // waited for before the old arrays go back to the pool, so nothing the
+  // allocator hands out next can overwrite a slot still being copied.
+  for (uint32_t role = 0; role < 3; ++role)
+    if (!device::memset_device(fresh[role], 0, slots * stride_[role]))
+      return fail();
+  for (uint32_t role = 0; role < 3; ++role)
+    if (!device::device_copy_wait(handles_[role], fresh[role],
+                                  n_slots_ * stride_[role]))
+      return fail();
+  for (uint32_t role = 0; role < 3; ++role) {
+    device::release(handles_[role], 0);
+    handles_[role] = fresh[role];
+    fresh[role] = 0;
+  }
+  n_slots_ = slots;
+  owner_.resize(size_t(slots), -1);
+  stamp_.resize(size_t(slots), 0);
+  pinned_.resize(size_t(slots), 0);
+  // The reserved region keeps its share of the larger pool.
+  const uint64_t pin_cap = n_slots_ > max_experts_ ? n_slots_ - max_experts_ : 0;
+  pin_slots_ =
+      std::min<uint64_t>(uint64_t(double(n_slots_) * pin_frac_), pin_cap);
+  if (stats_enabled())
+    std::fprintf(stderr, "expert pool: grew to %llu slots\n",
+                 static_cast<unsigned long long>(n_slots_));
+  return {};
+}
+
+std::expected<void, std::string> ExpertPool::rebalance(uint64_t kv_reserve_bytes) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  if (blocks_.empty()) return {};
+  ++stats_.pin_calls;
+
+  // Storage pruning: grow toward the budget when the routing missed more than
+  // a quarter of the entries it selected since the last boundary. The step is
+  // every whole 64-slot block the card can spare at that boundary; a doubling
+  // is the fallback when the free-memory figure is unavailable or the full
+  // step does not fit. Both figures are entry counts, never timings: a given
+  // routing history grows the pool the same way.
+  //
+  // The budget is also bounded by the memory the card can spare right now:
+  // the free bytes less the 1024 MB margin and the next turn's predicted KV
+  // growth. The arrays the pool already holds are not part of that spare:
+  // grow_to allocates the new ones while the old ones are still live (the
+  // copy needs both), so their release only lands after the step. A pool that
+  // grew into the KV set's room would force that set to fail (or to page)
+  // later; growth waits for a boundary where the memory is there.
+  if (growable_ && n_slots_ < max_slots_ && misses_since_boundary_ > 0) {
+    const uint64_t entries = entries_since_boundary_;
+    if (entries == 0 || misses_since_boundary_ * 4 > entries) {
+      const uint64_t step = std::min<uint64_t>(
+          max_slots_,
+          (std::max<uint64_t>(n_slots_ + 64, n_slots_ * 2) + 63) / 64 * 64);
+      uint64_t want = step;
+      const uint64_t slot_bytes =
+          stride_[kGate] + stride_[kUp] + stride_[kDown];
+      uint64_t free_mem = 0;
+      if (slot_bytes > 0 && device::free_bytes(&free_mem)) {
+        const uint64_t reserved = 1024ull * 1024ull * 1024ull;
+        const uint64_t claim = reserved + kv_reserve_bytes;
+        const uint64_t budget = free_mem > claim ? free_mem - claim : 0;
+        const uint64_t cap = budget / slot_bytes / 64 * 64;
+        // All the room the card can spare now, not one doubling: the miss
+        // rate has just measured the working set as bigger than the pool, and
+        // taking the space over several requests would spend each of them at
+        // that bad hit rate. What bounds the step is memory, not time, so a
+        // given routing history and device state grow the pool the same way.
+        want = std::min(max_slots_, cap);
+      }
+      if (stats_enabled())
+        std::fprintf(stderr,
+                     "expert pool: boundary slots=%llu max=%llu misses=%llu "
+                     "entries=%llu free=%llu kv_reserve=%llu want=%llu\n",
+                     static_cast<unsigned long long>(n_slots_),
+                     static_cast<unsigned long long>(max_slots_),
+                     static_cast<unsigned long long>(misses_since_boundary_),
+                     static_cast<unsigned long long>(entries),
+                     static_cast<unsigned long long>(free_mem),
+                     static_cast<unsigned long long>(kv_reserve_bytes),
+                     static_cast<unsigned long long>(want));
+      if (want >= n_slots_ + 64) {
+        auto grown = grow_to(want);
+        // A big jump asks for three large contiguous arrays; when that fails
+        // the doubling step may still fit, and the next boundary tries again.
+        if (!grown && want != step && step >= n_slots_ + 64)
+          grown = grow_to(step);
+        if (!grown && stats_enabled())
+          std::fprintf(stderr, "expert pool: %s\n", grown.error().c_str());
+      }
+    }
+  }
+  entries_since_boundary_ = 0;
+  misses_since_boundary_ = 0;
+  if (pin_slots_ == 0) return {};
+
+  // The pinned set: each block's hottest experts by aging use, up to that
+  // block's share of the reserved slots (the remainder goes to the lowest
+  // blocks, so the split is a fixed function of the pool shape). An expert
+  // never selected is not a candidate, and ties go to the lower id.
+  std::vector<int64_t> target;
+  target.reserve(size_t(pin_slots_));
+  const size_t nb = blocks_.size();
+  const uint64_t share = pin_slots_ / nb;
+  const uint64_t extra = pin_slots_ % nb;
+  for (size_t b = 0; b < nb; ++b) {
+    const BlockInfo& info = blocks_[b];
+    if (info.experts == 0) continue;
+    uint64_t quota = share + (b < extra ? 1 : 0);
+    if (quota == 0) continue;
+    std::vector<int64_t> ids(size_t(info.experts));
+    for (uint32_t e = 0; e < info.experts; ++e) ids[e] = e;
+    std::sort(ids.begin(), ids.end(), [&](int64_t x, int64_t y) {
+      const uint32_t ux = uses_[size_t(info.key_base + x)];
+      const uint32_t uy = uses_[size_t(info.key_base + y)];
+      return ux != uy ? ux > uy : x < y;
+    });
+    for (int64_t id : ids) {
+      if (quota == 0) break;
+      if (uses_[size_t(info.key_base + id)] == 0) break;
+      target.push_back(int64_t(info.key_base) + id);
+      --quota;
+    }
+  }
+  std::vector<int64_t> lookup = target;
+  std::sort(lookup.begin(), lookup.end());
+  auto wanted = [&lookup](int64_t key) {
+    return std::binary_search(lookup.begin(), lookup.end(), key);
+  };
+
+  // A reserved slot whose key fell out of the set is evicted now; one whose
+  // key stayed keeps it. The rest of the reserved region is free for the
+  // set's newcomers, in target order.
+  std::vector<int64_t> free_slots;
+  for (uint64_t s = 0; s < pin_slots_; ++s) {
+    const int64_t key = owner_[s];
+    if (key >= 0 && !wanted(key)) {
+      slot_of_[size_t(key)] = -1;
+      note_evicted(key);
+      owner_[s] = -1;
+      pinned_[size_t(s)] = 0;
+    }
+    if (owner_[s] >= 0)
+      pinned_[size_t(s)] = 1;  // pass above left only wanted keys
+    else
+      free_slots.push_back(int64_t(s));
+  }
+
+  struct Placement {
+    int64_t key;
+    int32_t from;  // its present slot, or -1 when it is not resident
+  };
+  std::vector<Placement> pending;
+  for (int64_t key : target) {
+    const int32_t cur = slot_of_[size_t(key)];
+    if (cur >= 0 && uint64_t(cur) < pin_slots_ && pinned_[size_t(cur)])
+      continue;  // already pinned
+    pending.push_back({key, cur});
+  }
+  if (pending.size() > free_slots.size())
+    pending.resize(free_slots.size());  // target keys <= reserved slots
+  if (pending.empty()) return {};
+
+  // One staging batch, ordered behind the compute stream like a select()'s
+  // copies (a request boundary normally has nothing in flight, but this keeps
+  // a caller that reaches it mid-flight safe).
+  if (staging_ && !device::staging_begin(staging_))
+    return std::unexpected(
+        "expert pool: cannot start the staging pipeline for rebalancing");
+  auto put = [this](const void* host, uint64_t handle, uint64_t bytes) {
+    if (staging_) return device::staging_upload(staging_, host, handle, bytes);
+    return device::upload(host, handle, bytes);
+  };
+  for (const Placement& p : pending) {
+    const uint64_t dst = uint64_t(free_slots.back());
+    free_slots.pop_back();
+    const quant::QuantizedTensor* roles[3] = {gate_of_[size_t(p.key)],
+                                              up_of_[size_t(p.key)],
+                                              down_of_[size_t(p.key)]};
+    for (uint32_t role = 0; role < 3; ++role) {
+      const quant::QuantizedTensor& t = *roles[role];
+      const uint64_t bytes = t.byte_size();
+      const uint64_t base = handles_[role] + dst * stride_[role];
+      if (!put(t.data().data(), base, bytes))
+        return std::unexpected(
+            "expert pool: cannot copy a pinned expert to the device");
+      const uint64_t tail = stride_[role] - bytes;
+      if (tail > 0) {
+        static const std::byte zeros[kSlotAlignment] = {};
+        if (!put(zeros, base + bytes, tail))
+          return std::unexpected(
+              "expert pool: cannot zero a pinned slot's read-ahead tail");
+      }
+      stats_.bytes += bytes;
+      stats_.pin_bytes += bytes;
+    }
+    // A key resident in the cache region keeps one slot, the pinned one.
+    if (p.from >= 0) {
+      owner_[size_t(p.from)] = -1;
+      pinned_[size_t(p.from)] = 0;
+    }
+    owner_[size_t(dst)] = p.key;
+    slot_of_[size_t(p.key)] = int32_t(dst);
+    pinned_[size_t(dst)] = 1;
+    stamp_[size_t(dst)] = stats_.nodes;
+  }
+  if (staging_ && !device::staging_commit(staging_))
+    return std::unexpected(
+        "expert pool: cannot commit the rebalanced pinned copies");
+  return {};
+}
+
+std::expected<uint64_t, std::string> ExpertPool::make_room(uint64_t need) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  if (blocks_.empty() || need == 0) return uint64_t{0};
+  uint64_t free_mem = 0;
+  if (!device::free_bytes(&free_mem))
+    return std::unexpected("expert pool: cannot read the free device memory");
+  // Parked blocks are available too: acquire() hands them out directly, and
+  // an allocation of another size returns them to the driver and retries, so
+  // the bytes a just-released KV set is holding count here.
+  const uint64_t parked = device::stats().retained_bytes;
+  uint64_t deficit = need > free_mem + parked ? need - (free_mem + parked) : 0;
+  if (deficit == 0) return uint64_t{0};
+  const uint64_t slot_bytes = stride_[kGate] + stride_[kUp] + stride_[kDown];
+  if (slot_bytes == 0) return uint64_t{0};
+  const uint64_t per_block = 64 * slot_bytes;
+  uint64_t freed = 0;
+  // The floor and the pinned region are never yielded, and every step frees a
+  // whole 64-slot block.
+  const uint64_t lowest = std::max(floor_slots_, pin_slots_);
+  while (deficit > 0 && n_slots_ >= lowest + 64) {
+    uint64_t blocks = (deficit + per_block - 1) / per_block;
+    blocks = std::min(blocks, (n_slots_ - lowest) / 64);
+    if (blocks == 0) break;
+    auto shrunk = shrink_blocks(blocks);
+    if (!shrunk) return std::unexpected(shrunk.error());
+    freed += blocks * per_block;
+    deficit = deficit > blocks * per_block ? deficit - blocks * per_block : 0;
+  }
+  // Hand the extents the pool gave up to the driver now, so the allocation
+  // that asked for them does not have to trigger the allocator's own retry.
+  device::trim();
+  if (freed && stats_enabled())
+    std::fprintf(stderr,
+                 "expert pool: yielded %llu bytes (%llu slots) for KV\n",
+                 static_cast<unsigned long long>(freed),
+                 static_cast<unsigned long long>(freed / slot_bytes));
+  return freed;
+}
+
+std::expected<void, std::string> ExpertPool::shrink_blocks(uint64_t blocks) {
+  const uint64_t n = n_slots_;
+  const uint64_t lowest = std::max(floor_slots_, pin_slots_);
+  if (blocks == 0 || blocks * 64 > n || n - blocks * 64 < lowest)
+    return std::unexpected("expert pool: the trim would pass the floor");
+  // Blocks are numbered from the end: block j is the 64 slots
+  // [n - 64*(j+1), n - 64*j). The first `blocks` of them are the ones a
+  // resize removes; the cache region behind them supplies the victims.
+  const uint64_t nblocks = (n - lowest) / 64;
+  if (nblocks < blocks)
+    return std::unexpected("expert pool: the trim would pass the floor");
+  const auto block_start = [n](uint64_t j) { return n - 64 * (j + 1); };
+  const auto block_aging = [&](uint64_t j) {
+    const uint64_t s = block_start(j);
+    uint64_t sum = 0;
+    for (uint64_t i = 0; i < 64; ++i) {
+      const int64_t key = owner_[size_t(s + i)];
+      if (key >= 0) sum += uses_[size_t(key)];
+    }
+    return sum;
+  };
+  struct Candidate {
+    uint64_t block;
+    uint64_t aging;
+  };
+  std::vector<Candidate> victims;
+  victims.reserve(size_t(nblocks - blocks));
+  for (uint64_t j = blocks; j < nblocks; ++j)
+    victims.push_back({j, block_aging(j)});
+  std::sort(victims.begin(), victims.end(), [](const Candidate& a,
+                                               const Candidate& b) {
+    return a.aging != b.aging ? a.aging < b.aging : a.block < b.block;
+  });
+  // A node may still be reading a slot an earlier one is about to move; the
+  // boundary normally has nothing in flight, but order the moves behind it.
+  device::synchronize();
+  // Move each tail block's keys into a victim's slots and evict the victims'
+  // own keys (the lowest aging counts). Moving where a matrix is found does
+  // not change a result; the choice reads the routing history only. When the
+  // trim takes more blocks than survive behind them, the extra tail blocks
+  // have no destination and their keys are evicted below with the rest.
+  const uint64_t moved = std::min<uint64_t>(blocks, victims.size());
+  for (uint64_t j = 0; j < moved; ++j) {
+    const uint64_t v = victims[size_t(j)].block;
+    if (v == j) continue;
+    const uint64_t dst = block_start(v);
+    const uint64_t src = block_start(j);
+    for (uint64_t i = 0; i < 64; ++i) {
+      const uint64_t d = dst + i;
+      const uint64_t s = src + i;
+      const int64_t key = owner_[size_t(s)];
+      const int64_t old = owner_[size_t(d)];
+      if (old >= 0) {
+        slot_of_[size_t(old)] = -1;
+        note_evicted(old);
+        owner_[size_t(d)] = -1;
+      }
+      if (key >= 0) {
+        for (uint32_t r = 0; r < 3; ++r)
+          if (!device::device_copy_wait(handles_[r] + s * stride_[r],
+                                        handles_[r] + d * stride_[r],
+                                        stride_[r]))
+            return std::unexpected(
+                "expert pool: cannot move a slot while trimming");
+        owner_[size_t(d)] = key;
+        slot_of_[size_t(key)] = int32_t(d);
+        stamp_[size_t(d)] = stamp_[size_t(s)];
+        pinned_[size_t(d)] = pinned_[size_t(s)];
+      }
+      owner_[size_t(s)] = -1;
+      pinned_[size_t(s)] = 0;
+    }
+  }
+  // Whatever the tail blocks still hold is the victims' old content.
+  const uint64_t target = n - blocks * 64;
+  for (uint64_t s = target; s < n; ++s) {
+    const int64_t key = owner_[size_t(s)];
+    if (key >= 0) {
+      slot_of_[size_t(key)] = -1;
+      note_evicted(key);
+      owner_[size_t(s)] = -1;
+      pinned_[size_t(s)] = 0;
+    }
+  }
+  return resize_arrays(target);
+}
+
+std::expected<void, std::string> ExpertPool::resize_arrays(uint64_t target) {
+  const uint64_t n = n_slots_;
+  if (target >= n) return {};
+  device::PurposeScope purpose("expert-pool");
+  uint64_t old_bytes[3];
+  uint64_t new_bytes[3];
+  for (uint32_t r = 0; r < 3; ++r) {
+    old_bytes[r] = n * stride_[r];
+    new_bytes[r] = target * stride_[r];
+  }
+  auto commit = [this, target]() {
+    n_slots_ = target;
+    owner_.resize(size_t(target));
+    stamp_.resize(size_t(target));
+    pinned_.resize(size_t(target));
+    const uint64_t pin_cap =
+        target > max_experts_ ? target - max_experts_ : 0;
+    pin_slots_ = std::min<uint64_t>(uint64_t(double(target) * pin_frac_),
+                                    pin_cap);
+    for (uint64_t s = pin_slots_; s < target; ++s) pinned_[size_t(s)] = 0;
+  };
+  // Fast path: the smaller arrays fit beside the old ones; copy the surviving
+  // prefix device-to-device and let the old arrays go afterwards.
+  uint64_t fresh[3] = {0, 0, 0};
+  bool all = true;
+  for (uint32_t r = 0; r < 3; ++r) {
+    fresh[r] = device::acquire(new_bytes[r]);
+    if (!fresh[r]) {
+      all = false;
+      break;
+    }
+  }
+  if (all) {
+    bool copied = true;
+    for (uint32_t r = 0; r < 3; ++r)
+      if (!device::device_copy_wait(handles_[r], fresh[r], new_bytes[r]))
+        copied = false;
+    if (copied) {
+      for (uint32_t r = 0; r < 3; ++r) {
+        device::release(handles_[r], 0);
+        handles_[r] = fresh[r];
+        fresh[r] = 0;
+      }
+      commit();
+      return {};
+    }
+  }
+  for (uint32_t r = 0; r < 3; ++r)
+    if (fresh[r]) {
+      device::release(fresh[r], 0);
+      fresh[r] = 0;
+    }
+  // Slow path: the card cannot hold both, so the surviving prefix travels
+  // through host memory. Its bytes are what the smaller arrays need.
+  std::vector<std::byte> stage[3];
+  for (uint32_t r = 0; r < 3; ++r) {
+    stage[r].resize(size_t(new_bytes[r]));
+    if (!device::download(handles_[r], stage[r].data(), new_bytes[r]))
+      return std::unexpected(
+          "expert pool: cannot stage a slot array for trimming");
+  }
+  for (uint32_t r = 0; r < 3; ++r) {
+    device::release(handles_[r], 0);
+    handles_[r] = 0;
+  }
+  bool ok = true;
+  for (uint32_t r = 0; r < 3; ++r) {
+    fresh[r] = device::acquire(new_bytes[r]);
+    if (!fresh[r]) {
+      ok = false;
+      break;
+    }
+  }
+  if (!ok) {
+    // Restore: the old extents come back (the exact-size blocks are parked,
+    // so acquire returns them) and the staged prefix returns to them.
+    for (uint32_t r = 0; r < 3; ++r)
+      if (fresh[r]) {
+        device::release(fresh[r], 0);
+        fresh[r] = 0;
+      }
+    bool intact = true;
+    for (uint32_t r = 0; r < 3; ++r) {
+      handles_[r] = device::acquire(old_bytes[r]);
+      if (!handles_[r]) intact = false;
+    }
+    if (intact)
+      for (uint32_t r = 0; r < 3; ++r)
+        if (!device::upload(stage[r].data(), handles_[r], new_bytes[r]))
+          intact = false;
+    if (!intact)
+      return std::unexpected(
+          "expert pool: cannot restore the slot arrays after a failed trim");
+    return std::unexpected(
+        "expert pool: cannot allocate the smaller slot arrays");
+  }
+  bool restored = true;
+  for (uint32_t r = 0; r < 3; ++r) {
+    if (!device::upload(stage[r].data(), fresh[r], new_bytes[r]))
+      restored = false;
+    handles_[r] = fresh[r];
+    fresh[r] = 0;
+  }
+  commit();
+  if (!restored) {
+    // The pool keeps every slot but loses what was resident; the next select
+    // treats each key as a miss. Residency is a cache, never a result.
+    std::fill(owner_.begin(), owner_.end(), -1);
+    std::fill(stamp_.begin(), stamp_.end(), 0);
+    std::fill(slot_of_.begin(), slot_of_.end(), -1);
+    std::fill(pinned_.begin(), pinned_.end(), 0);
+    return std::unexpected(
+        "expert pool: cannot restore the surviving slots after trimming");
+  }
   return {};
 }
 

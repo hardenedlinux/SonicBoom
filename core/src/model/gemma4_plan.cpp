@@ -1522,6 +1522,19 @@ static bool repro_prefill_enabled() {
   return v;
 }
 
+// SONICBOOM_KV_PAGES=0 keeps a session's global (non-windowed) KV layers at the
+// full n_ctx instead of allocating them in 256-position pages sized to the
+// request (storage pruning). Both layouts write every position to the slot a
+// full set would use, so the logits are bit-identical; the switch exists for
+// the storage ablation.
+static bool kv_pages_enabled() {
+  static const bool v = [] {
+    const char* e = std::getenv("SONICBOOM_KV_PAGES");
+    return !(e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0));
+  }();
+  return v;
+}
+
 // SONICBOOM_PREFILL_EFFECTS=0 plans every prefill segment as a segment whose
 // output is read: each one ends at the residual stream and the final row is
 // taken from whichever segment ran last. Default (unset, any other value): a
@@ -1569,6 +1582,87 @@ static bool model_has_routed_experts(const Gemma4Model& m) {
 
 static bool model_has_recurrent_state(const Gemma4Model& m) {
   return has_recurrent_state(recipe_for(m));
+}
+
+// A layer that attends over another layer's cache (KV sharing, Gemma 4's
+// shared attention). A layer-major graph runs one block alone and has no
+// donor's K/V for its own positions, so such a recipe stays chunk-major.
+static bool model_has_shared_kv(const Gemma4Model& m) {
+  for (const Block& blk : recipe_for(m).blocks)
+    if (const auto* at = std::get_if<SelfAttention>(&blk.mixer);
+        at && !at->owns_cache)
+      return true;
+  return false;
+}
+
+// SONICBOOM_CLO_LAYER_MAJOR=1 (round 20, 2e): prefill a prompt longer than one
+// chunk by completing one layer for every chunk before the next layer starts,
+// activations passing through a host residual buffer. The expert pool then
+// sees one layer's routing at a time, so the union of its experts is fetched
+// once per layer instead of once per chunk. Off by default; the chunk-major
+// path is the reference and the fallback.
+static bool layer_major_enabled() {
+  static const bool v = [] {
+    const char* e = std::getenv("SONICBOOM_CLO_LAYER_MAJOR");
+    return e && *e && std::strcmp(e, "0") != 0;
+  }();
+  return v;
+}
+
+// Storage pruning: the bytes a KV set of `capacity` positions allocates, with
+// the storage dtype the numerics profile selects. Windowed layers are rings
+// and do not grow with the capacity, so only the global layers' share changes
+// with it.
+static uint64_t kv_set_bytes(const planner::KvCacheSpec& spec,
+                             uint64_t capacity) {
+  const KvStorage storage = numerics_kv_storage();
+  const planner::KvDtype dtype =
+      storage == KvStorage::F32   ? planner::KvDtype::F32
+      : storage == KvStorage::Q8  ? planner::KvDtype::Q8
+                                  : planner::KvDtype::F16;
+  uint64_t bytes = 0;
+  for (const planner::KvCacheSpec::Layer& l : spec.layers) {
+    const uint64_t slots =
+        l.window > 0 ? l.window + uint64_t(planner::kMaxVerifyRows) : capacity;
+    bytes += 2 * slots * l.kv_heads * planner::kv_row_bytes(dtype, l.head_dim);
+  }
+  return bytes;
+}
+
+// Storage pruning: the KV bytes the next turn could add. A request may reach
+// depth + 2048 positions while the set holds `capacity` of them, and the pool
+// grows only into memory that leaves this much (plus the margin) free. Zero
+// when the set is full size (pages off), which is when it never grows.
+static uint64_t predicted_kv_growth(const Gemma4Model& m,
+                                    const planner::KvCacheSession* session,
+                                    uint64_t start_pos) {
+  if (!kv_pages_enabled()) return 0;
+  const uint64_t depth = (session && !session->filled_tokens.empty())
+                             ? uint64_t(session->filled_tokens.size())
+                             : start_pos;
+  const uint64_t capacity = session ? session->capacity : 0;
+  const uint64_t n_ctx =
+      (session && session->n_ctx != 0) ? session->n_ctx : depth + 2048;
+  const uint64_t want = std::min(n_ctx, depth + 2048);
+  if (want <= capacity) return 0;
+  const planner::KvCacheSpec spec = kv_cache_spec(m.config);
+  const uint64_t full = kv_set_bytes(spec, want);
+  const uint64_t have = kv_set_bytes(spec, capacity);
+  return full > have ? full - have : 0;
+}
+
+// Hot-expert placement (SONICBOOM_EXPERT_PIN_FRAC): one generate call is one
+// request, and its start is when the pool re-pins its hottest experts from the
+// use counts the routing history left. The same boundary is where storage
+// pruning grows the pool, leaving the next turn's predicted KV growth free. A
+// no-op for a dense recipe or before the pool exists; never a scheduling input
+// beyond which slot a copy lands in.
+static void rebalance_pool_at_request(const Gemma4Model& m,
+                                      const planner::KvCacheSession* session,
+                                      uint64_t start_pos) {
+  if (model_has_routed_experts(m))
+    planner::rebalance_expert_pool(m.weights,
+                                   predicted_kv_growth(m, session, start_pos));
 }
 
 // The mode a particular model runs under. A recipe with recurrent state has no
@@ -2322,6 +2416,16 @@ constexpr double kSpecCostCaptureMs = 300.0;
 // would execute an unwarmed width waits for a later call instead.
 constexpr uint64_t kVerifyWarmHeadroomBytes = 512ull << 20;
 
+// The highest position the session's set can hold. A pruned set (storage
+// pruning: `capacity` pages) stops below n_ctx; a full set reaches it. Writes
+// are bounded here; the launches and capture keys stay on n_ctx, so a position
+// below the limit lands in the same slot a full set would use.
+static uint64_t kv_position_limit(const planner::KvCacheSession& session) {
+  return session.capacity == 0
+             ? session.n_ctx
+             : std::min(session.n_ctx, session.capacity);
+}
+
 // The row buckets and the two bucket lookups are defined with the verify
 // runtime below; the cost curve and the speculative loop ask which bucket a
 // length's launch takes before that definition is in scope.
@@ -2961,7 +3065,7 @@ static uint64_t run_spec_program_steps(
     // L..L+bucket-1, padding included, so the cache must hold the bucket and
     // not just the k+1 positions the drafts occupy.
     const uint64_t max_rows = std::min<uint64_t>(
-        session.n_ctx - L, uint64_t(planner::kMaxVerifyRows));
+        pos_limit - L, uint64_t(planner::kMaxVerifyRows));
     // The cache's room and the set's servable limit both bound the bucket: a
     // set trimmed under memory pressure has no runtime above its limit, and a
     // verify there would fail inside the request.
@@ -2975,13 +3079,23 @@ static uint64_t run_spec_program_steps(
     // with the device below the warm headroom that build cannot succeed, so the
     // loop prices the width unusable here and takes the plain step instead —
     // its floor — rather than attempting a verify (and a build) that must fail.
+    // A width the set already holds needs no headroom: its buffers are claimed,
+    // and the warm-up that priced the curve built them for exactly this use.
+    // A width that was built and discarded once is not attempted again here.
+    // The availability a new build may draw on includes the bytes the pool has
+    // parked: growing or reallocating a session's cache parks the old runtimes'
+    // buffers, and acquire() hands them back when a request does not fit.
     while (usable_bucket >= 2) {
       if (verify_capturable(m)) {
         if (verify_priceable(m, session.n_ctx, usable_bucket, session)) break;
+      } else if (verify_resident(m, session.n_ctx, usable_bucket, session)) {
+        break;
+      } else if (verify_trimmed(m, session.n_ctx, usable_bucket, session)) {
+        // Stepped over: see the width it falls back to.
       } else {
-        uint64_t free_b = 0;
-        if (!planner::device::free_bytes(&free_b) ||
-            free_b >= kVerifyWarmHeadroomBytes)
+        uint64_t avail_b = 0;
+        if (!planner::device::available_bytes(&avail_b) ||
+            avail_b >= kVerifyWarmHeadroomBytes)
           break;
       }
       usable_bucket = verify_bucket_at_most(usable_bucket - 1);
@@ -4300,6 +4414,9 @@ int64_t sampled_step_cuda(const Gemma4Model& m, uint64_t token,
                           std::span<const uint8_t> sample_mask) {
   if (m.config.vocab_size == 0 || token >= m.config.vocab_size) return -1;
   if (!(sampling.temperature > 0.0f) || session.n_ctx == 0) return -1;
+  // The step writes the KV row at `position`; a page-sized set stops at its
+  // capacity exactly where the greedy loop would.
+  if (position + 1 > kv_position_limit(session)) return -1;
   std::lock_guard<std::recursive_mutex> exec_lock(g_exec_mutex);
   // A narrow grammar mask selects over the compacted allowed list and the
   // row-gathered lm head; a dense step keeps the full-vocabulary graph.
@@ -4429,6 +4546,11 @@ struct VerifySet {
   // not choose a width whose runtime this device cannot afford, because a
   // verify that fails ends the generation. 0 when no width is servable.
   int limit = 0;
+  // Widths a lazy build made once and then discarded for lack of headroom
+  // (get_verify_runtime). Recorded so the width is not rebuilt inside the
+  // same request only to be discarded again: the capturable set treats a
+  // trimmed slot the same way.
+  std::array<bool, planner::kMaxVerifyRows + 1> failed{};
 };
 
 static std::map<std::tuple<const Gemma4Model*, uint64_t, uint64_t, uint64_t>,
@@ -4777,20 +4899,30 @@ static VerifyRuntime* get_verify_runtime(const Gemma4Model& m, uint64_t n_ctx,
   // A capturable set was built whole at load; a null slot there means the
   // width was trimmed for memory and must not be rebuilt inside a request.
   if (verify_capturable(m)) return nullptr;
-  uint64_t free_b = 0;
-  if (planner::device::free_bytes(&free_b) &&
-      free_b < kVerifyWarmHeadroomBytes)
+  {
+    std::lock_guard<std::mutex> lk(g_registry_mutex);
+    if (set->failed[size_t(bucket)]) return nullptr;
+  }
+  // What the build may draw on, not what the driver happens to hold: the
+  // blocks the pool parked (a previous turn's verify widths, a grown cache's
+  // old extent) are handed back to the driver when a request does not fit.
+  uint64_t avail_b = 0;
+  if (planner::device::available_bytes(&avail_b) &&
+      avail_b < kVerifyWarmHeadroomBytes)
     return nullptr;
   auto built = build_verify_runtime(m, n_ctx, bucket, session);
   if (!built) return nullptr;
   // The build claims a backend's buffers for the life of the process. Keep it
   // only when the device still has the headroom a later prefill needs; the
   // discarded runtime's buffers are parked in the pool, so trim them back to
-  // the driver rather than leaving the device that short.
-  if (planner::device::free_bytes(&free_b) &&
-      free_b < kVerifyWarmHeadroomBytes) {
+  // the driver rather than leaving the device that short, and record the
+  // width so this request does not rebuild it just to discard it again.
+  if (planner::device::available_bytes(&avail_b) &&
+      avail_b < kVerifyWarmHeadroomBytes) {
     built.reset();
     planner::device::trim();
+    std::lock_guard<std::mutex> lk(g_registry_mutex);
+    set->failed[size_t(bucket)] = true;
     return nullptr;
   }
   std::lock_guard<std::mutex> lk(g_registry_mutex);
@@ -4811,11 +4943,48 @@ static int verify_width_limit(const Gemma4Model& m, uint64_t n_ctx,
   return it == g_verify_runtimes.end() ? 0 : it->second->limit;
 }
 
+// Whether the session's set already holds this width's runtime, without
+// building anything. A resident runtime has claimed its buffers: running it
+// asks the device for nothing, so the warm headroom below is a build-time
+// requirement, not a standing one. (A lazy set's widths are built by the
+// warm-up that prices the curve; checking the free bytes alone would then
+// price every measured width unusable and the gate would starve itself.)
+static bool verify_resident(const Gemma4Model& m, uint64_t n_ctx, int rows,
+                            const planner::KvCacheSession& session) {
+  if (!session.caches || session.cache_id == 0) return false;
+  const int bucket = verify_bucket_of(rows);
+  if (bucket == 0) return false;
+  const auto key = std::make_tuple(&m, n_ctx, session.cache_id,
+                                   session_style_id(&session));
+  std::lock_guard<std::mutex> lk(g_registry_mutex);
+  const auto it = g_verify_runtimes.find(key);
+  return it != g_verify_runtimes.end() &&
+         it->second->rows[size_t(bucket)] != nullptr;
+}
+
+// Whether this width was built once and discarded for lack of headroom. Such a
+// width is not rebuilt inside the same request (another attempt would be
+// discarded the same way); a narrower width is offered instead.
+static bool verify_trimmed(const Gemma4Model& m, uint64_t n_ctx, int rows,
+                           const planner::KvCacheSession& session) {
+  if (!session.caches || session.cache_id == 0) return false;
+  const int bucket = verify_bucket_of(rows);
+  if (bucket == 0) return false;
+  const auto key = std::make_tuple(&m, n_ctx, session.cache_id,
+                                   session_style_id(&session));
+  std::lock_guard<std::mutex> lk(g_registry_mutex);
+  const auto it = g_verify_runtimes.find(key);
+  return it != g_verify_runtimes.end() && it->second->failed[size_t(bucket)];
+}
+
 static bool verify_priceable(const Gemma4Model& m, uint64_t n_ctx, int rows,
                              const planner::KvCacheSession& session) {
   VerifyRuntime* rt = get_verify_runtime(m, n_ctx, rows, session);
   if (!rt) return false;
   if (rt->prog) return true;
+  // A width that was already built needs no headroom to run; only a width
+  // this call just built did (get_verify_runtime enforced it there).
+  if (verify_resident(m, n_ctx, rows, session)) return true;
   uint64_t free_b = 0;
   return !planner::device::free_bytes(&free_b) ||
          free_b >= kVerifyWarmHeadroomBytes;
@@ -5084,16 +5253,48 @@ static DecodeRuntime* spec_resolve_probe(
 
 bool kv_session_allocate(const Gemma4Model& m, planner::KvCacheSession& session,
                          uint64_t n_ctx) {
+  return kv_session_allocate_capacity(m, session, n_ctx, 0);
+}
+
+bool kv_session_allocate_capacity(const Gemma4Model& m,
+                                  planner::KvCacheSession& session,
+                                  uint64_t n_ctx, uint64_t capacity) {
+  // Everything this call acquires is the session's cache and its scratch; the
+  // ledger names it so a report can separate KV from the step workspaces.
+  planner::device::PurposeScope purpose("kv");
   if (!ensure_device_ready(m)) return false;
   if (m.weights.blocks.empty() || n_ctx == 0) return false;
+  if (capacity == 0 || capacity > n_ctx) capacity = n_ctx;
   // Allocate first, assign only on success: a failure must not leave the
   // session with a cleared cache (or a new id pointing at nothing).
-  auto caches = planner::SonicCudaBackend::allocate_cache_set(
-      kv_cache_spec(m.config), n_ctx);
+  const planner::KvCacheSpec spec = kv_cache_spec(m.config);
+  // Storage pruning (2b): when the device cannot hold the set, the expert
+  // pool yields its coldest whole blocks first. Parked blocks count as
+  // available — acquire() hands them out, and returns them to the driver when
+  // a larger request does not fit — so only a true shortfall asks the pool to
+  // give up slots.
+  if (model_has_routed_experts(m)) {
+    // The session's current set stays live until the new one is allocated
+    // (allocate first, assign on success), so only the growth over it is
+    // short. A fresh session asks for the whole set.
+    const uint64_t want = kv_set_bytes(spec, capacity);
+    const uint64_t held = session.caches ? kv_set_bytes(spec, session.capacity)
+                                         : 0;
+    planner::expert_pool_make_room(m.weights,
+                                   want > held ? want - held : 0);
+  }
+  auto caches = planner::SonicCudaBackend::allocate_cache_set(spec, n_ctx,
+                                                              capacity);
   if (!caches) return false;
   session.caches = std::move(caches);
   session.cache_id = planner::next_kv_cache_id();
   session.n_ctx = n_ctx;
+  // What the set can actually address: the smallest global layer's slot count.
+  // A model whose layers are all windowed has no positional bound of its own.
+  uint64_t reach = n_ctx;
+  for (const planner::KvCacheSpec::Layer& l : spec.layers)
+    if (l.window == 0) reach = std::min(reach, capacity);
+  session.capacity = reach;
   session.filled_tokens.clear();
   // Reserve the split-KV merge scratch for this session's reachable extent,
   // before any graph is captured: the model-load reserve covers the default
@@ -5143,7 +5344,7 @@ bool decode_steps_spine_cuda(const Gemma4Model& m,
   // which is how it waits out an in-flight operation.
   std::lock_guard<std::recursive_mutex> exec_lock(g_exec_mutex);
   if (session.n_ctx == 0 || !session.caches) return fail("session has no cache");
-  if (start_pos + uint64_t(tokens.size()) > session.n_ctx)
+  if (start_pos + uint64_t(tokens.size()) > kv_position_limit(session))
     return fail("positions exceed the session cache");
 
   // Deliberately not the captured runtime: a capture bakes the cache it was
@@ -5452,7 +5653,7 @@ bool verify_step_spine_cuda(const Gemma4Model& m,
     return fail("bad row count");
   std::lock_guard<std::recursive_mutex> exec_lock(g_exec_mutex);
   if (session.n_ctx == 0 || !session.caches) return fail("session has no cache");
-  if (start_pos + uint64_t(rows) > session.n_ctx)
+  if (start_pos + uint64_t(rows) > kv_position_limit(session))
     return fail("positions exceed the session cache");
   if (spec_reckless_unsupported())
     return fail("reckless mode is unsupported under the strict numerics "
@@ -5475,7 +5676,7 @@ bool verify_step_spine_cuda(const Gemma4Model& m,
   if (!rt) return fail("verify runtime build failed");
   // The whole bucket's rows are written, padding included, so the cache must
   // hold the bucket, not just the feed.
-  if (start_pos + uint64_t(rt->rows_capacity) > session.n_ctx)
+  if (start_pos + uint64_t(rt->rows_capacity) > kv_position_limit(session))
     return fail("the verify bucket exceeds the session cache");
   // A recurrent model's verify scans each GdnScan node tentatively: the
   // committed state stands until the caller resolves the batch with
@@ -5520,7 +5721,7 @@ bool verify_step_forced_cuda(const Gemma4Model& m,
     return fail("bad row count");
   std::lock_guard<std::recursive_mutex> exec_lock(g_exec_mutex);
   if (session.n_ctx == 0 || !session.caches) return fail("session has no cache");
-  if (start_pos + uint64_t(rows) > session.n_ctx)
+  if (start_pos + uint64_t(rows) > kv_position_limit(session))
     return fail("positions exceed the session cache");
   if (spec_reckless_unsupported())
     return fail("reckless mode is unsupported under the strict numerics "
@@ -5528,7 +5729,7 @@ bool verify_step_forced_cuda(const Gemma4Model& m,
   VerifyRuntime* rt =
       get_forced_verify_runtime(m, session.n_ctx, rows, session);
   if (!rt) return fail("verify runtime build failed");
-  if (start_pos + uint64_t(rt->rows_capacity) > session.n_ctx)
+  if (start_pos + uint64_t(rt->rows_capacity) > kv_position_limit(session))
     return fail("the verify bucket exceeds the session cache");
   // The caller takes every fed row of a forced batch, so the batch commits
   // whole; a recurrent model still scans tentatively so the padding rows the
@@ -5560,7 +5761,7 @@ bool spec_step_spine_cuda(const Gemma4Model& m, uint64_t last_token,
   // the drafts at start_pos+1 .. start_pos+k.
   const uint64_t start_pos = uint64_t(session.filled_tokens.size());
   const size_t rows = drafts.size() + 1;
-  if (start_pos + rows > session.n_ctx)
+  if (start_pos + rows > kv_position_limit(session))
     return fail("positions exceed the session cache");
 
   // Row i's context ends at drafts[i-1] (row 0 at last_token), so its argmax is
@@ -5987,14 +6188,46 @@ bool warmup_spine_cuda(const Gemma4Model& m, uint64_t n_ctx,
   return true;
 }
 
+// SONICBOOM_MEM_LEDGER phases: the first decode of the process, and the end of
+// every generated turn (one generate_spine* call is one request's decode).
+// device_ledger_report is a no-op unless the ledger is on.
+namespace {
+void ledger_first_decode() {
+  static std::atomic<bool> reported{false};
+  if (!reported.exchange(true, std::memory_order_relaxed))
+    device_ledger_report("first-decode");
+}
+struct LedgerTurn {
+  explicit LedgerTurn(const planner::KvCacheSession* kv) : kv_(kv) {
+    ledger_first_decode();
+  }
+  ~LedgerTurn() {
+    device_ledger_report("turn-end");
+    // The pool table says what the KV set holds; this says how much of it the
+    // turn touched. `capacity` is in positions (pages of 256), and the filled
+    // count is the positions the session's memory describes.
+    if (kv_ && planner::device::ledger_on())
+      std::fprintf(stderr,
+                   "[mem-ledger] kv session n_ctx=%llu capacity=%llu "
+                   "used_positions=%zu\n",
+                   (unsigned long long)kv_->n_ctx,
+                   (unsigned long long)kv_->capacity,
+                   kv_->filled_tokens.size());
+  }
+  const planner::KvCacheSession* kv_;
+};
+}  // namespace
+
 uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
                              uint64_t start_pos, std::span<int64_t> tokens,
                              uint64_t n_ctx,
                              std::span<const uint8_t> sample_mask,
                              planner::KvCacheSession* session,
                              const EmitHook* on_emit) {
+  const LedgerTurn ledger_turn(session);
   if (m.weights.blocks.empty() || start_token >= m.config.vocab_size) return 0;
   if (n_ctx == 0) n_ctx = start_pos + tokens.size();
+  rebalance_pool_at_request(m, session, start_pos);
   if (spec_reckless_unsupported()) {
     std::cerr << "[spec] reckless mode is unsupported under the strict "
                  "numerics profile\n";
@@ -6268,8 +6501,10 @@ uint64_t spec_generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
                                   uint64_t start_pos, std::span<int64_t> tokens,
                                   uint64_t n_ctx, const char* draft_strategy,
                                   planner::KvCacheSession* session) {
+  const LedgerTurn ledger_turn(session);
   if (m.weights.blocks.empty() || start_token >= m.config.vocab_size) return 0;
   if (n_ctx == 0) n_ctx = start_pos + tokens.size();
+  rebalance_pool_at_request(m, session, start_pos);
   std::lock_guard<std::recursive_mutex> exec_lock(g_exec_mutex);
   DecodeRuntime* rt = get_decode_runtime(m, n_ctx, session);
   if (!rt || !rt->program.valid || !rt->program.speculative) return 0;
@@ -6527,6 +6762,11 @@ bool ensure_device_ready(const Gemma4Model&) {
 
 bool kv_session_allocate(const Gemma4Model&, planner::KvCacheSession&,
                          uint64_t) {
+  return false;  // built without CUDA: no device cache to allocate
+}
+
+bool kv_session_allocate_capacity(const Gemma4Model&,
+                                  planner::KvCacheSession&, uint64_t, uint64_t) {
   return false;  // built without CUDA: no device cache to allocate
 }
 
@@ -8104,6 +8344,13 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
   if (!ensure_device_ready(m)) return 0;
   if (m.weights.blocks.empty() || prompt.empty() || tokens.empty()) return 0;
   std::lock_guard<std::recursive_mutex> exec_lock(g_exec_mutex);
+  // The request boundary for every caller that drives the spine through the
+  // C API (a prefill call, then a decode call per token): the same point
+  // generate_spine_cuda rebalances at. Rebalancing here too means the pool
+  // grows and re-pins whichever entry a harness uses; the second call for a
+  // generate() request sees the counters zeroed by the first and only repeats
+  // the pin it just made, which is deterministic.
+  rebalance_pool_at_request(m, &session, start_pos);
 
   // Prefix reuse only anchors at position 0 (the session's token history is a
   // contiguous run from 0); a non-zero start_pos disables reuse. Common is the
@@ -8207,15 +8454,58 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
   // The cache is a real, identity-bearing session set, so every runtime bound
   // to it is keyed by its id and can be released with it; nothing is adopted
   // from a runtime-owned set.
+  //
+  // Storage pruning: a session pre-set to a large context allocates its global
+  // layers in 256-position pages sized to this request, not to n_ctx. The
+  // launch geometry stays n_ctx, so a position below capacity lands in the slot
+  // a full set would use and the logits are bit-identical. A later request that
+  // needs more pages grows the set here, at the request boundary, before any
+  // work: the old runtimes are released (their captures bind the old set), the
+  // set is reallocated with the larger capacity, and both memories restart from
+  // zero — the caller re-prefills, exactly as a cold session would.
+  constexpr uint64_t kKvPage = 256;
+  constexpr uint64_t kKvRoom = uint64_t(planner::kMaxVerifyRows);
+  auto page_up = [](uint64_t v) { return (v + kKvPage - 1) / kKvPage * kKvPage; };
+  auto page_fit = [&](uint64_t want, uint64_t n_ctx) {
+    return kv_pages_enabled() ? std::min(n_ctx, page_up(want)) : n_ctx;
+  };
   if (!session.caches || session.cache_id == 0) {
     const uint64_t alloc_ctx = session.n_ctx != 0 ? session.n_ctx : required;
-    if (!kv_session_allocate(m, session, alloc_ctx)) {
+    const uint64_t capacity = page_fit(required + kKvRoom, alloc_ctx);
+    if (!kv_session_allocate_capacity(m, session, alloc_ctx, capacity)) {
       std::cerr << "[prefill-cuda] cannot allocate the session KV cache\n";
       return 0;
     }
+  } else if (session.capacity != 0 &&
+             session.capacity < session.n_ctx && required > session.capacity) {
+    const uint64_t old = session.capacity;
+    const uint64_t target =
+        page_fit(std::max(required + kKvRoom, 2 * old), session.n_ctx);
+    release_session_runtimes(m, 0, session.cache_id);
+    session.runtime_owner.reset();
+    session.states.reset();
+    session.state_checkpoints.reset();
+    session.caches.reset();
+    if (!kv_session_allocate_capacity(m, session, session.n_ctx, target)) {
+      std::cerr << "[prefill-cuda] cannot grow the session KV cache\n";
+      return 0;
+    }
+    // The new set holds no KV and its runtimes are fresh: restart both memories
+    // from position 0 and let the caller re-prefill the whole prompt.
+    prefix_len = 0;
+    restore_state = nullptr;
+    reset_state = true;
+    if (n_reused_out) *n_reused_out = 0;
+    std::fprintf(stderr, "[kv] grew the session set %llu -> %llu (n_ctx %llu)\n",
+                 (unsigned long long)old, (unsigned long long)session.capacity,
+                 (unsigned long long)session.n_ctx);
   }
   const uint64_t n_ctx = session.n_ctx;
   if (n_ctx < required) return 0;
+  if (kv_position_limit(session) < required) {
+    std::cerr << "[prefill-cuda] the session cache cannot hold this request\n";
+    return 0;
+  }
 
   const uint64_t prefill_start = start_pos + prefix_len;
   const std::span<const uint64_t> suffix = prompt.subspan(prefix_len);

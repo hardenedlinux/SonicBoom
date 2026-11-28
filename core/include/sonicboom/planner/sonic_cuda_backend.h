@@ -310,8 +310,16 @@ public:
   // that owns one of these has a cache independent of every other session on
   // the same runtime (the speculative test compares two decodes from identical
   // starting states). Null on allocation failure.
+  //
+  // `capacity` (Part 2b) is how many token slots each global (non-sliding)
+  // layer is given; 0 means n_ctx. It bounds memory only: every launch argument
+  // and capture stays keyed on `n_ctx`, so a set allocated at a smaller
+  // capacity produces bit-identical numbers (slot j is j in both; attention
+  // never reads past the position it computed). The caller must grow the set
+  // before any position reaches `capacity`.
   static std::shared_ptr<std::vector<KvCacheDev>>
-  allocate_cache_set(const KvCacheSpec& spec, uint64_t n_ctx);
+  allocate_cache_set(const KvCacheSpec& spec, uint64_t n_ctx,
+                     uint64_t capacity = 0);
 
   // The identity of the KV cache vector this backend currently shares. A
   // recorded step (record_step) bakes the cache's device pointers into the

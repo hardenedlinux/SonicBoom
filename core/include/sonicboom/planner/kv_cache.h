@@ -130,6 +130,13 @@ struct KvCacheSession {
   uint64_t cache_id = 0;
   std::vector<uint64_t> filled_tokens;  // token at each prefilled position
   uint64_t n_ctx = 0;
+  // Positions the global (non-windowed) layers can address. n_ctx, or less
+  // when the set was allocated in 256-token pages (storage pruning) and grows
+  // at a request boundary; 0 when the session holds no set. Bounds memory
+  // only: the launches and capture keys stay on n_ctx, and with capacity never
+  // exceeded every position lands in the same slot a full set would use, so
+  // the arithmetic is bit-identical to a full-size set.
+  uint64_t capacity = 0;
   // Speculative-policy evidence (the bounded proposal/accept window) measured
   // on this session. Owned opaquely so this model-agnostic header carries no
   // policy type; the speculative loop treats the session as the unit, so one

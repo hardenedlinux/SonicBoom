@@ -912,7 +912,9 @@ bool SonicCudaBackend::capture_resources_ok(
 }
 
 std::shared_ptr<std::vector<KvCacheDev>>
-SonicCudaBackend::allocate_cache_set(const KvCacheSpec& spec, uint64_t n_ctx) {
+SonicCudaBackend::allocate_cache_set(const KvCacheSpec& spec, uint64_t n_ctx,
+                                     uint64_t capacity) {
+  if (capacity == 0) capacity = n_ctx;
   const uint32_t n_kv = spec.n_layers;
   auto* raw = new std::vector<KvCacheDev>();
   raw->resize(n_kv);
@@ -921,7 +923,11 @@ SonicCudaBackend::allocate_cache_set(const KvCacheSpec& spec, uint64_t n_ctx) {
     KvCacheDev& c = (*raw)[l];
     c.n_heads_kv = sl.kv_heads;
     c.head_dim = sl.head_dim;
-    // SWA layers are a fixed-size ring; global layers the full decode length.
+    // SWA layers are a fixed-size ring; global layers `capacity` slots. The
+    // capacity is at most the decode length n_ctx (Part 2b allocates what the
+    // first requests need, in 256-token pages, and grows at a turn boundary);
+    // it bounds memory only — the kernels' launch arguments and the numerics
+    // key on n_ctx, and slot j is j in both.
     // The ring carries kMaxVerifyRows slots of headroom past the sliding window.
     // A verify step appends its k+1 <= kMaxVerifyRows rows in one pass, and the
     // shared-KV consumer layers read the donor's ring only after every row has
@@ -932,7 +938,7 @@ SonicCudaBackend::allocate_cache_set(const KvCacheSpec& spec, uint64_t n_ctx) {
     // position an earlier row still reads, so the ring is transparent: the
     // kernels address it as pos % n_slots and every window read spans at most
     // `window` resident slots.
-    c.n_slots = (sl.window > 0) ? sl.window + kMaxVerifyRows : n_ctx;
+    c.n_slots = (sl.window > 0) ? sl.window + kMaxVerifyRows : capacity;
     // Both numerics profiles store the cache as f16: it halves the bytes and
     // is exact for the fp16-rounded values. q8 halves it again (int8 per
     // head_dim value plus an f32 row scale) at the cost of a per-row
@@ -967,7 +973,8 @@ SonicCudaBackend::allocate_cache_set(const KvCacheSpec& spec, uint64_t n_ctx) {
     for (const KvCacheDev& c : *raw) total += 2 * int64_t(c.bytes);
     planner::decisions::Entry e;
     e.name = "kv.cache";
-    e.scope = "n_ctx=" + std::to_string(n_ctx);
+    e.scope = "n_ctx=" + std::to_string(n_ctx) +
+              (capacity != n_ctx ? " cap=" + std::to_string(capacity) : "");
     const KvCacheDev& first = raw->front();
     e.value = raw->empty() ? "empty"
                            : first.q8()    ? "q8"
@@ -975,6 +982,7 @@ SonicCudaBackend::allocate_cache_set(const KvCacheSpec& spec, uint64_t n_ctx) {
                                            : "f32";
     e.source = planner::decisions::Source::Default;
     e.inputs = "n_ctx=" + std::to_string(n_ctx) +
+               " capacity=" + std::to_string(capacity) +
                " layers=" + std::to_string(n_kv);
     e.candidates = "f32|f16|q8";
     e.reason = "the resolved KV storage (numerics profile; SONICBOOM_KV "

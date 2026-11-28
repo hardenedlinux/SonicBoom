@@ -534,6 +534,20 @@ bool device_copy(uint64_t src, uint64_t dst, uint64_t bytes) {
 #endif
 }
 
+bool device_copy_wait(uint64_t src, uint64_t dst, uint64_t bytes) {
+#ifdef SONICBOOM_USE_CUDA
+  if (sonicboom::cuda::boom_capturing()) return false;
+  if (!device_copy(src, dst, bytes)) return false;
+  return cudaStreamSynchronize(sonicboom::cuda::boom_current_stream()) ==
+         cudaSuccess;
+#else
+  (void)src;
+  (void)dst;
+  (void)bytes;
+  return false;
+#endif
+}
+
 bool host_register_pages(const void* p, uint64_t bytes) {
 #ifdef SONICBOOM_USE_CUDA
   if (!p || bytes == 0) return false;
@@ -897,6 +911,19 @@ bool free_bytes(uint64_t* bytes) {
   size_t total = 0;
   if (cudaMemGetInfo(&free_mem, &total) != cudaSuccess) return false;
   *bytes = static_cast<uint64_t>(free_mem);
+  return true;
+#else
+  (void)bytes;
+  return false;
+#endif
+}
+
+bool available_bytes(uint64_t* bytes) {
+#ifdef SONICBOOM_USE_CUDA
+  uint64_t free_mem = 0;
+  if (!free_bytes(&free_mem)) return false;
+  const uint64_t parked = stats().retained_bytes;
+  *bytes = free_mem + parked;
   return true;
 #else
   (void)bytes;

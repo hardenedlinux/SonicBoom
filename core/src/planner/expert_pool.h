@@ -164,6 +164,75 @@ class ExpertPool {
   // Whether the prefetch pipeline exists (SONICBOOM_MOE_PREFETCH=on).
   bool prefetch_enabled() const noexcept { return prefetch_staging_ != nullptr; }
 
+  // Storage pruning (SONICBOOM_EXPERT_POOL_GROW, default on): an auto-sized
+  // pool starts at its floor (one 64-slot block, raised to cover every expert
+  // one block may select at once) and grows at request boundaries toward its
+  // computed budget while the routing misses more than a quarter of the
+  // entries it selects between boundaries. Growth copies the resident slots
+  // (where a matrix is found does not change a result) and is capped by the
+  // budget `create()` computed, and by the memory the device can spare beyond
+  // the 1024 MB margin and the KV set's predicted growth (the caller passes
+  // that prediction in); an explicit SONICBOOM_EXPERT_POOL_MB takes the whole
+  // budget at creation instead, so a caller that names a size gets it.
+  // `rebalance()` is the request-boundary call for both this and placement.
+  //
+  // The pool also yields bytes to the KV set (make_room), whatever its sizing
+  // rule: when a session's cache cannot be allocated in the memory the device
+  // has, the pool frees whole 64-slot blocks at the tail of its cache region,
+  // choosing the blocks with the lowest aging use counts first (the keys they
+  // hold are evicted; the surviving slots are copied into the smaller arrays),
+  // down to its floor. A pinned slot is never yielded. Nothing about where a
+  // matrix is found changes a result, and the choice reads only the routing
+  // history, so the pool stays deterministic.
+
+  // Hot-expert placement (SONICBOOM_EXPERT_PIN_FRAC, default 0: a pin share
+  // measured no gain on code edit and a loss on chat, see pin_fraction()). A share
+  // of the pool is reserved for a pinned set, chosen at request boundaries from
+  // the pool's aging use counts: each block's hottest experts, up to a
+  // per-block share of the reserved slots. A pinned slot is never a victim,
+  // so a request's first steps find its hottest experts resident; the rest of
+  // the pool stays cache under the aging-LFU policy. The set decides only where
+  // a matrix is copied — the arithmetic and the summation order are unchanged,
+  // so residency cannot change a result — and it is a function of the routing
+  // history, so the pool is deterministic. `rebalance()` is the request-
+  // boundary call; the reserved count is `pinned_slots()`, which is 0 when the
+  // knob is 0 and is capped so the cache region still holds every expert one
+  // block may select at once.
+  // `kv_reserve_bytes` is the device memory the next turn's KV growth is
+  // predicted to need beyond what the session already holds; growth leaves it
+  // free (plus the 1024 MB margin).
+  std::expected<void, std::string> rebalance(uint64_t kv_reserve_bytes = 0);
+  uint64_t pinned_slots() const noexcept { return pin_slots_; }
+
+  // Yield device memory to a KV set that cannot be allocated without it:
+  // while the free bytes (parked, reclaimable pool blocks included) fall
+  // short of `need`, free one 64-slot block of the cache region at a time,
+  // lowest aging first, never below the floor. Returns the bytes yielded; the
+  // extents go back to the driver here, so a following allocation finds them.
+  std::expected<uint64_t, std::string> make_room(uint64_t need);
+
+  // Routing history, for the speculative gate's live cost model. `distinct[w]`
+  // is an EWMA (alpha 0.25) over selection nodes of how many distinct experts
+  // the most recent w nodes of a block selected, for w = 1, 2, 4, 8, 16;
+  // `hit_rate` is the fraction of selection entries in each block's last 64
+  // nodes that found their expert resident, and `hit_delta` its change from
+  // the 64 nodes before. The summary is the mean over the pool's blocks.
+  // Decode- and verify-sized nodes are recorded; a prefill node's id list is
+  // not (recording it would cost more than the gate saves).
+  struct Routing {
+    std::array<double, 5> distinct{};
+    double hit_rate = 0.0;
+    double hit_delta = 0.0;
+    // Upload throughput as measured over the select() calls that moved bytes
+    // (an EWMA, alpha 0.25), in bytes per second. 0 while nothing has moved.
+    double upload_bw = 0.0;
+    uint64_t nodes = 0;  // nodes recorded in the block with the most history
+    // The number of routed blocks the distinct means were taken over: a
+    // verify's expected upload is the per-layer union summed over them.
+    uint32_t blocks = 0;
+  };
+  Routing routing() const;
+
   // Upload overlap (SONICBOOM_EXPERT_OVERLAP). When it is on, a select() called
   // with defer_wait does not make the compute stream wait for every copy of the
   // node at its end; each selection entry that uploaded an expert is given a
@@ -237,6 +306,33 @@ class ExpertPool {
   uint64_t handles_[3] = {0, 0, 0};
   uint64_t stride_[3] = {0, 0, 0};
   uint64_t n_slots_ = 0;
+  // Hot-expert placement: the reserved slot count and, per slot, whether it
+  // holds a pinned key (only then is it skipped by the victim search). A
+  // reserved slot holding an ordinary key is cache; rebalance() is what
+  // evicts it. Slot pins are re-established from the use counts at every
+  // request boundary, never from timing.
+  uint64_t pin_slots_ = 0;
+  double pin_frac_ = 0.0;    // re-applied when the pool grows
+  uint32_t max_experts_ = 0; // the cache-region floor
+  std::vector<uint8_t> pinned_;
+  // Storage pruning: the budget's slot count, whether the pool grows toward it
+  // lazily, and the selection entries/misses since the last request boundary
+  // (the pressure a growth decision reads). Counters, not timings: a given
+  // routing history sizes the pool the same way.
+  uint64_t max_slots_ = 0;
+  bool growable_ = false;
+  // The smallest slot count the pool may be made to hold: a whole block, or
+  // every expert one block may select at once, whichever is larger.
+  uint64_t floor_slots_ = 0;
+  uint64_t entries_since_boundary_ = 0;
+  uint64_t misses_since_boundary_ = 0;
+  std::expected<void, std::string> grow_to(uint64_t slots);
+  // make_room()'s step: evict the `blocks` 64-slot blocks of the cache region
+  // with the lowest aging use counts, then resize the three arrays to the
+  // smaller count. The arrays are resized beside the old ones when the card
+  // can hold both; otherwise the surviving prefix travels through host memory.
+  std::expected<void, std::string> shrink_blocks(uint64_t blocks);
+  std::expected<void, std::string> resize_arrays(uint64_t target);
   // The selection buffer: one int32 slot per selection entry.
   uint64_t sel_handle_ = 0;
   uint64_t sel_entries_ = 0;
@@ -285,5 +381,41 @@ std::expected<ExpertPool*, std::string> expert_pool_for(
 
 // Drop the process's pool (tests, teardown).
 void clear_expert_pool();
+
+// Drop the process's pool when it belongs to device owner `owner` (the model
+// whose load and session calls created it). The pool pins the model's GGUF
+// expert ranges in place, so this must run while the weights mapping is still
+// alive: release_device_owner() calls it before it hands the model's device
+// memory back. A pool of another owner is left alone.
+void clear_expert_pool_for_owner(uint64_t owner);
+
+// The pool's routing summary and the bytes one expert upload moves, for the
+// speculative gate's live cost model. `valid` is false when this process has
+// no pool for the weights set (a dense recipe, or before the first routed
+// node). The gate prices a verify's expected expert movement as
+// (rows * used) entries times the bytes, less the hit rate.
+struct PoolRouting {
+  bool valid = false;
+  ExpertPool::Routing routing;
+  uint64_t expert_bytes = 0;
+};
+PoolRouting routing_for(const model::Gemma4Weights& weights);
+
+// Request-boundary hook for hot-expert placement: re-pin the pool's hottest
+// experts from its aging use counts (SONICBOOM_EXPERT_PIN_FRAC) and grow it
+// toward its budget while the routing misses (SONICBOOM_EXPERT_POOL_GROW),
+// leaving `kv_reserve_bytes` of the device free for the next turn's KV growth.
+// A no-op when the process has no pool for these weights or the share is 0. A
+// failed rebalance leaves the pool usable — the affected slot is left empty
+// and the next select() treats it as a miss — and never changes a result.
+void rebalance_expert_pool(const model::Gemma4Weights& weights,
+                           uint64_t kv_reserve_bytes = 0);
+
+// Storage pruning's KV side: make `bytes` more device memory available by
+// shrinking the pool (see ExpertPool::make_room). A no-op when this process
+// has no pool for these weights. A failure is reported under
+// SONICBOOM_EXPERT_STATS and leaves the pool usable; the caller's allocation
+// then fails on its own if the memory is truly missing.
+void expert_pool_make_room(const model::Gemma4Weights& weights, uint64_t bytes);
 
 } // namespace sonicboom::planner

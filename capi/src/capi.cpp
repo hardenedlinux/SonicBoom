@@ -2782,6 +2782,7 @@ void boom_llm_session_free(boom_llm_session *session) {
   session->kv.caches.reset();
   session->kv.cache_id = 0;
   session->kv.n_ctx = 0;
+  session->kv.capacity = 0;
   delete session;
 }
 

@@ -369,6 +369,17 @@ void device_ledger_report(const char *phase);
 bool kv_session_allocate(const Gemma4Model& m, planner::KvCacheSession& session,
                          uint64_t n_ctx);
 
+// The same set, sized to `capacity` positions for the global layers instead of
+// `n_ctx` (a windowed layer keeps its ring either way). `capacity` bounds
+// memory only: the launch geometry and every runtime/capture key stay on
+// `n_ctx`, and since no position may reach `capacity` a slot is the position
+// itself, exactly as in the full set. capacity == 0 means n_ctx (a full set).
+// The admission path grows a page-sized set at a request boundary; a caller
+// that knows its whole request extent may pass it here instead.
+bool kv_session_allocate_capacity(const Gemma4Model& m,
+                                  planner::KvCacheSession& session,
+                                  uint64_t n_ctx, uint64_t capacity);
+
 // Release every runtime bound to `cache_id` (decode, sampled, verify, fed) for
 // `m`, including the prefill segments and captures those runtimes own. Blocks
 // until an in-flight operation on any session finishes (the global execution
