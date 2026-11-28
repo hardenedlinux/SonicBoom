@@ -10,9 +10,13 @@
 ;;;      in a fresh module;
 ;;;   3. every Scheme code block of docs/site/pages/getting-started.md.
 ;;;
-;;; One example that runs longer than ten seconds is a failure. None of this
-;;; loads a model file or needs a GPU; the examples that would are written
-;;; without an Example: block, and the docstring says why.
+;;; One example that runs longer than ten seconds is a failure. The guard is a
+;;; hang detector, not a speed bound: instrumentation inflates an example's
+;;; wall time several-fold (the XOR training loop is ~1 s natively and ~10.5 s
+;;; under ASan+UBSan), so a sanitizer build sets SONICBOOM_DOCS_EXAMPLE_TIMEOUT
+;;; to widen it. None of this loads a model file or needs a GPU; the examples
+;;; that would are written without an Example: block, and the docstring says
+;;; why.
 ;;;
 ;;; Needs libsonicboom.so on the dynamic-link search path (CTest sets
 ;;; LD_LIBRARY_PATH): the arithmetic of most modules goes through the C ABI.
@@ -32,7 +36,9 @@
 (load (string-append (repo-root) "/docs/site/extract.scm"))
 (load (string-append (repo-root) "/docs/site/pytorch-map.scm"))
 
-(define timeout-seconds 10)
+(define timeout-seconds
+  (let ((env (getenv "SONICBOOM_DOCS_EXAMPLE_TIMEOUT")))
+    (or (and env (string->number env)) 10)))
 
 (define (read-file path)
   (call-with-input-file path get-string-all))

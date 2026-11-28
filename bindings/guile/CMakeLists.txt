@@ -470,6 +470,15 @@ if(GUILE_EXECUTABLE)
     test-docs-coverage test-docs-examples test-docs-map test-docs-site
     PROPERTIES LABELS docs TIMEOUT 900)
 
+  # The per-example guard in test-docs-examples is a hang detector; the
+  # instrumentation the sanitizer build adds multiplies an example's wall time
+  # (the XOR training loop runs ~10.5 s under ASan+UBSan against ~1 s natively),
+  # so that build widens the budget instead of failing on the guard.
+  if(SONICBOOM_SANITIZE)
+    set_tests_properties(test-docs-examples PROPERTIES
+      ENVIRONMENT "SONICBOOM_DOCS_EXAMPLE_TIMEOUT=120")
+  endif()
+
   # docs-site: generate the static documentation site. The generator reads the
   # Scheme sources in place and writes into <build>/site/sonicboom/.
   add_custom_target(docs-site
