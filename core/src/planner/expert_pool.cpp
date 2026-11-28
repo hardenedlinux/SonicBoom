@@ -284,7 +284,8 @@ void print_stats_at_exit() {
                "hit_rate=%.4f upload_bw_gbs=%.3f\n",
                static_cast<unsigned long long>(snap.slots),
                static_cast<unsigned long long>(slot_bytes),
-               static_cast<unsigned long long>(snap.slots * slot_bytes),
+               static_cast<unsigned long long>(snap.slots) *
+                   static_cast<unsigned long long>(slot_bytes),
                ro.hit_rate, ro.upload_bw / 1e9);
   std::fprintf(stderr,
                "expert pool: nodes=%llu hits=%llu misses=%llu uploaded=%llu "
