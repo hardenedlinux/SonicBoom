@@ -23,6 +23,8 @@
 #endif
 
 #include <algorithm>
+#include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -621,10 +623,121 @@ void ExpertPool::register_host_experts() {
                  static_cast<unsigned long long>(total >> 20));
 }
 
+// The trailing-window sizes the gate's routing summary reports, and the
+// history bounds note_routing() keeps.
+constexpr std::array<size_t, 5> kRoutingWindows = {1, 2, 4, 8, 16};
+constexpr size_t kRoutingHitWindow = 64;
+constexpr size_t kRoutingMaxNodeIds = 1024;
+// The width of BlockInfo::NodeRec::bits; an id past it is not counted in the
+// distinct sums (no shipped model's blocks route that many experts).
+constexpr size_t kRoutingMaxExperts = 4096;
+
+// Keep one selection node's routing history for the speculative gate. A node
+// with a prefill-sized id list is not recorded: its union cost would outweigh
+// what the gate can price, and prefill runs before/independently of the
+// decode-time verify decisions the summary informs. The hit window covers
+// every recorded node (every selection is evidence of residency); the
+// trailing-window distinct unions cover single-row (plain decode) nodes only,
+// because u(k) is defined as the experts k consecutive tokens select, and a
+// verify node's union is already over its rows.
+void ExpertPool::note_routing(BlockInfo& b, std::span<const int64_t> ids,
+                              uint32_t hits, uint32_t rows) {
+  if (ids.empty() || ids.size() > kRoutingMaxNodeIds) return;
+  const size_t cap = b.ring.size();
+  // The record this write replaces is the oldest one; once the ring has
+  // filled it is also the oldest node of the older hit window.
+  const BlockInfo::NodeRec old = b.ring[b.ring_next];
+  if (b.ring_n == cap) {
+    b.prior_hit -= std::min<uint64_t>(old.hit, b.prior_hit);
+    b.prior_ent -= std::min<uint64_t>(old.entries, b.prior_ent);
+  }
+  // With a full hit window of history, the node that was 64th-newest moves
+  // from the recent window into the older one.
+  if (b.ring_n >= kRoutingHitWindow) {
+    const BlockInfo::NodeRec& aging =
+        b.ring[(b.ring_next + cap - kRoutingHitWindow) % cap];
+    b.recent_hit -= std::min<uint64_t>(aging.hit, b.recent_hit);
+    b.recent_ent -= std::min<uint64_t>(aging.entries, b.recent_ent);
+    b.prior_hit += aging.hit;
+    b.prior_ent += aging.entries;
+  }
+
+  BlockInfo::NodeRec& rec = b.ring[b.ring_next];
+  rec = BlockInfo::NodeRec{};
+  rec.entries = uint16_t(ids.size());
+  rec.hit = uint16_t(std::min<uint32_t>(hits, 65535));
+  rec.rows = uint16_t(std::min<uint32_t>(rows, 65535));
+  for (int64_t id : ids)
+    if (id >= 0 && size_t(id) < kRoutingMaxExperts)
+      rec.bits[size_t(id) / 64] |= uint64_t{1} << (size_t(id) % 64);
+  b.recent_hit += rec.hit;
+  b.recent_ent += rec.entries;
+  b.ring_next = (b.ring_next + 1) % cap;
+  b.ring_n = std::min(cap, b.ring_n + 1);
+  ++b.nodes;
+
+  // The trailing-window distinct counts: the newest w single-row nodes' expert
+  // union, an EWMA over nodes (alpha 0.25), seeded by the block's first node.
+  // The windows are nested, so their unions grow in one pass, newest node
+  // first; multi-row (verify) nodes are skipped. A node with no single-row
+  // history yet leaves the sums untouched.
+  if (rows == 1) {
+    std::array<uint64_t, 64> unionbits{};
+    size_t wi = 0;
+    size_t seen = 0;
+    for (size_t t = 0; t < b.ring_n && wi < kRoutingWindows.size(); ++t) {
+      const BlockInfo::NodeRec& r = b.ring[(b.ring_next + cap - 1 - t) % cap];
+      if (r.rows != 1) continue;
+      for (size_t w = 0; w < unionbits.size(); ++w) unionbits[w] |= r.bits[w];
+      ++seen;
+      if (seen != kRoutingWindows[wi]) continue;
+      size_t n = 0;
+      for (uint64_t w : unionbits) n += size_t(std::popcount(w));
+      const double v = double(n);
+      b.distinct[wi] = b.nodes > 1 ? 0.75 * b.distinct[wi] + 0.25 * v : v;
+      ++wi;
+    }
+  }
+}
+
+ExpertPool::Routing ExpertPool::routing() const {
+  std::lock_guard<std::mutex> lk(mutex_);
+  Routing out;
+  if (blocks_.empty()) return out;
+  // Only a routed block has a routing summary; a dense layer's entry stays
+  // empty and must not dilute the mean or the per-layer movement sum.
+  uint32_t routed = 0;
+  for (const BlockInfo& b : blocks_) {
+    if (b.experts == 0) continue;
+    ++routed;
+    out.nodes = std::max(out.nodes, b.nodes);
+    for (size_t i = 0; i < out.distinct.size(); ++i)
+      out.distinct[i] += b.distinct[i];
+    out.hit_rate += b.recent_ent
+                        ? double(b.recent_hit) / double(b.recent_ent)
+                        : 0.0;
+    out.hit_delta += b.prior_ent
+                         ? double(b.recent_hit) / double(b.recent_ent) -
+                               double(b.prior_hit) / double(b.prior_ent)
+                         : 0.0;
+  }
+  const double n = double(routed);
+  if (routed > 0) {
+    for (double& d : out.distinct) d /= n;
+    out.hit_rate /= n;
+    out.hit_delta /= n;
+  }
+  out.upload_bw = upload_bw_;
+  out.blocks = routed;
+  return out;
+}
+
 std::expected<void, std::string> ExpertPool::select(
     uint32_t block, std::span<const int64_t> ids, bool upload_misses,
-    bool defer_wait) {
+    bool defer_wait, uint32_t rows) {
   std::lock_guard<std::mutex> lk(mutex_);
+  const auto select_t0 = std::chrono::steady_clock::now();
+  const uint64_t bytes_before = stats_.bytes;
   const BlockInfo& info = block < blocks_.size() ? blocks_[block] : BlockInfo{};
   if (info.experts == 0)
     return std::unexpected("expert pool: block " + std::to_string(block) +
@@ -720,11 +833,13 @@ std::expected<void, std::string> ExpertPool::select(
     return event_handles_[j];
   };
 
+  uint32_t node_hits = 0;
   for (size_t j = 0; j < ids.size(); ++j) {
     const int64_t key = int64_t(info.key_base) + ids[j];
     int32_t slot = slot_of_[key];
     if (slot >= 0) {
       ++stats_.hits;
+      ++node_hits;
       // A slot this select found because prefetch() brought it in: count it
       // once, as used.
       if (prefetched_[size_t(key)] != 0) {
@@ -831,16 +946,33 @@ std::expected<void, std::string> ExpertPool::select(
   if (staging_ && !overlapped && !device::staging_commit(staging_))
     return std::unexpected(
         "expert pool: cannot commit the staged copies");
+  // The gate's routing summary: this node's experts and how many of its
+  // entries found theirs resident. Bookkeeping only; residency is unchanged.
+  note_routing(blocks_[block], ids, node_hits, rows);
+  // Upload throughput, for the gate's byte term: only calls that moved bytes
+  // are samples (a fully resident node says nothing about bandwidth).
+  const uint64_t moved = stats_.bytes - bytes_before;
+  if (moved > 0) {
+    const double dt = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - select_t0)
+                          .count();
+    if (dt > 0.0) {
+      const double bw = double(moved) / dt;
+      upload_bw_ = upload_bw_ > 0.0 ? 0.75 * upload_bw_ + 0.25 * bw : bw;
+    }
+  }
   return {};
 }
 
 int32_t ExpertPool::victim_for(const std::vector<int64_t>& needed) const {
   // Evict the least-used slot this node does not need; a tie goes to the older
   // stamp, then the lowest slot index. An empty slot has no key, so it counts
-  // as unused and is taken first.
+  // as unused and is taken first. A slot holding a pinned key is never a
+  // victim: the pinned region moves only in rebalance().
   int32_t victim = -1;
   uint64_t victim_use = 0, victim_stamp = 0;
   for (uint64_t s = 0; s < n_slots_; ++s) {
+    if (pinned_[size_t(s)]) continue;
     if (owner_[s] >= 0 &&
         std::find(needed.begin(), needed.end(), owner_[s]) != needed.end())
       continue;

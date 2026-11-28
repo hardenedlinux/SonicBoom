@@ -60,6 +60,7 @@
 
 #include "device_pool.h"
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -275,7 +276,29 @@ class ExpertPool {
   struct BlockInfo {
     uint32_t experts = 0;
     uint32_t key_base = 0;  // global key of expert 0 of this block
+    // The routing history select() keeps for the speculative gate: a ring of
+    // the most recent decode-sized nodes, each with the experts it selected
+    // (a bit per expert id, so counting a union of nodes is an OR and a
+    // popcount) and its hit/entry counts, the trailing-window distinct EWMAs,
+    // and the two 64-node hit sums the rate and its delta come from.
+    struct NodeRec {
+      std::array<uint64_t, 64> bits{};  // expert id -> one bit
+      uint16_t hit = 0;
+      uint16_t entries = 0;
+      uint16_t rows = 1;  // positions this node selects for
+    };
+    std::array<NodeRec, 128> ring{};
+    size_t ring_next = 0;
+    size_t ring_n = 0;
+    std::array<double, 5> distinct{};
+    uint64_t recent_hit = 0;   // newest 64 nodes
+    uint64_t recent_ent = 0;
+    uint64_t prior_hit = 0;    // the 64 before them
+    uint64_t prior_ent = 0;
+    uint64_t nodes = 0;        // nodes recorded (saturates the ring)
   };
+  void note_routing(BlockInfo& b, std::span<const int64_t> ids,
+                    uint32_t hits, uint32_t rows);
 
   std::expected<void, std::string> allocate(uint64_t pool_bytes);
 
@@ -364,6 +387,9 @@ class ExpertPool {
   bool overlap_ = false;
   std::vector<uint64_t> entry_events_;
   std::vector<uint64_t> event_handles_;
+  // Upload throughput: the mean bytes/s over the selection calls that moved
+  // bytes, an EWMA (alpha 0.25) of each such call's own rate.
+  double upload_bw_ = 0.0;
 
   Stats stats_;
 };

@@ -651,6 +651,77 @@ int64_t spec_choose_budget(std::span<const double> cost_us,
                            int64_t max_k, int64_t current_k,
                            double margin = 0.03);
 
+// Part 1b: the live cost model and gate. The load anchors are a prior, not the
+// gate's price: every step contributes its own device time, and for a
+// mixture-of-experts recipe the experts a verify will fetch are priced too.
+//
+// `spec_ewma` folds one sample into an average with the given weight on the new
+// sample (0.25 for the live timings); the first sample seeds the average.
+//
+// `spec_live_costs` turns the per-length anchors and the expected expert bytes
+// of a length into the price the gate uses:
+//
+//   c_pred(k) = anchor_us[k] + move_bytes[k] / bw
+//   c(k)      = c_pred(k) * clamp(ratio[k], 0.5, 8)
+//
+// with `bw` the measured upload bytes/s (0 when nothing has moved yet, when the
+// byte term is skipped) and `ratio[k]` the measured-over-predicted ratio (0
+// meaning unmeasured, which prices at c_pred). Deterministic for the inputs.
+double spec_ewma(double avg, double sample, double alpha);
+void spec_live_costs(std::span<const double> anchor_us,
+                     std::span<const double> move_bytes, double bw,
+                     std::span<const double> ratio,
+                     std::span<double> out);
+
+// The gate: choose the length whose expected emitted tokens per plain-step
+// equivalent is highest,
+//
+//   gain(k) = expected_run[k] * plain_us / cost_us[k]
+//
+// and return it only when gain(k) > 1 + margin; otherwise 0, the plain step.
+// `current_k` (negative for none) is kept when its gain is within the margin of
+// the best, so adjacent lengths do not alternate on noise. A length with no
+// positive cost is not considered; when no length has a price the fixed cap
+// `max_k` is returned (the policy degrades to speculative decoding at the cap).
+int64_t spec_live_choose(std::span<const double> cost_us,
+                         std::span<const double> expected_run, double plain_us,
+                         int64_t max_k, int64_t current_k,
+                         double margin = 0.05);
+
+// The realized-gain stop loss: a verify's gain is the emitted tokens times the
+// plain-step time divided by the verify's own time. Each verified round is fed
+// in; once the mean of the last `window` gains is below 1.0 the gate closes for
+// `budget` plain steps. `budget` starts at 32 and doubles on each consecutive
+// close (to a ceiling of 1024); a window whose mean is at least 1.1 reopens the
+// budget at 32. Counting and closure are deterministic functions of the gains
+// fed, never of wall time.
+struct SpecStopLoss {
+  static constexpr size_t kMaxN = 64;
+  static constexpr size_t kDefaultN = 8;
+  static constexpr uint64_t kBudgetStart = 32;
+  static constexpr uint64_t kBudgetMax = 1024;
+  static constexpr double kCloseBelow = 1.0;
+  static constexpr double kKeepAbove = 1.1;
+  std::array<double, kMaxN> gain{};
+  // The window is a round-20 tuning knob (SONICBOOM_SPEC_STOPLOSS_WINDOW,
+  // 8 or 16); the arithmetic is identical for any window.
+  size_t window = kDefaultN;
+  size_t n = 0;
+  size_t next = 0;
+  uint64_t closed_left = 0;
+  uint64_t streak = 0;   // consecutive closes
+  uint64_t budget = kBudgetStart;
+
+  // Feed one verify's realized gain; returns true when this window closed the
+  // gate (a closure is reported once, on the closing sample).
+  bool observe(double g);
+  // One iteration: true when the gate is closed and this plain step consumes
+  // one of the closure's budget.
+  bool consume();
+  bool closed() const { return closed_left > 0; }
+  void clear_window();
+};
+
 // P0: the cost-cache record key and its plausibility check, exposed so a test
 // can prove that a record written by an older binary (or under a different
 // verify-kernel dispatch) cannot be consumed by the current policy.
