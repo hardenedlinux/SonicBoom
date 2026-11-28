@@ -193,4 +193,42 @@ void release_owner(uint64_t owner);
 // untouched; a model still using the device simply allocates again on demand.
 void trim();
 
+// --- Memory ledger ----------------------------------------------------------
+
+// SONICBOOM_MEM_LEDGER=1 is a report, not a knob: with it set, every pool block
+// is accounted by the purpose that acquired it, and ledger_report() prints the
+// live/peak bytes per purpose, the size classes, the pool's live and retained
+// totals, the pinned host ranges and VmLck, and the driver's used/free bytes.
+// Nothing about allocation changes. The purpose is a static string literal;
+// allocations outside any scope are "untagged". Nesting restores the previous
+// purpose. Allocations the pool does not make (cuBLAS workspaces, captured
+// graphs, the vendored c10 allocator's weights) show up as the difference
+// between the driver's used bytes and the pool's live bytes.
+class PurposeScope {
+ public:
+  explicit PurposeScope(const char *purpose) noexcept;
+  ~PurposeScope();
+  PurposeScope(const PurposeScope &) = delete;
+  PurposeScope &operator=(const PurposeScope &) = delete;
+
+ private:
+  const char *prev_;
+};
+
+// Print one ledger report under `phase` (e.g. "session-create"), when the
+// ledger is on. A no-op otherwise.
+void ledger_report(const char *phase);
+
+// True when SONICBOOM_MEM_LEDGER is on (the ledger is also armed on first use;
+// this query arms it too, so a caller can decide whether to gather the extra
+// facts a report includes). False without a device.
+bool ledger_on() noexcept;
+
+// External device memory, for the ledger: an allocation the pool did not make
+// (a cached device weight, the cuBLAS workspace) reported by the module that
+// owns it, and returned when that module frees it. `purpose` is a static
+// literal. Accounting only; no allocation decision reads it, and with the
+// ledger off this is one branch.
+void note_external(const char *purpose, uint64_t bytes, bool add);
+
 } // namespace sonicboom::planner::device

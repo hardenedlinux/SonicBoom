@@ -164,11 +164,30 @@ std::FILE* trace_file() {
 // counted for too many steps.
 constexpr uint64_t kAgePeriod = 1280;
 
+// The accounting of a pool as it stood when it was cleared. A harness that
+// unloads its model before main returns (codeedit_bench does) drops the pool
+// first, so the at-exit reader would find nothing to print — every such run
+// reported an empty hit rate and upload count. The snapshot is taken at clear
+// time, while the numbers still exist.
+struct ExitSnapshot {
+  bool have = false;
+  uint64_t slots = 0;
+  uint64_t slot_bytes = 0;
+  uint64_t pinned = 0;
+  ExpertPool::Stats stats;
+  ExpertPool::Routing routing;
+};
+
 // One process-wide pool, keyed by the weights object it belongs to.
 struct Registry {
   std::mutex mutex;
   const model::Gemma4Weights* key = nullptr;
   std::unique_ptr<ExpertPool> pool;
+  // The device owner whose load/session calls created the pool. The pool's
+  // host registration pins the owner's GGUF ranges, so the owner's release is
+  // what must drop it (see clear_expert_pool_for_owner).
+  uint64_t owner = 0;
+  ExitSnapshot last;  // the most recently cleared pool's exit accounting
 };
 
 Registry& registry() {
@@ -188,6 +207,22 @@ TimingRegistry& timing_registry() {
   return r;
 }
 
+// Capture the pool's accounting before it is dropped. The caller holds
+// Registry::mutex.
+void snapshot_pool(Registry& r) {
+  if (!r.pool) return;
+  ExitSnapshot s;
+  s.slots = r.pool->slots();
+  s.slot_bytes = r.pool->slot_bytes(ExpertPool::kGate) +
+                 r.pool->slot_bytes(ExpertPool::kUp) +
+                 r.pool->slot_bytes(ExpertPool::kDown);
+  s.pinned = r.pool->pinned_slots();
+  s.stats = r.pool->stats();
+  s.routing = r.pool->routing();
+  s.have = true;
+  r.last = s;
+}
+
 void print_stats_at_exit() {
   Registry& r = registry();
   ExpertTiming t;
@@ -197,8 +232,31 @@ void print_stats_at_exit() {
     t = tr.timing;
   }
   std::lock_guard<std::mutex> lk(r.mutex);
-  if (!r.pool) return;
-  const ExpertPool::Stats s = r.pool->stats();
+  ExitSnapshot snap;
+  if (r.pool) {
+    snap.slots = r.pool->slots();
+    snap.slot_bytes = r.pool->slot_bytes(ExpertPool::kGate) +
+                      r.pool->slot_bytes(ExpertPool::kUp) +
+                      r.pool->slot_bytes(ExpertPool::kDown);
+    snap.pinned = r.pool->pinned_slots();
+    snap.stats = r.pool->stats();
+    snap.routing = r.pool->routing();
+    snap.have = true;
+  } else if (r.last.have) {
+    snap = r.last;
+  } else {
+    return;
+  }
+  const ExpertPool::Stats& s = snap.stats;
+  const ExpertPool::Routing& ro = snap.routing;
+  const uint64_t slot_bytes = snap.slot_bytes;
+  std::fprintf(stderr,
+               "expert pool: slots=%llu slot_bytes=%llu total_bytes=%llu "
+               "hit_rate=%.4f upload_bw_gbs=%.3f\n",
+               static_cast<unsigned long long>(snap.slots),
+               static_cast<unsigned long long>(slot_bytes),
+               static_cast<unsigned long long>(snap.slots * slot_bytes),
+               ro.hit_rate, ro.upload_bw / 1e9);
   std::fprintf(stderr,
                "expert pool: nodes=%llu hits=%llu misses=%llu uploaded=%llu "
                "bytes\n",
@@ -218,9 +276,18 @@ void print_stats_at_exit() {
                  static_cast<unsigned long long>(s.prefetch_bytes),
                  static_cast<unsigned long long>(s.prefetch_hits),
                  static_cast<unsigned long long>(s.prefetch_waste));
+  if (s.pin_calls != 0)
+    std::fprintf(stderr,
+                 "expert pin: calls=%llu pinned_slots=%llu bytes=%llu\n",
+                 static_cast<unsigned long long>(s.pin_calls),
+                 static_cast<unsigned long long>(snap.pinned),
+                 static_cast<unsigned long long>(s.pin_bytes));
   std::fprintf(stderr,
-               "expert stats: select=%.6f s experts=%.6f s route=%.6f s\n",
-               t.select_s, t.experts_s, t.route_s);
+               "expert stats: select=%.6f s experts=%.6f s route=%.6f s "
+               "fetch_nodes=%llu fetch_expected=%.6f s\n",
+               t.select_s, t.experts_s, t.route_s,
+               static_cast<unsigned long long>(t.fetch_nodes),
+               t.fetch_expected_s);
 }
 
 } // namespace
@@ -535,6 +602,7 @@ std::expected<void, std::string> ExpertPool::select(
 
   // The selection buffer, one int32 slot per id.
   if (uint64_t(ids.size()) > sel_entries_) {
+    device::PurposeScope purpose("expert-pool");
     const uint64_t handle = device::acquire(uint64_t(ids.size()) * sizeof(int32_t));
     if (!handle)
       return std::unexpected(

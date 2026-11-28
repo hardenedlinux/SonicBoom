@@ -699,6 +699,7 @@ const void* upload_weight(const QuantizedTensor& W) {
     return nullptr;
   }
   g_cache.emplace(key, DeviceWeight{dptr, bytes, planner::device::current_owner()});
+  planner::device::note_external("weights", bytes + kWeightTailPad, true);
   return dptr;
 }
 
@@ -719,6 +720,7 @@ const void* upload_bytes(const void* host, size_t bytes) {
     return nullptr;
   }
   g_cache.emplace(key, DeviceWeight{dptr, bytes, planner::device::current_owner()});
+  planner::device::note_external("weights", bytes, true);
   return dptr;
 }
 
@@ -786,6 +788,7 @@ TcWeight upload_tc_weight(const QuantizedTensor& W, int rows, int cols) {
   }
   TcWeight w{dq, ds, qbytes + sbytes, planner::device::current_owner()};
   g_tc_cache.emplace(key, w);
+  planner::device::note_external("weights", qbytes + sbytes, true);
   return w;
 }
 
@@ -1286,6 +1289,8 @@ void unregister_weight_device(const QuantizedTensor& W) {
   auto it = g_cache.find(CacheKey{W.data().data(), W.byte_size()});
   if (it == g_cache.end()) return;
   cudaFree(it->second.ptr);
+  planner::device::note_external("weights", it->second.bytes + kWeightTailPad,
+                                 false);
   g_cache.erase(it);
 }
 
@@ -1300,9 +1305,16 @@ bool available() noexcept {
 
 void clear_cache() {
   std::lock_guard<std::mutex> lk(g_cache_mutex);
-  for (auto& kv : g_cache) cudaFree(kv.second.ptr);
+  for (auto& kv : g_cache) {
+    cudaFree(kv.second.ptr);
+    planner::device::note_external("weights",
+                                   kv.second.bytes + kWeightTailPad, false);
+  }
   g_cache.clear();
-  for (auto& kv : g_tc_cache) cudaFree(kv.second.q);
+  for (auto& kv : g_tc_cache) {
+    cudaFree(kv.second.q);
+    planner::device::note_external("weights", kv.second.bytes, false);
+  }
   g_tc_cache.clear();
   if (g_ple_mapped.host) cudaHostUnregister(const_cast<void*>(g_ple_mapped.host));
   g_ple_mapped = {};
@@ -1316,6 +1328,8 @@ void clear_cache() {
     if (g_cublas_workspace) {
       cudaFree(g_cublas_workspace);
       g_cublas_workspace = nullptr;
+      planner::device::note_external("cublas-workspace", kCublasWorkspaceBytes,
+                                     false);
     }
   }
 }
@@ -1326,6 +1340,8 @@ void clear_cache_owner(uint64_t owner) {
   for (auto it = g_cache.begin(); it != g_cache.end();) {
     if (it->second.owner == owner) {
       cudaFree(it->second.ptr);
+      planner::device::note_external("weights",
+                                     it->second.bytes + kWeightTailPad, false);
       it = g_cache.erase(it);
     } else {
       ++it;
@@ -1334,6 +1350,7 @@ void clear_cache_owner(uint64_t owner) {
   for (auto it = g_tc_cache.begin(); it != g_tc_cache.end();) {
     if (it->second.owner == owner) {
       cudaFree(it->second.q);  // s is inside the same allocation
+      planner::device::note_external("weights", it->second.bytes, false);
       it = g_tc_cache.erase(it);
     } else {
       ++it;
@@ -2207,9 +2224,12 @@ cublasHandle_t cublas_handle() {
       g_cublas_handle = nullptr;
       return nullptr;
     }
-    if (cudaMalloc(&g_cublas_workspace, kCublasWorkspaceBytes) == cudaSuccess)
+    if (cudaMalloc(&g_cublas_workspace, kCublasWorkspaceBytes) == cudaSuccess) {
       cublasSetWorkspace(g_cublas_handle, g_cublas_workspace,
                          kCublasWorkspaceBytes);
+      planner::device::note_external("cublas-workspace", kCublasWorkspaceBytes,
+                                     true);
+    }
   }
   return g_cublas_handle;
 }

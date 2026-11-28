@@ -4161,6 +4161,8 @@ void sampled_state_free(SampledState* state) {
 bool sampled_state_store_logits(SampledState& state,
                                 std::span<const float> logits) {
   if (logits.empty()) return false;
+  // The sampled turn's own device state, for the memory ledger.
+  planner::device::PurposeScope purpose("sampled");
   const uint64_t bytes = logits.size() * sizeof(float);
   if (state.logits && state.bytes != bytes) {
     planner::device::release(state.logits, state.bytes);
@@ -4246,6 +4248,7 @@ int64_t sampled_first_token_cuda(const Gemma4Model& m, SampledState& state,
     const uint64_t compact_bytes =
         uint64_t(nn::kGrammarGatherCap) * sizeof(float);
     if (!state.ids) {
+      planner::device::PurposeScope purpose("sampled");
       state.ids = planner::device::acquire(ids_bytes);
       state.compact = planner::device::acquire(compact_bytes);
       if (!state.ids || !state.compact) {
@@ -5120,6 +5123,7 @@ bool kv_session_allocate(const Gemma4Model& m, planner::KvCacheSession& session,
   // SessionRuntimeOwner). Assigned after `caches`, so it is destroyed first.
   session.runtime_owner =
       std::make_shared<SessionRuntimeOwner>(m, session.cache_id);
+  device_ledger_report("session-create");
   return true;
 }
 

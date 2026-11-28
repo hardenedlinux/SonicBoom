@@ -20,6 +20,7 @@
 #include <sonicboom/planner/gdn_state_dev.h>
 
 #include "device_allocator.h"
+#include "device_pool.h"
 
 #include <sonicboom/nn/cuda_gdn.h>
 
@@ -85,6 +86,8 @@ uint64_t snapshot_bytes(const std::vector<GdnStateSnapshot>& snap) {
 
 GdnStateDev::GdnStateDev(const nn::GdnDims& dims) : dims_(dims) {
   alloc_ = std::make_shared<hal::DeviceAllocator>();
+  // Recurrent state and its journal, named for the memory ledger.
+  device::PurposeScope purpose("gdn");
   const uint64_t C = channels(dims);
   hist_floats_ = dims.kernel > 0 ? uint64_t(dims.kernel - 1) * C : 0;
   mem_floats_ = value_dim(dims) * dims.dim;
@@ -168,6 +171,7 @@ bool GdnStateDev::ensure_journal(uint64_t rows) {
     *buf = {};
   }
   journal_rows_ = 0;
+  device::PurposeScope purpose("gdn");
   const uint64_t C = channels(dims_);
   const uint64_t hv = dims_.heads_v;
   journal_qkv_ = alloc_->allocate(rows * C * sizeof(float));
@@ -202,6 +206,7 @@ std::expected<void, std::string> GdnStateDev::tentative(
   if (rows == 0) return {};
 
   // The tentative scan reads the committed state and writes scratch.
+  device::PurposeScope purpose("gdn");
   const uint64_t hist_bytes = hist_floats_ * sizeof(float);
   const uint64_t mem_bytes = mem_floats_ * sizeof(float);
   if (!scratch_hist_)

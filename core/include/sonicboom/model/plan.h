@@ -25,6 +25,7 @@
 // weights out of the planner's tensor/buffer model (which is sized for host
 // float32 activations).
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -339,6 +340,13 @@ void release_device_owner(uint64_t owner);
 // Return every retained (free-list) pool block to the driver now. Live blocks
 // are untouched. This is boom_device_trim().
 void device_trim();
+
+// One memory-ledger report (SONICBOOM_MEM_LEDGER, Part 2a): the device pool's
+// per-purpose table and driver counts, followed by the vendored allocator's
+// own view (the bytes native-torch tensors, cuBLAS workspaces and captured
+// CUDA-graph private pools hold, and the slack it keeps for reuse). A no-op
+// unless the ledger is on.
+void device_ledger_report(const char *phase);
 
 // ---------------------------------------------------------------------------
 // Speculative verification (Part B). A draft of k tokens is checked by running

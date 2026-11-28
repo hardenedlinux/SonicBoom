@@ -459,6 +459,9 @@ constexpr KnobRow kKnobRows[] = {
     {"expert-stats", "SONICBOOM_EXPERT_STATS", "off", "on|off",
      "print the expert pool counters at the end of the run",
      "none (reporting only)", 0, 0},
+    {"mem-ledger", "SONICBOOM_MEM_LEDGER", "off", "on|off",
+     "print every device allocation by owner at the session phases",
+     "none (reporting only)", 0, 0},
     {"prefill.chunk-moe", "SONICBOOM_PREFILL_CHUNK_MOE", "512 (default)",
      "positive token count",
      "device prefill segment for a window-less mixture-of-experts model: it "

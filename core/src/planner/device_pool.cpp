@@ -27,7 +27,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <map>
 #include <mutex>
+#include <string_view>
 #include <new>
 #include <thread>
 #include <unordered_map>
@@ -56,19 +59,203 @@ bool g_available = false;
 // Free buffers keyed by aligned size.
 std::unordered_map<uint64_t, std::vector<uint64_t>> g_free;
 
+// The purpose label an allocation carries when no PurposeScope is active. A
+// static literal, so the ledger can key purposes by pointer.
+constexpr const char* kUntagged = "untagged";
+thread_local const char* t_purpose = kUntagged;
+
 // One record per block the pool owns, live or parked in the free list. `size`
 // is the aligned acquire-time size, so release() accounts a block exactly even
 // when the caller passes a size that does not match the acquire (the executor
-// has one release path that passes 0). `owner` is the owner active at acquire;
-// reusing a free block retags it. `live` distinguishes held from retained and
-// makes a second release of the same handle a no-op.
+// has one release path that passes 0). `owner` and `purpose` are the owner and
+// purpose active at acquire; reusing a free block retags it. `live`
+// distinguishes held from retained and makes a second release of the same
+// handle a no-op.
 struct Block {
   uint64_t size = 0;
   uint64_t owner = 0;
   bool live = false;
+  const char* purpose = kUntagged;
 };
 std::unordered_map<uint64_t, Block> g_blocks;
 Stats g_stats;
+
+// Pointer-ordered keys: purposes are static literals, so pointer identity is
+// the purpose's identity.
+struct PtrLess {
+  bool operator()(const char* a, const char* b) const {
+    return std::less<const char*>()(a, b);
+  }
+};
+
+// SONICBOOM_MEM_LEDGER: every driver allocation the pool makes, by size class,
+// so a report can say where the device footprint is (and what the pool holds
+// when the process ends). The pool's own free-list accounting is g_stats; this
+// ledger counts cudaMalloc/cudaFree, i.e. what the driver sees, and follows the
+// pool's live blocks per purpose. Off unless the environment variable is set,
+// so a normal run pays one branch per driver call.
+struct MemLedger {
+  bool on = false;
+  bool armed = false;
+  uint64_t allocs = 0;
+  uint64_t frees = 0;
+  uint64_t resident = 0;
+  uint64_t peak = 0;
+  struct Class {
+    uint64_t allocs = 0;
+    uint64_t frees = 0;
+    uint64_t live = 0;
+    uint64_t peak_live = 0;
+    uint64_t bytes = 0;
+  };
+  std::map<uint64_t, Class> classes;
+  // Pool bytes currently held (not retained) per purpose, and their peak.
+  struct Purpose {
+    uint64_t live = 0;
+    uint64_t peak = 0;
+    uint64_t blocks = 0;
+  };
+  std::map<const char*, Purpose, PtrLess> purposes;
+  // Device memory the pool does not own, reported by its module (cached
+  // weights, the cuBLAS workspace). Separate from `purposes` so the pool's
+  // live total and the table's sum still agree.
+  std::map<const char*, Purpose, PtrLess> external;
+};
+MemLedger g_ledger;
+
+bool ledger_enabled() {
+  static const bool v = [] {
+    const char* e = std::getenv("SONICBOOM_MEM_LEDGER");
+    return e != nullptr && *e != '\0' && std::string_view(e) != "0";
+  }();
+  return v;
+}
+
+// The process's VmLck line (pinned host bytes), for the ledger's summary.
+void ledger_vmlck(char* out, size_t n) {
+  out[0] = '\0';
+  std::FILE* f = std::fopen("/proc/self/status", "re");
+  if (!f) return;
+  char line[256];
+  while (std::fgets(line, sizeof line, f)) {
+    if (std::strncmp(line, "VmLck:", 6) != 0) continue;
+    // Copy bounded, then trim the newline the kernel wrote.
+    size_t len = std::strlen(line + 6);
+    if (len >= n) len = n - 1;
+    std::memcpy(out, line + 6, len);
+    out[len] = '\0';
+    while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == ' ')) --len;
+    out[len] = '\0';
+    break;
+  }
+  std::fclose(f);
+}
+
+// Implemented after HostRange, which they read.
+size_t ledger_host_range_count();
+uint64_t ledger_host_pinned_bytes();
+
+// Purpose accounting follows the pool's live blocks, not the driver: a block
+// reused by a new purpose retags, so the report says where held bytes are now.
+void ledger_note_live_locked(const char* purpose, uint64_t size, bool add) {
+  if (!g_ledger.on) return;
+  MemLedger::Purpose& p = g_ledger.purposes[purpose];
+  if (add) {
+    p.live += size;
+    ++p.blocks;
+    if (p.live > p.peak) p.peak = p.live;
+  } else {
+    p.live -= std::min(p.live, size);
+    if (p.blocks > 0) --p.blocks;
+  }
+}
+
+void ledger_dump_locked(const char* phase) {
+  std::fprintf(stderr,
+               "[mem-ledger] phase=%s driver_allocs=%llu driver_frees=%llu "
+               "resident_bytes=%llu peak_resident_bytes=%llu\n",
+               phase ? phase : "?", (unsigned long long)g_ledger.allocs,
+               (unsigned long long)g_ledger.frees,
+               (unsigned long long)g_ledger.resident,
+               (unsigned long long)g_ledger.peak);
+  std::fprintf(stderr, "[mem-ledger] purpose live_bytes peak_bytes blocks\n");
+  for (const auto& [purpose, p] : g_ledger.purposes) {
+    if (p.blocks == 0 && p.peak == 0) continue;
+    std::fprintf(stderr, "[mem-ledger]   %-24s %12llu %12llu %6llu\n", purpose,
+                 (unsigned long long)p.live, (unsigned long long)p.peak,
+                 (unsigned long long)p.blocks);
+  }
+  std::fprintf(stderr, "[mem-ledger] external live_bytes peak_bytes blocks\n");
+  for (const auto& [purpose, p] : g_ledger.external) {
+    if (p.blocks == 0 && p.peak == 0) continue;
+    std::fprintf(stderr, "[mem-ledger]   %-24s %12llu %12llu %6llu\n", purpose,
+                 (unsigned long long)p.live, (unsigned long long)p.peak,
+                 (unsigned long long)p.blocks);
+  }
+  std::fprintf(stderr, "[mem-ledger] size_bytes allocs frees live peak_live\n");
+  for (const auto& [size, c] : g_ledger.classes) {
+    if (c.allocs == 0) continue;
+    std::fprintf(stderr, "[mem-ledger] %10llu %8llu %8llu %6llu %8llu\n",
+                 (unsigned long long)size, (unsigned long long)c.allocs,
+                 (unsigned long long)c.frees, (unsigned long long)c.live,
+                 (unsigned long long)c.peak_live);
+  }
+  std::fprintf(stderr,
+               "[mem-ledger] pool live_blocks=%llu live_bytes=%llu "
+               "retained_blocks=%llu retained_bytes=%llu\n",
+               (unsigned long long)g_stats.live_blocks,
+               (unsigned long long)g_stats.live_bytes,
+               (unsigned long long)g_stats.retained_blocks,
+               (unsigned long long)g_stats.retained_bytes);
+  char vmlck[128];
+  ledger_vmlck(vmlck, sizeof vmlck);
+  std::fprintf(stderr,
+               "[mem-ledger] pinned_ranges=%zu pinned_bytes=%llu VmLck=%s\n",
+               ledger_host_range_count(),
+               (unsigned long long)ledger_host_pinned_bytes(),
+               vmlck[0] ? vmlck : "?");
+  // What the driver holds beyond the pool: weights and workspaces allocated by
+  // the vendored c10 allocator, cuBLAS, and captured graphs.
+  size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+    const uint64_t used = uint64_t(total_b) - uint64_t(free_b);
+    const uint64_t pool_live = g_stats.live_bytes;
+    std::fprintf(stderr,
+                 "[mem-ledger] driver used_bytes=%llu free_bytes=%llu "
+                 "total_bytes=%llu extra_bytes=%llu\n",
+                 (unsigned long long)used, (unsigned long long)free_b,
+                 (unsigned long long)total_b,
+                 (unsigned long long)(used > pool_live ? used - pool_live : 0));
+  }
+}
+
+void ledger_dump_exit() {
+  std::lock_guard<std::mutex> lk(g_mutex);
+  ledger_dump_locked("exit");
+}
+
+// Called with g_mutex held by the driver-allocation paths.
+void ledger_note_alloc(uint64_t size) {
+  if (!g_ledger.on) return;
+  ++g_ledger.allocs;
+  g_ledger.resident += size;
+  g_ledger.peak = std::max(g_ledger.peak, g_ledger.resident);
+  MemLedger::Class& c = g_ledger.classes[size];
+  ++c.allocs;
+  c.bytes += size;
+  ++c.live;
+  if (c.live > c.peak_live) c.peak_live = c.live;
+}
+
+void ledger_note_free(uint64_t size) {
+  if (!g_ledger.on) return;
+  ++g_ledger.frees;
+  g_ledger.resident -= std::min(g_ledger.resident, size);
+  const auto it = g_ledger.classes.find(size);
+  if (it == g_ledger.classes.end()) return;
+  ++it->second.frees;
+  if (it->second.live > 0) --it->second.live;
+}
 
 // Host byte ranges pinned in place for direct H2D copies (host_register_pages).
 // [begin, end) are page-aligned and lie inside the caller's allocation, so a
@@ -78,6 +265,14 @@ struct HostRange {
   uintptr_t end;
 };
 std::vector<HostRange> g_host_ranges;  // guarded by g_mutex
+
+// Lock held by the caller (ledger_dump takes g_mutex itself).
+size_t ledger_host_range_count() { return g_host_ranges.size(); }
+uint64_t ledger_host_pinned_bytes() {
+  uint64_t n = 0;
+  for (const HostRange& r : g_host_ranges) n += r.end - r.begin;
+  return n;
+}
 
 uintptr_t page_size() {
   static const uintptr_t page = [] {
@@ -125,6 +320,7 @@ void free_blocks_locked(const std::unordered_set<uint64_t>& doomed) {
     if (it == g_blocks.end()) continue;
     const Block b = it->second;
     if (b.live) {
+      ledger_note_live_locked(b.purpose, b.size, false);
       g_stats.live_blocks--;
       g_stats.live_bytes -= b.size;
     } else {
@@ -132,6 +328,7 @@ void free_blocks_locked(const std::unordered_set<uint64_t>& doomed) {
       g_stats.retained_bytes -= b.size;
     }
     cudaFree(reinterpret_cast<void*>(h));
+    ledger_note_free(b.size);
     g_blocks.erase(it);
   }
 }
@@ -147,6 +344,11 @@ bool available() noexcept {
     int n = 0;
     g_available = (cudaGetDeviceCount(&n) == cudaSuccess && n > 0);
     g_checked = true;
+    if (g_available && ledger_enabled() && !g_ledger.armed) {
+      g_ledger.on = true;
+      g_ledger.armed = true;
+      std::atexit(ledger_dump_exit);
+    }
   }
   return g_available;
 #else
@@ -170,7 +372,9 @@ uint64_t acquire(uint64_t bytes) {
     Block &b = g_blocks[h];
     b.size = size;
     b.owner = t_owner;  // reuse retags the block to the acquiring owner
+    b.purpose = t_purpose;
     b.live = true;
+    ledger_note_live_locked(t_purpose, size, true);
     return h;
   }
   void* p = nullptr;
@@ -189,9 +393,11 @@ uint64_t acquire(uint64_t bytes) {
         free_blocks_locked(parked);
         if (cudaMalloc(&p, size) == cudaSuccess) {
           const uint64_t h = reinterpret_cast<uint64_t>(p);
-          g_blocks[h] = Block{size, t_owner, true};
+          g_blocks[h] = Block{size, t_owner, true, t_purpose};
           g_stats.live_blocks++;
           g_stats.live_bytes += size;
+          ledger_note_alloc(size);
+          ledger_note_live_locked(t_purpose, size, true);
           return h;
         }
       }
@@ -205,9 +411,11 @@ uint64_t acquire(uint64_t bytes) {
     return 0;
   }
   const uint64_t h = reinterpret_cast<uint64_t>(p);
-  g_blocks[h] = Block{size, t_owner, true};
+  g_blocks[h] = Block{size, t_owner, true, t_purpose};
   g_stats.live_blocks++;
   g_stats.live_bytes += size;
+  ledger_note_alloc(size);
+  ledger_note_live_locked(t_purpose, size, true);
   return h;
 #else
   (void)bytes;
@@ -231,9 +439,11 @@ uint64_t acquire_fresh(uint64_t bytes) {
     return 0;
   }
   const uint64_t h = reinterpret_cast<uint64_t>(p);
-  g_blocks[h] = Block{size, t_owner, true};
+  g_blocks[h] = Block{size, t_owner, true, t_purpose};
   g_stats.live_blocks++;
   g_stats.live_bytes += size;
+  ledger_note_alloc(size);
+  ledger_note_live_locked(t_purpose, size, true);
   return h;
 #else
   (void)bytes;
@@ -252,6 +462,7 @@ void release(uint64_t handle, uint64_t bytes) {
   const uint64_t size = it->second.size;
   (void)bytes;
   it->second.live = false;
+  ledger_note_live_locked(it->second.purpose, size, false);
   g_free[size].push_back(handle);
   g_stats.live_blocks--;
   g_stats.live_bytes -= size;
@@ -761,6 +972,67 @@ OwnerScope::OwnerScope(uint64_t owner) noexcept : prev_(current_owner()) {
 OwnerScope::~OwnerScope() {
 #ifdef SONICBOOM_USE_CUDA
   t_owner = prev_;
+#endif
+}
+
+PurposeScope::PurposeScope(const char* purpose) noexcept
+#ifdef SONICBOOM_USE_CUDA
+    : prev_(t_purpose) {
+  t_purpose = purpose ? purpose : kUntagged;
+}
+#else
+    : prev_(nullptr) {
+  (void)purpose;
+}
+#endif
+
+PurposeScope::~PurposeScope() {
+#ifdef SONICBOOM_USE_CUDA
+  t_purpose = prev_;
+#endif
+}
+
+void ledger_report(const char* phase) {
+#ifdef SONICBOOM_USE_CUDA
+  std::lock_guard<std::mutex> lk(g_mutex);
+  if (!g_ledger.on) return;
+  ledger_dump_locked(phase);
+#else
+  (void)phase;
+#endif
+}
+
+bool ledger_on() noexcept {
+#ifdef SONICBOOM_USE_CUDA
+  // available() arms the ledger on the first device query; the flag is written
+  // once under its lock and only read afterwards.
+  (void)available();
+  return g_ledger.on;
+#else
+  return false;
+#endif
+}
+
+void note_external(const char* purpose, uint64_t bytes, bool add) {
+#ifdef SONICBOOM_USE_CUDA
+  if (bytes == 0) return;
+  (void)available();  // arms the ledger if this is the first call
+  std::lock_guard<std::mutex> lk(g_mutex);
+  if (!g_ledger.on) return;
+  MemLedger::Purpose& p =
+      g_ledger.external[purpose ? purpose : kUntagged];
+  if (add) {
+    p.live += bytes;
+    ++p.blocks;
+    if (p.live > p.peak) p.peak = p.live;
+  } else {
+    p.live -= std::min(p.live, bytes);
+    if (p.blocks > 0) --p.blocks;
+  }
+#else
+  (void)purpose;
+  (void)bytes;
+  (void)add;
 #endif
 }
 

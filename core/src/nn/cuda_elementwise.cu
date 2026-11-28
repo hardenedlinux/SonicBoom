@@ -1916,6 +1916,7 @@ const void* upload_bytes(const void* host, size_t bytes) {
   }
   g_cache.emplace(key, DeviceWeight{dptr, bytes,
                                       planner::device::current_owner()});
+  planner::device::note_external("weights", bytes, true);
   return dptr;
 }
 
@@ -2811,7 +2812,10 @@ int sm_count() noexcept {
 
 void clear_cache() {
   std::lock_guard<std::mutex> lk(g_cache_mutex);
-  for (auto& kv : g_cache) cudaFree(kv.second.ptr);
+  for (auto& kv : g_cache) {
+    cudaFree(kv.second.ptr);
+    planner::device::note_external("weights", kv.second.bytes, false);
+  }
   g_cache.clear();
 }
 
@@ -8481,6 +8485,7 @@ void clear_cache_owner(uint64_t owner) {
   for (auto it = g_cache.begin(); it != g_cache.end();) {
     if (it->second.owner == owner) {
       cudaFree(it->second.ptr);
+      planner::device::note_external("weights", it->second.bytes, false);
       it = g_cache.erase(it);
     } else {
       ++it;

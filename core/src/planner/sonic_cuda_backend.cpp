@@ -1095,6 +1095,9 @@ bool SonicCudaBackend::read_cache_row(const KvCacheDev& cache, bool is_k,
 
 std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
     const TaskDesc& task, const std::vector<TensorValue>& in) {
+  // Buffers this node allocates (workspaces, staging, per-op temporaries) are
+  // the step's scratch, named for the memory ledger.
+  device::PurposeScope purpose("step-scratch");
   const auto* compute = task.as_compute();
   if (!compute || compute->graph_nodes.empty())
     return std::unexpected(fail("Sonic CUDA task has no compute node"));
