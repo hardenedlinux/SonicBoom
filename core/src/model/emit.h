@@ -66,6 +66,16 @@ GraphIr emit_prefill_ir(const Recipe& recipe, uint64_t n,
                         bool dynamic_extent = false, int64_t steer_layer = -1,
                         int64_t stop_layer = -1);
 
+// One block of a layer-major prefill (round 20, 2e): the `layer` block alone,
+// over `n` positions, with the same cache append and recurrent scan it has
+// inside a whole-model segment. Block 0 starts from the token embedding; every
+// later block reads the residual stream the previous block's graph left as
+// its `residual` input ([n, width] f32) and returns that block's output. A
+// sweep of these graphs, one block at a time, computes exactly the stream the
+// chunk-major segments compute.
+GraphIr emit_prefill_layer_ir(const Recipe& recipe, uint64_t n,
+                              bool dynamic_extent, uint32_t layer);
+
 // Whether a decode or verify matmul can take the mmq lowering in this process:
 // the q8_1 dispatcher and the mmq kernel are both available. Which projections
 // do is the per-shape family measured at load.

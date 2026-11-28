@@ -477,6 +477,11 @@ constexpr KnobRow kKnobRows[] = {
      "mixture runs only for the rows whose logits are read",
      "pruning removes rows nothing reads; the demanded rows compute the same "
      "numbers in the same order", 0, 0},
+    {"clo.layer-major", "SONICBOOM_CLO_LAYER_MAJOR", "off", "on|off",
+     "prefill a multi-chunk prompt one block at a time (every chunk of layer "
+     "l before layer l+1), so a layer's routed experts are fetched once",
+     "the residual stream passes losslessly; the same numbers as chunk-major",
+     0, 0},
     {"clo.expert-fetch", "SONICBOOM_CLO_EXPERT_FETCH", "on", "on|off",
      "name a routed block's movement as its own boom.expert_fetch node; off "
      "keeps round 19's graph, where the experts node selects in the runtime",

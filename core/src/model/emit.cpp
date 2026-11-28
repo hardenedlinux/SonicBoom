@@ -49,6 +49,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <variant>
@@ -87,6 +89,18 @@ sx::Attribute attr_s(const char* name, std::string v) {
 sx::Attribute slot_a(WeightSlot s) { return attr_i("slot", int64_t(s)); }
 sx::Attribute layer_a(uint32_t l) { return attr_i("layer", int64_t(l)); }
 
+// One projection's serialized bytes: `out` rows of `in` values. An f32 weight
+// is four bytes a value; a quantized one is its format's bytes per block over
+// a row of `in` values (the loader guarantees a whole number of blocks).
+uint64_t projection_bytes(const Projection& p) {
+  if (p.f32) return uint64_t(p.in) * p.out * sizeof(float);
+  const quant::QuantTypeInfo* info = quant::quant_type_info(p.type);
+  if (info == nullptr || info->block_size == 0) return 0;
+  const uint64_t blocks =
+      (uint64_t(p.in) + info->block_size - 1) / info->block_size;
+  return uint64_t(p.out) * blocks * info->bytes_per_block;
+}
+
 // The activation scale layout the mmq quantize takes for a weight type: 1 for
 // the types with a fused mmq quantize of that layout, -1 for a type with none
 // (its matmul quantizes the activation inside the mmq call), 0 otherwise.
@@ -122,8 +136,11 @@ public:
   // stream after the last block (or after `stop_layer_`, the capture read).
   // A steering session's vector joins the stream after its block.
   mlir::Value stack() {
+    // The embedding is always computed: a per-layer input reads the token
+    // even in a layer-major graph that continues from a residual.
     mlir::Value residual = embed();
-    for (uint32_t l = 0; l < r.blocks.size(); ++l) {
+    if (first_layer_ > 0) residual = residual_in_;
+    for (uint32_t l = uint32_t(first_layer_); l < r.blocks.size(); ++l) {
       residual = block(r.blocks[l], l, residual);
       if (int64_t(l) == steer_layer_) residual = steer_add(residual, l);
       if (int64_t(l) == stop_layer_) break;
@@ -160,6 +177,10 @@ protected:
   // The block the stack ends at (-1: the last block). The residual capture
   // reads a layer; a serving graph always runs the whole stack.
   int64_t stop_layer_ = -1;
+  // The block the stack starts at (0: the embedding). A layer-major graph
+  // runs one block and reads the previous layer's residual from `residual`.
+  int64_t first_layer_ = 0;
+  mlir::Value residual_in_{};
 
   // ---- what a phase supplies -----------------------------------------------
 
@@ -707,7 +728,7 @@ class PrefillPhase final : public Phase {
 public:
   PrefillPhase(compiler::BoomBuilder& builder, const Recipe& recipe, uint64_t n,
                bool dynamic_extent, int64_t steer_layer = -1,
-               int64_t stop_layer = -1)
+               int64_t stop_layer = -1, int64_t first_layer = 0)
       : Phase(builder, recipe), n_(n), dynamic_(dynamic_extent) {
     tokens_ = b.input(
         "tokens", {dynamic_ ? mlir::ShapedType::kDynamic : int64_t(n_)},
@@ -715,6 +736,11 @@ public:
     start_pos_ = b.input("start_pos", {}, sx::DType::Int64);
     declare_steer(steer_layer);
     stop_layer_ = stop_layer;
+    first_layer_ = first_layer;
+    // A layer-major graph starts from the residual the previous layer's graph
+    // left, not from the embedding: that stream is its third input.
+    if (first_layer_ > 0)
+      residual_in_ = b.input("residual", shape(r.width), sx::DType::Float32);
     kv_.resize(r.caches);
     for (uint32_t c = 0; c < r.caches; ++c)
       kv_[c] = b.kv(c);
@@ -898,6 +924,24 @@ GraphIr emit_prefill_ir(const Recipe& recipe, uint64_t n, bool dynamic_extent,
   // A capture read stops at its layer and appends nothing: the caches are a
   // side effect of a serving segment, and the capture asks for a residual.
   if (stop_layer < 0) phase.append_caches();
+  b.set_output(residual);
+
+  ir.module = b.finish();
+  return ir;
+}
+
+GraphIr emit_prefill_layer_ir(const Recipe& recipe, uint64_t n,
+                              bool dynamic_extent, uint32_t layer) {
+  GraphIr ir;
+  ir.context = std::make_unique<mlir::MLIRContext>();
+  if (!recipe_expressible(recipe) || layer >= recipe.blocks.size()) return ir;
+  compiler::BoomBuilder b(ir.context.get(), "gemma4_prefill_layer", n);
+
+  PrefillPhase phase(b, recipe, n, dynamic_extent, /*steer_layer=*/-1,
+                     /*stop_layer=*/int64_t(layer),
+                     /*first_layer=*/int64_t(layer));
+  const mlir::Value residual = phase.stack();
+  phase.append_caches();
   b.set_output(residual);
 
   ir.module = b.finish();

@@ -3264,6 +3264,51 @@ public:
   }
 };
 
+// MergeExpertFetchPass (round 20, 2e.1): transfer CSE within one graph. Two
+// expert_fetch nodes that fetch for the same layer over the same ids operand
+// describe one movement; the later node's ordering token is replaced by the
+// first's — so every experts node that took it is ordered by the same
+// selection — and the later node is erased. Two fetches for one layer over
+// different ids would need a union of id lists and the dialect has no node for
+// one; they are left alone, where the pool's residency already makes the
+// second fetch pay only its misses. The graph's arithmetic and the bytes it
+// asks for are unchanged either way: the token is an ordering edge.
+class MergeExpertFetchPass : public UnitPass<MergeExpertFetchPass> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MergeExpertFetchPass)
+
+  void runOnOperation() override {
+    const unit::Unit unit = unit::Unit::from(getOperation());
+    // canScheduleOn admits only boom.graph and boom.step; a null unit never
+    // reaches a pass.
+    if (!unit) return signalPassFailure();
+    GraphEditor view(unit);
+    const llvm::StringRef fetch_name =
+        planner::op_kind_name(planner::OpKind::ExpertFetch);
+    llvm::DenseMap<int64_t, mlir::Operation *> first_of_layer;
+    llvm::SmallVector<mlir::Operation *> merged;
+    for (mlir::Operation &node : view.body()) {
+      if (node.getName().getStringRef() != fetch_name) continue;
+      const auto layer = node.getAttrOfType<mlir::IntegerAttr>("layer");
+      if (!layer || node.getNumOperands() != 1 || node.getNumResults() != 1)
+        continue;
+      auto [it, inserted] = first_of_layer.try_emplace(layer.getInt(), &node);
+      if (inserted) continue;
+      mlir::Operation *first = it->second;
+      if (first->getOperand(0) != node.getOperand(0)) continue;
+      node.getResult(0).replaceAllUsesWith(first->getResult(0));
+      merged.push_back(&node);
+    }
+    for (mlir::Operation *node : merged) {
+      llvm::SmallVector<int64_t> ids(GraphEditor::resultIds(*node));
+      node->erase();
+      for (int64_t id : ids)
+        view.dropTensor(id);
+    }
+    view.commitTable();
+  }
+};
+
 //--- the per-pass disable switch --------------------------------------------
 
 // Ablation for one fusion at a time: the passes a run skips, named on the
@@ -3305,6 +3350,7 @@ struct DisabledPasses {
   bool async_prefetch = false;
   bool prune_by_demand = false;
   bool dead_node_elimination = false;
+  bool merge_expert_fetch = false;
 };
 
 // The names the switch accepts: the pass class names, one table so the parser
@@ -3341,6 +3387,7 @@ constexpr PassName kPassNames[] = {
     {"AsyncPrefetchPass", &DisabledPasses::async_prefetch},
     {"PruneByDemandPass", &DisabledPasses::prune_by_demand},
     {"DeadNodeEliminationPass", &DisabledPasses::dead_node_elimination},
+    {"MergeExpertFetchPass", &DisabledPasses::merge_expert_fetch},
 };
 
 // Read SONICBOOM_IR_PASS_DISABLE into `out`. Returns false, having named both
@@ -3451,6 +3498,11 @@ void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
     // the attention node that consumed them.
     if (!off.fuse_kv_append_into_prep)
       pm.addPass(std::make_unique<FuseKvAppendIntoPrepPass>());
+    // Transfer CSE: the fetches no fold above touched, merged per layer. It
+    // only removes an ordering edge (2e.1), so it runs before buffer
+    // assignment rather than as part of any fold.
+    if (!off.merge_expert_fetch)
+      pm.addPass(std::make_unique<MergeExpertFetchPass>());
     // Last: buffer assignment reads the final node set's uses and sizes.
     if (!off.buffer_reuse) pm.addPass(std::make_unique<BufferReusePass>());
     // VS1: the prefetch markers annotate the final node set's layer
@@ -3502,6 +3554,9 @@ void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
     // node set (attribute-only, no node replacement).
     if (!off.dense_layout_propagation)
       pm.addPass(std::make_unique<DenseLayoutPropagationPass>());
+    // Transfer CSE: a chunk's fetches merged per layer (2e.1).
+    if (!off.merge_expert_fetch)
+      pm.addPass(std::make_unique<MergeExpertFetchPass>());
     // Last: buffer assignment reads the final node set's uses and sizes.
     if (!off.buffer_reuse) pm.addPass(std::make_unique<BufferReusePass>());
     if (!off.async_prefetch) pm.addPass(std::make_unique<AsyncPrefetchPass>());

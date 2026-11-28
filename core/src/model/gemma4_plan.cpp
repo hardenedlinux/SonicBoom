@@ -7300,9 +7300,17 @@ static uint64_t prefill_decode_cuda_impl(
     auto segment_key = [](uint64_t extent, bool interior) {
       return (extent << 1) | (interior ? 1u : 0u);
     };
-    auto segment_for = [&](uint64_t nseg, bool interior) -> PrefillSegment* {
+    // `layer_only` >= 0 builds the one-block graph a layer-major sweep runs
+    // (keys carry the layer above bit 63, out of every chunk-major key's
+    // range); -1 is the whole-model segment.
+    auto segment_for = [&](uint64_t nseg, bool interior,
+                           int64_t layer_only = -1) -> PrefillSegment* {
       const uint64_t extent = plan_extent_for(nseg);
-      const uint64_t key = segment_key(extent, interior);
+      const uint64_t key =
+          segment_key(extent, interior) |
+          (layer_only >= 0
+               ? (uint64_t(1) << 63) | (uint64_t(layer_only) << 40)
+               : 0);
       if (cache_segments) {
         auto it = std::find_if(
             rt->prefills.begin(), rt->prefills.end(),
@@ -7328,13 +7336,18 @@ static uint64_t prefill_decode_cuda_impl(
         // A steering session's segments carry the Steer node after its block,
         // so the prompt's KV is written by the same arithmetic the decode
         // steps continue from.
-        GraphIr seg_ir = emit_prefill_ir(
-            recipe_for(m), extent,
-            /*dynamic_extent=*/symbolic_plans,
-            (session && session->style_layer >= 0 &&
-             !session->style_vector.empty())
-                ? session->style_layer
-                : -1);
+        GraphIr seg_ir =
+            layer_only >= 0
+                ? emit_prefill_layer_ir(recipe_for(m), extent,
+                                        /*dynamic_extent=*/symbolic_plans,
+                                        uint32_t(layer_only))
+                : emit_prefill_ir(
+                      recipe_for(m), extent,
+                      /*dynamic_extent=*/symbolic_plans,
+                      (session && session->style_layer >= 0 &&
+                       !session->style_vector.empty())
+                          ? session->style_layer
+                          : -1);
         // The interior variant's output is read by nothing: the declaration
         // lets the compiler keep only the writes (KV appends, state scans).
         if (interior && (!seg_ir.module ||
@@ -7408,7 +7421,29 @@ static uint64_t prefill_decode_cuda_impl(
       PrefillSegment* raw = seg.get();
       if (cache_segments) {
         rt->prefills.emplace_front(key, std::move(seg));
-        while (rt->prefills.size() > kMaxCachedSegments) rt->prefills.pop_back();
+        // The cap bounds chunk-major segments (a handful of shape classes).
+        // Layer-major entries are one per (block, class) and are kept: evicting
+        // them between calls would replan every block on every prefill. They
+        // are bounded by the recipe's block count, and a planner-environment
+        // change clears the list. The cap counts chunk-major entries only: a
+        // kept layer-major set fills the total over the cap permanently, and a
+        // total-size loop would then evict the chunk-major segment just built
+        // (the only entry it may evict) — leaving the caller's raw pointer
+        // dangling. With the count over the cap there are at least cap+1
+        // chunk-major entries, so the back-most one is never the new front.
+        auto chunk_major_count = [](const auto& list) {
+          return std::size_t(std::count_if(
+              list.begin(), list.end(),
+              [](const auto& e) { return (e.first >> 63) == 0; }));
+        };
+        while (chunk_major_count(rt->prefills) > kMaxCachedSegments) {
+          auto victim = std::find_if(rt->prefills.rbegin(),
+                                     rt->prefills.rend(), [](const auto& e) {
+                                       return (e.first >> 63) == 0;
+                                     });
+          if (victim == rt->prefills.rend()) break;
+          rt->prefills.erase(std::next(victim).base());
+        }
       } else {
         // Uncached: keep it alive for the rest of the call (a later segment of
         // the same class must reuse it, not rebuild it).
@@ -7416,6 +7451,120 @@ static uint64_t prefill_decode_cuda_impl(
       }
       return raw;
     };
+
+    // Layer-major prefill (2e): one block for every chunk before the next
+    // block starts, so a layer's routed experts are fetched (and stay
+    // resident) once per layer instead of once per chunk. The residual stream
+    // passes between the block graphs as a host f32 buffer, which is lossless,
+    // so the sweep computes the same numbers as the chunk-major segments; the
+    // segment boundaries and shape classes are the chunk-major loop's own.
+    // Restricted to a routed recipe over more than one chunk whose layers own
+    // their caches; every other case keeps the chunk-major path.
+    //
+    // The sweep cannot checkpoint mid-prompt. A checkpoint is a consistent
+    // state of every layer at one position, and during the sweep layers are
+    // spread over positions (layer l has run all chunks, layer l+1 none). So
+    // the per-segment checkpoints the chunk-major loop leaves (which let a
+    // later request resume from an aligned prefix of an earlier, different
+    // request) do not exist after a layer-major prefill: such a request
+    // restarts from position 0 rather than reuse. Outputs are unchanged —
+    // the same tokens are produced (verified on the code-edit trace: identical
+    // tokens_hash with the sweep on and off, while the on-arm re-prefilled
+    // the whole prompt) — but the lost prefix reuse is why this is not the
+    // default: measured on the Qwen3.6 code-edit trace, TTFT 3.35 s (reuse)
+    // vs 6.10 s (full re-prefill) although the cold prefill is faster
+    // (pp1024 226 vs 181 tok/s, pp2048 293 vs 174 tok/s).
+    const bool layer_major =
+        layer_major_enabled() && n > chunk && !repro_prefill &&
+        model_has_routed_experts(m) && !model_has_shared_kv(m) && !rt->steers;
+    if (layer_major) {
+      Phase _lm("prefill:layer_major", phase_timing);
+      struct ChunkRun {
+        uint64_t off;
+        uint64_t nseg;
+      };
+      std::vector<ChunkRun> chunks;
+      for (uint64_t off = 0; off < n;) {
+        uint64_t nseg = std::min(chunk, n - off);
+        const uint64_t rem = (start_pos + off) % chunk;
+        if (rem != 0 && chunk - rem < nseg) nseg = chunk - rem;
+        chunks.push_back({off, nseg});
+        off += nseg;
+      }
+      const uint64_t n_layers = recipe_for(m).blocks.size();
+      // One residual buffer per chunk, carried from one block's graph to the
+      // next. The final block's last chunk is the only output read.
+      std::vector<std::vector<float>> residual(chunks.size());
+      bool ok = true;
+      for (uint64_t l = 0; l < n_layers && ok; ++l) {
+        const bool final_layer = (l + 1 == n_layers);
+        for (size_t c = 0; c < chunks.size() && ok; ++c) {
+          const ChunkRun& ch = chunks[c];
+          PrefillSegment* seg =
+              segment_for(ch.nseg, /*interior=*/false, int64_t(l));
+          if (!seg) {
+            ok = false;
+            break;
+          }
+          seg->cuda->set_prefill_tokens(prompt.subspan(ch.off, ch.nseg));
+          seg->cuda->set_pos(start_pos + ch.off);
+          std::vector<sx::Bytes> in;
+          in.push_back(encode_tokens(prompt.subspan(ch.off, ch.nseg)));
+          in.push_back(encode_i64(start_pos + ch.off));
+          if (l > 0) {
+            const std::vector<float>& prev = residual[c];
+            sx::Bytes rb(prev.size() * sizeof(float));
+            std::memcpy(rb.data(), prev.data(), rb.size());
+            in.push_back(std::move(rb));
+          }
+          auto res = seg->exec->execute(seg->plan, snap, in,
+                                        /*segment_extent=*/ch.nseg);
+          if (!res) {
+            std::cerr << "[prefill-cuda] layer-major layer " << l << " chunk "
+                      << c << " execute failed: " << res.error().message
+                      << "\n";
+            ok = false;
+            break;
+          }
+          if (final_layer && c + 1 != chunks.size())
+            continue;  // nothing reads an earlier chunk after the last block
+          if (res->outputs.empty() ||
+              res->outputs[0].size() < uint64_t(d) * ch.nseg * sizeof(float)) {
+            std::cerr << "[prefill-cuda] layer-major layer " << l << " chunk "
+                      << c << " output too small\n";
+            ok = false;
+            break;
+          }
+          const float* src =
+              reinterpret_cast<const float*>(res->outputs[0].data());
+          residual[c].assign(src, src + uint64_t(d) * ch.nseg);
+        }
+      }
+      if (!ok) return 0;
+      const uint64_t nseg = chunks.back().nseg;
+      const std::vector<float>& last = residual.back();
+      std::vector<float> hidden(d);
+      for (uint32_t k = 0; k < d; ++k) hidden[k] = last[(nseg - 1) * d + k];
+      if (!lm_head(m, hidden, logits, quant::MatmulBackend::Cuda)) {
+        std::cerr << "[prefill-cuda] layer-major lm_head failed\n";
+        return 0;
+      }
+      if (!logits_out.empty())
+        std::copy(logits.begin(), logits.end(), logits_out.begin());
+      first = masked ? nn::argmax_masked(logits, sample_mask)
+                     : nn::argmax(logits);
+      if (dump_logits) {
+        std::vector<float> capped(vocab);
+        const float cap = m.config.final_logit_softcapping;
+        const float* z = logits.data();
+        if (cap > 0.0f && nn::softcap(logits, cap, capped)) z = capped.data();
+        dump_logits_top2(dump_logits_file, /*step=*/0, start_pos + n,
+                         std::span<const float>(z, vocab));
+      }
+    }
+    // Everything below is the chunk-major path: the reference order, run when
+    // layer-major is off or does not apply.
+    if (!layer_major) {
 
     // CUDA Graph capture of the full-chunk segment (HAL record_step), replayed
     // per non-final segment so the ~420 per-segment device-op launches collapse
@@ -7639,6 +7788,7 @@ static uint64_t prefill_decode_cuda_impl(
       std::cerr << "[prefill-cuda] n=" << n << " prefill " << pf_ms << " ms ("
                 << pp_tps << " tok/s)\n";
     }
+    }  // if (!layer_major)
   } else {
     // Reference: feed the prompt one token at a time through the CUDA spine
     // (greedy graph -> per-token argmax output), keeping the final token's index.
