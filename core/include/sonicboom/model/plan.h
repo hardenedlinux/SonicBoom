@@ -376,9 +376,17 @@ bool kv_session_allocate(const Gemma4Model& m, planner::KvCacheSession& session,
 // itself, exactly as in the full set. capacity == 0 means n_ctx (a full set).
 // The admission path grows a page-sized set at a request boundary; a caller
 // that knows its whole request extent may pass it here instead.
+//
+// `copy_prefix` carries the rows the session already holds into the new set and
+// keeps its filled-token history, so a grown session keeps its prefix instead
+// of restarting cold. It is only meaningful when the session already owns a set
+// whose capacity this call increases; the slot layout below the old capacity is
+// unchanged, which is what makes the copy exact. Without it the new set starts
+// empty and the history is cleared, as before.
 bool kv_session_allocate_capacity(const Gemma4Model& m,
                                   planner::KvCacheSession& session,
-                                  uint64_t n_ctx, uint64_t capacity);
+                                  uint64_t n_ctx, uint64_t capacity,
+                                  bool copy_prefix = false);
 
 // Release every runtime bound to `cache_id` (decode, sampled, verify, fed) for
 // `m`, including the prefill segments and captures those runtimes own. Blocks

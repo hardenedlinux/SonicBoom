@@ -5950,12 +5950,13 @@ static DecodeRuntime* spec_resolve_probe(
 
 bool kv_session_allocate(const Gemma4Model& m, planner::KvCacheSession& session,
                          uint64_t n_ctx) {
-  return kv_session_allocate_capacity(m, session, n_ctx, 0);
+  return kv_session_allocate_capacity(m, session, n_ctx, 0, false);
 }
 
 bool kv_session_allocate_capacity(const Gemma4Model& m,
                                   planner::KvCacheSession& session,
-                                  uint64_t n_ctx, uint64_t capacity) {
+                                  uint64_t n_ctx, uint64_t capacity,
+                                  bool copy_prefix) {
   // Everything this call acquires is the session's cache and its scratch; the
   // ledger names it so a report can separate KV from the step workspaces.
   planner::device::PurposeScope purpose("kv");
@@ -5983,6 +5984,32 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
   auto caches = planner::SonicCudaBackend::allocate_cache_set(spec, n_ctx,
                                                               capacity);
   if (!caches) return false;
+  // Growing a pruned set at a request boundary carries the rows it already
+  // holds into the new one. Slot j is j for a global layer and a windowed
+  // layer keeps its whole ring, so the positions below the old capacity land
+  // on the very slots a full set would have used; copying them (and keeping
+  // the token history that describes them) lets the request reuse its prefix
+  // instead of re-prefilling the prompt. Only positions with a recorded token
+  // are copied: anything past `filled_tokens` is not part of the reuse match.
+  // The copy is done and waited for here, so the old set can be dropped by the
+  // caller's later assignment; on failure the new set is discarded and the
+  // session keeps the old one untouched.
+  if (copy_prefix && session.caches) {
+    const std::vector<planner::KvCacheDev>& old = *session.caches;
+    const uint64_t used = session.filled_tokens.size();
+    for (uint32_t l = 0; l < spec.n_layers; ++l) {
+      const planner::KvCacheDev& os = old[l];
+      const planner::KvCacheDev& ns = (*caches)[l];
+      const uint64_t slots = spec.layers[l].window > 0
+                                 ? os.n_slots
+                                 : std::min({used, os.n_slots, ns.n_slots});
+      if (slots == 0) continue;
+      const uint64_t bytes = os.bytes / os.n_slots * slots;
+      if (!planner::device::device_copy_wait(os.k_buf.id, ns.k_buf.id, bytes) ||
+          !planner::device::device_copy_wait(os.v_buf.id, ns.v_buf.id, bytes))
+        return false;
+    }
+  }
   session.caches = std::move(caches);
   session.cache_id = planner::next_kv_cache_id();
   session.n_ctx = n_ctx;
@@ -5992,7 +6019,7 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
   for (const planner::KvCacheSpec::Layer& l : spec.layers)
     if (l.window == 0) reach = std::min(reach, capacity);
   session.capacity = reach;
-  session.filled_tokens.clear();
+  if (!copy_prefix) session.filled_tokens.clear();
   // Reserve the split-KV merge scratch for this session's reachable extent,
   // before any graph is captured: the model-load reserve covers the default
   // extent, and a larger session grows the workspace here rather than every
@@ -7463,7 +7490,8 @@ bool kv_session_allocate(const Gemma4Model&, planner::KvCacheSession&,
 }
 
 bool kv_session_allocate_capacity(const Gemma4Model&,
-                                  planner::KvCacheSession&, uint64_t, uint64_t) {
+                                  planner::KvCacheSession&, uint64_t, uint64_t,
+                                  bool) {
   return false;  // built without CUDA: no device cache to allocate
 }
 
@@ -9308,8 +9336,11 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
   // a full set would use and the logits are bit-identical. A later request that
   // needs more pages grows the set here, at the request boundary, before any
   // work: the old runtimes are released (their captures bind the old set), the
-  // set is reallocated with the larger capacity, and both memories restart from
-  // zero — the caller re-prefills, exactly as a cold session would.
+  // set is reallocated with the larger capacity, and the rows it already holds
+  // are copied into the new one — every position keeps its slot, so the request
+  // still reuses its prefix. A model with recurrent state cannot carry its
+  // state the same way (the state set is owned by the runtimes bound to the old
+  // identity), so there both memories restart and the caller re-prefills.
   constexpr uint64_t kKvPage = 256;
   constexpr uint64_t kKvRoom = uint64_t(planner::kMaxVerifyRows);
   auto page_up = [](uint64_t v) { return (v + kKvPage - 1) / kKvPage * kKvPage; };
@@ -9328,21 +9359,31 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
     const uint64_t old = session.capacity;
     const uint64_t target =
         page_fit(std::max(required + kKvRoom, 2 * old), session.n_ctx);
+    // The rows below the old capacity keep their slots in the new set, so the
+    // grow carries the used prefix over and this request reuses it. A model
+    // with recurrent state is the exception: its state set is owned by the
+    // runtimes bound to the old identity, so both memories restart there.
+    const bool keep_kv = !model_has_recurrent_state(m);
     release_session_runtimes(m, 0, session.cache_id);
     session.runtime_owner.reset();
-    session.states.reset();
-    session.state_checkpoints.reset();
-    session.caches.reset();
-    if (!kv_session_allocate_capacity(m, session, session.n_ctx, target)) {
+    if (!keep_kv) {
+      session.states.reset();
+      session.state_checkpoints.reset();
+    }
+    if (!kv_session_allocate_capacity(m, session, session.n_ctx, target,
+                                      keep_kv)) {
       std::cerr << "[prefill-cuda] cannot grow the session KV cache\n";
       return 0;
     }
-    // The new set holds no KV and its runtimes are fresh: restart both memories
-    // from position 0 and let the caller re-prefill the whole prompt.
-    prefix_len = 0;
-    restore_state = nullptr;
-    reset_state = true;
-    if (n_reused_out) *n_reused_out = 0;
+    if (!keep_kv) {
+      // The new set holds no KV and its runtimes are fresh: restart both
+      // memories from position 0 and let the caller re-prefill the whole
+      // prompt.
+      prefix_len = 0;
+      restore_state = nullptr;
+      reset_state = true;
+      if (n_reused_out) *n_reused_out = 0;
+    }
     std::fprintf(stderr, "[kv] grew the session set %llu -> %llu (n_ctx %llu)\n",
                  (unsigned long long)old, (unsigned long long)session.capacity,
                  (unsigned long long)session.n_ctx);
