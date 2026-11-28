@@ -94,6 +94,12 @@ class ExpertPool {
     // (SONICBOOM_MOE_CPU_MISSES); they are misses and are also counted in
     // `misses`, but they moved no bytes.
     uint64_t cpu_misses = 0;
+    // Hot-expert placement: the bytes rebalance() copied into the pinned
+    // region, and how many request boundaries ran it. Also counted in
+    // `bytes` when they are uploads (a move from the cache region copies the
+    // same bytes); reporting only, never a scheduling input.
+    uint64_t pin_bytes = 0;
+    uint64_t pin_calls = 0;
   };
 
   // Size the pool from `weights` and allocate its three device arrays.

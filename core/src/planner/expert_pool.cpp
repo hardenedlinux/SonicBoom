@@ -132,6 +132,26 @@ bool overlap_on() {
   return std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0;
 }
 
+// The pinned-region share (SONICBOOM_EXPERT_PIN_FRAC), a fraction in [0, 1);
+// 0 turns placement off. Returns an error for a value that is not one.
+//
+// The default is 0: measured on Qwen3.6 with the growing pool, a pin share
+// gains nothing on the code-edit trace (0.5 is +0.5% off / +0.7% auto) and
+// loses on the chat trace (0.5 is -3.7%, 0.25 -0.3%: the reserved slots sit
+// outside the demand cache, which costs hits the short turns cannot repay).
+std::expected<double, std::string> pin_fraction() {
+  const char* env = std::getenv("SONICBOOM_EXPERT_PIN_FRAC");
+  if (!env || !*env) return 0.0;
+  char* end = nullptr;
+  const double f = std::strtod(env, &end);
+  if (end == env || *end != '\0' || !(f >= 0.0) || f >= 1.0)
+    return std::unexpected(
+        std::string("expert pool: SONICBOOM_EXPERT_PIN_FRAC is not a fraction "
+                    "in [0, 1): ") +
+        env);
+  return f;
+}
+
 // True while the current thread records a CUDA Graph. A per-entry stream wait
 // spans two streams, which only the uncaptured path may do.
 bool graph_capturing() {
@@ -882,6 +902,7 @@ std::expected<void, std::string> ExpertPool::prefetch(
     std::fill(owner_.begin(), owner_.end(), -1);
     std::fill(slot_of_.begin(), slot_of_.end(), -1);
     std::fill(prefetched_.begin(), prefetched_.end(), 0);
+    std::fill(pinned_.begin(), pinned_.end(), 0);
     prefetch_ready_ = device::staging_fence(prefetch_staging_);
     return std::unexpected(std::string("expert pool: ") + msg);
   };
@@ -1409,6 +1430,7 @@ void ExpertPool::clear() {
   std::fill(slot_of_.begin(), slot_of_.end(), -1);
   std::fill(uses_.begin(), uses_.end(), 0);
   std::fill(prefetched_.begin(), prefetched_.end(), 0);
+  std::fill(pinned_.begin(), pinned_.end(), 0);
   std::fill(entry_events_.begin(), entry_events_.end(), 0);
   prefetch_ready_ = false;
   stats_ = Stats{};

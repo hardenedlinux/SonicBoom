@@ -468,6 +468,10 @@ constexpr KnobRow kKnobRows[] = {
      "allocate a session's global KV layers in 256-position pages sized to "
      "the request and grow them at request boundaries",
      "a position below capacity lands in the slot a full set would use", 0, 0},
+    {"expert-pin-frac", "SONICBOOM_EXPERT_PIN_FRAC", "0.0", "0.0..1.0",
+     "share of the expert pool reserved for the hottest experts, chosen from "
+     "the use counts at each request boundary",
+     "residency cannot change the arithmetic", 0, 0},
     {"mem-ledger", "SONICBOOM_MEM_LEDGER", "off", "on|off",
      "print every device allocation by owner at the session phases",
      "none (reporting only)", 0, 0},
