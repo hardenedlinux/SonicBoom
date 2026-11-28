@@ -491,6 +491,12 @@ constexpr KnobRow kKnobRows[] = {
      "keeps round 19's graph, where the experts node selects in the runtime",
      "the fetch selects where the runtime already did; same kernel shapes and "
      "uploaded bytes", 0, 0},
+    {"clo.draft-prefetch", "SONICBOOM_CLO_DRAFT_PREFETCH", "off", "on|off",
+     "route a verify's rows for block 0 on the host as soon as the drafts "
+     "exist and start the pool's upload of those experts on its prefetch "
+     "pipeline, ahead of the verify's own fetch",
+     "uploads are advisory: a slot's contents never change a result, and an "
+     "unused prefetch only leaves the pool as it was", 0, 0},
     {"prefill.chunk-moe", "SONICBOOM_PREFILL_CHUNK_MOE", "512 (default)",
      "positive token count",
      "device prefill segment for a window-less mixture-of-experts model: it "

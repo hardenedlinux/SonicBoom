@@ -116,11 +116,18 @@ bool stats_enabled() {
 
 // SONICBOOM_MOE_PREFETCH=on gives the pool a second staging pipeline and makes
 // the backend upload predicted experts ahead of their selection node. Off
-// unless set; "off"/"0" is off.
+// unless set; "off"/"0" is off. SONICBOOM_CLO_DRAFT_PREFETCH (part 2g) feeds
+// the same pipeline from the speculative loop's drafts, so it requests the
+// pipeline too — the two predictions are independently switchable and each is
+// advisory.
 bool prefetch_on() {
   const char* env = std::getenv("SONICBOOM_MOE_PREFETCH");
-  if (!env || !*env) return false;
-  return std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0;
+  const bool moe =
+      env && *env && std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0;
+  const char* draft = std::getenv("SONICBOOM_CLO_DRAFT_PREFETCH");
+  const bool draft_on = draft && *draft && std::strcmp(draft, "0") != 0 &&
+                        std::strcmp(draft, "off") != 0;
+  return moe || draft_on;
 }
 
 // Expert upload overlap (SONICBOOM_EXPERT_OVERLAP): each selection entry waits

@@ -2899,6 +2899,118 @@ static void clear_cuda_oom() {
     (void)cudaGetLastError();
 }
 
+// 2g: the verify's first layer, prefetched from the drafts
+// (SONICBOOM_CLO_DRAFT_PREFETCH, default off; needs the pool's prefetch
+// pipeline, which expert_pool.cpp creates for either this knob or
+// SONICBOOM_MOE_PREFETCH). As soon as a proposal exists, the draft rows are
+// routed for block 0 on the host and the pool uploads those experts on its
+// prefetch pipeline, so the verify's own fetch finds them resident. The route
+// reads the draft token's embedding through block 0's ffn_norm: the verify
+// computes block 0's router from the post-mixer activation, which does not
+// exist yet, so the prediction is advisory. It only fills pool slots ahead of
+// the selection — which slot holds which key never changes a result (the pool
+// identity check covers residency), and a fetched expert the verify does not
+// select simply stays resident.
+static bool draft_prefetch_on() {
+  static const bool v = [] {
+    const char* e = std::getenv("SONICBOOM_CLO_DRAFT_PREFETCH");
+    return e && *e && std::strcmp(e, "0") != 0 &&
+           std::strcmp(e, "off") != 0;
+  }();
+  return v;
+}
+
+namespace {
+
+struct DraftPrefetch {
+  bool bound = false;      // geometry resolved for this model
+  bool usable = false;     // pool and prefetch pipeline present
+  uint32_t experts = 0;
+  uint32_t used = 0;
+  float scale = 1.0f;
+  float embd_scale = 1.0f;
+  std::span<const float> norm_w;
+  const quant::QuantizedTensor* router_q = nullptr;
+  std::span<const float> router_f32;
+  std::vector<float> x;
+  std::vector<float> row;
+  std::vector<int64_t> ids;
+  std::vector<float> wts;
+  // Distinct ids handed to one prefetch() call. The pipeline holds 64 MiB of
+  // staging by default; a k = 16 verify's union can exceed it, and a partial
+  // copy only loses the advisory slots, but there is no point requesting more
+  // than a deterministic prefix of a set that would not fit anyway.
+  static constexpr size_t kMaxIds = 32;
+};
+
+} // namespace
+
+static void draft_prefetch_layer0(const Gemma4Model& m,
+                                  std::span<const uint64_t> drafts) {
+  if (drafts.empty() || !draft_prefetch_on()) return;
+  static DraftPrefetch st;
+  static const model::Gemma4Weights* bound = nullptr;
+  if (!st.bound || bound != &m.weights) {
+    st = DraftPrefetch{};
+    bound = &m.weights;
+    st.bound = true;
+    const Recipe recipe = recipe_for(m);
+    auto pool = planner::expert_pool_for(m.weights);
+    // The first block only, and only when it is a mixture-of-experts block
+    // (an architecture whose MoE starts later has no layer-0 fetch to lead).
+    if (!pool || !(*pool)->prefetch_enabled() || recipe.blocks.empty() ||
+        !std::holds_alternative<MoeFfn>(recipe.blocks[0].ffn))
+      return;
+    const MoeFfn& ffn = std::get<MoeFfn>(recipe.blocks[0].ffn);
+    if (ffn.experts == 0 || ffn.used == 0 || ffn.used > ffn.experts)
+      return;
+    if (m.weights.blocks.empty() || !m.weights.token_embd.valid()) return;
+    const auto norm_w =
+        model::weight_f32(m.weights, {model::WeightSlot::FfnNorm, 0, 0});
+    if (norm_w.size() != recipe.width) return;
+    const quant::QuantizedTensor& router_q =
+        model::weight_quant(m.weights, {ffn.router.weight, 0, 0});
+    const auto router_f32 =
+        model::weight_f32(m.weights, {ffn.router.weight, 0, 0});
+    if (!router_q.valid() && router_f32.empty()) return;
+    st.experts = ffn.experts;
+    st.used = ffn.used;
+    st.scale = float(ffn.weight_scale);
+    st.embd_scale = recipe.scale_embedding
+                        ? std::sqrt(float(recipe.width))
+                        : 1.0f;
+    st.norm_w = norm_w;
+    st.router_q = router_q.valid() ? &router_q : nullptr;
+    st.router_f32 = router_f32;
+    st.x.resize(recipe.width);
+    st.row.resize(recipe.width);
+    st.ids.resize(ffn.used);
+    st.wts.resize(ffn.used);
+    st.usable = true;
+  }
+  if (!st.usable) return;
+  auto pool = planner::expert_pool_for(m.weights);
+  if (!pool) return;
+  std::vector<int64_t> distinct;
+  distinct.reserve(drafts.size() * st.used);
+  for (uint64_t draft : drafts) {
+    if (!nn::embedding_f32(m.weights.token_embd, draft, st.row)) continue;
+    for (float& v : st.row) v *= st.embd_scale;
+    if (!nn::rms_norm(st.row, st.norm_w, m.config.rms_epsilon, st.x)) continue;
+    if (!nn::moe_route(st.x, st.router_q, st.router_f32, st.experts, st.used,
+                       st.scale, st.ids, st.wts))
+      continue;
+    for (int64_t id : st.ids)
+      if (std::find(distinct.begin(), distinct.end(), id) == distinct.end())
+        distinct.push_back(id);
+  }
+  if (distinct.empty()) return;
+  if (distinct.size() > DraftPrefetch::kMaxIds)
+    distinct.resize(DraftPrefetch::kMaxIds);
+  if (auto r = (*pool)->prefetch(0, distinct); !r)
+    std::fprintf(stderr, "draft prefetch: %s\n", r.error().c_str());
+}
+
 static uint64_t run_spec_program_steps(
     const Gemma4Model& m, DecodeRuntime& rt, const GreedyProgramDesc& p,
     uint64_t token, uint64_t pos, std::span<int64_t> tokens, uint64_t step,
@@ -3385,6 +3497,13 @@ static uint64_t run_spec_program_steps(
     feed[0] = token;
     std::copy_n(drafts, k, feed.begin() + 1);
     rows.assign(size_t(k) + 1, -1);
+    // 2g: lead the verify's layer-0 fetch with the drafts' predicted experts.
+    // Before the launch, so the uploads overlap the verify's own GPU work; the
+    // verify's fetch then finds the slots resident. Advisory only (see
+    // draft_prefetch_layer0).
+    if (k > 0)
+      draft_prefetch_layer0(m, std::span<const uint64_t>(feed.data(),
+                                                         feed.size()));
     const diag::SpecDiagSnapshot diag_before =
         diag_on ? diag::spec_diag_snapshot() : diag::SpecDiagSnapshot{};
     const auto verify_t0 = std::chrono::steady_clock::now();
