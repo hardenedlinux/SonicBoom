@@ -225,6 +225,11 @@ struct boom_llm_session {
   // session has emitted since the last prefill. Kept across decode calls so a
   // second call without a new prefill continues the same penalty history.
   std::vector<int64_t> sampled_history;
+
+  // The seed of the last boom_llm_decode (0 for greedy), for
+  // boom_llm_session_last_seed: a caller showing "seed N" next to a reply
+  // reads it from the session it just decoded on.
+  uint64_t last_seed = 0;
 };
 
 namespace {
@@ -3035,6 +3040,7 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
         // observe it half-done.
         std::lock_guard<std::recursive_mutex> exec_lock(model::execution_mutex());
         *n_out = 0;
+        session->last_seed = sampling->seed;
 
         if (session->prompt.empty()) {
           set_error(err_out, BOOM_ERRKIND_BINDING,
@@ -3613,6 +3619,20 @@ boom_status boom_llm_session_constraint_state(const boom_llm_session *session,
              (session->grammar->finished() || session->grammar->accepting()))
                 ? 1
                 : 0;
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_llm_session_last_seed(const boom_llm_session *session,
+                                   uint64_t *seed_out, boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!session || !seed_out) return fail_arg(err_out);
+        SessionRef ref(const_cast<boom_llm_session *>(session));
+        if (!ref) return fail_freed(err_out);
+        std::lock_guard<std::recursive_mutex> exec_lock(model::execution_mutex());
+        *seed_out = session->last_seed;
         return BOOM_OK;
       },
       err_out);

@@ -1008,6 +1008,17 @@ boom_status boom_llm_session_constraint_state(const boom_llm_session *session,
                                           int *active_out, int *complete_out,
                                           boom_error **err_out);
 
+/* The seed of the session's most recent boom_llm_decode: the value from that
+ * call's boom_llm_sampling. A caller that shows a reply together with
+ * "seed N" reads it here instead of carrying the request's seed alongside the
+ * session. Note that the field is the request's seed, not its sampling mode:
+ * greedy is temperature 0, so a greedy call returns whatever seed it passed
+ * (commonly 0). The caller knows its own temperature and says "greedy" for it;
+ * this value is only meaningful for its sampled calls. 0 also before the first
+ * decode. Appended; nothing about existing calls changes. */
+boom_status boom_llm_session_last_seed(const boom_llm_session *session,
+                                   uint64_t *seed_out, boom_error **err_out);
+
 /* --- Style steering --------------------------------------------------------
  *
  * A session may add a fixed [embedding_length] f32 vector to the residual

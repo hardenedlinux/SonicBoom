@@ -31,6 +31,7 @@
             model-embedding
             make-session free-session! device-trim!
             set-grammar! set-json-schema! clear-grammar! constraint-state
+            session-last-seed
             json-schema->gbnf
             set-steering! clear-steering! residual-capture
             prefill! tokenize tokenize-segments detokenize
@@ -429,6 +430,26 @@ PyTorch: none"
                err-slot "constraint-state")
     (values (not (zero? (bytevector-s32-native-ref active 0)))
             (not (zero? (bytevector-s32-native-ref complete 0))))))
+
+(define (session-last-seed session)
+  "The seed of a session's most recent generation.
+
+The value is the seed the last generate or generate-stream call passed for
+this session, and 0 before the first one. It is the request's seed, not its
+sampling mode: greedy is temperature 0, so a greedy call reports whatever seed
+it passed (commonly 0). A caller that prints a reply's provenance
+(\"seed N · reproducible\" or \"greedy · reproducible\") knows its own
+temperature and reads the seed here for its sampled replies.
+Args:
+  session: a session handle.
+Returns: the seed as an exact integer.
+PyTorch: none"
+  (let* ((seed (make-bytevector 8 0))           ; uint64_t
+         (err-slot (make-slot)))
+    (sb-check! ((proc 'boom_llm_session_last_seed) session
+                (bytevector->pointer seed) (slot-ptr err-slot))
+               err-slot "session-last-seed")
+    (bytevector-u64-native-ref seed 0)))
 
 (define* (json-schema->gbnf schema-json #:key (prefix "") (suffix ""))
   "Compile a JSON Schema to GBNF grammar text.

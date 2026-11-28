@@ -45,6 +45,7 @@ The prefix `boom_llm_` keeps these functions apart from the S-Expr graph API
 | `model-embedding` (optional) | `boom_llm_model_embedding` | residual width: the steering vector length and the capture row width |
 | `residual-capture` (optional) | `boom_llm_residual_capture` | residual rows of a text at one block, tooling for style vectors |
 | `prefill` style argument (optional) | `boom_llm_session_set_steering`, `boom_llm_session_clear_steering` | one fixed residual vector added after a block, set once per style change |
+| provenance seed (optional) | `boom_llm_session_last_seed` | the seed the session's last decode passed (0 before the first); greedy is temperature 0, so the caller says "greedy" from its own request and prints "seed N" for sampled replies |
 
 Chat templates stay out of the ABI on purpose: GGUF carries the template as
 Jinja text (`tokenizer.chat_template`), which SonicBoom does not interpret; the
