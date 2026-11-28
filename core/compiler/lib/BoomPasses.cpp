@@ -52,6 +52,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -3895,6 +3896,62 @@ llvm::SmallVector<mlir::Operation *> collectUnits(mlir::ModuleOp module) {
   return units;
 }
 
+const char *observation_name(Observation o) {
+  switch (o) {
+    case Observation::None:
+      return "none";
+    case Observation::Order:
+      return "order";
+    case Observation::Exact:
+      return "exact";
+  }
+  return "?";
+}
+
+// SONICBOOM_DUMP_DEMAND: write what the demand analysis computed for every
+// node of each unit the consumer resolution handles, before any pruning acts
+// on it — the observation, the index set per dimension, the node's row count
+// and, for a weight matmul, the weight rows its readers need. The value names
+// the file, or "1" for stderr. Reporting only: nothing here changes the IR.
+void dumpDemand(unit::Unit u, const DemandFacts &facts) {
+  const char *path = std::getenv("SONICBOOM_DUMP_DEMAND");
+  if (path == nullptr || *path == '\0') return;
+  static FILE *file = nullptr;
+  static bool opened = false;
+  if (!opened) {
+    opened = true;
+    file = std::strcmp(path, "1") == 0 ? stderr : std::fopen(path, "w");
+  }
+  if (file == nullptr) return;
+  std::string unit_name = "step";
+  if (auto g = llvm::dyn_cast<boom::GraphOp>(u.op()))
+    unit_name = g.getGraphName().str();
+  GraphEditor view(u);
+  for (mlir::Operation &node : view.body()) {
+    if (node.getNumResults() != 1) continue;
+    const Demand demand = facts.of(node.getResult(0));
+    std::string dims;
+    llvm::raw_string_ostream os(dims);
+    os << "[";
+    for (size_t i = 0; i < demand.dims.size(); ++i) {
+      if (i != 0) os << ",";
+      demand.dims[i].print(os);
+    }
+    os << "]";
+    os.flush();
+    std::string wrows;
+    llvm::raw_string_ostream wos(wrows);
+    facts.weightRows(&node).print(wos);
+    wos.flush();
+    std::fprintf(file, "demand %s %lld %s rows=%lld obs=%s dims=%s wrows=%s\n",
+                 unit_name.c_str(), (long long)view.idOf(node.getResult(0)),
+                 node.getName().getStringRef().str().c_str(),
+                 (long long)rowsOf(&node), observation_name(demand.obs),
+                 dims.c_str(), wrows.c_str());
+  }
+  std::fflush(file);
+}
+
 } // namespace
 
 bool declareGraphConsumer(mlir::ModuleOp module, llvm::StringRef consumer) {
@@ -3975,6 +4032,7 @@ bool resolveConsumer(mlir::ModuleOp module) {
       op->emitOpError() << "the demand analysis did not converge";
       return false;
     }
+    dumpDemand(u, facts);
 
     {
       GraphEditor view(u);

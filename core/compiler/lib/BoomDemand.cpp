@@ -33,6 +33,8 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 namespace sonicboom::compiler {
 
@@ -235,6 +237,19 @@ unsigned rankOf(mlir::Type type) {
 }
 
 unsigned rankOf(mlir::Value v) { return rankOf(v.getType()); }
+
+// 2d's row-wise demand for the mixture-of-experts ops
+// (SONICBOOM_CLO_DEMAND_MOE, default on). Off keeps round 19's whole-operand
+// demand — the same facts, so the same graph, as the pass saw before the
+// rules existed.
+bool demand_moe_on() {
+  static const bool v = [] {
+    const char *e = std::getenv("SONICBOOM_CLO_DEMAND_MOE");
+    return !(e && *e &&
+             (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0));
+  }();
+  return v;
+}
 
 // The demand a unit's consumer places on its output.
 Demand consumerDemand(mlir::Operation *unit, unsigned rank) {
@@ -458,6 +473,53 @@ private:
         demand(operand,
                Demand::whole(rankOf(node->getOperand(unsigned(index))),
                              Observation::Order));
+      return;
+    }
+
+    if (demand_moe_on() && name == "boom.moe_route") {
+      // The routed ids and their weights are one row per position: row r of
+      // either result reads row r of the activation, and nothing else. Demand
+      // is the join of the two results' row sets, so a ranker that reads only
+      // the ids still demands the rows the weights node would.
+      Demand out;
+      for (const DemandLattice *r : results)
+        out = Demand::join(out, r->getValue());
+      if (out.isNone() || operands.empty()) return;
+      const unsigned rank = rankOf(node->getOperand(0));
+      Demand in = Demand::whole(rank);
+      if (rank >= 1 && !out.dims.empty()) in.dims[0] = dimAt(out, 0);
+      demand(operands[0], in);
+      return;
+    }
+
+    if (demand_moe_on() && single && name == "boom.moe_experts") {
+      // Row r of the routed sum reads row r of the activation, the ids and the
+      // weights; the ordering token — the expert_fetch's result, when the
+      // graph was emitted with one — is read whole but is not a tensor of
+      // rows. The token is identified by its producer, not by position: with
+      // the fetch node off the last operand is the weights, which are read
+      // row-wise like the ids.
+      for (auto [index, operand] : llvm::enumerate(operands)) {
+        const unsigned rank = rankOf(node->getOperand(unsigned(index)));
+        mlir::Operation *def = node->getOperand(unsigned(index)).getDefiningOp();
+        const bool token =
+            def && def->getName().getStringRef() == "boom.expert_fetch";
+        if (token) {
+          demandWhole(operand);
+          continue;
+        }
+        Demand in = Demand::whole(rank);
+        if (rank >= 1 && !out.dims.empty()) in.dims[0] = dimAt(out, 0);
+        demand(operand, in);
+      }
+      return;
+    }
+
+    if (demand_moe_on() && name == "boom.expert_fetch") {
+      // The fetch is a movement edge, not a value: the ids it selects are read
+      // by the experts node that consumes its token, and demanding them here
+      // would only widen what the route is asked for. The token itself is an
+      // ordering dependence and carries no rows.
       return;
     }
 

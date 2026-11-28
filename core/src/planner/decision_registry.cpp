@@ -471,6 +471,12 @@ constexpr KnobRow kKnobRows[] = {
     {"mem-ledger", "SONICBOOM_MEM_LEDGER", "off", "on|off",
      "print every device allocation by owner at the session phases",
      "none (reporting only)", 0, 0},
+    {"clo.demand-moe", "SONICBOOM_CLO_DEMAND_MOE", "on", "on|off",
+     "demand analysis carries a row set through boom.moe_route, "
+     "boom.moe_experts and boom.expert_fetch, so a prefill's last-layer "
+     "mixture runs only for the rows whose logits are read",
+     "pruning removes rows nothing reads; the demanded rows compute the same "
+     "numbers in the same order", 0, 0},
     {"clo.expert-fetch", "SONICBOOM_CLO_EXPERT_FETCH", "on", "on|off",
      "name a routed block's movement as its own boom.expert_fetch node; off "
      "keeps round 19's graph, where the experts node selects in the runtime",
@@ -488,6 +494,10 @@ constexpr KnobRow kKnobRows[] = {
      "none (reporting only)", 0, 0},
     {"debug.dump-dir", "SONICBOOM_DUMP_DIR", "off", "directory",
      "directory the node dump writes to; both variables must be set",
+     "none (reporting only)", 0, 0},
+    {"debug.dump-demand", "SONICBOOM_DUMP_DEMAND", "off", "path|1",
+     "write the demand analysis's fact for every node of each resolved unit "
+     "(observation, index set per dimension, rows, weight rows)",
      "none (reporting only)", 0, 0},
 };
 
