@@ -285,6 +285,9 @@ std::expected<ResourceSnapshot, PlannerError> CpuResourceProvider::snapshot(
       // quantized matmuls on the CPU; the shared expert's row gate is a plain
       // elementwise scale.
       OpKind::MoeRoute,        OpKind::MoeExperts, OpKind::ScaleBy,
+      // CLO's expert fetch: no kernel; the backend makes the routed experts
+      // resident and returns the ordering token the experts node consumes.
+      OpKind::ExpertFetch,
       // The gated DeltaNet scan of a recurrent block runs the SonicBoom-owned
       // CPU kernel against the sequence's state.
       OpKind::GdnScan,
@@ -378,6 +381,9 @@ std::expected<ResourceSnapshot, PlannerError> CpuResourceProvider::snapshot(
         // per-row gemv / prefill group-by-expert batched matmul), and the
         // shared expert's row gate.
         OpKind::MoeRoute,       OpKind::MoeExperts, OpKind::ScaleBy,
+        // CLO's expert fetch: the pool's selection, run before the experts
+        // kernel (and priced under the stats flag).
+        OpKind::ExpertFetch,
         // The gated DeltaNet scan of a recurrent block runs the SonicBoom-owned
         // CUDA kernel against the sequence's device state.
         OpKind::GdnScan,

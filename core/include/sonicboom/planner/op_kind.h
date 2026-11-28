@@ -201,9 +201,11 @@ enum class OpKind : uint8_t {
   // the activation, and two results, the selected expert ids ([used], int64)
   // and their renormalised weights ([used], f32); `layer`, `slot` (the
   // router), `experts`, `used` and an optional `scale` ride on node_attrs.
-  // moe_experts operands are [activation, ids, weights] and its single result
-  // is the routed experts' weighted sum ([width], f32); `slot`, `slot_up`,
-  // `slot_down`, `experts`, `used` and `activation` ride on node_attrs.
+  // moe_experts operands are [activation, ids, weights] followed by the
+  // expert_fetch token that orders the residents before the compute, and its
+  // single result is the routed experts' weighted sum ([width], f32); `slot`,
+  // `slot_up`, `slot_down`, `experts`, `used` and `activation` ride on
+  // node_attrs.
   // Appended last for the same reason as ClipGradNorm.
   MoeRoute,
   MoeExperts,
@@ -236,6 +238,21 @@ enum class OpKind : uint8_t {
   // (staged before the step runs or is captured), like the position slot.
   // Appended last for the same reason as ClipGradNorm.
   Steer,
+
+  // CLO's view of an expert fetch (round 20, 2c): the movement a moe_experts
+  // node implies, between moe_route and moe_experts. Its one operand is the
+  // route's ids; its one result is a token the experts node takes as its last
+  // operand, which is what orders the residency before the compute. On the
+  // device the node selects the routed experts into the pool and the experts
+  // node only computes; on the host both are the experts node's arithmetic
+  // alone, so the token is a zeroed buffer nobody reads. `layer`, `slot_bytes`
+  // (one expert's three matrices), `experts` and `used` ride on node_attrs,
+  // and the phase's row marking says how many positions select. The pricing is
+  // E[misses] x slot_bytes, with misses = rows * used * (1 - h); h is the
+  // pool's recorded routing hit rate when there is one, and 0.8 before any
+  // routing has been seen (see expert_fetch.h). Appended last for the same
+  // reason as ClipGradNorm.
+  ExpertFetch,
 };
 
 // Map a canonical operator name (e.g. "conv", "rms_norm") to its OpKind;

@@ -471,6 +471,11 @@ constexpr KnobRow kKnobRows[] = {
     {"mem-ledger", "SONICBOOM_MEM_LEDGER", "off", "on|off",
      "print every device allocation by owner at the session phases",
      "none (reporting only)", 0, 0},
+    {"clo.expert-fetch", "SONICBOOM_CLO_EXPERT_FETCH", "on", "on|off",
+     "name a routed block's movement as its own boom.expert_fetch node; off "
+     "keeps round 19's graph, where the experts node selects in the runtime",
+     "the fetch selects where the runtime already did; same kernel shapes and "
+     "uploaded bytes", 0, 0},
     {"prefill.chunk-moe", "SONICBOOM_PREFILL_CHUNK_MOE", "512 (default)",
      "positive token count",
      "device prefill segment for a window-less mixture-of-experts model: it "

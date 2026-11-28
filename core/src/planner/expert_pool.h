@@ -147,7 +147,8 @@ class ExpertPool {
   std::expected<void, std::string> select(uint32_t block,
                                           std::span<const int64_t> ids,
                                           bool upload_misses = true,
-                                          bool defer_wait = false);
+                                          bool defer_wait = false,
+                                          uint32_t rows = 1);
 
   // Upload the predicted experts `ids` of `block` ahead of its selection node
   // (SONICBOOM_MOE_PREFETCH). The copies travel on a second staging pipeline
@@ -369,6 +370,11 @@ struct ExpertTiming {
   double select_s = 0.0;
   double experts_s = 0.0;
   double route_s = 0.0;
+  // The expert-fetch markers (2c): how many ran and the upload time their cost
+  // model expects, priced at the pool's recorded routing hit rate and upload
+  // bandwidth. Reporting only — the marker itself moves nothing.
+  uint64_t fetch_nodes = 0;
+  double fetch_expected_s = 0.0;
 };
 
 void add_expert_timing(const ExpertTiming& t);

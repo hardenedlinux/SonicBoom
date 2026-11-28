@@ -505,6 +505,18 @@ private:
   std::vector<float> cpu_w_;   // host copy of the node's route weights
   std::vector<float> cpu_y_;   // host sum of the missed experts
 
+  // Round 20 2c: the movement an expert_fetch node did for the moe_experts node
+  // that consumes its token — the route ids (so the experts node does not read
+  // them a second time) and the pool state that decides the host misses. The
+  // values belong to the next experts node of `moe_fetch_layer_`; the node
+  // consumes and clears them, and a graph without a fetch (a hand-built one)
+  // falls back to selecting in the experts node.
+  std::vector<int64_t> moe_fetch_ids_;
+  int64_t moe_fetch_layer_ = -1;
+  uint64_t moe_fetch_rows_ = 0;  // ids entries the fetch selected
+  bool moe_fetch_cpu_ = false;
+  bool moe_fetch_ready_ = false;
+
   // The device address of the position / token a kernel reads or writes for the
   // current step: the single-step slots outside chunk mode, the step's own ring
   // slot inside it.

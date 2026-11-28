@@ -672,7 +672,7 @@ RangeError transfer(Operation *op, llvm::ArrayRef<const RangeError *> in,
   }
   if (name == "boom.argmax") return RangeError::bounded(0.0, 1.0, 0.0);
   if (name == "boom.kv_append" || name == "boom.async_weight_prefetch" ||
-      name == "boom.sync_prefetch")
+      name == "boom.sync_prefetch" || name == "boom.expert_fetch")
     return RangeError::unknown();
   return RangeError::unknown();
 }

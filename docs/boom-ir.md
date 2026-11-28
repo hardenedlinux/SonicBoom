@@ -148,7 +148,11 @@ arity is checked with the shape/dtype/quant checks rather than fixed per op.
   `boom.slice`,
   `boom.flash_attention`, `boom.kv_append`.
 - **Scheduling:** `boom.async_weight_prefetch`, `boom.sync_prefetch` are
-  layer-boundary markers for the runtime's prefetch stream, and
+  layer-boundary markers for the runtime's prefetch stream;
+  `boom.expert_fetch` sits between `boom.moe_route` and `boom.moe_experts`,
+  names the expert movement the experts node implies, and returns the token
+  the experts node takes as its last operand (on the device it makes the
+  routed experts resident; on the host it computes nothing); and
   `boom.fused_region` is a compiler-generated glue region: it takes over the op
   it replaces (same id, attributes, operands, results, backend) and its
   `fused_region` node attribute selects the generated kernel at dispatch.

@@ -43,6 +43,7 @@
 #include "node_dump.h"
 #include "device_allocator.h"
 #include "device_pool.h"
+#include "expert_fetch.h"
 #include "expert_pool.h"
 #include "glue_jit.h"
 
@@ -2940,6 +2941,78 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       // so it is left unwritten (a host write to the device handle would fault).
       break;
     }
+    case OpKind::ExpertFetch: {
+      // CLO's expert fetch (round 20, 2c): the device side of the movement the
+      // routed experts node implies. It reads the route's ids, makes the
+      // selected experts resident (the pool's upload path, with the host misses
+      // SONICBOOM_MOE_CPU_MISSES leaves to the CPU recorded in the pool's
+      // selection), and leaves the ids for the experts node that consumes its
+      // token: the experts node then only computes. The node's own output is
+      // the token, one float that nothing reads; the generic output buffer is
+      // it, left zeroed.
+      int64_t used_f = 0, slot_bytes = 0;
+      if (layer < 0 || !attr_i(*node, "used", used_f) || used_f <= 0 ||
+          !attr_i(*node, "slot_bytes", slot_bytes) || in.empty() ||
+          !in[0].on_device || in[0].device.size_bytes == 0) {
+        ok = false;
+        break;
+      }
+      const uint64_t rows_f = row_count();
+      const uint64_t ib = in[0].device.size_bytes;
+      if (rows_f == 0 || ib % (rows_f * sizeof(int64_t)) != 0 ||
+          ib / sizeof(int64_t) / rows_f != uint64_t(used_f)) {
+        ok = false;
+        break;
+      }
+      const uint64_t k = uint64_t(used_f);
+      int64_t vr = 0, nb = 0;
+      const bool verify_f = verify_attr(vr) && vr > 0;
+      const bool prefill_f = !verify_f && batch_attr(nb) && nb > 0;
+      std::vector<int64_t> ids(size_t(rows_f * k));
+      if (!device::download(in[0].device.handle, ids.data(), ib)) {
+        ok = false;
+        break;
+      }
+      auto pool = expert_pool_for(model_->weights);
+      if (!pool) return std::unexpected(fail(pool.error()));
+      // SONICBOOM_MOE_CPU_MISSES applies to decode only (verify and prefill
+      // keep uploading every miss).
+      const bool cpu_path = moe_cpu_misses_ && !prefill_f && !verify_f &&
+                            rows_f == 1 &&
+                            !sonicboom::cuda::boom_capturing();
+      {
+        ExpertStageTimer select_timer(ExpertStageTimer::kSelect);
+        if (auto selected = (*pool)->select(weight_layer, ids, !cpu_path,
+                                            /*defer_wait=*/true,
+                                            uint32_t(rows_f));
+            !selected) {
+          return std::unexpected(fail(selected.error()));
+        }
+      }
+      moe_fetch_ids_ = std::move(ids);
+      moe_fetch_layer_ = int64_t(weight_layer);
+      moe_fetch_rows_ = rows_f * k;
+      moe_fetch_cpu_ = cpu_path;
+      moe_fetch_ready_ = true;
+      // Under SONICBOOM_EXPERT_STATS the fetch prices itself: rows x used
+      // entries times one expert's slot bytes, less the pool's recorded hit
+      // rate, at the pool's upload bandwidth. A normal run pays nothing.
+      if (expert_stats_enabled()) {
+        const PoolRouting r = routing_for(model_->weights);
+        const double hit =
+            r.valid ? std::clamp(r.routing.hit_rate, 0.0, 1.0)
+                    : kExpertFetchDefaultHitRate;
+        const ExpertFetchCost c =
+            expert_fetch_cost(rows_f, uint32_t(used_f),
+                              uint64_t(std::max<int64_t>(slot_bytes, 0)), hit,
+                              r.valid ? r.routing.upload_bw : 0.0);
+        ExpertTiming t;
+        t.fetch_nodes = 1;
+        t.fetch_expected_s = c.us * 1.0e-6;
+        add_expert_timing(t);
+      }
+      break;
+    }
     case OpKind::MoeRoute: {
       ExpertStageTimer route_timer(ExpertStageTimer::kRoute);
       // inputs: {activation}. The router projection runs on the device; the
@@ -3088,19 +3161,44 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         ok = false;
         break;
       }
-      // SONICBOOM_MOE_CPU_MISSES applies to decode only (verify and prefill
-      // keep uploading every miss). The partial-sum buffer is allocated before
-      // select() runs: if it cannot be, the node falls back to uploading, so
-      // the selection buffer is never asked to carry a -1 the host will not
-      // fill in.
-      bool cpu_path = moe_cpu_misses_ && !prefill && !verify && rows == 1 &&
-                      !sonicboom::cuda::boom_capturing();
-      if (cpu_path && !cpu_partial_) {
-        cpu_partial_ = g_alloc.allocate(dim * sizeof(float));
-        if (!cpu_partial_) cpu_path = false;
+      // The expert_fetch that precedes this node made the selected experts
+      // resident and left the route's ids for the kernel; the experts node only
+      // computes. A graph without the fetch (a hand-built one, or one built
+      // before round 20) selects here instead, the way the fetch would.
+      auto pool = expert_pool_for(model_->weights);
+      if (!pool) return std::unexpected(fail(pool.error()));
+      std::vector<int64_t> ids;
+      bool cpu_path = false;
+      const bool fetched =
+          moe_fetch_ready_ && moe_fetch_layer_ == int64_t(weight_layer) &&
+          moe_fetch_rows_ == rows * k;
+      moe_fetch_ready_ = false;
+      if (fetched) {
+        ids = std::move(moe_fetch_ids_);
+        cpu_path = moe_fetch_cpu_;
+      } else {
+        ids.resize(size_t(rows * k));
+        if (!device::download(in[1].device.handle, ids.data(), ib)) {
+          ok = false;
+          break;
+        }
+        // SONICBOOM_MOE_CPU_MISSES applies to decode only (verify and prefill
+        // keep uploading every miss).
+        cpu_path = moe_cpu_misses_ && !prefill && !verify && rows == 1 &&
+                   !sonicboom::cuda::boom_capturing();
+        ExpertStageTimer select_timer(ExpertStageTimer::kSelect);
+        if (auto selected = (*pool)->select(weight_layer, ids, !cpu_path,
+                                            /*defer_wait=*/true,
+                                            uint32_t(rows));
+            !selected) {
+          return std::unexpected(fail(selected.error()));
+        }
       }
-      std::vector<int64_t> ids(rows * k);
-      if (!device::download(in[1].device.handle, ids.data(), ib)) {
+      // The host computes the entries the pool left without a slot (a -1 in
+      // its selection); its partial-sum buffer is taken before the readbacks.
+      if (cpu_path && !cpu_partial_)
+        cpu_partial_ = g_alloc.allocate(dim * sizeof(float));
+      if (cpu_path && !cpu_partial_) {
         ok = false;
         break;
       }
@@ -3138,19 +3236,8 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
                                                std::move(built)).first;
       }
       const nn::MoeExpertWeights& views = views_it->second.weights;
-      // The experts live in the bounded device pool, not the upload-once
-      // cache: select() brings this node's experts resident (the ids above are
-      // this node's one synchronous read) and records each one's slot for the
-      // kernel.
-      auto pool = expert_pool_for(model_->weights);
-      if (!pool) return std::unexpected(fail(pool.error()));
-      std::expected<void, std::string> selected;
-      {
-        ExpertStageTimer select_timer(ExpertStageTimer::kSelect);
-        selected = (*pool)->select(weight_layer, ids, !cpu_path,
-                                   /*defer_wait=*/true);
-      }
-      if (!selected) return std::unexpected(fail(selected.error()));
+      // The selection itself ran at the expert_fetch above (or in the fallback
+      // path), so only the host entries and the kernel remain here.
       // The selection entries the pool left to the host (slot -1). They are in
       // ascending expert order, as the route wrote the ids.
       std::vector<uint32_t> cpu_miss;

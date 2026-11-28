@@ -473,11 +473,30 @@ def Boom_MoeRouteOp : Boom_Op<"moe_route",
     [NoMemoryEffect, Boom_RowIndependent]>;
 
 // moe_experts: the routed experts' weighted sum. Operands
-// [activation, ids, weights]; result [width] f32. The expert roles
-// (slot/slot_up/slot_down), experts, used and activation ride on node_attrs.
-// The weights it reads are chosen by the ids operand.
+// [activation, ids, weights, token]; result [width] f32. `token` is the
+// expert_fetch's result and only orders this node after the experts are
+// resident. The expert roles (slot/slot_up/slot_down), experts, used and
+// activation ride on node_attrs. The weights it reads are chosen by the ids
+// operand.
 def Boom_MoeExpertsOp : Boom_Op<"moe_experts",
     "routed mixture-of-experts feed-forward", [NoMemoryEffect]>;
+
+// expert_fetch: CLO's view of the movement the moe_experts node implies. It
+// sits between moe_route and moe_experts, takes the route's ids as its one
+// operand, and returns one token value that the matching moe_experts takes as
+// its last operand: the experts node is ordered after the fetch that makes
+// its experts resident, and nothing else reads the token. On the device the
+// fetch makes the selected experts resident; moe_experts only computes. On
+// the host both are the arithmetic of moe_experts alone, so a graph with the
+// node computes exactly what the same graph without it computes; the cost
+// model is E[misses] x slot_bytes, misses = rows * used * (1 - h).
+// `layer`, `slot_bytes` (one expert's three matrices), `experts` and `used`
+// ride on node_attrs, plus the phase's row marking.
+def Boom_ExpertFetchOp : Boom_Op<"expert_fetch",
+    "expert movement implied by a routed experts node",
+    [NoMemoryEffect]> {
+  let results = (outs Boom_AnyType:$token);
+}
 def Boom_RopeOp : Boom_Op<"rope",
     "multi-head NEOX RoPE",
     [NoMemoryEffect, Boom_RowIndependent]>;

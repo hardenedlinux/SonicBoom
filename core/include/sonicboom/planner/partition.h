@@ -123,6 +123,9 @@ inline BackendTag route_op(OpKind op) noexcept {
     // they dispatch like the other device-side bookkeeping ops (KvAppend).
     case OpKind::AsyncWeightPrefetch:
     case OpKind::SyncPrefetch:
+    // CLO's expert-fetch node: device-side bookkeeping like the prefetch
+    // markers, so it dispatches with them.
+    case OpKind::ExpertFetch:
       return BackendTag::Sonic;
     default:
       return BackendTag::Mlir;

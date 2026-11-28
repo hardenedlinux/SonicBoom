@@ -1420,6 +1420,8 @@ void add_expert_timing(const ExpertTiming& t) {
   tr.timing.select_s += t.select_s;
   tr.timing.experts_s += t.experts_s;
   tr.timing.route_s += t.route_s;
+  tr.timing.fetch_nodes += t.fetch_nodes;
+  tr.timing.fetch_expected_s += t.fetch_expected_s;
 }
 
 std::expected<ExpertPool*, std::string> expert_pool_for(

@@ -78,6 +78,10 @@ const Case kCases[] = {
      "qwen2.5-7b-instruct-1m-q4_k_m.gguf", true, 0},
     {"qwen2-prefill", "SONICBOOM_QWEN_GGUF",
      "qwen2.5-7b-instruct-1m-q4_k_m.gguf", false, 8},
+    // A routed recipe: the round trip carries moe_route, expert_fetch (the
+    // ordering token between them and moe_experts) and moe_experts.
+    {"qwen36-decode", "SONICBOOM_QWEN36_GGUF",
+     "Qwen3.6-35B-A3B-Q4_K_M.gguf", true, 0},
 };
 
 int g_failures = 0;
@@ -204,6 +208,17 @@ int main() {
     const sbplanner::Graph pre =
         c.decode ? sbmodel::build_gemma4_graph(*model, /*greedy=*/true)
                  : sbmodel::build_gemma4_prefill_graph(*model, c.n);
+    if (std::string(c.name) == "qwen36-decode") {
+      const bool has_fetch =
+          std::any_of(pre.nodes.begin(), pre.nodes.end(),
+                      [](const sbplanner::GraphNodeDesc& n) {
+                        return n.op == sbplanner::OpKind::ExpertFetch;
+                      });
+      if (!has_fetch) {
+        fail("qwen36-decode: the graph carries no expert_fetch");
+        continue;
+      }
+    }
 
     // MLIR diagnostics are collected rather than printed: a conversion that
     // fails is a test failure here, and the message belongs to it.

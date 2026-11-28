@@ -139,6 +139,8 @@ std::optional<OpKind> op_kind_from_name(std::string_view name) noexcept {
     return OpKind::GdnScan;
   if (name == "steer")
     return OpKind::Steer;
+  if (name == "expert_fetch")
+    return OpKind::ExpertFetch;
   return std::nullopt;
 }
 
@@ -205,6 +207,7 @@ const char* op_kind_name(OpKind k) noexcept {
     case OpKind::ScaleBy: return "scale_by";
     case OpKind::GdnScan: return "gdn_scan";
     case OpKind::Steer: return "steer";
+    case OpKind::ExpertFetch: return "expert_fetch";
   }
   return "?";
 }

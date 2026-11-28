@@ -35,6 +35,7 @@
 #include <sonicboom/nn/sampling.h>
 #include <sonicboom/numerics.h>
 #include <sonicboom/planner/op_kind.h>
+#include <sonicboom/quant/quantized_tensor.h>
 #include <sonicboom/sx/ir.h>
 
 #include "mlir/IR/BuiltinTypes.h"
@@ -64,6 +65,16 @@ bool decode_mmq_available() {
 }
 
 namespace {
+
+// Part 2c's plumbing switch (SONICBOOM_CLO_EXPERT_FETCH, default on): whether
+// the graph names a routed block's movement as its own node; off, the experts
+// node selects in the runtime as round 19's graphs did. Comparing the two
+// arms is the plumbing commit's identity check — the arithmetic is the same.
+bool emit_expert_fetch() {
+  const char* e = std::getenv("SONICBOOM_CLO_EXPERT_FETCH");
+  return !(e != nullptr &&
+           (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0));
+}
 
 using planner::OpKind;
 using Attrs = std::vector<sx::Attribute>;
@@ -423,6 +434,26 @@ protected:
                 {sx::DType::Int64, sx::DType::Float32}, route_a);
     if (routed.size() != 2) return mlir::Value{};
 
+    // CLO's view of the movement this block implies: one node between the
+    // route and the experts that names the bytes one expert occupies and, on
+    // the device, makes the routed experts resident. It depends on the ids (so
+    // it is ordered after the route) and returns a one-element token the
+    // experts node takes as its last operand, which is what orders the
+    // residency before the compute; the pricing lives in expert_fetch.h.
+    mlir::Value fetched;
+    if (emit_expert_fetch()) {
+      const uint64_t slot_bytes = projection_bytes(ffn.routed.gate) +
+                                  projection_bytes(ffn.routed.up) +
+                                  projection_bytes(ffn.routed.down);
+      Attrs fetch_a = {layer_a(l), attr_i("slot_bytes", int64_t(slot_bytes)),
+                       attr_i("experts", int64_t(ffn.experts)),
+                       attr_i("used", int64_t(ffn.used))};
+      rows(fetch_a);
+      fetched = b.node(OpKind::ExpertFetch, {routed[0]}, "moe_fetch" + s,
+                       shape(1), fetch_a);
+      if (!fetched) return mlir::Value{};
+    }
+
     Attrs expert_a = {
         layer_a(l), slot_a(ffn.routed.gate.weight),
         attr_i("slot_up", int64_t(ffn.routed.up.weight)),
@@ -433,8 +464,10 @@ protected:
     // The phase's row marker: the executor groups a prefill's rows by expert on
     // it, and runs one decode gemv per (row, expert) without it.
     rows(expert_a);
-    const mlir::Value moe = node(OpKind::MoeExperts, {f, routed[0], routed[1]},
-                                 "moe" + s, d, expert_a);
+    std::vector<mlir::Value> expert_in = {f, routed[0], routed[1]};
+    if (fetched) expert_in.push_back(fetched);
+    const mlir::Value moe =
+        node(OpKind::MoeExperts, expert_in, "moe" + s, d, expert_a);
     if (!ffn.shared || ffn.shared_gate == WeightSlot::None) return moe;
 
     const Expert& shared = *ffn.shared;

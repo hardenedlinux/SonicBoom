@@ -164,6 +164,11 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
   if (!node)
     return std::unexpected(fail("Sonic task references an unknown graph node"));
 
+  // CLO's expert fetch: on the host there is no pool and no upload, so the
+  // node computes nothing; its token output (the ordering operand of the
+  // experts node) is the zeroed buffer the generic path below allocates, and
+  // nothing reads it.
+
   // VS1 prefetch markers: host-side bookkeeping, not a kernel (the CPU backend
   // sees them when the plan runs without a device). No-op unless the switch
   // is on.
@@ -603,6 +608,9 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
       ok = true;
       break;
     }
+    case OpKind::ExpertFetch:
+      // No pool on the host: the zeroed token buffer is the whole result.
+      break;
     case OpKind::MoeRoute: {
       // inputs: {activation}. The router's ids (int64) and weights (f32) come
       // out as this node's two results, one pair per position.
