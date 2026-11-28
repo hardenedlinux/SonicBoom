@@ -220,6 +220,19 @@ ten token hashes match, and a llama.cpp ngram-mod rep is identical when all ten
 generated texts match the no-spec arm byte for byte. `tools/bench.sh MODEL
 --spec` runs all four arms and prints the table.
 
+The same table carries the SonicBoom arms' Output Decay. Each SonicBoom rep
+also writes every turn's generated text (`codeedit_bench --out DIR`, one file
+per turn under `DIR/repR/`), and [`tools/output-decay`](../tools/output-decay)
+compares the spec-off and spec-auto rep 0 directories turn by turn over text
+bytes — the [Output Decay](output-decay.md) definition, not a token-id
+surrogate. The row next to the auto arm's rate is OD auto vs off (0% means the
+accelerated answer is byte-for-byte the plain one), and the line under the
+table is the run-to-run floor: the same comparison between two auto reps, the
+engine's own reproducibility with no setting changed. `--runs 1` measures no
+floor; the default `--runs 3` does. llama.cpp's arms are not given an OD
+column here: its outputs are already compared against its own no-spec run by
+the identity count.
+
 On a coding-chat workload, speculation makes SonicBoom 4.4× faster than its own
 plain decode (176.8 tok/s), with the same output. In the same test, llama.cpp's
 non-speculative output also differed between repeated runs on 5 of 10 turns.

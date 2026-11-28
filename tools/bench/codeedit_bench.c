@@ -11,10 +11,13 @@
 // runtime, and does not change the emitted tokens.
 //
 // Usage:
-//   codeedit_bench --model GGUF --data DIR --reps N [--ctx-only]
+//   codeedit_bench --model GGUF --data DIR --reps N [--ctx-only] [--out DIR]
 //
 //   --ctx-only  print the llama-server -c rule for this data and exit:
 //               ctx = max_t(prompt_tokens_t + gen_tokens_t + 1) + 2
+//   --out DIR   write each turn's generated text as DIR/rep<R>/turn<NN>.txt
+//               (the bytes a client would see). tools/output-decay pairs those
+//               files by name to measure Output Decay between two arms.
 //
 // Output, one line per turn per rep, then one line per rep:
 //   turn=NN rep=R prompt_tokens=P gen_tokens=G decode_ms=T hash=H
@@ -157,6 +160,61 @@ static void dump_ids(const char *index, const boom_token *first,
   fclose(f);
 }
 
+// Output Decay aid: write one turn's generated text — the carried first token
+// followed by the decode — as DIR/rep<R>/turn<NN>.txt, the bytes a client
+// would see. Off unless --out is given. The text is the model's own
+// detokenization, so two arms' files can be paired by name and compared byte
+// for byte by tools/output-decay.
+static void dump_text(const boom_llm_model *model, const char *dir,
+                      unsigned long long rep, const char *index,
+                      const boom_token *first, const struct collect *out) {
+  if (!dir || !*dir) return;
+  char sub[4096];
+  snprintf(sub, sizeof sub, "%s/rep%llu", dir, rep);
+  mkdir(dir, 0777);  // EEXIST is fine
+  mkdir(sub, 0777);
+
+  const size_t n = 1 + out->count;
+  boom_token *ids = (boom_token *)malloc(n * sizeof *ids);
+  if (!ids) return;
+  ids[0] = *first;
+  if (out->count) memcpy(ids + 1, out->tokens, out->count * sizeof *ids);
+
+  size_t need = 0;
+  boom_error *err = NULL;
+  const boom_status st = boom_llm_detokenize(model, ids, n, NULL, 0, &need, &err);
+  if (st != BOOM_ERR_BINDING && st != BOOM_OK) {
+    boom_error_free(err);
+    free(ids);
+    return;
+  }
+  boom_error_free(err);
+  err = NULL;
+  char *text = (char *)malloc(need + 1);
+  if (!text) {
+    free(ids);
+    return;
+  }
+  size_t got = 0;
+  if (boom_llm_detokenize(model, ids, n, text, need + 1, &got, &err) != BOOM_OK) {
+    boom_error_free(err);
+    free(text);
+    free(ids);
+    return;
+  }
+  boom_error_free(err);
+
+  char path[4096];
+  snprintf(path, sizeof path, "%s/turn%s.txt", sub, index);
+  FILE *f = fopen(path, "wb");
+  if (f) {
+    fwrite(text, 1, got, f);
+    fclose(f);
+  }
+  free(text);
+  free(ids);
+}
+
 static double now_ms(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -166,7 +224,7 @@ static double now_ms(void) {
 static void usage(void) {
   fprintf(stderr,
           "usage: codeedit_bench --model GGUF --data DIR --reps N "
-          "[--ctx-only]\n");
+          "[--ctx-only] [--out DIR]\n");
 }
 
 // Tokenize one turn's prompt (instruction bytes followed by the file bytes);
@@ -191,6 +249,7 @@ static void prefill_ids(boom_llm_session *session, const boom_token *ids, size_t
 int main(int argc, char **argv) {
   const char *model_path = NULL;
   const char *data_dir = NULL;
+  const char *out_dir = NULL;
   unsigned long long reps = 0;
   int ctx_only = 0;
 
@@ -203,6 +262,8 @@ int main(int argc, char **argv) {
       reps = strtoull(argv[++i], NULL, 10);
     } else if (!strcmp(argv[i], "--ctx-only")) {
       ctx_only = 1;
+    } else if (!strcmp(argv[i], "--out") && i + 1 < argc) {
+      out_dir = argv[++i];
     } else {
       usage();
       return 2;
@@ -457,6 +518,7 @@ int main(int argc, char **argv) {
       for (size_t i = 0; i < out.count; ++i)
         hash = hash_token(hash, (uint64_t)out.tokens[i]);
       dump_ids(turns[t].index, &first.tokens[0], &out);
+      dump_text(model, out_dir, rep, turns[t].index, &first.tokens[0], &out);
 
       printf("turn=%s rep=%llu prompt_tokens=%llu gen_tokens=%llu "
              "decode_ms=%.3f hash=%016llx\n",

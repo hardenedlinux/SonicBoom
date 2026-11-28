@@ -16,7 +16,9 @@ export LC_ALL=C LANG=C
 #
 # It does no measurement of its own: each step is the command from the README,
 # unchanged (the server step is tools/bench-serve.sh), and any failure stops the
-# run with a non-zero status.
+# run with a non-zero status. The code-editing step's arms table carries the
+# SonicBoom arms' Output Decay (spec auto vs spec off) and the run-to-run floor
+# next to their tok/s, computed by tools/output-decay from the turns' text.
 #
 # The SonicBoom side is the default build (CUDA 13.0; 12.0 is the minimum
 # supported toolkit) and the llama.cpp side is that commit's build-cuda13, so

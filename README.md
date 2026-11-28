@@ -166,7 +166,12 @@ to measure SonicBoom alone, in which case every llama.cpp cell reads
 commit, and the SM clock sampled inside each measurement window.
 
 The `--spec` run prints the code-editing rows, and the `--long` run the decode
-and prefill rows, for your GPU. The server's streamed code-edit rate is
+and prefill rows, for your GPU. The code-editing table also carries the
+SonicBoom arms' Output Decay — how much of the plain answer speculative
+decoding changes, measured over the replies' text bytes by
+[`tools/output-decay`](tools/output-decay) (0% is identical) — with the
+run-to-run floor, the same comparison between two runs at one setting, on the
+line below it. The server's streamed code-edit rate is
 `tools/bench-serve.sh MODEL --runs 3`; it is listed separately, not as a ratio
 against llama.cpp. The protocol is described in
 [docs/benchmark.md](docs/benchmark.md#code-editing). Post your run in the

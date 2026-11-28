@@ -45,6 +45,13 @@ build/tools/output-decay/output-decay reference-dir compared-dir
 A run-to-run OD is the same command with two same-setting runs as the two
 directories.
 
+`tools/bench.sh MODEL --spec` feeds the tool the code-edit arms it already
+measures: `codeedit_bench --out` writes each turn's generated text, and the
+arms table shows OD spec-auto vs spec-off next to the rates, plus the
+run-to-run floor between two auto reps. The community benchmark
+(`tools/community-bench.sh`) runs that command as its code-editing step, so its
+log carries the OD column too.
+
 ## Prompt sets
 
 - `codeedit` — [`tools/bench/codeedit`](../tools/bench/codeedit): the ten
