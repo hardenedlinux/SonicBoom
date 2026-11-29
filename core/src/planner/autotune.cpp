@@ -976,8 +976,21 @@ void store(std::string_view op, std::string_view key,
     // build identity must be part of that key when it is meant to re-measure.
     // SONICBOOM_AUTOTUNE=force is the explicit "retune" escape hatch.
     const long long old_fp = effective_fp(existing->second, kNoFingerprint);
+    // A record that lacks fields this write supplies is not a complete
+    // measurement of the table: a timing table whose measurement was
+    // interrupted stores only the fields it reached, and write-once would then
+    // freeze that partial record under this fingerprint forever (the caller
+    // re-measures on every call because it can never complete the record).
+    // Completion only adds fields, so no measurement is dropped here.
+    bool completes = false;
+    for (const auto &field : values) {
+      if (existing->second.find(field.first) == existing->second.end()) {
+        completes = true;
+        break;
+      }
+    }
     const bool replace = force() || new_fp == kNoFingerprint ||
-                         old_fp != new_fp;
+                         old_fp != new_fp || completes;
     if (!replace) {
       trace_line("overwrite-refused", op_s, key_s, fp_s, caller);
       g_cache[op_s] = entries;

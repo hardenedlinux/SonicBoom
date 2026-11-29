@@ -612,6 +612,14 @@ struct SpecCounters {
   // proposals are worth verifying after all.
   uint64_t probe_verifies = 0;
   uint64_t policy_steps = 0;
+  // Part 2: the break-even gate's transitions and its open/closed split. Every
+  // policy iteration is either a decision with the gate open (it may order a
+  // verify) or a shadow iteration with it closed (it scores the proposal and
+  // takes the plain step).
+  uint64_t gate_opens = 0;
+  uint64_t gate_closes = 0;
+  uint64_t gate_open_steps = 0;
+  uint64_t shadow_steps = 0;
   // The policy's chosen draft budget per policy iteration (k = 0..63, one bin
   // per reachable length). This is the decision, not the number of drafts a
   // particular proposal contained.
@@ -695,6 +703,39 @@ int64_t spec_live_choose(std::span<const double> cost_us,
                          std::span<const double> expected_run, double plain_us,
                          int64_t max_k, int64_t current_k,
                          double margin = 0.05);
+
+// Part 2: the break-even gate. A verify of length k costs c(k) and replaces one
+// plain step (c(0) = `plain_us`), so it pays only when it adds more accepted
+// tokens than the price difference:
+//
+//   L*(k) = c(k) / c(0) - 1
+//
+// — the accepted-token count a verify of length k must exceed. Returns the
+// load-time table's entry for a measured c(k), -1 for an unpriced length.
+double spec_break_even(std::span<const double> cost_us, double plain_us,
+                       int64_t k);
+
+// The gate's choice: among lengths with a price, the one whose expected
+// accepted tokens E[A_k] = expected_run[k] - 1 most exceed
+// (1 + margin) * L*(k), or 0 (the plain step) when none does. `current_k`
+// (negative for none) is kept when its advantage is within the margin of the
+// best, so adjacent lengths do not alternate on noise. An unpriced length is
+// not considered and an unpriced curve keeps the gate closed: the gate opens
+// only on a price it can compare with the plain step.
+int64_t spec_gate_choose(std::span<const double> cost_us,
+                         std::span<const double> expected_run, double plain_us,
+                         int64_t max_k, int64_t current_k,
+                         double margin = 0.05);
+
+// The best length's proximity to opening: max over priced lengths of
+// E[A_k] / ((1 + margin) * L*(k)). 0 when no length is priced, infinite when a
+// priced length adds an accepted token at no extra cost. The closed gate uses
+// it to decide that its shadow drafting has no chance of opening soon and can
+// run sparsely; it never orders a verify.
+double spec_break_even_near(std::span<const double> cost_us,
+                            std::span<const double> expected_run,
+                            double plain_us, int64_t max_k,
+                            double margin = 0.05);
 
 // The realized-gain stop loss: a verify's gain is the emitted tokens times the
 // plain-step time divided by the verify's own time. Each verified round is fed

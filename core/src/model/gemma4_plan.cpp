@@ -989,6 +989,87 @@ int64_t spec_live_choose(std::span<const double> cost_us,
   return best;
 }
 
+// Part 2: the break-even gate (plan.h). A verify's price is compared with the
+// plain step it replaces, and the difference is what the verify's accepted
+// tokens have to pay for. This is the same trade spec_live_choose scores as a
+// ratio; stating it as an excess makes the closed gate's opening condition a
+// sign test on a measured quantity (does the proposal add more than it costs?)
+// rather than a margin on a ratio whose denominator moves.
+double spec_break_even(std::span<const double> cost_us, double plain_us,
+                       int64_t k) {
+  if (k <= 0 || size_t(k) >= cost_us.size()) return 0.0;
+  const double c = cost_us[size_t(k)];
+  if (!(plain_us > 0.0) || !(c > 0.0)) return -1.0;
+  return std::max(0.0, c / plain_us - 1.0);
+}
+
+namespace {
+// The advantage of verifying k drafts: the accepted tokens the proposal is
+// expected to add, less the break-even they must beat with the margin. A
+// length without a price has no advantage (it is never chosen).
+double spec_gate_advantage(std::span<const double> cost_us,
+                           std::span<const double> expected_run,
+                           double plain_us, size_t k, double margin) {
+  if (k >= cost_us.size() || !(cost_us[k] > 0.0)) {
+    return -std::numeric_limits<double>::infinity();
+  }
+  const double e = k < expected_run.size() && expected_run[k] > 0.0
+                       ? expected_run[k] - 1.0
+                       : 0.0;
+  const double l = std::max(0.0, cost_us[k] / plain_us - 1.0);
+  return e - (1.0 + margin) * l;
+}
+} // namespace
+
+int64_t spec_gate_choose(std::span<const double> cost_us,
+                         std::span<const double> expected_run, double plain_us,
+                         int64_t max_k, int64_t current_k, double margin) {
+  if (max_k < 0 || !(plain_us > 0.0)) return 0;
+  const size_t n = std::min<size_t>(size_t(max_k) + 1, cost_us.size());
+  int64_t best = 0;
+  double best_adv = 0.0;
+  bool priced = false;
+  for (size_t k = 1; k < n; ++k) {
+    if (!(cost_us[k] > 0.0)) continue;
+    priced = true;
+    const double adv = spec_gate_advantage(cost_us, expected_run, plain_us, k,
+                                           margin);
+    if (adv > best_adv) {
+      best = int64_t(k);
+      best_adv = adv;
+    }
+  }
+  if (!priced || best == 0) return 0;
+  if (current_k > 0 && size_t(current_k) < n &&
+      current_k <= max_k) {
+    const double cur = spec_gate_advantage(cost_us, expected_run, plain_us,
+                                           size_t(current_k), margin);
+    if (cur > 0.0 && best_adv <= cur * (1.0 + margin)) return current_k;
+  }
+  return best;
+}
+
+double spec_break_even_near(std::span<const double> cost_us,
+                            std::span<const double> expected_run,
+                            double plain_us, int64_t max_k, double margin) {
+  if (max_k < 0 || !(plain_us > 0.0)) return 0.0;
+  const size_t n = std::min<size_t>(size_t(max_k) + 1, cost_us.size());
+  double best = 0.0;
+  for (size_t k = 1; k < n; ++k) {
+    if (!(cost_us[k] > 0.0)) continue;
+    const double e = k < expected_run.size() && expected_run[k] > 0.0
+                         ? expected_run[k] - 1.0
+                         : 0.0;
+    if (!(e > 0.0)) continue;
+    const double l = std::max(0.0, cost_us[k] / plain_us - 1.0);
+    const double need = (1.0 + margin) * l;
+    if (!(need > 0.0))
+      return std::numeric_limits<double>::infinity();
+    best = std::max(best, e / need);
+  }
+  return best;
+}
+
 bool SpecStopLoss::observe(double g) {
   if (!(g > 0.0)) return false;
   const size_t w = std::clamp<size_t>(window, 1, kMaxN);
@@ -2225,6 +2306,31 @@ struct SpecLengthPolicy {
   SpecStopLoss loss;
   uint64_t shadow_decisions = 0;
   uint64_t shadow_verify = 0;
+  // Part 2: the gate's host-wall ledger and the closed-gate shadow. A verify's
+  // realized gain is host wall — the tokens it emitted times the plain step's
+  // host wall over the verify iteration's own host wall — so the stop loss sees
+  // the CPU the device counters leave out (the round-20 gate compared device
+  // time and kept a verify whose host side did not pay).
+  double w_plain_us = 0.0;
+  std::array<double, size_t(kMax) + 1> w_verify_us{};
+  // The gate starts closed every call: it opens only when a shadow proposal's
+  // expected accepted tokens clear the live break-even with the margin. Once
+  // open it chooses with spec_gate_choose; the stop loss closes it again.
+  bool gate_open = false;
+  // Closed-gate shadow: iterations since this closed period began, whether the
+  // drafting is sparse (every kShadowSparseEvery-th step), the best near-ratio
+  // this period has seen, and the drafter CPU spent per token measured during
+  // it.
+  uint64_t shadow_steps = 0;
+  bool shadow_sparse = false;
+  double shadow_near_max = 0.0;
+  double shadow_draft_us = 0.0;
+  uint64_t shadow_emitted = 0;
+  // Call-level totals for the host-CPU-per-token report. The period counters
+  // above reset when the gate opens (their cadence is per closed period);
+  // these never reset, so the end-of-call line covers the whole call.
+  double shadow_draft_us_total = 0.0;
+  uint64_t shadow_emitted_total = 0;
 };
 
 // The depth band a position falls in, and the drafter-confidence bucket a match
@@ -2475,6 +2581,31 @@ static size_t spec_stoploss_window() {
   return v;
 }
 
+// Part 2: the closed gate's shadow cadence. Every closed iteration asks the
+// drafter and scores the proposal, which is a host table read in front of the
+// plain step; a workload whose proposals are nowhere near the break-even pays
+// that read for nothing. After kShadowSteps iterations without reaching
+// kShadowSparseBelow of the opening threshold, the shadow asks only every
+// kShadowSparseEvery-th step, and returns to asking every step as soon as a
+// sampled proposal reaches kShadowDenseAbove (three quarters of the way to
+// opening). A forced-closed measurement run skips the shadow entirely, so its
+// cell is the plain path.
+constexpr uint64_t kShadowSteps = 256;
+constexpr uint64_t kShadowSparseEvery = 8;
+constexpr double kShadowSparseBelow = 0.5;
+constexpr double kShadowDenseAbove = 0.75;
+
+// SONICBOOM_SPEC_FORCE_CLOSED=1 (test seam): keep the gate closed for the whole
+// process and take the plain step. The cell must equal `off` within noise; the
+// shadow is skipped, so a forced-closed run pays nothing for the policy.
+static bool spec_force_closed() {
+  static const bool v = [] {
+    const char* e = std::getenv("SONICBOOM_SPEC_FORCE_CLOSED");
+    return e != nullptr && std::string_view(e) == "1";
+  }();
+  return v;
+}
+
 // The realized-gain stop loss is SpecStopLoss (plan.h): the mean of the last
 // eight verifies' measured gain closes the gate for B plain steps (32, doubling
 // per consecutive close to 1024), and a window at or above 1.1 reopens it on
@@ -2599,6 +2730,27 @@ static void spec_apply_refined_costs(
 // structurally invalid record (unit error, corrupt) is discarded instead of
 // priced, while a noisy dip inside an otherwise plausible record is projected
 // onto the monotone cone instead of discarding the whole measurement.
+// Part 2: the load-time break-even table, one diagnostic line per curve. The
+// numbers are c(k)/c(0) - 1: the accepted tokens each length must add before
+// it pays for itself. They are what the closed gate's opening is measured
+// against, so a diagnostic run can read the bar the workload had to clear.
+static void spec_log_breakeven(const SpecLengthPolicy& p) {
+  if (!spec_diag_enabled() || !(p.cost_us[0] > 0.0)) return;
+  std::fprintf(stderr, "[spec-breakeven] c0=%.0f", p.cost_us[0]);
+  for (int k = 1; k <= SpecLengthPolicy::kMax; ++k) {
+    if (!(p.cost_us[size_t(k)] > 0.0)) continue;
+    std::fprintf(stderr, " L%d=%.2f", k,
+                 spec_break_even(std::span<const double>(p.cost_us.data(),
+                                                        p.cost_us.size()),
+                                 p.cost_us[0], k));
+  }
+  std::fprintf(stderr, "\n");
+}
+
+// Defined with the set below (fill the lengths a budget did not reach).
+std::array<double, size_t(SpecLengthPolicy::kMax) + 1> spec_interpolate_costs(
+    const std::array<double, size_t(SpecLengthPolicy::kMax) + 1>& known);
+
 static void spec_policy_init(const Gemma4Model& m, uint64_t n_ctx,
                              SpecLengthPolicy& p) {
   if (!tune::enabled()) return;
@@ -2606,28 +2758,37 @@ static void spec_policy_init(const Gemma4Model& m, uint64_t n_ctx,
   const std::map<std::string, int> cached =
       tune::lookup("spec-length", p.key, tune::build_fingerprint_key());
   std::array<double, SpecLengthPolicy::kMax + 1> read{};
-  bool complete = true;
+  size_t measured = 0;
   for (int k = 0; k <= SpecLengthPolicy::kMax; ++k) {
     const auto it = cached.find("c" + std::to_string(k));
-    if (it != cached.end() && it->second > 0)
+    if (it != cached.end() && it->second > 0) {
       read[size_t(k)] = double(it->second);
-    else
-      complete = false;
+      ++measured;
+    }
   }
-  if (!complete || !spec_cost_record_valid(read)) {
-    // Incomplete (a run ended before the warm-up finished) or structurally
-    // invalid: measure. A stale v1 record is never looked up at all: its key
-    // does not match v2's.
+  // A record written by a call that ran out of room holds only the anchors
+  // its warm-up reached. The store interpolates the curve before writing, but
+  // an older record predates that, and the write-once rule then refuses to
+  // complete it — so the complete-record test here re-measured the band on
+  // every call from such a record. Two measured anchors are as much as the
+  // store itself needs to price every length (linear between anchors, the
+  // last segment's slope past the deepest), so the record is used as it
+  // stands; only a record that cannot form a curve, or one whose curve is
+  // implausible (unit error, corrupt), is measured again.
+  std::array<double, SpecLengthPolicy::kMax + 1> curve =
+      spec_interpolate_costs(read);
+  if (measured < 2 || !(read[0] > 0.0) || !spec_cost_record_valid(curve)) {
     p.warm_next = 0;
     return;
   }
-  p.cost_us = read;
+  p.cost_us = curve;
+  if (measured < size_t(SpecLengthPolicy::kMax) + 1 && spec_diag_enabled())
+    std::fprintf(stderr, "[spec-cost] anchors=%zu of %zu (interpolated)\n",
+                 measured, size_t(SpecLengthPolicy::kMax) + 1);
   // Measurements this process already refined override their anchors.
   spec_apply_refined_costs(m, n_ctx, p.cost_us);
+  spec_log_breakeven(p);
 }
-
-std::array<double, size_t(SpecLengthPolicy::kMax) + 1> spec_interpolate_costs(
-    const std::array<double, size_t(SpecLengthPolicy::kMax) + 1>& known);
 
 static void spec_policy_store(const SpecLengthPolicy& p) {
   std::map<std::string, int> values;
@@ -3141,6 +3302,11 @@ struct SpecEvidenceSlot {
   std::array<double, SpecLengthPolicy::kBands> t_plain_us{};
   std::array<std::array<double, SpecLengthPolicy::kBands>,
              size_t(SpecLengthPolicy::kMax) + 1> t_verify_us{};
+  // Part 2's host-wall ledger: the plain-step wall a verify's gain is measured
+  // against and the per-length verify walls. Measurements of this
+  // conversation's own steps, so they carry like the band timings.
+  double w_plain_us = 0.0;
+  std::array<double, size_t(SpecLengthPolicy::kMax) + 1> w_verify_us{};
   SpecStopLoss loss;
 };
 
@@ -3180,6 +3346,8 @@ static bool spec_evidence_load(planner::KvCacheSession& session,
   p.ratio_all = s.ratio_all;
   p.t_plain_us = s.t_plain_us;
   p.t_verify_us = s.t_verify_us;
+  p.w_plain_us = s.w_plain_us;
+  p.w_verify_us = s.w_verify_us;
   // The stop-loss window is the session's; its tuning (the window length) is
   // this process's.
   const size_t window = p.loss.window;
@@ -3204,6 +3372,8 @@ static void spec_evidence_store(planner::KvCacheSession& session,
   s.ratio_all = p.ratio_all;
   s.t_plain_us = p.t_plain_us;
   s.t_verify_us = p.t_verify_us;
+  s.w_plain_us = p.w_plain_us;
+  s.w_verify_us = p.w_verify_us;
   s.loss = p.loss;
 }
 
@@ -3227,8 +3397,37 @@ static void spec_policy_observe(SpecLengthPolicy& p, size_t k, size_t accepted) 
   ++p.since_probe;
 }
 
+// Part 2: the window's mean acceptance, the calibration scale the reach curve
+// is held to. The reach estimate keeps a proposal's block structure, but its
+// weak prior is paid once per position: summed over a 64-row proposal the
+// prior alone promises several tokens no observation supports. Measured on
+// Gemma chat: the gate opened at k = 63 on E = 8.61 against a realized 4.23
+// accepted, paying 6.3 plain steps to emit 5.2 tokens (each such verify lost
+// ~30 ms), and on a novel it opened at k = 63 from the prior alone. The
+// window's mean acceptance is the unbiased scale for proposals like these.
+static double spec_window_mean(std::span<const uint32_t> proposed,
+                               std::span<const uint32_t> accepted, int64_t k) {
+  const size_t obs = std::min(proposed.size(), accepted.size());
+  if (obs == 0 || k <= 0) return 0.0;
+  double sum = 0.0;
+  for (size_t i = 0; i < obs; ++i)
+    sum += std::min<uint32_t>(accepted[i], uint32_t(k));
+  return sum / double(obs);
+}
+
+// The estimate the decision reads: the reach curve's shape, capped at the
+// window's measured scale. With no observations the cap makes every length
+// worth exactly the plain step's one token, so the gate starts closed (Part
+// 2b) instead of opening on the neutral prior's phantom depth.
+static double spec_expectation(std::span<const uint32_t> proposed,
+                               std::span<const uint32_t> accepted, int64_t k) {
+  if (k <= 0) return 1.0;
+  const double shape = spec_expected_run(proposed, accepted, k) - 1.0;
+  return 1.0 + std::min(shape, spec_window_mean(proposed, accepted, k));
+}
+
 static double spec_policy_expected(const SpecLengthPolicy& p, int64_t k) {
-  return spec_expected_run(
+  return spec_expectation(
       std::span<const uint32_t>(p.proposed.data(), p.obs_count),
       std::span<const uint32_t>(p.accepted.data(), p.obs_count), k);
 }
@@ -3255,7 +3454,7 @@ static double spec_bucket_expected(const SpecLengthPolicy& p, int64_t k,
     return 1.0;
   if (p.b_count[bucket] < kSpecBucketMin) return e;
   const size_t n = std::min(p.b_count[bucket], SpecLengthPolicy::kBucketWindow);
-  return spec_expected_run(
+  return spec_expectation(
       std::span<const uint32_t>(p.b_proposed[bucket].data(), n),
       std::span<const uint32_t>(p.b_accepted[bucket].data(), n), k);
 }
@@ -3548,8 +3747,10 @@ static uint64_t run_spec_program_steps(
     // verify against the plain step, so an exploration round buys information
     // the gate measures directly from any verify it orders, at that verify's
     // own cost. The first verify is still an exploration of its length by the
-    // accept evidence it leaves behind.
-    if (model_has_recurrent_state(m)) policy.bootstrap_left = 0;
+    // accept evidence it leaves behind. A forced-closed run spends no verify
+    // at all: it is the plain-path cell of the gate's measurement.
+    if (model_has_recurrent_state(m) || spec_force_closed())
+      policy.bootstrap_left = 0;
   }
   // The valid KV length: everything before `pos` the caller prefilled is
   // resident, and every later step appends exactly the tokens it feeds.
@@ -3659,9 +3860,8 @@ static uint64_t run_spec_program_steps(
         // Stepped over: see the width it falls back to.
       } else {
         uint64_t avail_b = 0;
-        if (!planner::device::available_bytes(&avail_b) ||
-            avail_b >= kVerifyWarmHeadroomBytes)
-          break;
+        const bool ok = planner::device::available_bytes(&avail_b);
+        if (!ok || avail_b >= kVerifyWarmHeadroomBytes) break;
       }
       usable_bucket = verify_bucket_at_most(usable_bucket - 1);
     }
@@ -3675,6 +3875,7 @@ static uint64_t run_spec_program_steps(
     bool finish_warm = false;  // the last measurement: persist after timing
     bool bootstrap_iter = false;  // a bootstrap verify (evidence input)
     bool loss_plain = false;      // a plain step ordered by the stop loss
+    bool closed_iter = false;     // a plain step decided with the gate closed
     size_t match_n = 0;        // S4: n-gram length behind this proposal
     SpecDiagKind diag_kind = SpecDiagKind::Fixed;
     // Ask the drafter for at most `budget` drafts and price the lookup. The
@@ -3733,31 +3934,16 @@ static uint64_t run_spec_program_steps(
         const uint64_t max_k = std::min<uint64_t>(uint64_t(cap), room);
         if (adaptive && policy.loss.closed()) {
           // The realized-gain stop loss closed the gate: a plain step spending
-          // one of the closure's budget. The drafter and the gate still score
-          // in the shadow — the proposal is made and priced, no verify is
-          // ordered — so the same numbers that reopened the gate keep watching
-          // the workload while it is closed.
+          // one of the closure's budget. The cooldown is a plain stretch, not
+          // exploration — no proposal, no verify — so it costs nothing beyond
+          // the plain step it is. The closed-gate shadow resumes when the
+          // budget runs out, with a fresh evidence period.
+          ++g_spec_counters.shadow_steps;
+          ++policy.shadow_steps;
           ++policy.shadow_decisions;
-          spec_policy_refresh_live(m, policy);
-          std::array<double, SpecLengthPolicy::kMax + 1> prices{};
-          spec_policy_prices(m, policy, spec_band_of(L), int64_t(max_k),
-                             &prices);
-          const double plain_us = spec_plain_us(policy, L);
-          // The shadow proposal is a table read (no verify runs); it supplies
-          // the n-gram match length whose bucket scales the expected run, so
-          // the reopened decision uses the same confidence the open path does.
-          const size_t got = propose_with(size_t(max_k));
-          const size_t b = spec_bucket_of(match_n);
-          std::array<double, SpecLengthPolicy::kMax + 1> e{};
-          for (int64_t kk = 0; kk <= int64_t(max_k); ++kk)
-            e[size_t(kk)] = spec_bucket_expected(policy, kk, b);
-          const int64_t would = spec_live_choose(
-              std::span<const double>(prices.data(), size_t(max_k) + 1),
-              std::span<const double>(e.data(), size_t(max_k) + 1), plain_us,
-              int64_t(max_k), policy.current_k, spec_gate_margin());
-          if (would > 0 && got > 0) ++policy.shadow_verify;
           policy.loss.consume();
           loss_plain = true;
+          closed_iter = true;
           policy.current_k = 0;
           k = 0;
           diag_kind = SpecDiagKind::Plain;
@@ -3780,6 +3966,118 @@ static uint64_t run_spec_program_steps(
           bootstrap_iter = true;
           diag_kind = SpecDiagKind::Bootstrap;
           k = max_k > 0 ? propose_with(size_t(max_k)) : 0;
+        } else if (!policy.gate_open) {
+          // Part 2: the gate starts closed and opens only on a measurement.
+          // A real proposal is scored in the shadow against the live
+          // break-even L*(k) = c(k)/c(0) - 1; when its expected accepted
+          // tokens clear that bar with the margin, the gate opens and this
+          // iteration verifies the proposal. Until then the plain step runs.
+          // After kShadowSteps closed iterations with no proposal within half
+          // of opening, the shadow drafts sparsely (every kShadowSparseEvery-th
+          // step) until a sample reaches three quarters; a workload with no
+          // repetitions then pays one table read per eight steps.
+          spec_policy_refresh_live(m, policy);
+          std::array<double, SpecLengthPolicy::kMax + 1> prices{};
+          spec_policy_prices(m, policy, spec_band_of(L), int64_t(max_k),
+                             &prices);
+          policy.live_cost = prices;
+          const double plain_us = spec_plain_us(policy, L);
+          // c(0) is the same priced curve's plain step, so L* is defined
+          // against the price the lengths are priced by.
+          const double c0 = prices[0] > 0.0 ? prices[0] : plain_us;
+          ++g_spec_counters.shadow_steps;
+          ++g_spec_counters.policy_steps;
+          ++policy.shadow_steps;
+          ++policy.shadow_decisions;
+          closed_iter = true;
+          const bool forced = spec_force_closed();
+          const bool due = !forced && max_k > 0 &&
+                           (!policy.shadow_sparse ||
+                            policy.shadow_steps % kShadowSparseEvery == 0);
+          size_t got = 0;
+          int64_t chosen = 0;
+          std::array<double, SpecLengthPolicy::kMax + 1> e_b{};
+          if (due) {
+            const auto t_draft = std::chrono::steady_clock::now();
+            got = propose_with(size_t(max_k));
+            const double draft_us =
+                std::chrono::duration<double, std::micro>(
+                    std::chrono::steady_clock::now() - t_draft)
+                    .count();
+            policy.shadow_draft_us += draft_us;
+            policy.shadow_draft_us_total += draft_us;
+            if (got > 0) {
+              // The proposal's match length picks the confidence bucket the
+              // open gate's veto prices with, so both paths score a proposal
+              // by the same evidence.
+              const size_t b = spec_bucket_of(match_n);
+              for (int64_t kk = 0; kk <= int64_t(got); ++kk)
+                e_b[size_t(kk)] = spec_bucket_expected(policy, kk, b);
+              chosen = spec_gate_choose(
+                  std::span<const double>(prices.data(), got + 1),
+                  std::span<const double>(e_b.data(), got + 1), c0,
+                  int64_t(got), -1, spec_gate_margin());
+              // No evidence at all: learn shallow, exactly as the open path
+              // does, so the opening verify cannot buy a deep price for a
+              // shallow lesson.
+              if (chosen > 0 && policy.obs_count < kSpecBucketMin)
+                chosen = std::min<int64_t>(chosen, kSpecFirstDepth);
+              const double near = spec_break_even_near(
+                  std::span<const double>(prices.data(), got + 1),
+                  std::span<const double>(e_b.data(), got + 1), c0,
+                  int64_t(got), spec_gate_margin());
+              policy.shadow_near_max =
+                  std::max(policy.shadow_near_max, near);
+              if (policy.shadow_sparse && near >= kShadowDenseAbove) {
+                policy.shadow_sparse = false;
+                if (spec_diag_enabled())
+                  std::fprintf(stderr,
+                               "[spec-shadow] sparse=0 steps=%llu near=%.2f\n",
+                               (unsigned long long)policy.shadow_steps, near);
+              }
+            } else {
+              ++g_spec_counters.proposal_misses;
+            }
+          }
+          if (chosen > 0) {
+            const uint64_t closed_for = policy.shadow_steps;
+            policy.gate_open = true;
+            policy.shadow_sparse = false;
+            policy.shadow_steps = 0;
+            policy.shadow_near_max = 0.0;
+            policy.shadow_draft_us = 0.0;
+            policy.shadow_emitted = 0;
+            // A reopened gate starts its stop loss from a fresh window. The
+            // budget and the consecutive-close streak are not reset: they are
+            // what escalates a workload that keeps oscillating (a close, a
+            // reopen, another close doubles the next plain stretch).
+            policy.loss.clear_window();
+            k = std::min<size_t>(size_t(chosen), got);
+            policy.current_k = int64_t(k);
+            ++g_spec_counters.gate_opens;
+            diag_kind = SpecDiagKind::Policy;
+            if (spec_diag_enabled())
+              std::fprintf(stderr,
+                           "[spec-gate] open k=%lld got=%zu c0=%.0f c=%.0f "
+                           "L*=%.2f E=%.2f closed_steps=%llu\n",
+                           (long long)k, got, c0, prices[k],
+                           c0 > 0 ? prices[k] / c0 - 1.0 : 0.0, e_b[k],
+                           (unsigned long long)closed_for);
+          } else {
+            if (!policy.shadow_sparse && !forced &&
+                policy.shadow_steps >= kShadowSteps &&
+                policy.shadow_near_max < kShadowSparseBelow) {
+              policy.shadow_sparse = true;
+              if (spec_diag_enabled())
+                std::fprintf(stderr,
+                             "[spec-shadow] sparse=1 steps=%llu near_max=%.2f\n",
+                             (unsigned long long)policy.shadow_steps,
+                             policy.shadow_near_max);
+            }
+            policy.current_k = 0;
+            k = 0;
+            diag_kind = SpecDiagKind::Plain;
+          }
         } else {
           // Part 1b: the live gate. Prices come from the refined curve plus
           // this recipe's expected expert movement at the measured upload
@@ -3792,13 +4090,15 @@ static uint64_t run_spec_program_steps(
                              &prices);
           policy.live_cost = prices;
           const double plain_us = spec_plain_us(policy, L);
+          const double c0 = prices[0] > 0.0 ? prices[0] : plain_us;
+          ++g_spec_counters.gate_open_steps;
           std::array<double, SpecLengthPolicy::kMax + 1> e{};
           for (int64_t kk = 0; kk <= int64_t(max_k); ++kk)
             e[size_t(kk)] = spec_policy_expected(policy, kk);
           const int64_t current_before = policy.current_k;
-          int64_t chosen = spec_live_choose(
+          int64_t chosen = spec_gate_choose(
               std::span<const double>(prices.data(), size_t(max_k) + 1),
-              std::span<const double>(e.data(), size_t(max_k) + 1), plain_us,
+              std::span<const double>(e.data(), size_t(max_k) + 1), c0,
               int64_t(max_k), policy.current_k, spec_gate_margin());
           // No evidence at all: learn shallow (kSpecFirstDepth). Every bucket
           // is empty here, so no bucket's own hazards could license a deep
@@ -3828,20 +4128,21 @@ static uint64_t run_spec_program_steps(
             if (k == 0) {
               ++g_spec_counters.proposal_misses;
               policy.current_k = 0;
-            } else if (!probe) {
+            } else {
               // The match length buckets this proposal's confidence: a bucket
               // in which matches this long have survived less often than the
               // window at large re-prices the lengths actually drafted, and a
               // cheaper shorter length may survive the veto the chosen one
-              // does not. A probe is deliberate evidence gathering and skips
-              // the bucket veto.
+              // does not. The veto applies to deep probes too: a probe is
+              // evidence gathering, and the evidence a bucket already holds
+              // says whether this proposal's match is worth the deep price.
               const size_t b = spec_bucket_of(match_n);
               std::array<double, SpecLengthPolicy::kMax + 1> e_b{};
               for (int64_t kk = 0; kk <= int64_t(k); ++kk)
                 e_b[size_t(kk)] = spec_bucket_expected(policy, kk, b);
-              const int64_t again = spec_live_choose(
+              const int64_t again = spec_gate_choose(
                   std::span<const double>(prices.data(), size_t(k) + 1),
-                  std::span<const double>(e_b.data(), size_t(k) + 1), plain_us,
+                  std::span<const double>(e_b.data(), size_t(k) + 1), c0,
                   int64_t(k), policy.current_k, spec_gate_margin());
               if (spec_diag_enabled())
                 std::fprintf(stderr,
@@ -3861,8 +4162,6 @@ static uint64_t run_spec_program_steps(
                 k = 0;
                 diag_kind = SpecDiagKind::Plain;
               }
-            } else {
-              policy.current_k = int64_t(k);
             }
           } else {
             policy.current_k = 0;
@@ -3965,22 +4264,26 @@ static uint64_t run_spec_program_steps(
                   << "\n";
         break;
       }
-      // A recipe with no captured step program (routed experts, recurrent
-      // state) has no event pair; its iteration host wall — the same span the
-      // verify fallback prices below — is fed every plain step, to the depth
-      // band's live plain time as well as the persisted c(0) ring, so the live
-      // gate prices this recipe from measurement too rather than falling back
-      // to the load anchors. A captured step's pair is priced when it is
-      // drained.
-      if (adaptive && !warm && !rt.prog) {
+      // Every real plain step feeds the host-wall reference the realized-gain
+      // ledger divides by (Part 2). It is measured around the launch and the
+      // token readback, so it includes the host side the device event pair
+      // leaves out — which is exactly the side the round-20 stop loss failed
+      // to charge. A recipe with no captured step program (routed experts,
+      // recurrent state) also has no event pair, so its wall feeds the depth
+      // band's live plain time and the persisted c(0) ring; a captured step's
+      // pair prices the band when it is drained.
+      if (adaptive && !warm) {
         const double wall_us = std::chrono::duration<double, std::micro>(
                                    std::chrono::steady_clock::now() - iter_start)
                                    .count();
         if (wall_us > 0.0) {
-          double& t = policy.t_plain_us[spec_band_of(L)];
-          t = spec_ewma(t, wall_us, 0.25);
-          spec_note_step_ms(m, session.n_ctx, 0, wall_us / 1000.0);
-          spec_refine_cost(m, session.n_ctx, policy, 0);
+          policy.w_plain_us = spec_ewma(policy.w_plain_us, wall_us, 0.25);
+          if (!rt.prog) {
+            double& t = policy.t_plain_us[spec_band_of(L)];
+            t = spec_ewma(t, wall_us, 0.25);
+            spec_note_step_ms(m, session.n_ctx, 0, wall_us / 1000.0);
+            spec_refine_cost(m, session.n_ctx, policy, 0);
+          }
         }
       }
       // S4: a plain step is a proposal of length 0 (the drafter missed or the
@@ -4007,6 +4310,12 @@ static uint64_t run_spec_program_steps(
       // commits as one token or not at all, so a take of 0 stops the run with
       // the session exactly where the step found it.
       if (emit_take(on_emit, &next, 1) == 0) break;
+      // The closed gate's host ledger: the drafter CPU this period spent per
+      // emitted token. A forced-closed run never drafts, so its ratio is 0.
+      if (closed_iter) {
+        ++policy.shadow_emitted;
+        ++policy.shadow_emitted_total;
+      }
       // The fed token is now resident; the sampled one is emitted but not fed.
       ++L;
       tokens[step] = next;
@@ -4024,6 +4333,7 @@ static uint64_t run_spec_program_steps(
         if (finish_warm) {
           policy.warm_next = -1;
           spec_policy_store(policy);
+          spec_log_breakeven(policy);
         }
       }
       if (stop) break;
@@ -4148,6 +4458,7 @@ static uint64_t run_spec_program_steps(
       if (finish_warm) {
         policy.warm_next = -1;
         spec_policy_store(policy);
+        spec_log_breakeven(policy);
       }
     } else if (adaptive && !warm) {
       spec_policy_observe(policy, k, decision.accepted);
@@ -4202,9 +4513,21 @@ static uint64_t run_spec_program_steps(
                 ? 0.75 * policy.bucket_rate[b] + 0.25 * r
                 : r;
       }
-      const double t_plain = spec_plain_us(policy, L);
-      if (verify_us > 0.0 && t_plain > 0.0) {
-        const double gain = double(emit_n) * t_plain / verify_us;
+      // Part 2: the realized gain is host wall on both sides. A verify that
+      // the device counters price under its host cost (the round-20 finding)
+      // must not keep the gate open on the device number alone: the verify
+      // iteration's own wall — proposal, launch, readback and the recurrent
+      // resolve — is what the plain steps it replaced would have paid.
+      const double iter_wall_us = std::chrono::duration<double, std::micro>(
+                                      std::chrono::steady_clock::now() -
+                                      iter_start)
+                                      .count();
+      if (iter_wall_us > 0.0)
+        policy.w_verify_us[k] =
+            spec_ewma(policy.w_verify_us[k], iter_wall_us, 0.25);
+      if (iter_wall_us > 0.0 && policy.w_plain_us > 0.0) {
+        const double gain =
+            double(decision.accepted + 1) * policy.w_plain_us / iter_wall_us;
         // The bucket's own ledger: what a verify of a proposal this well
         // matched actually paid. It is the same quantity the stop loss
         // watches, bucketed by drafter confidence rather than averaged over
@@ -4217,13 +4540,23 @@ static uint64_t run_spec_program_steps(
                   ? 0.75 * policy.bucket_gain[b] + 0.25 * gain
                   : gain;
         }
-        if (policy.loss.observe(gain) && spec_diag_enabled())
-          std::fprintf(stderr,
-                       "[spec-loss] realized=%.3f closed=%llu budget=%llu "
-                       "streak=%llu\n",
-                       gain, (unsigned long long)policy.loss.closed_left,
-                       (unsigned long long)policy.loss.budget,
-                       (unsigned long long)policy.loss.streak);
+        if (policy.loss.observe(gain)) {
+          policy.gate_open = false;
+          policy.shadow_steps = 0;
+          policy.shadow_sparse = false;
+          policy.shadow_near_max = 0.0;
+          policy.shadow_draft_us = 0.0;
+          policy.shadow_emitted = 0;
+          ++g_spec_counters.gate_closes;
+          if (spec_diag_enabled())
+            std::fprintf(stderr,
+                         "[spec-loss] realized=%.3f plain=%.0f verify=%.0f "
+                         "closed=%llu budget=%llu streak=%llu\n",
+                         gain, policy.w_plain_us, iter_wall_us,
+                         (unsigned long long)policy.loss.closed_left,
+                         (unsigned long long)policy.loss.budget,
+                         (unsigned long long)policy.loss.streak);
+        }
       }
     }
     for (size_t i = 0; i < emit_n; ++i) {
@@ -4245,12 +4578,25 @@ static uint64_t run_spec_program_steps(
     // The policy's end-of-call view: what it priced, what it observed, and
     // what it believed each length would emit. The per-decision scores are in
     // the [spec-choice] lines; this pins the state at the end of the call.
+    const double shadow_us_per_token =
+        policy.shadow_emitted_total > 0
+            ? policy.shadow_draft_us_total /
+                  double(policy.shadow_emitted_total)
+            : 0.0;
     std::fprintf(stderr,
                  "[spec-policy] obs=%llu alpha=%.3f warm_next=%lld "
-                 "bootstrap_obs=%llu E=",
+                 "bootstrap_obs=%llu gate=%d opens=%llu closes=%llu "
+                 "open_steps=%llu shadow_steps=%llu sparse=%d "
+                 "shadow_us_per_token=%.2f E=",
                  (unsigned long long)policy.obs_count, policy.alpha,
                  (long long)policy.warm_next,
-                 (unsigned long long)policy.bootstrap_obs);
+                 (unsigned long long)policy.bootstrap_obs,
+                 policy.gate_open ? 1 : 0,
+                 (unsigned long long)g_spec_counters.gate_opens,
+                 (unsigned long long)g_spec_counters.gate_closes,
+                 (unsigned long long)g_spec_counters.gate_open_steps,
+                 (unsigned long long)g_spec_counters.shadow_steps,
+                 policy.shadow_sparse ? 1 : 0, shadow_us_per_token);
     for (int64_t k = 0; k <= kSpecMaxDrafts; ++k)
       std::fprintf(stderr, "%s%.2f", k ? "," : "",
                    spec_policy_expected(policy, k));
@@ -5226,6 +5572,18 @@ struct VerifyRuntime {
   // as the plain decode it is checked against.
   bool steers = false;
   sx::Bytes steer_in;
+  // Its warm-up ran: the executor's pooled buffers are allocated and the
+  // weights it uploads are resident, so a recording can be taken again
+  // without repeating the warm run (a KV growth rebinds the cache and drops
+  // the old recording; see rebind_verify_set).
+  bool warmed = false;
+  // The recording was dropped by a cache rebind. The next non-tentative call
+  // re-records it (a recording bakes the cache's device pointers and its slot
+  // count, both changed by the growth) and replays it from then on.
+  bool recapture = false;
+  // A re-recording failed once: run through the executor rather than retry
+  // the recording on every step.
+  bool capture_failed = false;
   void add_steer(std::vector<sx::Bytes>& in) const {
     if (steers) in.push_back(steer_in);
   }
@@ -5358,6 +5716,7 @@ static bool warm_verify_runtime(VerifyRuntime& rt, uint64_t n_ctx, int rows,
   rt.cuda->set_kv_write_suppressed(false);
   if (!warmed) return false;
   rt.cuda->synchronize();
+  rt.warmed = true;
   if (!capture) return true;
   // Capture records the launches without executing them, so the graph bakes the
   // session's pointers while no kernel writes a row of it.
@@ -5578,6 +5937,62 @@ static void warm_verify_set(const Gemma4Model& m, uint64_t n_ctx,
   // this call only registers the session's (empty) set, and each width is
   // built when a verify first reaches it (get_verify_runtime).
   (void)get_verify_set(m, n_ctx, session);
+}
+
+// Detach the session's verify set from its cache identity so a KV growth can
+// rebind it to the grown set instead of releasing every width and rebuilding
+// the envelope inside a decode step (measured: 1.7-2.2 s of graph builds and
+// captures per grown identity, all of it inside the first verify of the new
+// identity). The set keeps the old cache set alive until rebind drops it.
+static std::unique_ptr<VerifySet> take_verify_set(
+    const Gemma4Model& m, uint64_t n_ctx, uint64_t cache_id,
+    uint64_t style_id) {
+  std::lock_guard<std::mutex> lk(g_registry_mutex);
+  auto it =
+      g_verify_runtimes.find(std::make_tuple(&m, n_ctx, cache_id, style_id));
+  if (it == g_verify_runtimes.end()) return nullptr;
+  auto set = std::move(it->second);
+  g_verify_runtimes.erase(it);
+  return set;
+}
+
+// Point a detached set at the session's new cache identity. Every width's
+// backend adopts the new set (and, for a recurrent recipe, the state set the
+// session published). A recording is dropped: the growth changed the cache
+// buffers' device pointers and the slot count their launches carried, so the
+// recorded graph cannot be replayed. The graph, the plan and the warmed
+// buffers stay; run_verify_step re-records the step from them at its next
+// call, which costs a capture rather than a rebuild-and-warm of the width.
+static void rebind_verify_set(VerifySet& set,
+                              const planner::KvCacheSession& session) {
+  set.cache = session.caches;
+  set.cache_id = session.cache_id;
+  for (auto& slot : set.rows) {
+    VerifyRuntime* rt = slot.get();
+    if (!rt) continue;
+    rt->cuda->share_caches(session);
+    rt->cache = session.caches;
+    rt->cache_id = session.cache_id;
+    if (rt->prog) {
+      rt->prog.reset();
+      rt->recapture = true;
+      rt->capture_failed = false;
+    }
+  }
+}
+
+// Register a detached set under the session's current identity. First insert
+// wins, as in get_verify_set: a set built concurrently for the same identity
+// keeps its place and this one is dropped.
+static void register_verify_set(const Gemma4Model& m, uint64_t n_ctx,
+                                const planner::KvCacheSession& session,
+                                std::unique_ptr<VerifySet> set) {
+  if (!set) return;
+  std::lock_guard<std::mutex> lk(g_registry_mutex);
+  const auto key = std::make_tuple(&m, n_ctx, session.cache_id,
+                                   session_style_id(&session));
+  if (g_verify_runtimes.find(key) != g_verify_runtimes.end()) return;
+  g_verify_runtimes.emplace(key, std::move(set));
 }
 
 // The verify graph for one width, from the session's set. A capturable
@@ -6299,6 +6714,25 @@ static bool run_verify_step(const Gemma4Model& m,
     padded.assign(tokens.begin(), tokens.end());
     padded.resize(size_t(capacity), tokens.empty() ? 0 : tokens.back());
     staged = padded;
+  }
+  // A cache rebind (KV growth) dropped this width's recording: take it again
+  // now, from the runtime's warmed buffers, so the width replays as it did
+  // before the growth. The warm run is not repeated — its pooled buffers and
+  // uploaded weights are still the runtime's. A tentative verify never
+  // records: a recording bakes the commit form of a GdnScan.
+  if (!tentative_states && rt->recapture && rt->warmed && !rt->capture_failed) {
+    std::vector<uint64_t> warm(size_t(capacity), 0);
+    std::vector<sx::Bytes> in{encode_i64(0), encode_i64(0)};
+    rt->add_steer(in);
+    auto run = [&]() {
+      return bool(rt->exec->execute(rt->plan, rt->snap, in));
+    };
+    rt->cuda->synchronize();
+    if (!rt->cuda->set_prefill_tokens(warm) ||
+        !rt->cuda->set_verify_pos(0, capacity) ||
+        !(rt->prog = rt->cuda->record_step(run)))
+      rt->capture_failed = true;
+    rt->recapture = false;
   }
   // Replay only while the capture's recorded resources are still this
   // session's; otherwise run the same graph through the uncaptured executor.
@@ -9354,6 +9788,17 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
       std::cerr << "[prefill-cuda] cannot allocate the session KV cache\n";
       return 0;
     }
+    // Build the session's verify set here, at the request boundary that
+    // minted its cache identity, not inside the first decode step that needs
+    // a width. With a warmed identity this is a map hit; without one (a
+    // session that did not adopt a load-warmed set) it is the envelope's
+    // build, and a decode step must not pay it: measured at 1.7-2.2 s of
+    // builds and captures, charged to the first decode call of every session.
+    // A mode that can never verify builds nothing: off, reckless, and the
+    // forced-closed seam pay no set at all.
+    if (spec_mode() != SpecMode::Off && spec_mode() != SpecMode::Reckless &&
+        !spec_force_closed())
+      warm_verify_set(m, session.n_ctx, session);
   } else if (session.capacity != 0 &&
              session.capacity < session.n_ctx && required > session.capacity) {
     const uint64_t old = session.capacity;
@@ -9363,7 +9808,15 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
     // grow carries the used prefix over and this request reuses it. A model
     // with recurrent state is the exception: its state set is owned by the
     // runtimes bound to the old identity, so both memories restart there.
+    //
+    // The verify set bound to the old identity is detached before the release
+    // and rebound to the grown set after it: a width's graph, plan and warmed
+    // buffers do not depend on the cache, only its recording does. Rebuilding
+    // the envelope here would charge the growth 1.7-2.2 s inside a decode
+    // step; rebinding re-records each width the next time it is used.
     const bool keep_kv = !model_has_recurrent_state(m);
+    auto verify_set = take_verify_set(m, session.n_ctx, session.cache_id,
+                                      session_style_id(&session));
     release_session_runtimes(m, 0, session.cache_id);
     session.runtime_owner.reset();
     if (!keep_kv) {
@@ -9372,6 +9825,9 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
     }
     if (!kv_session_allocate_capacity(m, session, session.n_ctx, target,
                                       keep_kv)) {
+      // The allocation assigns only on success: the session still owns the
+      // old set, so the detached runtimes still belong to it.
+      register_verify_set(m, session.n_ctx, session, std::move(verify_set));
       std::cerr << "[prefill-cuda] cannot grow the session KV cache\n";
       return 0;
     }
@@ -9383,6 +9839,10 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
       restore_state = nullptr;
       reset_state = true;
       if (n_reused_out) *n_reused_out = 0;
+    }
+    if (verify_set) {
+      rebind_verify_set(*verify_set, session);
+      register_verify_set(m, session.n_ctx, session, std::move(verify_set));
     }
     std::fprintf(stderr, "[kv] grew the session set %llu -> %llu (n_ctx %llu)\n",
                  (unsigned long long)old, (unsigned long long)session.capacity,

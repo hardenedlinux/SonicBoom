@@ -143,8 +143,12 @@ std::map<std::string, int> lookup(std::string_view op, std::string_view key,
 // A no-op when tuning is disabled. Writes are read-modify-write under an
 // exclusive flock on `<op>.json.lock`, temp file plus rename, and a record
 // whose "k" equals the new record's (`fp`, or the values' own "k") is never
-// replaced; the refused write is traced as overwrite-refused. An identical record is
-// likewise not rewritten, so a file's digest only moves when a value does.
+// replaced, with one exception: a record that lacks fields the new write
+// supplies (an interrupted measurement stored only what it reached) is
+// completed, because a partial record must not freeze a table under its
+// fingerprint. The refused write is traced as overwrite-refused. An identical
+// record is likewise not rewritten, so a file's digest only moves when a value
+// does.
 void store(std::string_view op, std::string_view key,
            const std::map<std::string, int> &values,
            long long fp = kNoFingerprint,
