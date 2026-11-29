@@ -13,3 +13,5 @@ target_compile_features(test_output_decay PRIVATE cxx_std_20)
 target_compile_definitions(test_output_decay PRIVATE
   OD_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_test(NAME test_output_decay COMMAND $<TARGET_FILE:test_output_decay>)
+# Cost label (docs/testing.md): a fast synthetic harness check, no model.
+set_tests_properties(test_output_decay PROPERTIES LABELS quick)

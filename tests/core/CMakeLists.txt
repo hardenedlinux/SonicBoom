@@ -66,8 +66,11 @@ function(boom_add_cpp_test name)
     string(APPEND _boom_test_ld ":$ENV{LD_LIBRARY_PATH}")
   endif()
   add_test(NAME ${name} COMMAND $<TARGET_FILE:${name}>)
+  # Cost label, one per test (docs/testing.md): quick = no large model,
+  # model = loads a test model, long = over five minutes. The model and long
+  # suites override this below.
   set_tests_properties(${name} PROPERTIES
-    ENVIRONMENT "LD_LIBRARY_PATH=${_boom_test_ld}")
+    ENVIRONMENT "LD_LIBRARY_PATH=${_boom_test_ld}" LABELS quick)
 endfunction()
 
 foreach(test_name IN ITEMS test_schema test_value test_operator test_backend test_tensor test_s_expr test_s_expr_exec test_native_ops test_autograd test_gguf test_dequant test_nn test_gemma4 test_qwen2_config test_vocab test_clip_grad_norm test_safetensors test_grammar test_sampling test_png test_tune_fingerprint test_gated_attention)
@@ -89,17 +92,17 @@ if(SONICBOOM_USE_CUDA)
 endif()
 
 # The host-only tests that read a real GGUF (dequantization diff, model load,
-# tokenizer) are correctness goldens over a multi-GB file, several seconds each
-# and skipped only when the GGUF is absent. They go with the rest of the
-# model-driven tests into the nightly/weekly suite. (test_qwen2_config stays in
-# the per-commit set: it parses the config header only, ~1 s.) Each needs the
-# repository root to locate models/.
+# config header, tokenizer) are correctness goldens over a multi-GB file,
+# several seconds each and skipped only when the GGUF is absent. They are
+# `model` tests, as is test_gguf above. Each needs the repository root to
+# locate models/.
 foreach(test_name IN ITEMS test_dequant test_gemma4 test_qwen2_config test_vocab)
   target_compile_definitions(${test_name} PRIVATE
     SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
 endforeach()
-set_tests_properties(test_dequant test_gemma4 test_vocab
-  PROPERTIES LABELS long)
+set_tests_properties(test_gguf test_dequant test_gemma4 test_qwen2_config
+                     test_vocab
+  PROPERTIES LABELS model)
 
 # Real GPU closed-loop test of the backward ops (matmul, softmax,
 # cross-entropy): device kernels vs an independent fp64 reference, plus
@@ -170,7 +173,7 @@ add_test(NAME resnet18_artifacts
                  "${CMAKE_SOURCE_DIR}" "${BOOM_RESNET18_PYTHON}"
                  "${CMAKE_BINARY_DIR}/import")
 set_tests_properties(resnet18_artifacts PROPERTIES
-  SKIP_RETURN_CODE 77
+  SKIP_RETURN_CODE 77 LABELS quick
   FIXTURES_SETUP resnet18_artifacts)
 set_tests_properties(
   test_s_expr_resnet18_exec test_onnx_import_resnet18_exec
@@ -186,6 +189,7 @@ set_tests_properties(test_s_expr_resnet18 PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(test_capi test_capi.c)
 target_link_libraries(test_capi PRIVATE sonicboom m)
 boom_add_cpp_test(test_capi)
+set_tests_properties(test_capi PROPERTIES LABELS model)
 
 # Multi-input / multi-output C ABI: one graph returning both a+b and a*b,
 # driven through boom_run_multi and the per-index introspection.
@@ -217,7 +221,7 @@ if(SONICBOOM_USE_CUDA)
   # arithmetic-bearing picks are fixed, so a rebuild (and an empty tune
   # directory) does not move the stream.
   set_tests_properties(test_capi_sampling PROPERTIES
-    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS long
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model
     ENVIRONMENT "SONICBOOM_TUNE=canonical")
 endif()
 
@@ -235,7 +239,7 @@ if(SONICBOOM_USE_CUDA)
     BOOM_MOSS_BIN="${CMAKE_SOURCE_DIR}/tools/sb-moss")
   boom_add_cpp_test(test_capi_image)
   set_tests_properties(test_capi_image PROPERTIES
-    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS long)
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 endif()
 
 # Unloading a model must return its pinned GGUF expert ranges: the expert pool
@@ -251,7 +255,7 @@ if(SONICBOOM_USE_CUDA)
     SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   boom_add_cpp_test(test_capi_expert_unpin)
   set_tests_properties(test_capi_expert_unpin PROPERTIES
-    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS long)
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 endif()
 
 # The published inference guarantees (determinism, prefix reuse, KV-capacity
@@ -266,7 +270,7 @@ if(SONICBOOM_USE_CUDA)
   boom_add_cpp_test(test_guarantees)
   # Its token goldens are canonical numerics (see test_capi_sampling).
   set_tests_properties(test_guarantees PROPERTIES
-    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS long
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model
     ENVIRONMENT "SONICBOOM_TUNE=canonical")
 endif()
 
@@ -283,7 +287,7 @@ if(SONICBOOM_USE_CUDA)
     SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   boom_add_cpp_test(test_prefill_large_ctx)
   set_tests_properties(test_prefill_large_ctx PROPERTIES
-    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS long)
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 endif()
 
 # Plan recording smoke: the four model/mode cases recorded twice each in one
@@ -300,7 +304,7 @@ if(SONICBOOM_USE_CUDA)
     SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   boom_add_cpp_test(test_plan_record_smoke)
   set_tests_properties(test_plan_record_smoke PROPERTIES
-    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS long
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model
     ENVIRONMENT "SONICBOOM_TUNE=canonical")
 endif()
 
@@ -364,7 +368,7 @@ boom_add_cpp_test(test_boom_conversion_smoke)
 # as a [tune] BUG. The round trip is a structural property and takes the
 # reference default.
 set_tests_properties(test_boom_conversion_smoke PROPERTIES
-  SKIP_RETURN_CODE 77 ENVIRONMENT "SONICBOOM_TUNE=canonical")
+  SKIP_RETURN_CODE 77 ENVIRONMENT "SONICBOOM_TUNE=canonical" LABELS model)
 
 # The GPU tests run one at a time (RESOURCE_LOCK gpu_vram).
 #

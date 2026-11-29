@@ -164,17 +164,21 @@ To serve an OpenAI-compatible API, see
 
 ## Test
 
+Every test carries one cost label: `quick` (no large model, seconds to about a
+minute), `model` (loads a test model) or `long` (over five minutes).
+
 ```sh
-ctest --test-dir build -LE long --output-on-failure   # per-commit suite
-ctest --test-dir build -L long                        # nightly/weekly suite
+ctest --test-dir build -L quick -j4 --output-on-failure   # fast, per change
+ctest --test-dir build -L model -j4 --output-on-failure   # model-driven suites
+ctest --test-dir build -L long -j1 --output-on-failure    # over five minutes
+ctest --test-dir build -LE long --output-on-failure       # quick + model
 ```
 
-Tests labelled `long` verify correctness slowly (model loads and the pure-Scheme
-reference interpreter), so they run in the nightly/weekly job rather than on
-every change. Tests that need the model skip themselves when the GGUF is not
-present, and the two ResNet-18 end-to-end tests skip (CTest
-`SKIP_RETURN_CODE 77`) when their generated sidecar artifacts are absent, which
-is the state of a fresh checkout.
+Tests that need the model skip themselves when the GGUF is not present, and
+the two ResNet-18 end-to-end tests skip (CTest `SKIP_RETURN_CODE 77`) when
+their generated sidecar artifacts are absent, which is the state of a fresh
+checkout. See [Testing](testing.md) for the label definitions, the model
+variables, the frozen tuning snapshot and the golden rules.
 
 ## Benchmark
 

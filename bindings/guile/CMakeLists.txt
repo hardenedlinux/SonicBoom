@@ -256,11 +256,10 @@ if(GUILE_EXECUTABLE)
             -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/trace/test-train-tiny.scm)
   # It is a correctness test whose time is dominated by the pure-Scheme
-  # reference interpreter (~50 s of ~57 s), so it is labelled "long": the
-  # default suite runs `ctest -LE long`, and the nightly/weekly CI job runs
-  # `ctest -L long`. It still takes the GPU lock when it does run.
+  # reference interpreter (about a minute), loads no model, and so is a
+  # `quick` test (docs/testing.md). It still takes the GPU lock when it runs.
   set_tests_properties(guile-train-tiny PROPERTIES
-    LABELS long
+    LABELS quick
     RESOURCE_LOCK gpu_vram)
 
   # test_adamw_lr_input (D2) runs ten AdamW steps with a schedule delivered as
@@ -310,7 +309,7 @@ if(GUILE_EXECUTABLE)
     # It loads the real GGUF and generates tokens, so it is a model-driven
     # golden like the C++ end-to-end suites: nightly/weekly, not per commit.
     set_tests_properties(guile-inference PROPERTIES
-      RESOURCE_LOCK gpu_vram LABELS long)
+      RESOURCE_LOCK gpu_vram LABELS model)
 
   # guile-image drives the MOSS-Image C ABI (boom_image_*) through
   # (sonicboom image): load-image-model / generate-images / write-png. It
@@ -327,7 +326,7 @@ if(GUILE_EXECUTABLE)
             -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-image.scm)
   set_tests_properties(guile-image PROPERTIES
-    RESOURCE_LOCK gpu_vram LABELS long)
+    RESOURCE_LOCK gpu_vram LABELS model)
 
   # guile-serve-http drives the OpenAI-compatible server (serve/app.scm) end to
   # end — plain JSON, SSE over a raw socket, a WebSocket — against the mock
@@ -367,7 +366,7 @@ if(GUILE_EXECUTABLE)
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/serve/test-serve-images.scm)
     set_tests_properties(guile-serve-images PROPERTIES
       WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-      RESOURCE_LOCK gpu_vram LABELS long)
+      RESOURCE_LOCK gpu_vram LABELS model)
 
     # guile-serve-switch-vmlck drives the real chat model (Qwen3.6) and the
     # real image model through /v1 requests so the residency manager switches
@@ -386,7 +385,7 @@ if(GUILE_EXECUTABLE)
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/serve/test-serve-switch-vmlck.scm)
     set_tests_properties(guile-serve-switch-vmlck PROPERTIES
       WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-      RESOURCE_LOCK gpu_vram LABELS long)
+      RESOURCE_LOCK gpu_vram LABELS model)
   else()
     message(STATUS "GNU Artanis not found; skipping the guile-serve-http test")
   endif()
@@ -468,7 +467,24 @@ if(GUILE_EXECUTABLE)
 
   set_tests_properties(
     test-docs-coverage test-docs-examples test-docs-map test-docs-site
-    PROPERTIES LABELS docs TIMEOUT 900)
+    PROPERTIES LABELS "quick;docs" TIMEOUT 900)
+
+  # Cost labels, one per test (docs/testing.md): quick = no large model,
+  # model = loads a real GGUF / image model, long = over five minutes. The
+  # docs tests keep their historical `docs` label as a second label so
+  # `ctest -L docs` still selects them.
+  foreach(_quick_test IN ITEMS
+      guile-tensor guile-bpe guile-loader guile-lr-schedule
+      guile-numerics-strict guile-numerics-standard guile-nn guile-train
+      guile-model guile-checkpoint guile-explain guile-param
+      guile-executable guile-executable-parameters guile-executable-lifetime
+      guile-model-binding guile-model-concurrency guile-executable-cache
+      guile-compile guile-trace-lower guile-train-tiny test_adamw_lr_input
+      guile-nn-trace guile-serve-http guile-serve-units guile-cpp-e2e)
+    if(TEST ${_quick_test})
+      set_tests_properties(${_quick_test} PROPERTIES LABELS quick)
+    endif()
+  endforeach()
 
   # The per-example guard in test-docs-examples is a hang detector; the
   # instrumentation the sanitizer build adds multiplies an example's wall time
