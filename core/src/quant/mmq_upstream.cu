@@ -382,7 +382,7 @@ bool ensure_dynamic_smem(const void * kernel, int bytes) {
 // Launch the group at one tile width.  split_k > 1 runs the group's K tiles in
 // that many slices (capped at the smallest member tile count) and then reduces
 // the shared partial buffer once over all members.
-template <ggml_type T0, ggml_type T1, ggml_type T2, int J>
+template <ggml_type T0, ggml_type T1, ggml_type T2, int J, int CFG = 0>
 bool group_launch_j(const boom_cuda_props & props,
                     const sonicboom::quant::cuda::MmqGroupArgs & args,
                     const ggml_cuda_mmq_config & c0,
@@ -424,11 +424,11 @@ bool group_launch_j(const boom_cuda_props & props,
     // The launch itself is the one that needs the grant: a cached warm-up may
     // never have run, and the default limit is smaller than nbs here.
     if (!ensure_dynamic_smem(reinterpret_cast<const void *>(
-                                 mul_mat_q_group<T0, T1, T2, J>),
+                                 mul_mat_q_group<T0, T1, T2, J, CFG>),
                              int(nbs))) {
         return false;
     }
-    mul_mat_q_group<T0, T1, T2, J><<<grid, block, nbs, stream>>>(a);
+    mul_mat_q_group<T0, T1, T2, J, CFG><<<grid, block, nbs, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
 
     if (split_eff > 1) {
@@ -448,10 +448,18 @@ bool group_launch_j(const boom_cuda_props & props,
 // The group's shared column count fixes the tile width: the same pick_J the
 // imported launcher makes, which depends only on n.  A member whose table has
 // no configuration at that width makes the group unlaunchable.
+//
+// `cfg` selects a SonicBoom small-n tile configuration (mmq_apply_cfg): at the
+// minimum tile width, a narrower tile holds fewer output rows and runs with
+// half the threads, so the row tiles spread over more blocks.  The applied
+// configurations are uniform across the members by construction, and their
+// per-output arithmetic is the table's (R1), so one may replace another; a
+// configuration that cannot be launched falls back to the table.
 template <ggml_type T0, ggml_type T1, ggml_type T2>
 bool group_launch_typed(const boom_cuda_props & props,
                         const sonicboom::quant::cuda::MmqGroupArgs & args,
-                        int split_k, cudaStream_t stream) {
+                        int split_k, cudaStream_t stream, int cfg = 0,
+                        bool strict_cfg = false) {
     const int n = args.ncols_dst;
     if (n <= 0 || args.ncols_y <= 0) {
         return false;
@@ -468,14 +476,45 @@ bool group_launch_typed(const boom_cuda_props & props,
         (args.n_members > 2 && c2.type == GGML_TYPE_COUNT)) {
         return false;
     }
-    if (c0.nthreads != c1.nthreads ||
-        (args.n_members > 2 && c0.nthreads != c2.nthreads) ||
-        c0.I != c1.I || (args.n_members > 2 && c0.I != c2.I)) {
+
+    // The selectable configurations exist for the minimum tile widths only;
+    // the same geometry rule the single matmul's launcher applies decides
+    // whether one is launchable at all (every warp one rows_per_warp minitile).
+    int cfg_eff = cfg;
+    if (cfg_eff < 0 || cfg_eff >= MMQ_CFG_COUNT || (J != 8 && J != 16)) {
+        cfg_eff = 0;
+    }
+    if (cfg_eff != 0) {
+        const ggml_cuda_mmq_config d0 = mmq_apply_cfg(cfg_eff, c0);
+        const ggml_cuda_mmq_config d1 = mmq_apply_cfg(cfg_eff, c1);
+        const ggml_cuda_mmq_config d2 = mmq_apply_cfg(cfg_eff, c2);
+        const int rows_per_warp = 16;
+        if (d0.I * props.warp_size != d0.nthreads * rows_per_warp ||
+            d0.I != d1.I || d0.nthreads != d1.nthreads ||
+            (args.n_members > 2 && (d0.I != d2.I || d0.nthreads != d2.nthreads)) ||
+            mmq_get_nbytes_shared(d0, props.cc) > size_t(props.smpbo) ||
+            mmq_get_nbytes_shared(d1, props.cc) > size_t(props.smpbo) ||
+            mmq_get_nbytes_shared(d2, props.cc) > size_t(props.smpbo)) {
+            cfg_eff = 0;
+        }
+    }
+    // A test may require one configuration; a fallback would silently make a
+    // neutrality comparison vacuous, so the caller learns it never launched.
+    if (strict_cfg && cfg != 0 && cfg_eff != cfg) {
         return false;
     }
-    const size_t nbs = std::max({mmq_get_nbytes_shared(c0, props.cc),
-                                 mmq_get_nbytes_shared(c1, props.cc),
-                                 mmq_get_nbytes_shared(c2, props.cc)});
+    const ggml_cuda_mmq_config d0 = cfg_eff != 0 ? mmq_apply_cfg(cfg_eff, c0) : c0;
+    const ggml_cuda_mmq_config d1 = cfg_eff != 0 ? mmq_apply_cfg(cfg_eff, c1) : c1;
+    const ggml_cuda_mmq_config d2 = cfg_eff != 0 ? mmq_apply_cfg(cfg_eff, c2) : c2;
+    if (cfg_eff == 0 &&
+        (c0.nthreads != c1.nthreads ||
+         (args.n_members > 2 && c0.nthreads != c2.nthreads) ||
+         c0.I != c1.I || (args.n_members > 2 && c0.I != c2.I))) {
+        return false;
+    }
+    const size_t nbs = std::max({mmq_get_nbytes_shared(d0, props.cc),
+                                 mmq_get_nbytes_shared(d1, props.cc),
+                                 mmq_get_nbytes_shared(d2, props.cc)});
     if (nbs > size_t(props.smpbo)) {
         return false;
     }
@@ -485,7 +524,7 @@ bool group_launch_typed(const boom_cuda_props & props,
     int rows = 0;
     for (int k = 0; k < args.n_members; ++k) {
         auto & m = a.m[k];
-        const ggml_cuda_mmq_config & ck = k == 0 ? c0 : (k == 1 ? c1 : c2);
+        const ggml_cuda_mmq_config & ck = k == 0 ? d0 : (k == 1 ? d1 : d2);
         // The group's tile body runs without the out-of-bounds check and
         // writes every row of its last tile: the rows must fill whole tiles.
         if (m.nrows <= 0 || m.nrows % ck.I != 0 || m.blocks_per_row <= 0 ||
@@ -502,9 +541,20 @@ bool group_launch_typed(const boom_cuda_props & props,
     a.rows_prefix[args.n_members] = rows;
     a.total_rows = rows;
 
+#define BOOM_GROUP_LAUNCH_CFG(J_)                                                    \
+    switch (cfg_eff) {                                                               \
+        case 1: return group_launch_j<T0, T1, T2, J_, 1>(props, a, d0, d1, d2, nbs, split_k, stream); \
+        case 2: return group_launch_j<T0, T1, T2, J_, 2>(props, a, d0, d1, d2, nbs, split_k, stream); \
+        case 3: return group_launch_j<T0, T1, T2, J_, 3>(props, a, d0, d1, d2, nbs, split_k, stream); \
+        case 4: return group_launch_j<T0, T1, T2, J_, 4>(props, a, d0, d1, d2, nbs, split_k, stream); \
+        case 5: return group_launch_j<T0, T1, T2, J_, 5>(props, a, d0, d1, d2, nbs, split_k, stream); \
+        case 6: return group_launch_j<T0, T1, T2, J_, 6>(props, a, d0, d1, d2, nbs, split_k, stream); \
+        default: return group_launch_j<T0, T1, T2, J_, 0>(props, a, d0, d1, d2, nbs, split_k, stream); \
+    }
+
     switch (J) {
-        case   8: return group_launch_j<T0, T1, T2,   8>(props, a, c0, c1, c2, nbs, split_k, stream);
-        case  16: return group_launch_j<T0, T1, T2,  16>(props, a, c0, c1, c2, nbs, split_k, stream);
+        case   8: { BOOM_GROUP_LAUNCH_CFG(  8); }
+        case  16: { BOOM_GROUP_LAUNCH_CFG( 16); }
         case  24: return group_launch_j<T0, T1, T2,  24>(props, a, c0, c1, c2, nbs, split_k, stream);
         case  32: return group_launch_j<T0, T1, T2,  32>(props, a, c0, c1, c2, nbs, split_k, stream);
         case  40: return group_launch_j<T0, T1, T2,  40>(props, a, c0, c1, c2, nbs, split_k, stream);
@@ -521,6 +571,7 @@ bool group_launch_typed(const boom_cuda_props & props,
         case 128: return group_launch_j<T0, T1, T2, 128>(props, a, c0, c1, c2, nbs, split_k, stream);
         default:  return false;
     }
+#undef BOOM_GROUP_LAUNCH_CFG
 }
 
 // Raise one kernel's dynamic shared-memory limit.  A failure is cleared and
@@ -529,6 +580,40 @@ bool group_launch_typed(const boom_cuda_props & props,
 template <typename Kernel>
 bool set_group_smem(Kernel kernel, size_t nbs) {
     return ensure_dynamic_smem(reinterpret_cast<const void *>(kernel), int(nbs));
+}
+
+// Raise the shared-memory limit of the group kernel's selectable small-n
+// configurations at one tile width.  A configuration the launcher would reject
+// (geometry or shared-memory limit) is skipped, as the launcher skips it.
+template <ggml_type T0, ggml_type T1, ggml_type T2, int J>
+bool group_warm_cfg(const boom_cuda_props & props, int cfg,
+                    const ggml_cuda_mmq_config & c0,
+                    const ggml_cuda_mmq_config & c1,
+                    const ggml_cuda_mmq_config & c2) {
+    const ggml_cuda_mmq_config d0 = mmq_apply_cfg(cfg, c0);
+    const ggml_cuda_mmq_config d1 = mmq_apply_cfg(cfg, c1);
+    const ggml_cuda_mmq_config d2 = mmq_apply_cfg(cfg, c2);
+    constexpr int rows_per_warp = 16;
+    if (d0.I * props.warp_size != d0.nthreads * rows_per_warp ||
+        d0.I != d1.I || d0.nthreads != d1.nthreads ||
+        d0.I != d2.I || d0.nthreads != d2.nthreads) {
+        return true;
+    }
+    const size_t nbs = std::max({mmq_get_nbytes_shared(d0, props.cc),
+                                 mmq_get_nbytes_shared(d1, props.cc),
+                                 mmq_get_nbytes_shared(d2, props.cc)});
+    if (nbs > size_t(props.smpbo)) {
+        return true;
+    }
+    switch (cfg) {
+        case 1: return set_group_smem(mul_mat_q_group<T0, T1, T2, J, 1>, nbs);
+        case 2: return set_group_smem(mul_mat_q_group<T0, T1, T2, J, 2>, nbs);
+        case 3: return set_group_smem(mul_mat_q_group<T0, T1, T2, J, 3>, nbs);
+        case 4: return set_group_smem(mul_mat_q_group<T0, T1, T2, J, 4>, nbs);
+        case 5: return set_group_smem(mul_mat_q_group<T0, T1, T2, J, 5>, nbs);
+        case 6: return set_group_smem(mul_mat_q_group<T0, T1, T2, J, 6>, nbs);
+        default: return true;
+    }
 }
 
 // Raise the shared-memory limit for every tile width the group kernel can be
@@ -570,6 +655,13 @@ bool group_warm_typed(const boom_cuda_props & props) {
             case 128: ok = set_group_smem(mul_mat_q_group<T0, T1, T2, 128>, nbs); break;
             default:  break;
         }
+        // The small-n configurations are launchable at the narrowest tile
+        // widths; the deployed rule picks cfg 2 there (see group_cfg_for).
+        switch (J) {
+            case 8:  ok = ok && group_warm_cfg<T0, T1, T2,  8>(props, 2, c0, c1, c2); break;
+            case 16: ok = ok && group_warm_cfg<T0, T1, T2, 16>(props, 2, c0, c1, c2); break;
+            default: break;
+        }
         if (!ok) {
             return false;
         }
@@ -577,30 +669,51 @@ bool group_warm_typed(const boom_cuda_props & props) {
     return true;
 }
 
+// The tile configuration a grouped launch uses at the column count it is
+// given.  A decode step launches a group at one column, where the default
+// geometry spends most of its rows on a single output; the small-n
+// configurations narrow the tile instead.  The arithmetic per output is
+// unchanged (same quantized blocks, the same integer dots and the same scale
+// multiply order), so the result is bit-identical to the default geometry.
+// The environment override exists for the neutrality tests; the split
+// autotune prices whatever this returns, so the deployed geometry is the one
+// it measured.
+int group_cfg_for(int64_t n) {
+    const char * env = std::getenv("SONICBOOM_MMQ_GROUP_CFG");
+    if (env != nullptr && *env != '\0') {
+        char * end = nullptr;
+        const long v = std::strtol(env, &end, 10);
+        if (end != env) {
+            return (v >= 0 && v < MMQ_CFG_COUNT) ? int(v) : 0;
+        }
+    }
+    return n <= 4 ? 2 : 0;
+}
+
 // The format tuples whose group kernels this build instantiates: the sibling
 // projections the four reference models' decode and verify graphs carry.
 bool group_dispatch(const boom_cuda_props & props,
                     const sonicboom::quant::cuda::MmqGroupArgs & args,
                     const MmqUpType * types, int split_k, cudaStream_t stream,
-                    bool warm) {
+                    bool warm, int cfg = 0, bool strict_cfg = false) {
     const ggml_type t0 = to_ggml_type(types[0]);
     const ggml_type t1 = to_ggml_type(types[1]);
     const ggml_type t2 = args.n_members > 2 ? to_ggml_type(types[2]) : t1;
     if (t0 == GGML_TYPE_Q3_K && t1 == GGML_TYPE_Q3_K && t2 == GGML_TYPE_Q3_K) {
         if (warm) return group_warm_typed<GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, GGML_TYPE_Q3_K>(props);
-        return group_launch_typed<GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, GGML_TYPE_Q3_K>(props, args, split_k, stream);
+        return group_launch_typed<GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, GGML_TYPE_Q3_K>(props, args, split_k, stream, cfg, strict_cfg);
     }
     if (t0 == GGML_TYPE_Q4_K && t1 == GGML_TYPE_Q4_K && t2 == GGML_TYPE_Q4_K) {
         if (warm) return group_warm_typed<GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K>(props);
-        return group_launch_typed<GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K>(props, args, split_k, stream);
+        return group_launch_typed<GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K>(props, args, split_k, stream, cfg, strict_cfg);
     }
     if (t0 == GGML_TYPE_Q5_0 && t1 == GGML_TYPE_Q5_0 && t2 == GGML_TYPE_Q5_0) {
         if (warm) return group_warm_typed<GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0>(props);
-        return group_launch_typed<GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0>(props, args, split_k, stream);
+        return group_launch_typed<GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0>(props, args, split_k, stream, cfg, strict_cfg);
     }
     if (t0 == GGML_TYPE_Q5_0 && t1 == GGML_TYPE_Q5_0 && t2 == GGML_TYPE_Q8_0) {
         if (warm) return group_warm_typed<GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0>(props);
-        return group_launch_typed<GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0>(props, args, split_k, stream);
+        return group_launch_typed<GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0>(props, args, split_k, stream, cfg, strict_cfg);
     }
     return false;
 }
@@ -628,12 +741,13 @@ bool mmq_up_group_matmul(const sonicboom::quant::cuda::MmqGroupArgs & args,
                        : 256;
     const int64_t cols = int64_t(args.m[0].blocks_per_row) * qk;
     const int split_k = mmq_up_group_split_for(types, rows, args.n_members, cols);
-    return group_dispatch(get_props(), args, types, split_k, stream, /*warm=*/false);
+    return group_dispatch(get_props(), args, types, split_k, stream, /*warm=*/false,
+                          group_cfg_for(args.ncols_dst));
 }
 
 bool mmq_up_group_matmul_split(const sonicboom::quant::cuda::MmqGroupArgs & args,
                                const MmqUpType * types, int split_k,
-                               cudaStream_t stream) {
+                               cudaStream_t stream, int cfg, bool strict_cfg) {
     if (types == nullptr || args.n_members < 2 || args.n_members > 3 ||
         split_k < 1) {
         return false;
@@ -646,7 +760,7 @@ bool mmq_up_group_matmul_split(const sonicboom::quant::cuda::MmqGroupArgs & args
         }
     }
     return group_dispatch(get_props(), args, types, split_k, stream,
-                          /*warm=*/false);
+                          /*warm=*/false, cfg, strict_cfg);
 }
 
 bool mmq_up_group_warm(const MmqUpType * types, int n_members) {
@@ -1339,9 +1453,10 @@ double mmq_group_tune_time(const boom_cuda_props & props, const MmqUpType * type
                            const MmqGroupTuneBuffers & b, const int64_t * rows,
                            int n_members, int64_t cols, int n, int split_k) {
     const auto args = mmq_group_tune_args(b, types, rows, n_members, cols, n);
+    const int cfg = group_cfg_for(n);
     const auto launch = [&] {
         return group_dispatch(props, args, types, split_k, nullptr,
-                              /*warm=*/false);
+                              /*warm=*/false, cfg);
     };
     for (int i = 0; i < kMmqTuneWarm; ++i) {
         (void)launch();

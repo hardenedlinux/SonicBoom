@@ -221,9 +221,15 @@ bool mmq_up_group_matmul(const MmqGroupArgs & args, const MmqUpType * types,
 // Test-only: launch a group with an explicit split count, bypassing the
 // warm-up pin.  The private tests use it to check the grouped launch against
 // the members' separate matmuls at each split count.
+// Test-only: `cfg` selects one of the small-n tile configurations (0 is the
+// deployed default geometry) so the identity test can compare them.  With
+// `strict_cfg` the launch fails instead of falling back when the requested
+// configuration is not launchable on this device, so a comparison cannot pass
+// on a configuration that never ran.
 bool mmq_up_group_matmul_split(const MmqGroupArgs & args,
                                const MmqUpType * types, int split_k,
-                               cudaStream_t stream);
+                               cudaStream_t stream, int cfg = 0,
+                               bool strict_cfg = false);
 
 // Raise the group kernels' dynamic shared-memory limit for every tile width
 // they can be launched with, for the closed set of format tuples this build

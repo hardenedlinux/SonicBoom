@@ -1083,14 +1083,18 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 // tile body runs over that slice only and writes its float partials at the
 // slice's row run within the group's shared [nsplit][n][total_rows] buffer,
 // without epilogues.  The group reduce adds the slices and applies them.
-template <ggml_type type, int J, bool split>
+// CFG selects a SonicBoom small-n tile configuration (mmq_apply_cfg); it
+// changes only the tile width and thread count. Every member's per-output
+// arithmetic is the imported table's, which is what makes the configurations
+// interchangeable bit for bit (the R1 rule, proven by the neutrality tests).
+template <ggml_type type, int J, bool split, int CFG = 0>
 static __device__ __forceinline__ void mul_mat_q_group_tile(
         const int * __restrict__ ids_dst, const sonicboom::quant::cuda::MmqGroupArgs & args,
         const int g, const int s, const int it, const int jt) {
-    constexpr int I  = ggml_cuda_mmq_get_I<0>(type, J, false);
+    constexpr int I  = ggml_cuda_mmq_get_I<CFG>(type, J, false);
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
-    constexpr int ITER_K = ggml_cuda_mmq_get_K_vram<0>(type, J, false);
+    constexpr int ITER_K = ggml_cuda_mmq_get_K_vram<CFG>(type, J, false);
     constexpr int blocks_per_iter = ITER_K / qk;
 
     const sonicboom::quant::cuda::MmqGroupMember & m = args.m[g];
@@ -1124,7 +1128,7 @@ static __device__ __forceinline__ void mul_mat_q_group_tile(
 
     constexpr bool fallback = false;
     constexpr bool fixup    = false;
-    mul_mat_q_process_tile<type, J, fallback, fixup>
+    mul_mat_q_process_tile<type, J, fallback, fixup, GGML_PREC_Q8, CFG>
         (static_cast<const char *>(m.x), it*I*m.stride_row_x, m.y + jt*J*sz, ids_dst,
          dst, nullptr, nullptr,
          m.stride_row_x, args.ncols_y, stride_col_dst,
@@ -1138,11 +1142,11 @@ static __device__ __forceinline__ void mul_mat_q_group_tile(
 // the imported tile body with the table's configuration at this tile width.
 // T0..T2 are the members' weight formats; the entries past n_members are
 // unused (the launcher only forms groups whose tuple this build instantiates).
-template <ggml_type T0, ggml_type T1, ggml_type T2, int J>
-__launch_bounds__(ggml_cuda_mmq_get_nthreads<0>(T0, J, false))
+template <ggml_type T0, ggml_type T1, ggml_type T2, int J, int CFG = 0>
+__launch_bounds__(ggml_cuda_mmq_get_nthreads<CFG>(T0, J, false))
 static __global__ void mul_mat_q_group(const sonicboom::quant::cuda::MmqGroupArgs args) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-    constexpr int nthreads  = ggml_cuda_mmq_get_nthreads<0>(T0, J, false);
+    constexpr int nthreads  = ggml_cuda_mmq_get_nthreads<CFG>(T0, J, false);
     constexpr int nwarps    = nthreads / warp_size;
 
     // Identity write-back indices: the group has no MoE routing.
@@ -1167,14 +1171,14 @@ static __global__ void mul_mat_q_group(const sonicboom::quant::cuda::MmqGroupArg
     const int  s     = split ? int(blockIdx.z) : 0;
 
     if (g == 0) {
-        if (split) mul_mat_q_group_tile<T0, J, true >(ids_dst_shared, args, 0, s, it, jt);
-        else       mul_mat_q_group_tile<T0, J, false>(ids_dst_shared, args, 0, 0, it, jt);
+        if (split) mul_mat_q_group_tile<T0, J, true , CFG>(ids_dst_shared, args, 0, s, it, jt);
+        else       mul_mat_q_group_tile<T0, J, false, CFG>(ids_dst_shared, args, 0, 0, it, jt);
     } else if (g == 1) {
-        if (split) mul_mat_q_group_tile<T1, J, true >(ids_dst_shared, args, 1, s, it, jt);
-        else       mul_mat_q_group_tile<T1, J, false>(ids_dst_shared, args, 1, 0, it, jt);
+        if (split) mul_mat_q_group_tile<T1, J, true , CFG>(ids_dst_shared, args, 1, s, it, jt);
+        else       mul_mat_q_group_tile<T1, J, false, CFG>(ids_dst_shared, args, 1, 0, it, jt);
     } else {
-        if (split) mul_mat_q_group_tile<T2, J, true >(ids_dst_shared, args, 2, s, it, jt);
-        else       mul_mat_q_group_tile<T2, J, false>(ids_dst_shared, args, 2, 0, it, jt);
+        if (split) mul_mat_q_group_tile<T2, J, true , CFG>(ids_dst_shared, args, 2, s, it, jt);
+        else       mul_mat_q_group_tile<T2, J, false, CFG>(ids_dst_shared, args, 2, 0, it, jt);
     }
 }
 

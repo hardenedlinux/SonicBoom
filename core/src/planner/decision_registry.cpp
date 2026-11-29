@@ -399,6 +399,10 @@ constexpr KnobRow kKnobRows[] = {
      "grouped|separate",
      "one group launch vs the members' separate launches, timed once per build",
      "bit-identical columns (test_mmq_group_neutral)", 0, 0},
+    {"mmq.group-cfg", "SONICBOOM_MMQ_GROUP_CFG", "2 when n<=4", "0|1|...|6",
+     "at the minimum J the narrower small-n tile spreads the row tiles over "
+     "more blocks; measured faster at n<=4 on the decode matvecs",
+     "bit-identical columns (test_mmq_group_cfg_neutral)", 0, 0},
     {"gemv.coop-min-bpr", "SONICBOOM_GEMV_COOP_MIN_BPR", "20", "blocks per row",
      "cooperative gemv blocks-per-row floor", "same arithmetic per element", 0, 0},
     {"attention.impl", "SONICBOOM_ATTN_IMPL", "auto (generated decode)",
