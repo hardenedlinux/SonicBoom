@@ -378,9 +378,17 @@ class ExpertPool {
   // Per global key: 1 when prefetch() brought it in and no select() has used it
   // yet (so evicting it is a wasted upload).
   std::vector<uint8_t> prefetched_;
-  // The host expert ranges registered in place for direct copies, as passed to
-  // device::host_register_pages(); unregistered at destruction.
-  std::vector<std::pair<const void*, uint64_t>> host_registered_;
+  // The host expert ranges registered in place for direct copies, with the
+  // owning storage extent each was registered against; unregistered at
+  // destruction. The extent is part of the registration: the same pointer and
+  // length must be passed back to release this pool's reference.
+  struct HostRegistration {
+    const void* p;
+    uint64_t bytes;
+    const void* extent;
+    uint64_t extent_bytes;
+  };
+  std::vector<HostRegistration> host_registered_;
   // Upload overlap: the policy, the per-entry mark of the last select() (0 when
   // the entry needs no wait), and the marks themselves, one reused per entry
   // index and created on first use.

@@ -45,8 +45,11 @@ std::optional<QuantType> quant_type_from_ggml(uint32_t ggml_type_id) {
 }
 
 QuantizedTensor::QuantizedTensor(QuantType type, std::vector<uint64_t> dims,
-                                 std::span<const std::byte> data)
+                                 std::span<const std::byte> data,
+                                 const void* extent, uint64_t extent_bytes)
     : type_(type), dims_(std::move(dims)), data_(data) {
+  extent_base_ = extent && extent_bytes > 0 ? extent : data_.data();
+  extent_size_ = extent && extent_bytes > 0 ? extent_bytes : data_.size();
   numel_ = 1;
   for (uint64_t d : dims_) {
     if (d != 0 && numel_ > std::numeric_limits<uint64_t>::max() / d) {

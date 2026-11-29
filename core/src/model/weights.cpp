@@ -133,7 +133,8 @@ const quant::QuantizedTensor& weight_quant(const Gemma4Weights& weights,
 std::expected<std::vector<quant::QuantizedTensor>, std::string>
 expert_views(uint32_t ggml_type, const std::vector<uint64_t>& dims,
              std::span<const std::byte> data, uint64_t n_expert,
-             const std::vector<uint64_t>& per_expert_dims) {
+             const std::vector<uint64_t>& per_expert_dims, const void* extent,
+             uint64_t extent_bytes) {
   const auto type = quant::quant_type_from_ggml(ggml_type);
   if (!type)
     return std::unexpected(
@@ -163,7 +164,8 @@ expert_views(uint32_t ggml_type, const std::vector<uint64_t>& dims,
   out.reserve(n_expert);
   for (uint64_t e = 0; e < n_expert; ++e) {
     quant::QuantizedTensor view(*type, per_expert_dims,
-                                data.subspan(e * per_bytes, per_bytes));
+                                data.subspan(e * per_bytes, per_bytes), extent,
+                                extent_bytes);
     if (!view.valid())
       return std::unexpected(std::string("expert ") + std::to_string(e) +
                              " is not a valid view");
@@ -175,7 +177,8 @@ expert_views(uint32_t ggml_type, const std::vector<uint64_t>& dims,
 std::expected<ExpertGateUpViews, std::string>
 expert_gate_up_views(uint32_t ggml_type, const std::vector<uint64_t>& dims,
                      std::span<const std::byte> data, uint64_t n_expert,
-                     uint64_t n_embd, uint64_t ff) {
+                     uint64_t n_embd, uint64_t ff, const void* extent,
+                     uint64_t extent_bytes) {
   const auto type = quant::quant_type_from_ggml(ggml_type);
   if (!type)
     return std::unexpected(
@@ -205,9 +208,11 @@ expert_gate_up_views(uint32_t ggml_type, const std::vector<uint64_t>& dims,
   out.up.reserve(n_expert);
   for (uint64_t e = 0; e < n_expert; ++e) {
     const uint64_t base = e * 2 * half_bytes;
-    quant::QuantizedTensor g(*type, half_dims, data.subspan(base, half_bytes));
+    quant::QuantizedTensor g(*type, half_dims, data.subspan(base, half_bytes),
+                             extent, extent_bytes);
     quant::QuantizedTensor u(*type, half_dims,
-                             data.subspan(base + half_bytes, half_bytes));
+                             data.subspan(base + half_bytes, half_bytes), extent,
+                             extent_bytes);
     if (!g.valid() || !u.valid())
       return std::unexpected(std::string("expert ") + std::to_string(e) +
                              " has no valid gate/up view");

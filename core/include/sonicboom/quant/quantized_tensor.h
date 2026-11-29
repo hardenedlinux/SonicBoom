@@ -92,8 +92,16 @@ class QuantizedTensor {
   // `dims` in GGUF order (fastest-moving first). Only the element count (their
   // product) matters for dequantization; shape semantics are applied later by
   // the matmul/op layer.
+  //
+  // `extent`/`extent_bytes` name the allocation or file mapping that owns
+  // `data`. A view split out of a larger tensor inherits its parent's extent.
+  // The extent is what a page-granular consumer needs in order not to claim a
+  // page that only partly belongs to this storage (e.g. the expert pool's
+  // host-page registration); when the caller supplies none, the data span
+  // itself is the extent, which is always safe but may clip edge pages.
   QuantizedTensor(QuantType type, std::vector<uint64_t> dims,
-                  std::span<const std::byte> data);
+                  std::span<const std::byte> data,
+                  const void* extent = nullptr, uint64_t extent_bytes = 0);
 
   QuantType type() const noexcept { return type_; }
   const std::vector<uint64_t>& dims() const noexcept { return dims_; }
@@ -108,6 +116,11 @@ class QuantizedTensor {
 
   std::span<const std::byte> data() const noexcept { return data_; }
 
+  // The storage that owns data(): the supply passed to the constructor, or
+  // the data span itself when none was given.
+  const void* extent() const noexcept { return extent_base_; }
+  uint64_t extent_bytes() const noexcept { return extent_size_; }
+
   // True when the type is supported, the contiguous dim is a whole number of
   // blocks (dims()[0] % block_size() == 0), and the serialized byte count equals
   // num_blocks() * bytes_per_block() (neither truncated nor oversized).
@@ -119,6 +132,8 @@ class QuantizedTensor {
   std::vector<uint64_t> dims_;
   uint64_t numel_ = 0;
   std::span<const std::byte> data_;
+  const void* extent_base_ = nullptr;
+  uint64_t extent_size_ = 0;
 };
 
 // Build a QuantizedTensor from a GGUF tensor's type id, dims and raw data span.

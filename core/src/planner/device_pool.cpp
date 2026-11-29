@@ -258,21 +258,19 @@ void ledger_note_free(uint64_t size) {
 }
 
 // Host byte ranges pinned in place for direct H2D copies (host_register_pages).
-// [begin, end) are page-aligned and lie inside the caller's allocation, so a
-// page the driver pins is never shared with another registration here.
+//
+// One entry per driver registration. [begin, end) is page-aligned and lies
+// inside the owning extent of the call that pinned it; `refs` counts the calls
+// (registration requests) whose span intersects this one, so overlapping or
+// nested requests share a registration and unregistering one caller leaves the
+// rest pinned. Entries never overlap and are never merged: a merge would make
+// the driver's own unregister range unrecoverable.
 struct HostRange {
-  uintptr_t begin;
   uintptr_t end;
+  uint64_t refs;
 };
-std::vector<HostRange> g_host_ranges;  // guarded by g_mutex
-
-// Lock held by the caller (ledger_dump takes g_mutex itself).
-size_t ledger_host_range_count() { return g_host_ranges.size(); }
-uint64_t ledger_host_pinned_bytes() {
-  uint64_t n = 0;
-  for (const HostRange& r : g_host_ranges) n += r.end - r.begin;
-  return n;
-}
+std::map<uintptr_t, HostRange> g_host_ranges;  // keyed by begin, disjoint
+std::mutex g_host_mutex;
 
 uintptr_t page_size() {
   static const uintptr_t page = [] {
@@ -282,19 +280,82 @@ uintptr_t page_size() {
   return page;
 }
 
+// The pages a registration of [p, p + bytes) may claim: the data's outward
+// page rounding, clipped to the pages wholly inside the owning extent. False
+// when the range has no provably owned page (empty, or every page it touches
+// is an edge page of the extent).
+bool owned_page_span(const void* p, uint64_t bytes, const void* extent,
+                     uint64_t extent_bytes, uintptr_t& begin,
+                     uintptr_t& end) {
+  if (!p || bytes == 0) return false;
+  const uintptr_t pg = page_size();
+  const uintptr_t raw_begin = reinterpret_cast<uintptr_t>(p);
+  const uintptr_t raw_end = raw_begin + bytes;
+  begin = raw_begin & ~(pg - 1);
+  end = (raw_end + pg - 1) & ~(pg - 1);
+  if (extent && extent_bytes > 0) {
+    const uintptr_t eb =
+        (reinterpret_cast<uintptr_t>(extent) + pg - 1) & ~(pg - 1);
+    const uintptr_t ee =
+        (reinterpret_cast<uintptr_t>(extent) + extent_bytes) & ~(pg - 1);
+    begin = std::max(begin, eb);
+    end = std::min(end, ee);
+  }
+  return begin < end;
+}
+
+// g_host_mutex held. True when every page in [begin, end) is covered by the
+// registry (adjacent registrations count as one covered run).
+bool host_covered_locked(uintptr_t begin, uintptr_t end) {
+  if (begin >= end) return false;
+  uintptr_t cur = begin;
+  auto it = g_host_ranges.upper_bound(begin);
+  if (it != g_host_ranges.begin()) {
+    auto prev = std::prev(it);
+    if (prev->second.end > begin) it = prev;
+  }
+  for (; it != g_host_ranges.end() && cur < end; ++it) {
+    if (it->second.end <= cur) continue;
+    if (it->first > cur) return false;  // a gap before the next registration
+    cur = it->second.end;
+  }
+  return cur >= end;
+}
+
+// Ledger counters (called from the atexit dump, under g_mutex).
+size_t ledger_host_range_count() {
+  std::lock_guard<std::mutex> lk(g_host_mutex);
+  return g_host_ranges.size();
+}
+uint64_t ledger_host_pinned_bytes() {
+  std::lock_guard<std::mutex> lk(g_host_mutex);
+  uint64_t n = 0;
+  for (const auto& [begin, r] : g_host_ranges) n += r.end - begin;
+  return n;
+}
+
 // True when [p, p + bytes) intersects a registered range without lying wholly
-// inside one. upload() stages such a copy through ordinary memory: the driver
-// refuses a pageable H2D copy whose source only partly overlaps pinned pages
-// (cudaErrorInvalidValue). Called with no lock held.
+// inside the covered run. upload() stages such a copy through ordinary memory:
+// the driver refuses a pageable H2D copy whose source only partly overlaps
+// pinned pages (cudaErrorInvalidValue). Called with no lock held.
 bool host_partially_registered(const void* p, uint64_t bytes) noexcept {
+  if (!p || bytes == 0) return false;
+  const uintptr_t pg = page_size();
   const uintptr_t b = reinterpret_cast<uintptr_t>(p);
   const uintptr_t e = b + bytes;
+  const uintptr_t begin = b & ~(pg - 1);
+  const uintptr_t end = (e + pg - 1) & ~(pg - 1);
   try {
-    std::lock_guard<std::mutex> lk(g_mutex);
-    for (const HostRange& r : g_host_ranges)
-      if (b < r.end && e > r.begin)
-        return !(b >= r.begin && e <= r.end);
-    return false;
+    std::lock_guard<std::mutex> lk(g_host_mutex);
+    bool intersects = false;
+    auto it = g_host_ranges.upper_bound(begin);
+    if (it != g_host_ranges.begin()) {
+      auto prev = std::prev(it);
+      if (prev->second.end > begin) it = prev;
+    }
+    for (; it != g_host_ranges.end() && it->first < end; ++it)
+      if (it->second.end > begin) intersects = true;
+    return intersects && !host_covered_locked(begin, end);
   } catch (...) {
     return false;
   }
@@ -548,35 +609,55 @@ bool device_copy_wait(uint64_t src, uint64_t dst, uint64_t bytes) {
 #endif
 }
 
-bool host_register_pages(const void* p, uint64_t bytes) {
+bool host_register_pages(const void* p, uint64_t bytes, const void* extent,
+                         uint64_t extent_bytes) {
 #ifdef SONICBOOM_USE_CUDA
-  if (!p || bytes == 0) return false;
-  const uintptr_t pg = page_size();
-  const uintptr_t begin = reinterpret_cast<uintptr_t>(p) & ~(pg - 1);
-  const uintptr_t end =
-      (reinterpret_cast<uintptr_t>(p) + bytes + pg - 1) & ~(pg - 1);
-  {
-    std::lock_guard<std::mutex> lk(g_mutex);
-    for (const HostRange& r : g_host_ranges)
-      if (begin >= r.begin && end <= r.end) return true;  // already pinned
+  uintptr_t b = 0, e = 0;
+  // Only pages the owning extent covers end to end are candidates; the data's
+  // edge pages fall to the staging path when they start or end mid-page.
+  if (!owned_page_span(p, bytes, extent, extent_bytes, b, e)) return false;
+  std::lock_guard<std::mutex> lk(g_host_mutex);
+  std::vector<std::pair<uintptr_t, uintptr_t>> gaps{{b, e}};
+  bool covered = false;
+  auto it = g_host_ranges.upper_bound(b);
+  if (it != g_host_ranges.begin()) {
+    auto prev = std::prev(it);
+    if (prev->second.end > b) it = prev;
   }
-  if (cudaHostRegister(reinterpret_cast<void*>(begin), end - begin,
-                       cudaHostRegisterDefault) != cudaSuccess) {
-    // The refusal (e.g. a read-only file mapping the driver will not pin) is
-    // handled by leaving the range pageable. Clear the driver's error first:
-    // it is sticky, and an unrelated cudaGetLastError() later in the process
-    // would otherwise report this refusal.
-    (void)cudaGetLastError();
-    return false;
+  // Existing registrations are shared, not duplicated: reference each one this
+  // call intersects, and pin only the subranges no registration covers yet.
+  for (; it != g_host_ranges.end() && it->first < e; ++it) {
+    if (it->second.end <= b) continue;
+    ++it->second.refs;
+    covered = true;
+    std::vector<std::pair<uintptr_t, uintptr_t>> next;
+    next.reserve(gaps.size() + 1);
+    for (const auto& g : gaps) {
+      if (it->second.end <= g.first || it->first >= g.second) {
+        next.push_back(g);
+        continue;
+      }
+      if (g.first < it->first) next.emplace_back(g.first, it->first);
+      if (it->second.end < g.second)
+        next.emplace_back(it->second.end, g.second);
+    }
+    gaps.swap(next);
   }
-  // The registration is the source of a copy only; the host keeps writing these
-  // bytes exactly as before, so a caller that registered the same pages twice
-  // (two pools over one weights object) is folded into one range.
-  std::lock_guard<std::mutex> lk(g_mutex);
-  g_host_ranges.push_back(HostRange{begin, end});
-  return true;
+  for (const auto& g : gaps) {
+    if (cudaHostRegister(reinterpret_cast<void*>(g.first), g.second - g.first,
+                         cudaHostRegisterDefault) != cudaSuccess) {
+      // The refusal (e.g. a read-only mapping the driver will not pin) leaves
+      // that run pageable. Clear the sticky error so an unrelated later
+      // cudaGetLastError() does not report this refusal.
+      (void)cudaGetLastError();
+      continue;
+    }
+    g_host_ranges[g.first] = HostRange{g.second, 1};
+    covered = true;
+  }
+  return covered;
 #else
-  (void)p; (void)bytes;
+  (void)p; (void)bytes; (void)extent; (void)extent_bytes;
   return false;
 #endif
 }
@@ -589,10 +670,8 @@ bool host_is_registered(const void* p, uint64_t bytes) noexcept {
     const uintptr_t begin = reinterpret_cast<uintptr_t>(p) & ~(pg - 1);
     const uintptr_t end =
         (reinterpret_cast<uintptr_t>(p) + bytes + pg - 1) & ~(pg - 1);
-    std::lock_guard<std::mutex> lk(g_mutex);
-    for (const HostRange& r : g_host_ranges)
-      if (begin >= r.begin && end <= r.end) return true;
-    return false;
+    std::lock_guard<std::mutex> lk(g_host_mutex);
+    return host_covered_locked(begin, end);
   } catch (...) {  // a noexcept query: never let the lock surface an error
     return false;
   }
@@ -602,23 +681,37 @@ bool host_is_registered(const void* p, uint64_t bytes) noexcept {
 #endif
 }
 
-void host_unregister_pages(const void* p, uint64_t bytes) {
+void host_unregister_pages(const void* p, uint64_t bytes, const void* extent,
+                           uint64_t extent_bytes) {
 #ifdef SONICBOOM_USE_CUDA
-  if (!p || bytes == 0) return;
-  const uintptr_t pg = page_size();
-  const uintptr_t begin = reinterpret_cast<uintptr_t>(p) & ~(pg - 1);
-  const uintptr_t end =
-      (reinterpret_cast<uintptr_t>(p) + bytes + pg - 1) & ~(pg - 1);
-  std::lock_guard<std::mutex> lk(g_mutex);
-  for (auto it = g_host_ranges.begin(); it != g_host_ranges.end(); ++it) {
-    if (it->begin != begin || it->end != end) continue;
-    g_host_ranges.erase(it);
-    if (cudaHostUnregister(reinterpret_cast<void*>(begin)) != cudaSuccess)
-      (void)cudaGetLastError();  // teardown: a refusal is not a later error
-    return;
+  uintptr_t b = 0, e = 0;
+  if (!owned_page_span(p, bytes, extent, extent_bytes, b, e)) return;
+  std::lock_guard<std::mutex> lk(g_host_mutex);
+  std::vector<uintptr_t> drop;
+  auto it = g_host_ranges.upper_bound(b);
+  if (it != g_host_ranges.begin()) {
+    auto prev = std::prev(it);
+    if (prev->second.end > b) it = prev;
+  }
+  for (; it != g_host_ranges.end() && it->first < e; ++it) {
+    if (it->second.end <= b) continue;
+    if (it->second.refs > 1)
+      --it->second.refs;
+    else
+      drop.push_back(it->first);
+  }
+  // Unpin outside the walk: erase invalidates the iterator.
+  for (uintptr_t begin : drop) {
+    auto gone = g_host_ranges.find(begin);
+    if (gone == g_host_ranges.end()) continue;
+    g_host_ranges.erase(gone);
+    if (cudaHostUnregister(reinterpret_cast<void*>(begin)) != cudaSuccess) {
+      // Teardown: a refusal is not an error a later query should see.
+      (void)cudaGetLastError();
+    }
   }
 #else
-  (void)p; (void)bytes;
+  (void)p; (void)bytes; (void)extent; (void)extent_bytes;
 #endif
 }
 

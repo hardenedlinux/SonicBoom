@@ -178,6 +178,12 @@ public:
   // The data section as a single span (all tensor bytes live within it).
   std::span<const std::byte> data_section() const noexcept;
 
+  // The bytes the reader owns or borrows -- the whole file, of which the data
+  // section is the tail. A tensor's bytes are views into this one mapping, so
+  // this is the owning extent a page-granular consumer of those views passes
+  // when it must not claim a page the mapping does not own.
+  std::span<const std::byte> storage() const noexcept { return data_; }
+
 private:
   Reader() = default;
 

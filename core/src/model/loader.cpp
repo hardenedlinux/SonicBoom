@@ -540,8 +540,10 @@ std::vector<quant::QuantizedTensor> bind_experts(
     errs += "\n";
     return {};
   }
+  const std::span<const std::byte> storage = r.storage();
   auto views = expert_views(t->type, t->dims, *data, n_expert,
-                            std::vector<uint64_t>(per_expert_dims));
+                            std::vector<uint64_t>(per_expert_dims),
+                            storage.data(), storage.size());
   if (!views) {
     errs += "cannot bind expert tensor ";
     errs += name;
@@ -574,8 +576,9 @@ bool bind_expert_gate_up(const gguf::Reader& r, std::string_view name,
     errs += "\n";
     return false;
   }
+  const std::span<const std::byte> storage = r.storage();
   auto views = expert_gate_up_views(t->type, t->dims, *data, n_expert, n_embd,
-                                    ff);
+                                    ff, storage.data(), storage.size());
   if (!views) {
     errs += "cannot bind expert tensor ";
     errs += name;

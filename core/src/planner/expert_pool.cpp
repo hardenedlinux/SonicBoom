@@ -29,6 +29,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -354,7 +356,7 @@ ExpertPool::~ExpertPool() {
   // The copies above have drained; the host expert bytes can go pageable
   // again.
   for (const auto& r : host_registered_)
-    device::host_unregister_pages(r.first, r.second);
+    device::host_unregister_pages(r.p, r.bytes, r.extent, r.extent_bytes);
   host_registered_.clear();
   for (uint64_t& h : handles_) {
     if (h) device::release(h, 0);
@@ -570,50 +572,55 @@ void ExpertPool::register_host_experts() {
        std::strcmp(env, "no") == 0))
     return;
   // A block's expert views are slices of two GGUF tensors (the merged gate+up
-  // tensor and the down tensor), so the spans merge into a handful of ranges.
-  // They are page-aligned first: the registration is page-granular, and two
-  // ranges sharing a page would be refused as overlapping.
-  const long page_long = ::sysconf(_SC_PAGESIZE);
-  const uintptr_t page =
-      page_long > 0 ? uintptr_t(page_long) : uintptr_t(4096);
-  std::vector<std::pair<uintptr_t, uintptr_t>> spans;
-  spans.reserve(3 * gate_of_.size());
-  const auto add = [&spans, page](
+  // tensor and the down tensor), so each storage's spans merge into a handful
+  // of ranges. Views of one mapping share that mapping's extent and may merge;
+  // views of different storages must not, because the registration rounds out
+  // to pages and must never claim a page another allocation owns.
+  using Extent = std::pair<uintptr_t, uint64_t>;
+  std::map<Extent, std::vector<std::pair<uintptr_t, uintptr_t>>> by_extent;
+  const auto add = [&by_extent](
                        const std::vector<const quant::QuantizedTensor*>& v) {
     for (const quant::QuantizedTensor* t : v) {
       if (!t || !t->valid()) continue;
       const std::span<const std::byte> bytes = t->data();
       if (bytes.empty()) continue;
+      const void* extent = t->extent();
+      const uint64_t extent_bytes = t->extent_bytes();
+      if (!extent || extent_bytes == 0) continue;
       const uintptr_t b = reinterpret_cast<uintptr_t>(bytes.data());
       const uintptr_t e = b + bytes.size();
-      spans.emplace_back(b & ~(page - 1), (e + page - 1) & ~(page - 1));
+      by_extent[{reinterpret_cast<uintptr_t>(extent), extent_bytes}]
+          .emplace_back(b, e);
     }
   };
   add(gate_of_);
   add(up_of_);
   add(down_of_);
-  if (spans.empty()) return;
-  std::sort(spans.begin(), spans.end());
-  std::vector<std::pair<uintptr_t, uintptr_t>> merged;
-  for (const auto& s : spans) {
-    if (!merged.empty() && s.first <= merged.back().second)
-      merged.back().second = std::max(merged.back().second, s.second);
-    else
-      merged.push_back(s);
-  }
   uint64_t total = 0;
   uint64_t pinned = 0;
-  for (const auto& r : merged) {
-    const uint64_t n = r.second - r.first;
-    total += n;
-    // The range was recorded as an address; the cast back is the handle the
-    // driver pinned, not arithmetic.
-    const void* p = reinterpret_cast<const void*>(r.first);  // NOLINT(performance-no-int-to-ptr)
-    // A refused range (the driver will not pin that much) keeps the staged
-    // path for its uploads; it is not an error.
-    if (!device::host_register_pages(p, n)) continue;
-    host_registered_.emplace_back(p, n);
-    pinned += n;
+  for (auto& [extent, spans] : by_extent) {
+    if (spans.empty()) continue;
+    std::sort(spans.begin(), spans.end());
+    std::vector<std::pair<uintptr_t, uintptr_t>> merged;
+    for (const auto& s : spans) {
+      if (!merged.empty() && s.first <= merged.back().second)
+        merged.back().second = std::max(merged.back().second, s.second);
+      else
+        merged.push_back(s);
+    }
+    const void* ext = reinterpret_cast<const void*>(extent.first);
+    for (const auto& r : merged) {
+      const uint64_t n = r.second - r.first;
+      total += n;
+      // The range was recorded as an address; the cast back is the handle the
+      // driver pins, not arithmetic.
+      const void* p = reinterpret_cast<const void*>(r.first);  // NOLINT(performance-no-int-to-ptr)
+      // A refused range (the driver will not pin that much) keeps the staged
+      // path for its uploads; it is not an error.
+      if (!device::host_register_pages(p, n, ext, extent.second)) continue;
+      host_registered_.push_back({p, n, ext, extent.second});
+      pinned += n;
+    }
   }
   if (stats_enabled())
     std::fprintf(stderr,

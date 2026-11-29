@@ -72,14 +72,30 @@ bool device_copy_wait(uint64_t src, uint64_t dst, uint64_t bytes);
 // registered here can be the source of an asynchronous H2D copy as it sits --
 // no host memcpy into the pinned half and no second copy of the model in a
 // pinned arena. The expert pool registers the GGUF reader's in-RAM expert bytes
-// once at load; the registration rounds out to page boundaries, so the caller
-// passes the same pointer and length to register and to unregister. A range the
-// driver refuses (not enough pinnable memory) is not registered and keeps the
-// staged path. host_is_registered() is false for a range that crosses the edge
-// of a registered one. Without CUDA registration fails and the query is false.
-bool host_register_pages(const void* p, uint64_t bytes);
+// once at load. A range the driver refuses (not enough pinnable memory) is not
+// registered and keeps the staged path. host_is_registered() is false for a
+// range that crosses the edge of a registered one. Without CUDA registration
+// fails and the query is false.
+//
+// The driver pins whole pages, so page rounding is where ownership matters:
+// `[p, p + bytes)` may start or end inside a page, and the outward-rounded
+// span may cross out of the allocation or mapping that owns the bytes. The
+// caller therefore passes that owning extent (`extent`, `extent_bytes`). A
+// page is registered only when it lies wholly inside the extent: when the
+// data's page-rounded span does, all of it is registered; otherwise only the
+// fully owned interior pages are, and an upload touching an edge page takes
+// the staging path. `bytes` outside the extent is never assumed owned.
+//
+// Registrations may overlap (two pools over one mapping, views of one tensor).
+// One registry of page spans holds a reference count per span: pages already
+// registered are referenced again rather than pinned twice, and unregistering
+// releases only the caller's reference. Register and unregister take the same
+// arguments; unregister is a no-op for pages this call did not cover.
+bool host_register_pages(const void* p, uint64_t bytes, const void* extent,
+                         uint64_t extent_bytes);
 bool host_is_registered(const void* p, uint64_t bytes) noexcept;
-void host_unregister_pages(const void* p, uint64_t bytes);
+void host_unregister_pages(const void* p, uint64_t bytes, const void* extent,
+                           uint64_t extent_bytes);
 
 // Zero-fill a device buffer. Runs on the current stream (see
 // core/src/nn/cuda_stream.h), so it is capturable into a CUDA Graph. On the
