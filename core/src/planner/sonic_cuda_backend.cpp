@@ -643,8 +643,18 @@ bool SonicCudaBackend::synchronize() const {
 bool SonicCudaBackend::argmax_mask_init(size_t bytes) {
   if (argmax_mask_) return bytes <= argmax_mask_bytes_;
   if (bytes == 0) return false;
-  argmax_mask_ = g_alloc.allocate(bytes);
-  if (!argmax_mask_) return false;
+  // The mask outlives every capture that reads it: the decode graph bakes its
+  // address, and the mask is allocated after the prefill/verify graphs of the
+  // process already exist. A free-list block is one such a recorded graph still
+  // writes as node scratch, so a replay would overwrite the all-ones bitmap and
+  // the masked argmax would drop tokens (measured: with SONICBOOM_SPEC=auto a
+  // verify replay clobbered it and the token stream split from spec-off at a
+  // near-tie). Take a fresh allocation — the pool's documented contract for a
+  // buffer that outlives captures (see also steer_buf_ and the grammar table).
+  const uint64_t h = device::acquire_fresh(bytes);
+  if (!h) return false;
+  argmax_mask_ = hal::Buffer{h, uint64_t(bytes), hal::DeviceId{0},
+                             hal::MemoryKind::DeviceLocal};
   argmax_mask_bytes_ = bytes;
   // Start all-allowed: an unconstrained step is then bit-identical to the
   // unmasked kernel. A fresh allocation is not zeroed, and clear_argmax_mask
