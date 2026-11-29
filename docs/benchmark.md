@@ -4,7 +4,9 @@ How SonicBoom is measured, what its numbers mean, and the numbers current as of
 this commit. The canonical harness is [`tools/bench.sh`](../tools/bench.sh); it
 reprints every table below on any machine, and
 [`tools/sb-report.sh`](../tools/sb-report.sh) prints the hardware and the exact
-build that produced it.
+build that produced it. Which harness owns each published metric, and how the
+cross-engine code-edit and chat rows are run, is in
+[benchmarks.md](benchmarks.md).
 
 ## What is measured
 

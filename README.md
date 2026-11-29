@@ -147,7 +147,10 @@ tools/community-bench.sh models/qwen2.5-7b-instruct-1m-q4_k_m.gguf \
 
 This runs the four steps below in order, writes every line of their output to
 one log, `sonicboom-bench-<datetime>.log`, and prints the path at the end.
-(`--serve` adds a fifth step, the server's streamed code-edit rate.)
+(`--serve` adds a fifth step, the server's streamed code-edit rate; `--od` adds
+the Output Decay harness step that produces the cross-engine code-edit and chat
+rows. Which harness owns which metric is in
+[docs/benchmarks.md](docs/benchmarks.md).)
 Run the same steps by hand to see or adjust them:
 
 ```sh

@@ -19,6 +19,9 @@ export LC_ALL=C LANG=C
 # run with a non-zero status. The code-editing step's arms table carries the
 # SonicBoom arms' Output Decay (spec auto vs spec off) and the run-to-run floor
 # next to their tok/s, computed by tools/output-decay from the turns' text.
+# The optional --od step hands the code-edit and chat Output Decay rows to the
+# harness that owns them (docs/benchmarks.md), so every engine's rows come from
+# one harness and one prompt snapshot rather than one engine per tool.
 #
 # The SonicBoom side is the default build (CUDA 13.0; 12.0 is the minimum
 # supported toolkit) and the llama.cpp side is that commit's build-cuda13, so
@@ -26,7 +29,7 @@ export LC_ALL=C LANG=C
 #
 # Usage: tools/community-bench.sh <model.gguf> <llama.cpp/build/bin>
 #                                 [--runs N] [--no-llama] [--out FILE] [--serve]
-#                                 [--toolcall]
+#                                 [--toolcall] [--od]
 #        <llama.cpp/build/bin> may be omitted with --no-llama.
 #        --runs N   independent process runs per metric (default 3).
 #        --no-llama measure SonicBoom alone: skip the llama.cpp commit and pass
@@ -36,7 +39,15 @@ export LC_ALL=C LANG=C
 #                   (the server's streamed code-edit rate).
 #        --toolcall add a step, tools/bench-toolcall.sh <model> --runs N
 #                   (constrained JSON tool calls against llama-server).
+#        --od       add the Output Decay harness step (code edit and chat, every
+#                   engine) through the harness named by SONICBOOM_OD_HARNESS or
+#                   --od-harness PATH; the harness is the one that owns those
+#                   rows (docs/benchmarks.md). Needs llama.cpp (the prompt
+#                   snapshot is its template); PolyStrata is run when
+#                   SONICBOOM_POLYSTRATA_BIN or --poly-strata PATH names it.
 # Env:   CUDA_VISIBLE_DEVICES defaults to 0, as in the README block.
+#        SONICBOOM_OD_HARNESS, SONICBOOM_POLYSTRATA_BIN: see --od.
+#
 
 set -euo pipefail
 
@@ -48,6 +59,9 @@ LLAMA=""
 OUT=""
 SERVE=0
 TOOLCALL=0
+OD=0
+OD_HARNESS="${SONICBOOM_OD_HARNESS:-}"
+POLY="${SONICBOOM_POLYSTRATA_BIN:-}"
 
 usage() {
   sed -n '/^# Usage:/,/^#$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -61,6 +75,9 @@ while [ $# -gt 0 ]; do
     --out) OUT="${2:-}"; shift 2 ;;
     --serve) SERVE=1; shift ;;
     --toolcall) TOOLCALL=1; shift ;;
+    --od) OD=1; shift ;;
+    --od-harness) OD=1; OD_HARNESS="${2:-}"; shift 2 ;;
+    --poly-strata) POLY="${2:-}"; shift 2 ;;
     -h|--help) usage ;;
     -*) echo "community-bench: unknown option $1" >&2; usage ;;
     *)
@@ -97,6 +114,25 @@ elif [ -n "$LLAMA" ]; then
     { echo "community-bench: not a directory: $LLAMA" >&2; exit 2; }
 fi
 
+if [ "$OD" = 1 ]; then
+  [ "$NO_LLAMA" = 0 ] ||
+    { echo "community-bench: --od needs llama.cpp (the prompt snapshot is its template)" >&2
+      exit 2; }
+  [ -n "$OD_HARNESS" ] ||
+    { echo "community-bench: --od needs SONICBOOM_OD_HARNESS or --od-harness PATH" >&2
+      exit 2; }
+  [ -x "$OD_HARNESS" ] ||
+    { echo "community-bench: OD harness is missing or not executable: $OD_HARNESS" >&2
+      exit 2; }
+  OD_HARNESS="$(readlink -f "$OD_HARNESS")"
+  if [ -n "$POLY" ]; then
+    [ -x "$POLY" ] ||
+      { echo "community-bench: PolyStrata is missing or not executable: $POLY" >&2
+        exit 2; }
+    POLY="$(readlink -f "$POLY")"
+  fi
+fi
+
 CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export CUDA_VISIBLE_DEVICES
 
@@ -122,6 +158,7 @@ step() { # TITLE
 TOTAL=4
 [ "$SERVE" = 1 ] && TOTAL=$((TOTAL + 1))
 [ "$TOOLCALL" = 1 ] && TOTAL=$((TOTAL + 1))
+[ "$OD" = 1 ] && TOTAL=$((TOTAL + 1))
 
 step "hardware and build record"
 echo "model:  $GGUF"
@@ -151,6 +188,19 @@ if ! LLAMA_BIN="$LLAMA" "$ROOT/tools/bench.sh" "$GGUF" --runs "$RUNS" --spec \
   echo
   echo "community-bench: step 3 failed; the log is $OUT" >&2
   exit 1
+fi
+
+if [ "$OD" = 1 ]; then
+  OD_DIR="${OUT%.log}.od"
+  step "output decay: code edit and chat, every engine"
+  if ! OD_LLAMA_SERVER="$LLAMA/llama-server" OD_POLYSTRATA_BIN="$POLY" \
+       OD_PORT="${OD_PORT:-18080}" "$OD_HARNESS" "$GGUF" "$OD_DIR"; then
+    echo
+    echo "community-bench: step $STEP failed; the log is $OUT" >&2
+    exit 1
+  fi
+  echo
+  echo "output decay rows: $OD_DIR"
 fi
 
 step "extended-context tiers"
