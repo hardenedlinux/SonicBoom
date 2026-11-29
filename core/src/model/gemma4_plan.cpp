@@ -2232,9 +2232,10 @@ struct SpecLengthPolicy {
   // has nothing to match. The old synthetic last-token probe is gone: it
   // measured the drafter's rejection, not its availability, and steered the
   // policy to k = 0 for whole calls on copy-heavy workloads.
-  uint64_t bootstrap_left = 0;   // iterations the bootstrap may still spend
+  uint64_t bootstrap_left = 0;   // verifications the bootstrap may still spend
   uint64_t bootstrap_obs = 0;    // real-proposal verifications observed
-  uint64_t bootstrap_streak = 0; // consecutive no-proposal/no-accept iterations
+  uint64_t bootstrap_looks = 0;  // iterations the drafter had nothing for
+  uint64_t bootstrap_streak = 0; // consecutive verifications that accepted nothing
   // k = 0 recovery: a workload can start repetitive later (code edit: prose
   // then a patch). Credit accrues every k = 0 iteration (in thousandths, so
   // the decision is integer-exact); spending one unit proposes for real and,
@@ -2494,12 +2495,17 @@ static void spec_policy_prices(const Gemma4Model& m, const SpecLengthPolicy& p,
   }
 }
 
-// SONICBOOM_SPEC_BOOTSTRAP (default 16, 0 disables): the most adaptive
-// iterations the evidence bootstrap may spend after the cost warm-up. It ends
-// early once kSpecBootstrapObs real proposals have been verified, or after
-// SONICBOOM_SPEC_BOOTSTRAP_ABORT consecutive iterations with no proposal or no
-// acceptance. Eight iterations is enough for a copy-heavy workload to show its
-// hazards; the cap only matters for a workload that matches without accepting.
+// SONICBOOM_SPEC_BOOTSTRAP (default 16, 0 disables): the most verifications
+// the evidence bootstrap may spend after the cost warm-up. It ends early once
+// kSpecBootstrapObs real proposals have been verified, or after
+// SONICBOOM_SPEC_BOOTSTRAP_ABORT consecutive verifications that accepted
+// nothing. An iteration with no proposal at all costs only the drafter lookup:
+// it spends neither budget (a workload's first match can arrive well after the
+// first token — the code-edit turns match at steps 6..17) and is bounded by
+// the shadow's own dense-look window instead.
+// SONICBOOM_SPEC_BOOTSTRAP_ABORT (default 5, 0 disables): consecutive real
+// verifications whose proposal was rejected entirely before the bootstrap
+// gives up and the policy takes over.
 static uint64_t spec_bootstrap_steps() {
   static const uint64_t n = [] {
     const char* e = std::getenv("SONICBOOM_SPEC_BOOTSTRAP");
@@ -2515,9 +2521,9 @@ static uint64_t spec_bootstrap_steps() {
 constexpr uint64_t kSpecBootstrapObs = 3;
 
 // SONICBOOM_SPEC_BOOTSTRAP_ABORT (default 5, 0 disables): consecutive
-// bootstrap iterations that propose nothing or accept nothing before the
-// bootstrap gives up and the policy takes over (it will choose k = 0 and rely
-// on exploration credit to notice a later switch to repetitive output).
+// bootstrap verifications that accept nothing before the bootstrap gives up
+// and the policy takes over (it will choose k = 0). An iteration that
+// proposes nothing is not a rejection: it is not counted here.
 static uint64_t spec_bootstrap_abort() {
   static const uint64_t n = [] {
     const char* e = std::getenv("SONICBOOM_SPEC_BOOTSTRAP_ABORT");
@@ -3958,14 +3964,23 @@ static uint64_t run_spec_program_steps(
           // B7 v2 bootstrap: real drafter proposals at the affordable depth.
           // No synthetic last-token draft — that probe measured the drafter's
           // rejection, not its availability. A proposal verifies (and teaches
-          // the per-position hazards); a miss is a plain step and advances the
-          // abort streak. The bootstrap ends after kSpecBootstrapObs real
-          // verifications or the abort streak.
-          --policy.bootstrap_left;
+          // the per-position hazards); a miss costs only the lookup, so it
+          // spends no verification budget and starts no rejection streak — the
+          // first match of a code-edit turn arrives at step 6..17, after a
+          // fixed-size iteration budget would already have expired. The
+          // bootstrap ends after kSpecBootstrapObs real verifications or the
+          // abort streak; a call that never matches within the shadow's dense
+          // look window hands over to the closed gate.
           ++g_spec_counters.bootstrap_steps;
           bootstrap_iter = true;
           diag_kind = SpecDiagKind::Bootstrap;
           k = max_k > 0 ? propose_with(size_t(max_k)) : 0;
+          if (k == 0) {
+            if (++policy.bootstrap_looks >= kShadowSteps)
+              policy.bootstrap_left = 0;
+          } else {
+            --policy.bootstrap_left;
+          }
         } else if (!policy.gate_open) {
           // Part 2: the gate starts closed and opens only on a measurement.
           // A real proposal is scored in the shadow against the live
@@ -4297,15 +4312,9 @@ static uint64_t run_spec_program_steps(
                          policy.alpha, iter_start);
         spec_diag_emit(uint64_t(next));
       }
-      // A bootstrap iteration the drafter had nothing for is evidence too: it
-      // advances the abort streak (and never counts as a k = 0 policy step).
-      if (bootstrap_iter) {
-        if (adaptive) ++policy.bootstrap_streak;
-        const uint64_t abort_after = spec_bootstrap_abort();
-        if (adaptive && abort_after > 0 &&
-            policy.bootstrap_streak >= abort_after)
-          policy.bootstrap_left = 0;
-      }
+      // A bootstrap iteration the drafter had nothing for never reaches here:
+      // it took the plain step above without spending budget or streak (the
+      // branch counted its look). Only a rejected proposal is a rejection.
       // The emit hook sees the token before it is committed. A plain step
       // commits as one token or not at all, so a take of 0 stops the run with
       // the session exactly where the step found it.
