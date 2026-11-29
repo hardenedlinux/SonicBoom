@@ -194,6 +194,12 @@ class StateCheckpointStoreDev {
   StateCheckpointStoreDev();
 
   void checkpoint(const StateSetDev& states, uint64_t position);
+  // The same, for a snapshot whose states were copied one block at a time (the
+  // layer-major prefill saves each recurrent block's state at a chunk boundary
+  // as that block reaches it and assembles the boundary once every block has
+  // one). A snapshot already held at the position is replaced.
+  void checkpoint_snapshots(std::vector<GdnStateSnapshot> snapshot,
+                            uint64_t position);
   void drop_checkpoints_above(uint64_t position);
   bool checkpoint_below(uint64_t bound, uint64_t& position,
                         const std::vector<GdnStateSnapshot>*& snapshot) const;

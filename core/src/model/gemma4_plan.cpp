@@ -1783,16 +1783,20 @@ static bool model_has_shared_kv(const Gemma4Model& m) {
   return false;
 }
 
-// SONICBOOM_CLO_LAYER_MAJOR=1 (round 20, 2e): prefill a prompt longer than one
-// chunk by completing one layer for every chunk before the next layer starts,
-// activations passing through a host residual buffer. The expert pool then
-// sees one layer's routing at a time, so the union of its experts is fetched
-// once per layer instead of once per chunk. Off by default; the chunk-major
-// path is the reference and the fallback.
+// Prefill a prompt longer than one chunk by completing one layer for every
+// chunk before the next layer starts, activations passing through a host
+// residual buffer. The expert pool then sees one layer's routing at a time, so
+// the union of its experts is fetched once per layer instead of once per
+// chunk. Chunk-major stays the reference: it is the fallback (dense recipes,
+// shared K/V, steering, reproduction mode) and the comparison in the tests.
+// The switch defaults on for routed recipes (round 21, 4d): the reused-turn
+// code-edit TTFT measured 4465 ms against chunk-major's 5767 ms (−22.6%) and
+// cold whole-call pp2048 290.2 tok/s against 174.3 (1.67×), so both 4d
+// criteria hold with margin. SONICBOOM_CLO_LAYER_MAJOR=0 turns it off.
 static bool layer_major_enabled() {
   static const bool v = [] {
     const char* e = std::getenv("SONICBOOM_CLO_LAYER_MAJOR");
-    return e && *e && std::strcmp(e, "0") != 0;
+    return !(e && *e && std::strcmp(e, "0") == 0);
   }();
   return v;
 }
@@ -4862,6 +4866,12 @@ static std::unique_ptr<DecodeRuntime> build_decode_runtime(
         kv_cache_spec(m.config), rt->graph, n_ctx);
   }
   rt->cuda->bind_model(m);
+  // A session that already published its recurrent state set hands it to the
+  // runtime being built. The state set is the session's memory, not a
+  // runtime's: it outlives a KV growth, which replaces the cache identity and
+  // with it every bound runtime. bind_model's fresh zeroed set would restart
+  // the scans at position 0 while the cache resumes further on.
+  if (session && session->states) rt->cuda->share_caches(*session);
   rt->exec = std::make_unique<planner::RuntimeExecutor>(
       std::map<planner::BackendTag, planner::Backend*>{
           {planner::BackendTag::Sonic, rt->cuda.get()}});
@@ -5172,6 +5182,8 @@ static std::unique_ptr<SampledRuntime> build_sampled_runtime(
       session.cache_id);
   if (!rt->cuda->has_caches()) return nullptr;
   rt->cuda->bind_model(m);
+  // Adopt a session's published recurrent state set (see build_decode_runtime).
+  if (session.states) rt->cuda->share_caches(session);
   rt->exec = std::make_unique<planner::RuntimeExecutor>(
       std::map<planner::BackendTag, planner::Backend*>{
           {planner::BackendTag::Sonic, rt->cuda.get()}});
@@ -8091,6 +8103,10 @@ static std::unique_ptr<DecodeRuntime> build_eval_runtime(
         kv_cache_spec(m.config), rt->graph, n_ctx);
   }
   rt->cuda->bind_model(m);
+  // Adopt a session's published recurrent state set (see build_decode_runtime):
+  // the prefill segments share this backend's state set, so a reuse that starts
+  // past 0 must find the state where the KV rows are.
+  if (session && session->states) rt->cuda->share_caches(*session);
   rt->exec = std::make_unique<planner::RuntimeExecutor>(
       std::map<planner::BackendTag, planner::Backend*>{
           {planner::BackendTag::Sonic, rt->cuda.get()}});
@@ -8629,19 +8645,17 @@ static uint64_t prefill_decode_cuda_impl(
     // Restricted to a routed recipe over more than one chunk whose layers own
     // their caches; every other case keeps the chunk-major path.
     //
-    // The sweep cannot checkpoint mid-prompt. A checkpoint is a consistent
-    // state of every layer at one position, and during the sweep layers are
-    // spread over positions (layer l has run all chunks, layer l+1 none). So
-    // the per-segment checkpoints the chunk-major loop leaves (which let a
-    // later request resume from an aligned prefix of an earlier, different
-    // request) do not exist after a layer-major prefill: such a request
-    // restarts from position 0 rather than reuse. Outputs are unchanged —
+    // The sweep checkpoints at chunk boundaries as it goes: no single moment
+    // during it holds one consistent state of every layer (layer l has run all
+    // chunks, layer l+1 none), but each recurrent block's state at a boundary
+    // is final as soon as that block's last chunk before the boundary has run,
+    // so the block contributes its snapshot then and the boundary is assembled
+    // once every block has. A later request then resumes from an aligned
+    // prefix exactly as after a chunk-major prefill. Outputs are unchanged —
     // the same tokens are produced (verified on the code-edit trace: identical
-    // tokens_hash with the sweep on and off, while the on-arm re-prefilled
-    // the whole prompt) — but the lost prefix reuse is why this is not the
-    // default: measured on the Qwen3.6 code-edit trace, TTFT 3.35 s (reuse)
-    // vs 6.10 s (full re-prefill) although the cold prefill is faster
-    // (pp1024 226 vs 181 tok/s, pp2048 293 vs 174 tok/s).
+    // tokens_hash with the sweep on and off) — and with the checkpoints the
+    // sweep also reuses a prefix: the suffix is the unit below, so a reused
+    // turn sweeps only the tokens it added.
     const bool layer_major =
         layer_major_enabled() && n > chunk && !repro_prefill &&
         model_has_routed_experts(m) && !model_has_shared_kv(m) && !rt->steers;
@@ -8659,7 +8673,43 @@ static uint64_t prefill_decode_cuda_impl(
         chunks.push_back({off, nseg});
         off += nseg;
       }
-      const uint64_t n_layers = recipe_for(m).blocks.size();
+      const Recipe& recipe = recipe_for(m);
+      const uint64_t n_layers = recipe.blocks.size();
+      // The recurrent block each layer owns (-1 for a layer without one).
+      std::vector<int> gdn_state(n_layers, -1);
+      for (uint64_t l = 0; l < n_layers; ++l)
+        if (const auto* g = std::get_if<GatedDeltaNet>(&recipe.blocks[l].mixer))
+          gdn_state[l] = int(g->state);
+      // Checkpoints at chunk boundaries. A checkpoint is one consistent state
+      // of every recurrent block at one position; the sweep visits layers one
+      // at a time, so no single moment during it has that, but each block's
+      // state at a boundary is final as soon as that block's last chunk
+      // before the boundary has run. Save it then and assemble the boundary
+      // once every block has contributed. Without this a layer-major prefill
+      // leaves no checkpoint, and the next request restarts from position 0
+      // instead of reusing the prefix (the review's 3.35 s vs 6.10 s TTFT).
+      planner::StateCheckpointStoreDev* state_checkpoints = nullptr;
+      if (recipe.states > 0 && session) {
+        if (!session->state_checkpoints)
+          session->state_checkpoints =
+              std::make_shared<planner::StateCheckpointStoreDev>();
+        state_checkpoints = static_cast<planner::StateCheckpointStoreDev*>(
+            session->state_checkpoints.get());
+      }
+      std::map<uint64_t, std::vector<std::optional<planner::GdnStateSnapshot>>>
+          boundary_states;
+      // The sweep's transient copy. A long prompt's boundaries do not fit at
+      // once (Qwen3.6 is tens of MiB per boundary), so the map is capped and
+      // drops its lowest position — the same choice the store makes under its
+      // own budget, and the reuse rule reads the highest boundary below the
+      // match anyway.
+      constexpr uint64_t kBoundaryBudgetBytes = 512ull << 20;
+      uint64_t boundary_bytes = 0;
+      auto snapshot_bytes = [](const planner::GdnStateSnapshot& s) {
+        return 4ull * (s.hist.size() + s.mem.size());
+      };
+      const std::shared_ptr<planner::StateSetDev>& state_set =
+          rt->cuda->states();
       // One residual buffer per chunk, carried from one block's graph to the
       // next. The final block's last chunk is the only output read.
       std::vector<std::vector<float>> residual(chunks.size());
@@ -8694,6 +8744,24 @@ static uint64_t prefill_decode_cuda_impl(
             ok = false;
             break;
           }
+          const uint64_t end_pos = start_pos + ch.off + ch.nseg;
+          if (state_checkpoints && state_set && gdn_state[l] >= 0 &&
+              end_pos % chunk == 0) {
+            auto& slots = boundary_states[end_pos];
+            if (slots.empty()) slots.resize(recipe.states);
+            auto& slot = slots[size_t(gdn_state[l])];
+            if (!slot) {
+              slot = state_set->state(size_t(gdn_state[l])).save();
+              boundary_bytes += snapshot_bytes(*slot);
+              while (boundary_bytes > kBoundaryBudgetBytes &&
+                     boundary_states.size() > 1) {
+                auto low = boundary_states.begin();
+                for (auto& s : low->second)
+                  if (s) boundary_bytes -= snapshot_bytes(*s);
+                boundary_states.erase(low);
+              }
+            }
+          }
           if (final_layer && c + 1 != chunks.size())
             continue;  // nothing reads an earlier chunk after the last block
           if (res->outputs.empty() ||
@@ -8709,6 +8777,25 @@ static uint64_t prefill_decode_cuda_impl(
         }
       }
       if (!ok) return 0;
+      // Every block contributed its boundary, so each complete position is now
+      // a consistent checkpoint of the whole state set — the KV rows past it
+      // are written too, and a later reuse below a boundary reads only what the
+      // chunk-major path would have written.
+      for (auto& [pos, slots] : boundary_states) {
+        if (!state_checkpoints || slots.empty()) continue;
+        std::vector<planner::GdnStateSnapshot> snapshot;
+        snapshot.reserve(slots.size());
+        bool complete = true;
+        for (auto& s : slots) {
+          if (!s) {
+            complete = false;
+            break;
+          }
+          snapshot.push_back(std::move(*s));
+        }
+        if (complete)
+          state_checkpoints->checkpoint_snapshots(std::move(snapshot), pos);
+      }
       const uint64_t nseg = chunks.back().nseg;
       const std::vector<float>& last = residual.back();
       std::vector<float> hidden(d);
@@ -9781,9 +9868,10 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
   // work: the old runtimes are released (their captures bind the old set), the
   // set is reallocated with the larger capacity, and the rows it already holds
   // are copied into the new one — every position keeps its slot, so the request
-  // still reuses its prefix. A model with recurrent state cannot carry its
-  // state the same way (the state set is owned by the runtimes bound to the old
-  // identity), so there both memories restart and the caller re-prefills.
+  // still reuses its prefix. A model with recurrent state carries that state
+  // the same way: the session publishes its state set before the old identity
+  // is released (below), so the memory moves with the rows instead of
+  // restarting.
   constexpr uint64_t kKvPage = 256;
   constexpr uint64_t kKvRoom = uint64_t(planner::kMaxVerifyRows);
   auto page_up = [](uint64_t v) { return (v + kKvPage - 1) / kKvPage * kKvPage; };
@@ -9814,40 +9902,38 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
     const uint64_t target =
         page_fit(std::max(required + kKvRoom, 2 * old), session.n_ctx);
     // The rows below the old capacity keep their slots in the new set, so the
-    // grow carries the used prefix over and this request reuses it. A model
-    // with recurrent state is the exception: its state set is owned by the
-    // runtimes bound to the old identity, so both memories restart there.
-    //
+    // grow carries the used prefix over and this request reuses it — for a
+    // model with recurrent state too. The state set is published on the
+    // session (`states`) independently of the cache identity, and the runtime
+    // that replaces the one bound to the old cache adopts it back, so the
+    // recurrent memory moves with the KV rows instead of restarting: the
+    // session's state and its host checkpoints both survive the release. A
+    // model with no recurrent state has neither and takes the same path.
     // The verify set bound to the old identity is detached before the release
     // and rebound to the grown set after it: a width's graph, plan and warmed
     // buffers do not depend on the cache, only its recording does. Rebuilding
     // the envelope here would charge the growth 1.7-2.2 s inside a decode
     // step; rebinding re-records each width the next time it is used.
-    const bool keep_kv = !model_has_recurrent_state(m);
+    //
+    // The recurrent state set moves with the rows: publish the live runtime's
+    // set onto the session before the release, so the runtime built for the new
+    // identity adopts it (build_decode_runtime) instead of a fresh one at 0.
+    // Without this a reuse that continues the live state (no checkpoint
+    // restore) hands the prefill a scan starting past 0 on a state at 0.
+    if (model_has_recurrent_state(m) &&
+        decode_runtime_identity(m, session.n_ctx, session) != 0)
+      kv_session_publish_states(m, session);
     auto verify_set = take_verify_set(m, session.n_ctx, session.cache_id,
                                       session_style_id(&session));
     release_session_runtimes(m, 0, session.cache_id);
     session.runtime_owner.reset();
-    if (!keep_kv) {
-      session.states.reset();
-      session.state_checkpoints.reset();
-    }
     if (!kv_session_allocate_capacity(m, session, session.n_ctx, target,
-                                      keep_kv)) {
+                                      /*copy_prefix=*/true)) {
       // The allocation assigns only on success: the session still owns the
       // old set, so the detached runtimes still belong to it.
       register_verify_set(m, session.n_ctx, session, std::move(verify_set));
       std::cerr << "[prefill-cuda] cannot grow the session KV cache\n";
       return 0;
-    }
-    if (!keep_kv) {
-      // The new set holds no KV and its runtimes are fresh: restart both
-      // memories from position 0 and let the caller re-prefill the whole
-      // prompt.
-      prefix_len = 0;
-      restore_state = nullptr;
-      reset_state = true;
-      if (n_reused_out) *n_reused_out = 0;
     }
     if (verify_set) {
       rebind_verify_set(*verify_set, session);

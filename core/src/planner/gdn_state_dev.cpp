@@ -373,15 +373,20 @@ StateCheckpointStoreDev::StateCheckpointStoreDev()
 void StateCheckpointStoreDev::checkpoint(const StateSetDev& states,
                                          uint64_t position) {
   if (checkpoint_budget_ == 0 || states.size() == 0) return;
-  std::vector<GdnStateSnapshot> snap = states.save();
-  const uint64_t bytes = snapshot_bytes(snap);
+  checkpoint_snapshots(states.save(), position);
+}
+
+void StateCheckpointStoreDev::checkpoint_snapshots(
+    std::vector<GdnStateSnapshot> snapshot, uint64_t position) {
+  if (checkpoint_budget_ == 0 || snapshot.empty()) return;
+  const uint64_t bytes = snapshot_bytes(snapshot);
   // Nothing was allocated (or the copy failed): there is no state to keep.
   if (bytes == 0) return;
   auto it = checkpoints_.find(position);
   if (it != checkpoints_.end()) {
     // The same boundary recomputed: keep the newer copy.
     checkpoint_bytes_ -= snapshot_bytes(it->second);
-    it->second = std::move(snap);
+    it->second = std::move(snapshot);
     checkpoint_bytes_ += bytes;
     return;
   }
@@ -394,7 +399,7 @@ void StateCheckpointStoreDev::checkpoint(const StateSetDev& states,
     checkpoints_.erase(lowest);
   }
   if (bytes > checkpoint_budget_) return;
-  checkpoints_.emplace(position, std::move(snap));
+  checkpoints_.emplace(position, std::move(snapshot));
   checkpoint_bytes_ += bytes;
 }
 
