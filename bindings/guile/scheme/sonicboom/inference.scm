@@ -36,6 +36,7 @@
             set-steering! clear-steering! residual-capture
             prefill! tokenize tokenize-segments detokenize
             generate generate-tokens generate-stream make-sampling-bv
+            make-token-batch-callback set-token-batch-callback!
             numerics-profile set-numerics-profile!))
 
 ;;; --- numerics profile -------------------------------------------------------
@@ -973,6 +974,57 @@ PyTorch: none"
                                #:repeat-last-n repeat-last-n
                                #:presence-penalty presence-penalty
                                #:frequency-penalty frequency-penalty)))
+
+;;; --- batched token delivery --------------------------------------------------
+;;; A decode step can emit several tokens at once (the accepted run of a
+;;; speculative verify), and the C ABI can deliver them to one batch callback
+;;; instead of entering the per-token callback once per token
+;;; (boom_llm_session_set_token_batch_callback). A Scheme callback entry is the
+;;; expensive part of streaming, so a server registers this callback and lets
+;;; one entry per step feed the whole run.
+
+(define (make-token-batch-callback cb)
+  "Wrap CB as a boom_llm_token_batch_cb foreign pointer.
+
+CB receives the token ids one decode step produced, in generation order, and
+returns how many leading tokens it consumed. A return below the list length
+stops the decode after that prefix. Keep the returned pointer alive for as
+long as the callback is registered: the C side holds the raw function
+pointer, so the Scheme procedure must not be collected.
+Args:
+  cb: a procedure taking a list of token ids and returning a count.
+Returns: the foreign pointer to pass to set-token-batch-callback!.
+Example:
+  (use-modules (system foreign) (sonicboom inference))
+  (pointer? (make-token-batch-callback (lambda (ids) (length ids))))
+  => #t
+PyTorch: none"
+  (procedure->pointer size_t
+    (lambda (user tokens n)
+      (let ((bv (pointer->bytevector tokens (* n 4))))
+        (cb (let loop ((i (1- n)) (acc '()))
+              (if (< i 0)
+                  acc
+                  (loop (1- i)
+                        (cons (bytevector-s32-native-ref bv (* i 4)) acc)))))))
+    (list '* '* size_t)))
+
+(define (set-token-batch-callback! session cb-ptr)
+  "Install or clear SESSION's batched token callback.
+
+While one is installed, boom_llm_decode delivers every produced token through
+it in one call per decode step, and its per-token callback argument must be a
+null pointer. Pass a null pointer to clear the registration.
+Args:
+  session: a session handle.
+  cb-ptr: a pointer from make-token-batch-callback, or %null-pointer.
+Returns: unspecified.
+PyTorch: none"
+  (let ((err (make-slot)))
+    (sb-check! ((proc 'boom_llm_session_set_token_batch_callback)
+                session cb-ptr %null-pointer (slot-ptr err))
+               err "set-token-batch-callback!")
+    (if #f #f)))
 
 ;;; --- streaming --------------------------------------------------------------
 ;;; The C ABI hands each produced token to a callback as it is decoded

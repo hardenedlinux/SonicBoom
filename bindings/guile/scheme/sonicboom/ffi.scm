@@ -415,6 +415,10 @@ PyTorch: none"
                ;; provenance: the seed the session's last decode used
                (boom_llm_session_last_seed . ,(foreign-proc "boom_llm_session_last_seed"
                                                             int (list '* '* '*)))
+               ;; batched token delivery — see capi.h
+               (boom_llm_session_set_token_batch_callback
+                . ,(foreign-proc "boom_llm_session_set_token_batch_callback" int
+                                 (list '* '* '* '*)))
                ;; style steering (session residual bias) — see capi.h
                (boom_llm_session_set_steering . ,(foreign-proc "boom_llm_session_set_steering"
                                                             int (list '* int '* size_t '*)))

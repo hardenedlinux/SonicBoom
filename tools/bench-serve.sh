@@ -29,6 +29,11 @@ export LC_ALL=C LANG=C
 # "identical" counts how many of the ten turns produced the same text. The
 # texts and each rep's log stay in the run directory this script prints.
 #
+# The "ttft ms" and "dec tok/s" columns are the server's own timing (the
+# reply's sonicboom.timing), median over the ten turns, then median over the
+# reps; they separate time to first token from decode rate. "tok/s med" stays
+# the whole-request wall-clock rate, so the two views sit side by side.
+#
 # Usage: tools/bench-serve.sh <model.gguf> [--runs N] [--port P]
 #                                         [--context-length C]
 #        --runs N            fresh server processes per arm (default 3).
@@ -275,16 +280,24 @@ echo "server model id: $MODEL_ID, context: $CTX, port: $PORT"
 echo "reps per arm: $RUNS (each a fresh server process)"
 echo "run directory: $WORK"
 echo
-printf '%-10s %12s %12s %12s %10s %10s\n' \
-  "arm" "tok/s med" "min" "max" "stdev" "identity"
+printf '%-10s %12s %12s %12s %10s %10s %10s %12s\n' \
+  "arm" "tok/s med" "min" "max" "stdev" "ttft ms" "dec tok/s" "identity"
 for arm in "${ARMS[@]}"; do
   vals=""
+  tvals=""
+  dvals=""
   idmin=10
   for ((rep = 1; rep <= RUNS; rep++)); do
     f="$WORK/$arm/rep$rep.txt"
     v="$(field "$f" tok_s)"
     case "$v" in ''|*[!0-9.]*) continue ;; esac
     vals="$vals$v\n"
+    # The server's own timing (the reply's sonicboom.timing): a report from an
+    # older server has none and the columns read n/a.
+    tv="$(field "$f" ttft_ms_median)"
+    case "$tv" in ''|*[!0-9.]*) ;; *) tvals="$tvals$tv\n" ;; esac
+    dv="$(field "$f" decode_tok_s_median)"
+    case "$dv" in ''|*[!0-9.]*) ;; *) dvals="$dvals$dv\n" ;; esac
     same=0
     for ((t = 0; t < 10; t++)); do
       nn="$(printf '%02d' "$t")"
@@ -299,18 +312,22 @@ for arm in "${ARMS[@]}"; do
   sd="$(printf '%b' "$vals" | stdev)"
   lo="$(printf '%b' "$vals" | sort -g | head -1)"
   hi="$(printf '%b' "$vals" | sort -g | tail -1)"
+  tmed="$(printf '%b' "$tvals" | median)"
+  dmed="$(printf '%b' "$dvals" | median)"
+  [ "$tmed" = nan ] && tmed=n/a
+  [ "$dmed" = nan ] && dmed=n/a
   case "$med" in
     ''|nan)
-      printf '%-10s %12s %12s %12s %10s %10s\n' \
-        "$arm" "n/a" "n/a" "n/a" "n/a" "n/a"
-      printf 'RESULT bench_serve model=%s arm=%s reps=%s tok_s_median=nan tok_s_min=nan tok_s_max=nan tok_s_sd=nan identical_turns=n/a\n' \
+      printf '%-10s %12s %12s %12s %10s %10s %10s %10s\n' \
+        "$arm" "n/a" "n/a" "n/a" "n/a" "n/a" "n/a" "n/a"
+      printf 'RESULT bench_serve model=%s arm=%s reps=%s tok_s_median=nan tok_s_min=nan tok_s_max=nan tok_s_sd=nan ttft_ms_median=nan decode_tok_s_median=nan identical_turns=n/a\n' \
         "$MODEL_ID" "$arm" "$RUNS"
       ;;
     *)
-      printf '%-10s %12.1f %12.1f %12.1f %10s %10s\n' \
-        "$arm" "$med" "$lo" "$hi" "$sd" "$idmin/10"
-      printf 'RESULT bench_serve model=%s arm=%s reps=%s tok_s_median=%.1f tok_s_min=%.1f tok_s_max=%.1f tok_s_sd=%s identical_turns=%s/10\n' \
-        "$MODEL_ID" "$arm" "$RUNS" "$med" "$lo" "$hi" "$sd" "$idmin"
+      printf '%-10s %12.1f %12.1f %12.1f %10s %10s %10s %10s\n' \
+        "$arm" "$med" "$lo" "$hi" "$sd" "$tmed" "$dmed" "$idmin/10"
+      printf 'RESULT bench_serve model=%s arm=%s reps=%s tok_s_median=%.1f tok_s_min=%.1f tok_s_max=%.1f tok_s_sd=%s ttft_ms_median=%s decode_tok_s_median=%s identical_turns=%s/10\n' \
+        "$MODEL_ID" "$arm" "$RUNS" "$med" "$lo" "$hi" "$sd" "$tmed" "$dmed" "$idmin"
       ;;
   esac
 done

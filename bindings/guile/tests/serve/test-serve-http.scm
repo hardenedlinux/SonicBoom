@@ -371,6 +371,29 @@
    (test-equal "max_tokens: finish_reason length" "length" (jref body "choices" 0 "finish_reason"))
    (test-equal "max_tokens: completion_tokens" 4 (jref body "usage" "completion_tokens"))))
 
+;; The timing object: a reply's sonicboom object carries the request's timing,
+;; counted like the usage object and measured in milliseconds.
+(match (chat (request gemma (list (msg "user" "timing"))))
+  ((status . body)
+   (let ((t (jref body "sonicboom" "timing")))
+     (test-equal "timing: 200" 200 status)
+     (test-equal "timing: prompt_tokens" (jref body "usage" "prompt_tokens")
+       (jref t "prompt_tokens"))
+     (test-equal "timing: reused_tokens" (jref body "usage" "prompt_tokens_details"
+                                                 "cached_tokens")
+       (jref t "reused_tokens"))
+     (test-equal "timing: decode_tokens" (jref body "usage" "completion_tokens")
+       (jref t "decode_tokens"))
+     (test-assert "timing: ttft_ms is a non-negative number"
+       (and (number? (jref t "ttft_ms")) (>= (jref t "ttft_ms") 0)))
+     (test-assert "timing: prefill_tok_s is a non-negative number"
+       (and (number? (jref t "prefill_tok_s")) (>= (jref t "prefill_tok_s") 0)))
+     (test-assert "timing: decode_tok_s is a non-negative number"
+       (and (number? (jref t "decode_tok_s")) (>= (jref t "decode_tok_s") 0)))
+     (test-assert "timing: total_ms covers the request"
+       (and (number? (jref t "total_ms"))
+            (>= (jref t "total_ms") (jref t "ttft_ms")))))))
+
 (let ((hot (lambda (seed)
              (jref (cdr (chat `(("model" . ,gemma)
                                 ("messages" . #((("role" . "user") ("content" . "the quick brown fox"))))
@@ -620,9 +643,16 @@
    (test-assert "stream: incremental (one chunk per token here)"
      (> (length (deltas chunks "content")) 10))
    (test-equal "stream: finish_reason" "stop" (finish-reason chunks))
+   (test-equal "stream: the first chunk has no timing" #f
+     (jref (car chunks) "sonicboom" "timing"))
    (let ((usage (jref (last chunks) "usage")))
      (test-assert "stream: the usage chunk has no choices"
        (equal? #() (jref (last chunks) "choices")))
+     (test-assert "stream: the final chunk carries the timing"
+       (let ((t (jref (last chunks) "sonicboom" "timing")))
+         (and (equal? (jref t "decode_tokens") (jref usage "completion_tokens"))
+              (number? (jref t "ttft_ms"))
+              (number? (jref t "decode_tok_s")))))
      (test-equal "stream: usage completion_tokens" 20 (jref usage "completion_tokens"))
      (test-assert "stream: usage cached_tokens present"
        (integer? (jref usage "prompt_tokens_details" "cached_tokens"))))))
@@ -632,6 +662,8 @@
   ((_ chunks done?)
    (test-equal "stream stop: held-back text is dropped" "You " (chunk-content chunks))
    (test-equal "stream stop: finish_reason" "stop" (finish-reason chunks))
+   (test-assert "stream stop: the final chunk carries the timing"
+     (number? (jref (last chunks) "sonicboom" "timing" "ttft_ms")))
    (test-assert "stream stop: no usage chunk unless asked" (not (jref (last chunks) "usage")))))
 
 ;;; --- tool calls ----------------------------------------------------------------------

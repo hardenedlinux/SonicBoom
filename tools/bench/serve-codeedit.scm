@@ -42,8 +42,14 @@
 ;; Output:
 ;;   turn=NN gen_tokens=G seconds=S hash=<16 hex digits>
 ;;          seed=<n|greedy> guarantee=<sonicboom guarantee> fingerprint=<id>
+;;          ttft_ms=T reused_tokens=R decode_tokens=D decode_tok_s=V total_ms=W
 ;;   RESULT serve arm=NAME turns=10 gen_tokens=TOTAL seconds=TOTAL tok_s=X
+;;          ttft_ms_median=T decode_tok_s_median=V
 ;;          hash00=<hex> ... hash09=<hex>
+;; The ttft_ms/decode_tok_s per turn are the server's own timing object (the
+;; reply's `sonicboom.timing`), not the client's wall clock: the wall-clock
+;; `seconds` includes what the timing does not (queue wait, streaming writes),
+;; so the two exist side by side. `-` marks a server that sent no timing.
 ;; and each turn's text in DIR/NAME.NN.txt. The hash is FNV-1a over the
 ;; turn text's UTF-8 bytes (64-bit, printed as 16 hex digits): a compact,
 ;; dependency-free identity for "the same text on two arms".
@@ -178,6 +184,22 @@ Args:
 Returns: a 16-character string."
   (format #f "~16,'0x" h))
 
+(define (median values)
+  "Return the median of the numbers in VALUES.
+
+Args:
+  values: a list of numbers (empty when the server sent no timing).
+Returns: the middle value (the mean of the two middles for an even count), or
+#f for an empty list."
+  (if (null? values)
+      #f
+      (let* ((sorted (sort values <))
+             (n (length sorted))
+             (mid (quotient n 2)))
+        (if (odd? n)
+            (list-ref sorted mid)
+            (/ (+ (list-ref sorted (- mid 1)) (list-ref sorted mid)) 2.0)))))
+
 (define (server-healthy?)
   "Return #t when the server at PORT-NUMBER answers /health with 200.
 
@@ -198,10 +220,11 @@ Returns: a boolean; any connection error is #f."
 Args:
   prompt: the turn's instruction followed by the file, as one user message.
   n-predict: max_tokens, the turn's generation budget.
-Returns: (text completion-tokens seconds seed guarantee fingerprint), where
-completion-tokens is the server's usage count, seconds is the wall time from
-request to [DONE], seed is the reply's seed (the symbol null for greedy) and
-the last two come from the reply's sonicboom object."
+Returns: (text completion-tokens seconds seed guarantee fingerprint timing),
+where completion-tokens is the server's usage count, seconds is the wall time
+from request to [DONE], seed is the reply's seed (the symbol null for greedy),
+the two before timing come from the reply's sonicboom object, and timing is
+the object's `timing` alist (or #f from a server that sends none)."
   (let* ((body `(("model" . ,model-id)
                  ("messages" . #((("role" . "user") ("content" . ,prompt))))
                  ("max_tokens" . ,n-predict)
@@ -239,7 +262,8 @@ the last two come from the reply's sonicboom object."
                       (or gen 0) seconds
                       (or seed 'null)
                       (jref sb "guarantee" #f)
-                      (jref (jref sb "fingerprint" #f) "id" #f))))
+                      (jref (jref sb "fingerprint" #f) "id" #f)
+                      (jref sb "timing" #f))))
              ((string-prefix? "data: " line)
               (let ((payload (string-trim-both (substring line 6))))
                 (cond
@@ -315,7 +339,9 @@ Returns: nothing; exits non-zero on a failed request or a missing turn."
          (gens (read-gen-tokens gen-file))
          (gen-sum 0)
          (seconds-sum 0.0)
-         (hashes '()))
+         (hashes '())
+         (ttfts '())
+         (decode-rates '()))
     (system (format #f "mkdir -p ~a"
                     (string-join (list "'" out-dir "'") "")))
     (for-each
@@ -334,6 +360,9 @@ Returns: nothing; exits non-zero on a failed request or a missing turn."
                 (seed (list-ref res 3))
                 (guarantee (list-ref res 4))
                 (fingerprint (list-ref res 5))
+                (timing (list-ref res 6))
+                (ttft (and timing (jref timing "ttft_ms" #f)))
+                (decode-rate (and timing (jref timing "decode_tok_s" #f)))
                 (hash (hex64 (fnv1a-64 text))))
            ;; Bytes, not a textual port: the default output encoding under
            ;; LC_ALL=C is ASCII and would replace every non-ASCII character
@@ -343,18 +372,29 @@ Returns: nothing; exits non-zero on a failed request or a missing turn."
              (lambda (p) (put-bytevector p (string->utf8 text)))
              #:binary #t)
            (format #t "turn=~a gen_tokens=~a seconds=~a hash=~a seed=~a ~
-                       guarantee=~a fingerprint=~a~%"
+                       guarantee=~a fingerprint=~a ttft_ms=~a reused_tokens=~a ~
+                       decode_tokens=~a decode_tok_s=~a total_ms=~a~%"
                    index gen seconds hash
                    (if (eq? seed 'null) "greedy" seed)
-                   (or guarantee "none") (or fingerprint "none"))
+                   (or guarantee "none") (or fingerprint "none")
+                   (or ttft "-")
+                   (or (and timing (jref timing "reused_tokens" #f)) "-")
+                   (or (and timing (jref timing "decode_tokens" #f)) "-")
+                   (or decode-rate "-")
+                   (or (and timing (jref timing "total_ms" #f)) "-"))
+           (when (number? ttft) (set! ttfts (cons ttft ttfts)))
+           (when (number? decode-rate)
+             (set! decode-rates (cons decode-rate decode-rates)))
            (set! gen-sum (+ gen-sum gen))
            (set! seconds-sum (+ seconds-sum seconds))
            (set! hashes (cons (cons index hash) hashes)))))
      turns)
     (format #t "RESULT serve arm=~a turns=~a gen_tokens=~a seconds=~a ~
-                tok_s=~a~{ hash~a=~a~}~%"
+                tok_s=~a ttft_ms_median=~a decode_tok_s_median=~a~{ hash~a=~a~}~%"
             arm-name (length turns) gen-sum seconds-sum
             (if (> seconds-sum 0.0) (/ gen-sum seconds-sum) 0.0)
+            (or (median ttfts) "-")
+            (or (median decode-rates) "-")
             (append-map (lambda (h) (list (car h) (cdr h)))
                         (reverse hashes)))))
 

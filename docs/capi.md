@@ -40,6 +40,7 @@ The prefix `boom_llm_` keeps these functions apart from the S-Expr graph API
 | `prefill` | `boom_llm_prefill` | returns the number of reused tokens |
 | sampler (`make-sampler`) | `boom_llm_sampling` + `boom_llm_decode` | parameters per call; draw state lives in the session |
 | `step` | `boom_llm_decode` (`max_tokens` 1) | sample, append, return the token; repeated calls continue the same stream |
+| `generate` (batched delivery) | `boom_llm_session_set_token_batch_callback` + `boom_llm_decode` | the callback receives one decode step's tokens at once; the per-token `boom_llm_token_cb` delivers the same stream one token at a time |
 | constraint hook | `boom_llm_session_set_grammar`, `boom_llm_session_set_json_schema`, `boom_llm_session_clear_grammar` | installed on the session, restarted by each prefill |
 | `backend-stats` | `boom_llm_model_get_stats` | prefill / reuse / step counters |
 | `model-embedding` (optional) | `boom_llm_model_embedding` | residual width: the steering vector length and the capture row width |

@@ -270,6 +270,15 @@
     ("replay_id" . ,replay-id)
     ("guarantee" . "bit-identical")))
 
+;; The sonicboom object a reply ends with: the first chunk of a stream goes out
+;; before the request has run, so its object is built without timing and only
+;; the final replies (the completion object, the final chunk, the usage chunk)
+;; carry the request's timing.
+(define (sonicboom-with-timing sonicboom timing)
+  (if timing
+      (append sonicboom `(("timing" . ,timing)))
+      sonicboom))
+
 ;; A null seed has no header value; a greedy reply omits the header.
 (define (seed-headers seed)
   (if (eq? seed 'null) '() `((X-SonicBoom-Seed . ,(number->string seed)))))
@@ -656,9 +665,11 @@
         (model (chat-request-model request)))
     (define (chunk delta . finish)
       (send-obj (apply chunk-object id created model delta finish)))
-    (define (final-chunk delta reason)
+    (define (final-chunk delta reason result)
       (send-obj (chunk-object id created model delta reason
-                              #:seed seed #:sonicboom sonicboom)))
+                              #:seed seed
+                              #:sonicboom (sonicboom-with-timing
+                                           sonicboom (result-timing result)))))
     ;; The first chunk carries the request's seed and the sonicboom object so a
     ;; streaming client can replay the reply.
     (if (not (send-obj (chunk-object id created model (role-delta)
@@ -680,12 +691,15 @@
               (if (equal? (result-finish-reason result) "cancelled")
                   (request-log-finish! ctx 'cancelled)
                   (let ((done
-                         (and (final-chunk (finish-delta) (result-finish-reason result))
+                         (and (final-chunk (finish-delta) (result-finish-reason result)
+                                           result)
                               (or (not include-usage?)
                                   (send-obj (usage-chunk-object id created model
                                                                 result
                                                                 #:seed seed
-                                                                #:sonicboom sonicboom)))
+                                                                #:sonicboom (sonicboom-with-timing
+                                                                             sonicboom
+                                                                             (result-timing result)))))
                               (send-text "[DONE]"))))
                     (when done
                       (replay-store! replay-id seed model body fingerprint))
@@ -1056,7 +1070,9 @@
                       (replay-store! replay-id seed model body fingerprint)
                       (json-emit 200 (completion-object
                                       (new-completion-id) (now) model result
-                                      #:seed seed #:sonicboom sonicboom)
+                                      #:seed seed
+                                      #:sonicboom (sonicboom-with-timing
+                                                   sonicboom (result-timing result)))
                                 #:headers headers)))))))
         (lambda (key . args)
           (apply error-emit (classify key args)))))))
@@ -1219,7 +1235,9 @@
                       (request-log-result! (current-request-log) result)
                       (json-emit 200 (completion-object
                                       (new-completion-id) (now) model result
-                                      #:seed seed #:sonicboom sonicboom)
+                                      #:seed seed
+                                      #:sonicboom (sonicboom-with-timing
+                                                   sonicboom (result-timing result)))
                                 #:headers (seed-headers seed)))))))))
         (lambda (key . args)
           (apply error-emit (classify key args)))))))

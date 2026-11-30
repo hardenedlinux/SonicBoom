@@ -67,11 +67,17 @@ a one-shot decode with the same parameters. `presence_penalty` and
 penalty model.
 
 The real backend also implements `generate`: one `boom_llm_decode` call covers
-the whole reply, and its token callback drives the engine's per-token work
+the whole reply, and its token delivery drives the engine's per-token work
 (the session history, the text filter, cancellation). A reply is therefore one
 decode call rather than one per token, which is what speculative decoding
-needs. `SONICBOOM_SERVE_STEP=1` selects the per-token `step` loop instead; the
-two paths produce the same content, finish reasons and usage.
+needs. Delivery is batched (`boom_llm_session_set_token_batch_callback`): the
+core hands a decode step's whole run of tokens to one Scheme callback instead
+of entering a per-token callback once per token, so a speculative verify step
+costs one callback rather than one per accepted token. The delivered stream is
+the same tokens in the same order, so the streamed reply is byte-identical
+whichever delivery the session uses. `SONICBOOM_SERVE_STEP=1` selects the
+per-token `step` loop instead; the paths produce the same content, finish
+reasons and usage.
 
 A **constraint** shapes the reply. There are two forms:
 
@@ -264,8 +270,13 @@ the completion object and on the first and final chunks of a streamed reply,
 and a sampled reply also has the `X-SonicBoom-Seed` response header. Every
 reply also carries a `sonicboom` object — `fingerprint`, `replay_id` and
 `guarantee` — naming the scope inside which the same request and seed are
-bit-identical. Replaying the request with that `seed` reproduces the reply,
-including across a restart of the server on the same machine and build.
+bit-identical. On a non-stream reply and on a stream's final chunk(s) the
+object also carries `timing`: `prompt_tokens`, `reused_tokens`, `ttft_ms`,
+`prefill_tok_s`, `decode_tokens`, `decode_tok_s` and `total_ms`, so a client
+can report time to first token and decode throughput separately
+(`docs/reproducible-api.md` §2 defines the fields). Replaying the request with
+that `seed` reproduces the reply, including across a restart of the server on
+the same machine and build.
 `docs/reproducible-api.md` defines the fingerprint and the replay store;
 briefly, `--replay-store DIR` (off by default) keeps the request body locally,
 `POST /sonicboom/replay/:replay_id` regenerates a stored reply, and

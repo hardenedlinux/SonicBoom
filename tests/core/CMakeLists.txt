@@ -223,6 +223,18 @@ if(SONICBOOM_USE_CUDA)
   set_tests_properties(test_capi_sampling PROPERTIES
     SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model
     ENVIRONMENT "SONICBOOM_TUNE=canonical")
+
+  # Batched token delivery (Qwen2.5-7B, CUDA): a session's token batch
+  # callback receives the same tokens as the per-token callback, in the same
+  # order; a per-token cb beside it is a binding error; clearing it restores
+  # the per-token path. Skips (77) without the model or a CUDA device.
+  add_executable(test_capi_token_batch test_capi_token_batch.c)
+  target_link_libraries(test_capi_token_batch PRIVATE sonicboom m CUDA::cudart)
+  target_compile_definitions(test_capi_token_batch PRIVATE
+    SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+  boom_add_cpp_test(test_capi_token_batch)
+  set_tests_properties(test_capi_token_batch PROPERTIES
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 endif()
 
 # Image generation through the C ABI (MOSS-Image, CUDA, 512x512, 4 steps): the

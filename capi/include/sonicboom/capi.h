@@ -957,10 +957,37 @@ boom_status boom_llm_prefill(boom_llm_session *session, const boom_token *tokens
 
 /* Decode up to sampling->max_tokens tokens from the session's prompt, invoking
  * cb for each (abort on a non-zero return). *n_out receives the count produced.
- * Requires a non-empty prompt (boom_llm_prefill first). */
+ * Requires a non-empty prompt (boom_llm_prefill first).
+ *
+ * With a batched callback installed on the session (see
+ * boom_llm_session_set_token_batch_callback), cb must be NULL and the tokens
+ * are delivered through the batch callback instead. */
 boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *sampling,
                         boom_llm_token_cb cb, void *user, uint32_t *n_out,
                         boom_error **err_out);
+
+/* Batched per-token callback: called synchronously on the decode thread with
+ * the tokens one decode step produced, in generation order (n is at least 1;
+ * with speculative decoding a step emits its accepted run). Return the number
+ * of leading tokens consumed; a return below n stops the decode after that
+ * prefix, and the token at the return and those after it are not part of the
+ * reply. `user` is passed through untouched.
+ *
+ * The callback sees the step's tokens before the session commits them, so it
+ * must not call back into the session. */
+typedef size_t (*boom_llm_token_batch_cb)(void *user, const boom_token *tokens,
+                                          size_t n);
+
+/* Install CB (with `user`) as the session's batched token callback, or clear
+ * it when CB is NULL. While one is installed, boom_llm_decode delivers every
+ * token through it — one callback per decode step instead of one per token —
+ * and requires its per-call cb argument to be NULL (otherwise
+ * BOOM_ERR_BINDING). The registration belongs to the session and persists
+ * until cleared; a sampled or constrained decode sees batches of one.
+ * Appended; nothing about existing calls changes. */
+boom_status boom_llm_session_set_token_batch_callback(
+    boom_llm_session *session, boom_llm_token_batch_cb cb, void *user,
+    boom_error **err_out);
 
 /* --- Constrained decoding (session grammar) --------------------------------
  *

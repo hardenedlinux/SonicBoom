@@ -50,7 +50,8 @@
             engine-ticket-wait-ms engine-stats
 
             result? result-finish-reason result-content result-tool-calls
-            result-prompt-tokens result-completion-tokens result-cached-tokens))
+            result-prompt-tokens result-completion-tokens result-cached-tokens
+            result-timing))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Requests and results
@@ -183,7 +184,8 @@ PyTorch: none"
 ;; finish-reason is "stop", "length", "tool_calls" or "cancelled"; content is the
 ;; reply text; tool-calls the tool calls as (id name arguments-json); and
 ;; prompt-tokens, completion-tokens and cached-tokens count the tokens of the
-;; request.
+;; request. timing is the request's timing alist (see run-request): prompt and
+;; reused tokens, time to first token, prefill and decode rates and the total.
 ;;
 ;; Example:
 ;;   (use-modules (sonicboom serve backend) (sonicboom serve mock-backend)
@@ -201,14 +203,15 @@ PyTorch: none"
 ;; PyTorch: none
 (define-record-type <result>
   (make-result finish-reason content tool-calls prompt-tokens
-               completion-tokens cached-tokens)
+               completion-tokens cached-tokens timing)
   result?
   (finish-reason result-finish-reason)      ; "stop" "length" "tool_calls" "cancelled"
   (content result-content)
   (tool-calls result-tool-calls)            ; list of (id name arguments-json)
   (prompt-tokens result-prompt-tokens)
   (completion-tokens result-completion-tokens)
-  (cached-tokens result-cached-tokens))
+  (cached-tokens result-cached-tokens)
+  (timing result-timing))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The engine
@@ -433,6 +436,24 @@ PyTorch: none"
 
 (define (ticket-now-ms)
   (quotient (* 1000 (get-internal-real-time)) internal-time-units-per-second))
+
+;; The monotonic clock in milliseconds, fractional. The request timing needs
+;; the fraction: a finished prefill and the first generated token can be a few
+;; milliseconds apart, and decode rates divide by the interval between the
+;; first and the last.
+(define (now-ms)
+  (/ (* 1000.0 (get-internal-real-time)) internal-time-units-per-second))
+
+;; Three decimals are what a JSON timing field shows; more is noise.
+(define (round-ms x)
+  (/ (round (* x 1000.0)) 1000.0))
+
+;; Tokens per second over an interval in milliseconds; 0 when the interval or
+;; the count is empty, so a degenerate request reports a number, not a NaN.
+(define (tokens-per-second count ms)
+  (if (or (<= count 0) (<= ms 0))
+      0.0
+      (/ (* count 1000.0) ms)))
 
 (define (engine-admit! engine)
   "Put a request in ENGINE's queue and return its ticket.
@@ -674,7 +695,11 @@ PyTorch: none"
          (and layer vector (cons layer vector)))))
 
 (define (run-request engine request on-event)
-  (let* ((id (chat-request-model request))
+  ;; The timing is measured from here — after the queue wait and the residency
+  ;; switch, the engine's own clock — through prompt processing and the decode
+  ;; loop to the last generated token.
+  (let* ((t-start (now-ms))
+         (id (chat-request-model request))
          (model (or (engine-model engine id) (throw 'model-not-found id)))
          (pool (engine-pool engine id))
          (style (chat-request-style request))
@@ -716,6 +741,8 @@ PyTorch: none"
            (session (pool-entry-session entry))
            (tokens (make-vector 64 0))     ; sampled tokens, in order
            (n-tokens 0)
+           (first-token-ms #f)             ; when the first token was generated
+           (last-token-ms #f)              ; when the latest one was
            (prefix-off 0)                  ; first token of the decode window
            (read-off 0)                    ; first token whose text is unread
            (content '())                   ; emitted content pieces, newest first
@@ -735,9 +762,11 @@ PyTorch: none"
       (dynamic-wind
         (lambda () #t)
         (lambda ()
-          (let ((cached (prefill session prompt-tokens
-                                 (chat-request-constraint request)
-                                 (style-steering style))))
+          (let* ((t-prefill (now-ms))
+                 (cached (prefill session prompt-tokens
+                                  (chat-request-constraint request)
+                                  (style-steering style)))
+                 (prefill-ms (- (now-ms) t-prefill)))
             ;; State of the text filter.
             (define buffer "")             ; undecided text
             (define in-call? #f)
@@ -825,6 +854,9 @@ PyTorch: none"
             ;; is over (an end-of-turn token, a stop string, the client gone, or
             ;; the limit reached).
             (define (handle-token! t)
+              (let ((t-now (now-ms)))
+                (unless first-token-ms (set! first-token-ms t-now))
+                (set! last-token-ms t-now))
               (if (memv t eos)
                   (begin
                     (set! eos-seen? #t)
@@ -881,12 +913,35 @@ PyTorch: none"
             (let* ((reason (cond ((equal? finish "cancelled") "cancelled")
                                  ((and (pair? calls) (equal? finish "stop")) "tool_calls")
                                  (else finish)))
+                   (t-end (now-ms))
+                   ;; Time to first token runs from the request's start through
+                   ;; prompt processing and the first step; with no token
+                   ;; generated it is the whole request.
+                   (ttft-ms (- (or first-token-ms t-end) t-start))
+                   ;; Decode counts the steps between the first and the last
+                   ;; generated token, not the prefill-to-first latency.
+                   (decode-ms (if (and first-token-ms last-token-ms
+                                       (>= n-tokens 2))
+                                  (- last-token-ms first-token-ms)
+                                  0))
+                   (timing
+                    `(("prompt_tokens" . ,n-prompt)
+                      ("reused_tokens" . ,cached)
+                      ("ttft_ms" . ,(round-ms ttft-ms))
+                      ("prefill_tok_s" . ,(round-ms (tokens-per-second
+                                                     (- n-prompt cached)
+                                                     prefill-ms)))
+                      ("decode_tokens" . ,n-tokens)
+                      ("decode_tok_s" . ,(round-ms (tokens-per-second
+                                                    (1- n-tokens) decode-ms)))
+                      ("total_ms" . ,(round-ms (- t-end t-start)))))
                    (result (make-result reason
                                         (string-concatenate-reverse content)
                                         (reverse calls)
                                         n-prompt
                                         n-tokens
-                                        cached)))
+                                        cached
+                                        timing)))
               (bump! engine (if (equal? reason "cancelled") 'cancelled 'completed) 1)
               (bump! engine 'prompt-tokens n-prompt)
               (bump! engine 'completion-tokens n-tokens)

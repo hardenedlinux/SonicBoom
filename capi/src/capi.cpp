@@ -230,6 +230,12 @@ struct boom_llm_session {
   // boom_llm_session_last_seed: a caller showing "seed N" next to a reply
   // reads it from the session it just decoded on.
   uint64_t last_seed = 0;
+
+  // The optional batched token callback (boom_llm_session_set_token_batch_callback).
+  // While set, decode delivers each step's tokens through it once instead of
+  // calling the per-call per-token callback for every token.
+  boom_llm_token_batch_cb batch_cb = nullptr;
+  void *batch_user = nullptr;
 };
 
 namespace {
@@ -275,6 +281,29 @@ class SessionRef {
   // owner tag is the session state's, not this call's).
   std::optional<model::DeviceOwnerScope> scope_;
 };
+
+// Deliver one token through whichever channel the session holds: the batched
+// callback (as a batch of one) or the per-call per-token callback. Returns
+// true when the caller asked the decode to stop before this token.
+bool emit_one_token(boom_llm_session &session, boom_llm_token_cb cb, void *user,
+                    int64_t tok) {
+  if (session.batch_cb) {
+    const boom_token t = static_cast<boom_token>(tok);
+    return session.batch_cb(session.batch_user, &t, 1) < 1;
+  }
+  return cb && cb(user, static_cast<boom_token>(tok));
+}
+
+// Deliver the tokens of one decode step through the batched callback in one
+// call; returns how many leading tokens the caller took.
+size_t emit_token_batch(boom_llm_session &session, const int64_t *toks,
+                        size_t count) {
+  std::vector<boom_token> tokens(count);
+  for (size_t i = 0; i < count; ++i)
+    tokens[i] = static_cast<boom_token>(toks[i]);
+  const size_t took = session.batch_cb(session.batch_user, tokens.data(), count);
+  return took < count ? took : count;
+}
 
 boom_status fail_arg(boom_error **err_out) {
   set_error(err_out, BOOM_ERRKIND_INTERNAL, "invalid argument");
@@ -3041,6 +3070,13 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
         std::lock_guard<std::recursive_mutex> exec_lock(model::execution_mutex());
         *n_out = 0;
         session->last_seed = sampling->seed;
+        // One delivery channel per call: a registered batch callback owns it.
+        if (session->batch_cb && cb) {
+          set_error(err_out, BOOM_ERRKIND_BINDING,
+                    "decode: cb must be NULL while a token batch callback is "
+                    "installed on the session");
+          return BOOM_ERR_BINDING;
+        }
 
         if (session->prompt.empty()) {
           set_error(err_out, BOOM_ERRKIND_BINDING,
@@ -3203,7 +3239,7 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
                 return BOOM_OK;
               }
             }
-            if (cb && cb(user, static_cast<boom_token>(first))) {
+            if (emit_one_token(*session, cb, user, first)) {
               *n_out = 0;  // aborted before the first token
               return BOOM_OK;
             }
@@ -3237,7 +3273,7 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
                     std::fprintf(stderr, "[grammar] jump=%zu\n", k);
                   for (size_t i = 0; i < k; ++i) {
                     if (run.stop && i + 1 == k) break;  // a stop is not text
-                    if (cb && cb(user, static_cast<boom_token>(run.tokens[i]))) {
+                    if (emit_one_token(*session, cb, user, run.tokens[i])) {
                       *n_out = n;  // aborted before run.tokens[i]
                       return BOOM_OK;
                     }
@@ -3274,7 +3310,7 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
                 break;  // a stop token ends the constrained output; not emitted
               }
             }
-            if (cb && cb(user, static_cast<boom_token>(next))) {
+            if (emit_one_token(*session, cb, user, next)) {
               *n_out = n;  // aborted before next; report n produced
               return BOOM_OK;
             }
@@ -3299,7 +3335,7 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
             return BOOM_OK;
           }
           if (session->pending >= 0) {
-            if (cb && cb(user, static_cast<boom_token>(session->pending))) {
+            if (emit_one_token(*session, cb, user, session->pending)) {
               *n_out = 0;  // aborted before the first token
               return BOOM_OK;
             }
@@ -3326,6 +3362,28 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
             bool aborted = false;
             const model::EmitHook on_emit =
                 [&](const int64_t* toks, size_t count) -> size_t {
+              if (session->batch_cb) {
+                // One callback per step. The tokens it took are committed in
+                // order; a shorter return stops the run exactly where a
+                // per-token callback's non-zero return at that index does
+                // (the stopping token's bookkeeping done, not reported).
+                const size_t took = emit_token_batch(*session, toks, count);
+                for (size_t i = 0; i < took; ++i) {
+                  const uint64_t fed = session->token;
+                  session->kv.filled_tokens.push_back(fed);
+                  session->token = static_cast<uint64_t>(toks[i]);
+                  ++session->pos;
+                  ++produced;
+                }
+                if (took < count) {
+                  const uint64_t fed = session->token;
+                  session->kv.filled_tokens.push_back(fed);
+                  session->token = static_cast<uint64_t>(toks[took]);
+                  ++session->pos;
+                  aborted = true;
+                }
+                return aborted ? took : count;
+              }
               size_t took = 0;
               for (; took < count; ++took) {
                 const uint64_t fed = session->token;  // this step writes fed's KV
@@ -3379,7 +3437,7 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
                     std::fprintf(stderr, "[grammar] jump=%zu\n", k);
                   for (size_t i = 0; i < k; ++i) {
                     if (run.stop && i + 1 == k) break;  // a stop is not text
-                    if (cb && cb(user, static_cast<boom_token>(run.tokens[i]))) {
+                    if (emit_one_token(*session, cb, user, run.tokens[i])) {
                       *n_out = n;  // aborted before run.tokens[i]
                       return BOOM_OK;
                     }
@@ -3419,7 +3477,7 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
                 break;
               }
             }
-            if (cb && cb(user, static_cast<boom_token>(one[0]))) {
+            if (emit_one_token(*session, cb, user, one[0])) {
               *n_out = n;  // aborted before one[0]; report n produced
               return BOOM_OK;
             }
@@ -3474,7 +3532,13 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
         uint32_t n = static_cast<uint32_t>(produced);
         if (n > max_tokens)
           n = max_tokens;
-        if (cb) {
+        if (session->batch_cb) {
+          // The generation is already complete, so the whole reply is one
+          // batch; a shorter return reports only that prefix.
+          if (n > 0)
+            n = static_cast<uint32_t>(
+                emit_token_batch(*session, tokens.data(), n));
+        } else if (cb) {
           for (uint32_t i = 0; i < n; ++i) {
             if (cb(user, static_cast<boom_token>(tokens[i]))) {
               n = i;  // aborted before tokens[i]; report i produced
@@ -3633,6 +3697,25 @@ boom_status boom_llm_session_last_seed(const boom_llm_session *session,
         if (!ref) return fail_freed(err_out);
         std::lock_guard<std::recursive_mutex> exec_lock(model::execution_mutex());
         *seed_out = session->last_seed;
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_llm_session_set_token_batch_callback(
+    boom_llm_session *session, boom_llm_token_batch_cb cb, void *user,
+    boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!session) return fail_arg(err_out);
+        SessionRef ref(session);
+        if (!ref) return fail_freed(err_out);
+        // A registration change takes the same lock a decode takes, so a
+        // decode cannot observe it half-changed (and a setter racing a decode
+        // lands before or after that call, like a prefill).
+        std::lock_guard<std::recursive_mutex> exec_lock(model::execution_mutex());
+        session->batch_cb = cb;
+        session->batch_user = cb ? user : nullptr;
         return BOOM_OK;
       },
       err_out);

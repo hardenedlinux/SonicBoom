@@ -260,17 +260,33 @@
   (let* ((handle (real-session-handle session))
          (produced 0)
          (failure #f)
-         (cb (lambda (user token)
+         ;; Batched delivery: one Scheme entry per decode step, not one per
+         ;; token. The ids are processed in order exactly as the per-token
+         ;; callback did (session history, count, ON-TOKEN); the token that
+         ;; stops the reply is booked the same way, and the count returned is
+         ;; the prefix before it, which is where the core stops committing.
+         (cb (lambda (token-ids)
                (catch #t
                  (lambda ()
-                   (set-real-session-rev-history!
-                    session (cons token (real-session-rev-history session)))
-                   (set! produced (1+ produced))
-                   (if (on-token token) 0 1))   ; 0 = continue, else stop
+                   (let loop ((ids token-ids) (took 0))
+                     (cond
+                      ((null? ids) took)
+                      ((on-token (car ids))
+                       (set-real-session-rev-history!
+                        session
+                        (cons (car ids) (real-session-rev-history session)))
+                       (set! produced (1+ produced))
+                       (loop (cdr ids) (1+ took)))
+                      (else
+                       (set-real-session-rev-history!
+                        session
+                        (cons (car ids) (real-session-rev-history session)))
+                       (set! produced (1+ produced))
+                       took))))
                  (lambda (key . args)
                    (set! failure (cons key args))
-                   1))))
-         (cb-ptr (procedure->pointer int cb (list '* int32)))
+                   0))))
+         (cb-ptr (inference:make-token-batch-callback cb))
          (smp-bv (inference:make-sampling-bv
                   max-tokens
                   #:temperature (if (sampler-greedy? sampler)
@@ -284,13 +300,19 @@
                   #:presence-penalty (sampler-presence-penalty sampler)
                   #:frequency-penalty (sampler-frequency-penalty sampler)))
          (n-slot (make-bytevector 4 0))
-         (err-slot (make-slot))
-         (st ((proc 'boom_llm_decode) handle (bytevector->pointer smp-bv)
-              cb-ptr %null-pointer (bytevector->pointer n-slot)
-              (slot-ptr err-slot))))
-    (if failure
-        (apply throw failure)
-        (sb-check! st err-slot "decode"))
+         (err-slot (make-slot)))
+    (inference:set-token-batch-callback! handle cb-ptr)
+    (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (let ((st ((proc 'boom_llm_decode) handle (bytevector->pointer smp-bv)
+                   %null-pointer %null-pointer (bytevector->pointer n-slot)
+                   (slot-ptr err-slot))))
+          (if failure
+              (apply throw failure)
+              (sb-check! st err-slot "decode"))))
+      (lambda ()
+        (inference:set-token-batch-callback! handle %null-pointer)))
     produced))
 
 (define (make-real-backend)

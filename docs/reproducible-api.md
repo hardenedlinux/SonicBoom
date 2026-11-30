@@ -48,7 +48,16 @@ top-level `sonicboom` object:
     "id": "03d4602d080e8a6e"
   },
   "replay_id": "rp-4bd0f1a2c3d4e5f6",
-  "guarantee": "bit-identical"
+  "guarantee": "bit-identical",
+  "timing": {
+    "prompt_tokens": 2048,
+    "reused_tokens": 1792,
+    "ttft_ms": 412.837,
+    "prefill_tok_s": 895.412,
+    "decode_tokens": 64,
+    "decode_tok_s": 41.203,
+    "total_ms": 1948.551
+  }
 }
 ```
 
@@ -58,6 +67,20 @@ top-level `sonicboom` object:
   fingerprint's scope. A replay (§4) on a server whose fingerprint no longer
   matches the stored one reports `"fingerprint-mismatch"` instead; the reply is
   still returned, but it is not promised to match.
+- `timing` reports the request's own timing, measured by the engine from the
+  moment it starts the request (after the queue wait and any residency switch)
+  to the last generated token. The counts agree with the reply's `usage`:
+  `prompt_tokens` and `reused_tokens` (`usage.prompt_tokens_details.cached_tokens`)
+  are the prompt's tokens, `reused_tokens` of which were served from the
+  session's prefix, and `decode_tokens` is `usage.completion_tokens`.
+  `ttft_ms` runs to the first generated token, through prompt processing;
+  `total_ms` covers the whole request. `prefill_tok_s` is over the tokens the
+  prefill actually processed (`prompt_tokens - reused_tokens`), so a turn that
+  reused its prefix reports its suffix's rate, as llama.cpp's server does.
+  `decode_tok_s` counts the steps between the first and the last generated
+  token — the prefill-to-first latency is not part of the decode rate — and is
+  0 for a reply of fewer than two tokens. A streamed reply carries `timing`
+  on its final chunks, not on the first (§3).
 
 ### 2.1 Fingerprint: the scope of the guarantee
 
@@ -116,8 +139,11 @@ With `"stream": true`:
 
 - the first `chat.completion.chunk` carries `seed` and the `sonicboom` object;
 - interior content chunks carry neither;
-- the final chunk (the one with `finish_reason`) repeats both;
-- when `stream_options.include_usage` is set, the usage chunk carries them too;
+- the final chunk (the one with `finish_reason`) repeats both, with the
+  request's `timing` added to the object;
+- when `stream_options.include_usage` is set, the usage chunk carries them too
+  (`timing` included); it is the last chunk, so a client that wants the timing
+  reads it from there;
 - then `data: [DONE]`.
 
 So a client can take the seed from the first chunk and ignore the rest, and a
