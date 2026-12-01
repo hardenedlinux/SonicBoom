@@ -172,13 +172,14 @@
 
         ;; tokenize-segments is what the server uses: the template's own markers
         ;; are 'special (one control token each), everything from a message is
-        ;; 'text. <bos> is added once, by the first segment's call.
-        (let ((template `((special . "<bos>") (special . "<|turn>")
+        ;; 'text. <bos> is added once, by the first segment's call — which is
+        ;; why the template writes no literal one (that would be a second).
+        (let ((template `((special . "<|turn>")
                           (text . "user\n") (text . "Hi")
                           (special . "<turn|>") (text . "\n")
                           (special . "<|turn>") (text . "model\n"))))
           (test-equal "a rendered turn is bos, then its markers as control tokens"
-            '(2 2 105 2364 107 10979 106 107 105 4368 107)
+            '(2 105 2364 107 10979 106 107 105 4368 107)
             (tokenize-segments model template))
 
           ;; The injection check: the same marker typed by a user stays text, so

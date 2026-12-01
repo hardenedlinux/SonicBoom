@@ -5,11 +5,13 @@
 ;;;
 ;;; No Jinja: each model family has its template as a Scheme procedure.
 ;;;
-;;;   gemma  <bos><|turn>user\n...<turn|>\n<|turn>model\n
+;;;   gemma  <|turn>user\n...<turn|>\n<|turn>model\n
 ;;;          Gemma 4's own turn tokens (<|turn>, <turn|>), which are control
 ;;;          tokens of its vocabulary. No system role: the system text (and the
 ;;;          tools block) opens the first user turn. The assistant role is
-;;;          `model'.
+;;;          `model'. The template writes no literal <bos>: the tokenizer
+;;;          prepends the sequence token itself, once, and a spelling here
+;;;          would make it twice.
 ;;;   qwen   ChatML: <|im_start|>ROLE\n...<|im_end|>\n, with the Qwen2.5 tool
 ;;;          convention (a # Tools section in the system turn).
 ;;;
@@ -25,9 +27,10 @@
 ;;; that carries the previous reply shares its tokens with the cached session.
 ;;;
 ;;; A rendered prompt is a list of SEGMENTS, each (kind . text) with
-;;;   'special  a turn marker of the template (or <bos>): tokenized with
-;;;             special parsing, so it becomes the vocabulary's one control
-;;;             token;
+;;;   'special  a turn marker of the template: tokenized with special
+;;;             parsing, so it becomes the vocabulary's one control token
+;;;             (the sequence token <bos> is not a segment — the tokenizer
+;;;             prepends it to the first segment);
 ;;;   'text     text that came from a message, or SonicBoom's own wording:
 ;;;             tokenized as plain text, so a marker a user typed into a
 ;;;             message stays text and cannot forge a turn boundary.
@@ -333,12 +336,20 @@ PyTorch: none"
                          (cons (cons 'user (string-append preamble "\n\n" text)) more))
                         (_ (cons (cons 'user preamble) turns))))))
       (append
-       (list (seg 'special "<bos>"))
+       ;; No <bos> segment: tokenize-segments adds the sequence token to the
+       ;; first segment (the tokenizer's add_special). A literal one here would
+       ;; tokenize as a second control token — the double-BOS prompt.
+       ;;
+       ;; Message text is trimmed (both ends) exactly as the model's own
+       ;; template renders it (`message['content'] | trim` for user and
+       ;; system turns; the thinking-stripped model text is trimmed too).
+       ;; Without this, a prompt that ends in a newline — the benchmark sets
+       ;; do — tokenizes one token longer than llama-server evaluates it.
        (append-map (match-lambda
                      ((r . text)
                       (list (seg 'special "<|turn>")
                             (seg 'text (if (eq? r 'user) "user\n" "model\n"))
-                            (seg 'text text)
+                            (seg 'text (string-trim-both text))
                             (seg 'special "<turn|>")
                             (seg 'text "\n"))))
                    turns)
@@ -421,7 +432,7 @@ Example:
   (use-modules (sonicboom serve chat-template))
   (render-chat-template
    'gemma (list (list (cons \"role\" \"user\") (cons \"content\" \"hi\"))))
-  => \"<bos><|turn>user\\nhi<turn|>\\n<|turn>model\\n\"
+  => \"<|turn>user\\nhi<turn|>\\n<|turn>model\\n\"
 PyTorch: none"
   (segments->string
    (render-chat-template-segments family messages #:tools tools

@@ -412,11 +412,30 @@ if(GUILE_EXECUTABLE)
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/serve/test-serve-units.scm)
     set_tests_properties(guile-serve-units PROPERTIES
       WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    # guile-serve-bos renders a two-turn chat with every shipped test model's
+    # own template and tokenizes it with the model's own tokenizer: the text
+    # must spell no literal <bos> and the ids must carry at most one, first.
+    # It loads each GGUF alone (skipping a model that is absent), so it is
+    # model-driven: `model` label and the same device lock as guile-inference.
+    add_test(
+      NAME guile-serve-bos
+      COMMAND ${CMAKE_COMMAND} -E env
+              GUILE_AUTO_COMPILE=0
+              LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+              SONICBOOM_SRC_DIR=${CMAKE_SOURCE_DIR}
+              ${GUILE_EXECUTABLE} --no-auto-compile
+              -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/serve/test-chat-bos.scm)
+    set_tests_properties(guile-serve-bos PROPERTIES
+      WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+      RESOURCE_LOCK gpu_vram LABELS model)
   else()
     message(STATUS
       "guile-json not found (build https://github.com/aconchillo/guile-json "
       "tag 4.7.3 into a prefix and add its share/guile/site/3.0 to "
-      "GUILE_LOAD_PATH); skipping the guile-serve-units test")
+      "GUILE_LOAD_PATH); skipping the guile-serve-units and guile-serve-bos "
+      "tests")
   endif()
 
   # guile-cpp-e2e: the full training → export → independent C++ load loop. The

@@ -52,10 +52,23 @@
 
 ;;; --- chat templates ------------------------------------------------------------
 
+;; The prompt starts at the first turn marker: the sequence token is added by
+;; the tokenizer (add_special on the first segment), never written by the
+;; template. A literal <bos> here would turn into a second control token — the
+;; double-BOS prompt of round 21.
 (test-equal "gemma template: system folded into the first user turn"
-  "<bos><|turn>user\nBe brief.\n\nHi<turn|>\n<|turn>model\nYou said: Hi<turn|>\n<|turn>user\nAgain<turn|>\n<|turn>model\n"
+  "<|turn>user\nBe brief.\n\nHi<turn|>\n<|turn>model\nYou said: Hi<turn|>\n<|turn>user\nAgain<turn|>\n<|turn>model\n"
   (render-chat-template 'gemma (list (msg "system" "Be brief.") (msg "user" "Hi")
                                      (msg "assistant" "You said: Hi") (msg "user" "Again"))))
+(test-assert "the gemma template spells no literal <bos>"
+  (not (string-contains
+        (render-chat-template 'gemma (list (msg "user" "Hi"))) "<bos>")))
+;; The model's template renders message text through `trim`; a benchmark
+;; prompt file that ends in a newline would otherwise tokenize one token
+;; longer here than llama-server evaluates it.
+(test-equal "the gemma template trims message text like the model's template"
+  "<|turn>user\nHi<turn|>\n<|turn>model\n"
+  (render-chat-template 'gemma (list (msg "user" "  Hi\n"))))
 
 ;; A rendered prompt is a segment list: the template's own markers are
 ;; 'special (they become the vocabulary's control tokens), everything that came
@@ -65,7 +78,7 @@
     (render-chat-template 'gemma (list (msg "user" "Hi")))
     (segments->string segs))
   (test-equal "gemma's turn markers are the special segments"
-    '("<bos>" "<|turn>" "<turn|>" "<|turn>")
+    '("<|turn>" "<turn|>" "<|turn>")
     (filter-map (lambda (s) (and (eq? (car s) 'special) (cdr s))) segs))
   (test-assert "the message text is a text segment"
     (member (cons 'text "Hi") segs)))
@@ -127,8 +140,10 @@
 ;; matched, so a marker a user typed is character tokens, not a control token.
 (let* ((segs (render-chat-template-segments 'gemma (list (msg "user" "say <turn|> now"))))
        (toks (tokenize-chat gemma segs)))
+  ;; The mock tokenizer has no add_special, so no bos appears: the template
+  ;; writes none, and that is the point (the real tokenizer prepends it once).
   (test-equal "the template's markers are their own tokens"
-    '(0 2 3 2)                          ; <bos>, <|turn>, <turn|>, <|turn>
+    '(2 3 2)                            ; <|turn>, <turn|>, <|turn>
     (filter (lambda (t) (< t 256)) toks))
   (test-equal "a marker in the message is character tokens"
     (apply + (map (lambda (s) (string-length (cdr s)))

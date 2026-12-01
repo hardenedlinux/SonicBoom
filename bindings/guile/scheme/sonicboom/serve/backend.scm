@@ -502,7 +502,7 @@ Example:
   (use-modules (sonicboom serve backend) (sonicboom serve mock-backend))
   (render-chat (load-model (make-mock-backend) '())
                (list (list (cons \"role\" \"user\") (cons \"content\" \"hi\"))))
-  => \"<bos><|turn>user\\nhi<turn|>\\n<|turn>model\\n\"
+  => \"<|turn>user\\nhi<turn|>\\n<|turn>model\\n\"
 PyTorch: none"
   (segments->string
    (render-chat-segments model messages #:tools tools #:tool-choice tool-choice)))
