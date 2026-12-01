@@ -608,7 +608,10 @@ void ExpertPool::register_host_experts() {
       else
         merged.push_back(s);
     }
-    const void* ext = reinterpret_cast<const void*>(extent.first);
+    // The extent was recorded as an address too; the cast back is the owner
+    // handle host_register_pages checks, not arithmetic.
+    const void* ext =
+        reinterpret_cast<const void*>(extent.first);  // NOLINT(performance-no-int-to-ptr)
     for (const auto& r : merged) {
       const uint64_t n = r.second - r.first;
       total += n;
