@@ -4023,9 +4023,11 @@ static uint64_t run_spec_program_steps(
           diag_kind = SpecDiagKind::Bootstrap;
           k = max_k > 0 ? propose_with(size_t(max_k)) : 0;
           if (k == 0) {
+            ++g_spec_counters.proposal_misses;
             if (++policy.bootstrap_looks >= kShadowSteps)
               policy.bootstrap_left = 0;
           } else {
+            ++g_spec_counters.bootstrap_verifies;
             --policy.bootstrap_left;
           }
         } else if (!policy.gate_open) {

@@ -594,13 +594,17 @@ struct SpecCounters {
   uint64_t accepted_tokens = 0;  // drafts the verifier accepted
   uint64_t emitted_tokens = 0;   // tokens emitted
   // SONICBOOM_SPEC=auto bootstrap: iterations after the cost warm-up that
-  // forced exploration on the drafter's real proposals (so the policy sees
-  // realistic n-gram matches before it starts choosing), how many of those ran
-  // a verify, and iterations in which the drafter proposed nothing at all. The
-  // bootstrap hands over as soon as the policy has enough observations, is
-  // aborted after SONICBOOM_SPEC_BOOTSTRAP_ABORT consecutive iterations with
-  // no accepted draft, and is otherwise bounded by SONICBOOM_SPEC_BOOTSTRAP.
-  // Warm-up iterations are none of these.
+  // asked the drafter's real proposals (so the policy sees realistic n-gram
+  // matches before it starts choosing), how many of those ran a verify, and
+  // iterations in which the drafter proposed nothing at all. Only real
+  // verifications are charged: SONICBOOM_SPEC_BOOTSTRAP counts the verifies the
+  // bootstrap may spend, and a look with no proposal costs the drafter lookup
+  // alone (it is also counted in proposal_misses). The bootstrap hands over
+  // after kSpecBootstrapObs real verifications, is aborted after
+  // SONICBOOM_SPEC_BOOTSTRAP_ABORT consecutive real verifications that accept
+  // nothing, and a workload the drafter never matches hands over after the
+  // shadow's dense look window (256 looks). Warm-up iterations are none of
+  // these.
   uint64_t bootstrap_steps = 0;
   uint64_t bootstrap_verifies = 0;
   uint64_t proposal_misses = 0;
