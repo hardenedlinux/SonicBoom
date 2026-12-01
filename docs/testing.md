@@ -43,6 +43,13 @@ suites share a process-global tuning/compile cache that is only isolated
 within one test process. Run the suite with `-j1`: parallel test processes
 contend for the device and can observe each other's cache state.
 
+`test_spec_invariance` walks 441 verify-vs-decode cases and takes about an
+hour. `SONICBOOM_SPEC_INVARIANCE_SAMPLE=N` runs only the cases whose
+enumeration index modulo `N` is 0 — a deterministic 1/N subsample of the same
+ordered (model, depth, k) walk, with no randomness. Unset (the default) runs
+every case. The round driver's `--part` sets it to 10; `--final` leaves it
+unset, so the closing gate still checks all 441 cases.
+
 ## Test economy
 
 - During a change, run the `quick` label and the suites that cover the touched
