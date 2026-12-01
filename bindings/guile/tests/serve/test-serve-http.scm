@@ -603,8 +603,9 @@
                                               (msg "user" "First question"))))))
        (second (cdr (chat (request gemma (list (msg "system" system-prompt)
                                                (msg "user" "Second question"))))))
-       ;; <bos> <|turn> u s e r \n, the system text, \n \n
-       (shared (+ 7 (string-length system-prompt) 2))
+       ;; <|turn> u s e r \n, the system text, \n \n — the template writes
+       ;; no <bos>; the mock tokenizer has no add_special either.
+       (shared (+ 6 (string-length system-prompt) 2))
        (reply (jref second "choices" 0 "message" "content"))
        (third (cdr (chat (request gemma (list (msg "system" system-prompt)
                                               (msg "user" "Second question")

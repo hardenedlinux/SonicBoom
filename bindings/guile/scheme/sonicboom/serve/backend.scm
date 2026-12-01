@@ -482,7 +482,7 @@ Example:
   (length (render-chat-segments
            (load-model (make-mock-backend) '())
            (list (list (cons \"role\" \"user\") (cons \"content\" \"hi\")))))
-  => 8
+  => 7
 PyTorch: none"
   ((%backend-render-chat (model-backend model))
    (model-handle model) messages tools tool-choice))

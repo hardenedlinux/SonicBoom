@@ -405,7 +405,7 @@ Example:
   (use-modules (sonicboom serve chat-template))
   (length (render-chat-template-segments
            'gemma (list (list (cons \"role\" \"user\") (cons \"content\" \"hi\")))))
-  => 8
+  => 7
 PyTorch: none"
   (let ((tools (if (equal? tool-choice "none") '() tools)))
     (case family
