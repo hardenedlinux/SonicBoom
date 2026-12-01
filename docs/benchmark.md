@@ -114,8 +114,9 @@ Medians of 3 process runs, both runtimes on the same GGUF in the same session,
 on the machine in [Conditions](#conditions). Every claim is bounded by that: one
 GPU, one quant file.
 
-Two language models are benchmarked: Gemma 4 E4B (d64 dense) and
-Qwen2.5-7B-Instruct-1M (d128 grouped-query attention, GQA-7). The Gemma table
+The decode and prefill tables below cover two language models: Gemma 4 E4B
+(d64 dense) and Qwen2.5-7B-Instruct-1M (d128 grouped-query attention, GQA-7).
+The code-editing table adds Qwen3.6-35B-A3B (routed experts). The Gemma table
 below was recorded with the Q3_K_M file; the file the tools default to, and the
 model list in [Conditions](#conditions), name Q5_K_M. The prefill rows in these
 two tables were recorded under the pre-round-14 per-token definition and are
@@ -235,9 +236,47 @@ floor; the default `--runs 3` does. llama.cpp's arms are not given an OD
 column here: its outputs are already compared against its own no-spec run by
 the identity count.
 
-On a coding-chat workload, speculation makes SonicBoom 4.4× faster than its own
-plain decode (176.8 tok/s), with the same output. In the same test, llama.cpp's
-non-speculative output also differed between repeated runs on 5 of 10 turns.
+### Published numbers
+
+The cross-engine code-edit and chat rows are the Output Decay harness's
+([benchmarks.md](benchmarks.md)); one rendered prompt snapshot feeds every
+engine, and SonicBoom's arms are measured through its own OpenAI-compatible
+server. Medians over the harness's runs. SonicBoom's code-edit cells are the
+server aggregate — generated tokens over the summed wall time from each
+request to its last streamed token, time to first token included — with the
+decode-side rate in parentheses; llama.cpp's cells are decode only
+(`predicted_n / predicted_ms`). Chat cells are request-to-last-token
+aggregates on both engines. The Qwen3.6 llama.cpp cells use `--n-cpu-moe 30`,
+the split at which its rows through 16K context fit this card.
+
+| model | workload | SonicBoom spec off | SonicBoom default | llama.cpp no spec | llama.cpp ngram-mod |
+|---|---|---:|---:|---:|---:|
+| Gemma 4 E4B Q5_K_M | chat | 45.4 | 43.0 | 46.5 | 46.3 |
+| Gemma 4 E4B Q5_K_M | code edit | 45.0 (45.9) | 240.6 (303.9) | 45.7 | 473.9 |
+| Qwen2.5-7B Q4_K_M | chat | 39.2 | 38.0 | 42.8 | 42.3 |
+| Qwen2.5-7B Q4_K_M | code edit | 37.4 (38.6) | 151.6 (185.0) | 41.7 | 384.2 |
+| Qwen3.6-35B-A3B Q4_K_M | chat | 18.9 | 18.9 | 21.8 | 21.9 |
+| Qwen3.6-35B-A3B Q4_K_M | code edit | 14.7 (16.2) | 21.3 (23.6) | 23.2 | 35.0 |
+
+SonicBoom's default arm is bit-identical to its own spec-off arm on all ten
+turns for every model and workload: Output Decay 0.0000%, run-to-run floor
+0.0000%. Speculation buys 4.1× on the Qwen2.5-7B code-edit aggregate (4.8×
+decode to decode) and 5.4× on Gemma's (6.6× decode to decode), and costs a
+little on chat, where drafting rarely pays.
+
+llama.cpp's ngram-mod changes its own plain output: Gemma 11.93% mean /
+12.30% pooled of reply bytes (turns 01 and 07; 13.26% / 13.44% excluding
+prompt 03), Qwen2.5-7B 10.36% / 8.66% (turns 02 and 03; 7.59% / 5.94%
+excluding 03 and 06), Qwen3.6 12.94% / 14.76% (turns 03 and 07; 14.38% /
+16.76% excluding 06). The excluded prompts are the ones whose prompt token
+ids differ between engines while the rendered bytes match (control-token
+spelling); the harness reports them separately rather than silently.
+llama.cpp's run-to-run floor is 0.0000% on every row, so that decay is the
+speculation, not noise.
+
+The numbers above are the published rows; `tools/bench.sh --spec` (described
+above) is the quick local check, and its SonicBoom arms carry the same Output
+Decay and floor.
 
 ## Server streaming
 
