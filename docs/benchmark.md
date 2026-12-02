@@ -251,18 +251,19 @@ the split at which its rows through 16K context fit this card.
 
 | model | workload | SonicBoom spec off | SonicBoom default | llama.cpp no spec | llama.cpp ngram-mod |
 |---|---|---:|---:|---:|---:|
-| Gemma 4 E4B Q5_K_M | chat | 45.4 | 43.0 | 46.5 | 46.3 |
-| Gemma 4 E4B Q5_K_M | code edit | 45.0 (45.9) | 240.6 (303.9) | 45.7 | 473.9 |
-| Qwen2.5-7B Q4_K_M | chat | 39.2 | 38.0 | 42.8 | 42.3 |
-| Qwen2.5-7B Q4_K_M | code edit | 37.4 (38.6) | 151.6 (185.0) | 41.7 | 384.2 |
-| Qwen3.6-35B-A3B Q4_K_M | chat | 18.9 | 18.9 | 21.8 | 21.9 |
-| Qwen3.6-35B-A3B Q4_K_M | code edit | 14.7 (16.2) | 21.3 (23.6) | 23.2 | 35.0 |
+| Gemma 4 E4B Q5_K_M | chat | 45.3 | 42.9 | 46.5 | 46.4 |
+| Gemma 4 E4B Q5_K_M | code edit | 45.0 (45.9) | 287.0 (366.8) | 45.8 | 473.8 |
+| Qwen2.5-7B Q4_K_M | chat | 39.2 | 38.0 | 42.7 | 42.5 |
+| Qwen2.5-7B Q4_K_M | code edit | 37.4 (38.5) | 316.7 (485.5) | 41.7 | 383.9 |
+| Qwen3.6-35B-A3B Q4_K_M | chat | 18.9 | 18.9 | 22.0 | 22.0 |
+| Qwen3.6-35B-A3B Q4_K_M | code edit | 14.7 (16.1) | 34.3 (39.8) | 23.3 | 35.0 |
 
 SonicBoom's default arm is bit-identical to its own spec-off arm on all ten
 turns for every model and workload: Output Decay 0.0000%, run-to-run floor
-0.0000%. Speculation buys 4.1× on the Qwen2.5-7B code-edit aggregate (4.8×
-decode to decode) and 5.4× on Gemma's (6.6× decode to decode), and costs a
-little on chat, where drafting rarely pays.
+0.0000%. Speculation buys 8.5× on the Qwen2.5-7B code-edit aggregate (12.6×
+decode to decode), 6.4× on Gemma's (8.0× decode to decode) and 2.3× on
+Qwen3.6's (2.5× decode to decode), and costs a little on chat, where drafting
+rarely pays.
 
 llama.cpp's ngram-mod changes its own plain output: Gemma 11.93% mean /
 12.30% pooled of reply bytes (turns 01 and 07; 13.26% / 13.44% excluding

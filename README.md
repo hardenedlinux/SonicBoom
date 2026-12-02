@@ -5,8 +5,8 @@
 **A native tensor runtime. No Python. One `.so`.**
 
 On a desktop RTX 3050, SonicBoom edits code with Qwen2.5-7B at
-**151.6 tok/s, 4.1× its own plain decode**. llama.cpp's fastest speculative
-mode reaches 384.2 tok/s, and its output then differs from its own
+**316.7 tok/s, 8.5× its own plain decode**. llama.cpp's fastest speculative
+mode reaches 383.9 tok/s, and its output then differs from its own
 non-speculative output on 2 of the 10 turns. SonicBoom's output is identical,
 bit for bit, with speculation on or off.
 
@@ -25,7 +25,7 @@ interpreter, pip or wheel tree is involved in inference.
 
 | Workload | SonicBoom | llama.cpp | Ratio |
 |---|---:|---:|---:|
-| **Code editing, speculative decoding** | 151.6 tok/s ² | 384.2 tok/s ¹ | 0.39× ² |
+| **Code editing, speculative decoding** | 316.7 tok/s ² | 383.9 tok/s ¹ | 0.83× ² |
 | **Same output with speculation on and off** | **10 of 10 turns** | 8 of 10 turns ¹ | |
 | Decode, speculation off, context 512 | 40.6 tok/s | 43.3 tok/s | 0.94× |
 | Decode, speculation off, context 4K | 38.3 tok/s | 41.4 tok/s | 0.92× |
@@ -33,7 +33,7 @@ interpreter, pip or wheel tree is involved in inference.
 | Prefill, 8K-token prompt | 1008 tok/s | 1425 tok/s | 0.71× |
 
 Through the OpenAI-compatible server, the same kind of edit request streams at
-151.6 tok/s with speculation on and 37.4 tok/s with it off, with
+316.7 tok/s with speculation on and 37.4 tok/s with it off, with
 the same text.
 
 Both runtimes run the same GGUF on the same machine: RTX 3050 8 GB (sm_86),
@@ -51,10 +51,10 @@ this workload it differs on turns 02 and 03.
 
 ² SonicBoom's code-edit rate is the server aggregate over the ten turns:
 generated tokens divided by the summed wall time from each request to its last
-streamed token, time to first token included (median 1.34 s per turn).
+streamed token, time to first token included (median 1.32 s per turn).
 llama.cpp's rate is decode only (`predicted_n / predicted_ms`). Decode to
-decode the same SonicBoom run is 185.0 tok/s, 0.48× of llama.cpp's; against
-SonicBoom's own plain decode it is 4.8× (38.6 tok/s), and 4.1× on the
+decode the same SonicBoom run is 485.5 tok/s, 1.26× of llama.cpp's; against
+SonicBoom's own plain decode it is 12.6× (38.5 tok/s), and 8.5× on the
 aggregate.
 
 Every row comes from the harness under [Reproduce the table](#reproduce-the-table)
