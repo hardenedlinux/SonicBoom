@@ -974,6 +974,43 @@ void event_destroy(uint64_t ev) {
 #endif
 }
 
+uint64_t event_create_timed() {
+#ifdef SONICBOOM_USE_CUDA
+  cudaEvent_t e = nullptr;
+  // cudaEventDefault (not DisableTiming): elapsed time needs the timestamps.
+  if (cudaEventCreateWithFlags(&e, cudaEventDefault) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  return reinterpret_cast<uint64_t>(e);
+#else
+  return 0;
+#endif
+}
+
+bool event_elapsed_timed(uint64_t start, uint64_t end, double* seconds) {
+#ifdef SONICBOOM_USE_CUDA
+  if (!start || !end) return false;
+  // Query first: only a completed end mark has a final timestamp. The not-ready
+  // result is not sticky, so clear it before returning.
+  if (cudaEventQuery(reinterpret_cast<cudaEvent_t>(end)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  float ms = 0.0f;
+  if (cudaEventElapsedTime(&ms, reinterpret_cast<cudaEvent_t>(start),
+                           reinterpret_cast<cudaEvent_t>(end)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (seconds) *seconds = double(ms) * 1e-3;
+  return true;
+#else
+  (void)start; (void)end; (void)seconds;
+  return false;
+#endif
+}
+
 bool event_record(uint64_t ev, Staging* s) {
 #ifdef SONICBOOM_USE_CUDA
   if (!ev || !s) return false;

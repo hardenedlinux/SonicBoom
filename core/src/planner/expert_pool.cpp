@@ -353,6 +353,11 @@ ExpertPool::~ExpertPool() {
   for (uint64_t ev : event_handles_) device::event_destroy(ev);
   event_handles_.clear();
   entry_events_.clear();
+  for (auto& u : upload_samples_) {
+    if (u.start) device::event_destroy(u.start);
+    if (u.end) device::event_destroy(u.end);
+    u = UploadSample{};
+  }
   // The copies above have drained; the host expert bytes can go pageable
   // again.
   for (const auto& r : host_registered_)
@@ -743,10 +748,31 @@ ExpertPool::Routing ExpertPool::routing() const {
   return out;
 }
 
+// Book the samples whose end mark has completed since the last call, and free
+// their slots. A sample whose end is still in flight stays pending; the caller
+// reads it on a later select(). The rate is bytes over the copies' own GPU
+// span, so a host thread that issues faster than the link cannot inflate it.
+void ExpertPool::collect_upload_samples() {
+  for (UploadSample& u : upload_samples_) {
+    if (!u.pending) continue;
+    double seconds = 0.0;
+    if (!device::event_elapsed_timed(u.start, u.end, &seconds)) continue;
+    u.pending = false;
+    if (u.bytes > 0 && seconds > 0.0) {
+      const double bw = double(u.bytes) / seconds;
+      upload_bw_ = upload_bw_ > 0.0 ? 0.75 * upload_bw_ + 0.25 * bw : bw;
+    }
+    u.bytes = 0;
+  }
+}
+
 std::expected<void, std::string> ExpertPool::select(
     uint32_t block, std::span<const int64_t> ids, bool upload_misses,
     bool defer_wait, uint32_t rows) {
   std::lock_guard<std::mutex> lk(mutex_);
+  // Read any completion-timed sample an earlier node left; this is the lazy
+  // read that turns its event span into a bandwidth sample.
+  collect_upload_samples();
   const auto select_t0 = std::chrono::steady_clock::now();
   const uint64_t bytes_before = stats_.bytes;
   const BlockInfo& info = block < blocks_.size() ? blocks_[block] : BlockInfo{};
@@ -817,6 +843,27 @@ std::expected<void, std::string> ExpertPool::select(
   if (staging_ && !device::staging_begin(staging_))
     return std::unexpected(
         "expert pool: cannot start the staging pipeline");
+
+  // Reserve a completion-timed sample for this node. The start mark goes on the
+  // copy stream now, before any copy, so the pair's span is this node's copies
+  // and nothing the stream waited on before them. With no copy stream (the
+  // synchronous fallback) the host span is the completion time instead. A graph
+  // capture is skipped: an event recorded into a capture has no readable
+  // timestamp, and a replay has no per-node host timing either.
+  size_t sample = kUploadSamples;
+  if (staging_ && !graph_capturing()) {
+    for (size_t i = 0; i < kUploadSamples; ++i) {
+      UploadSample& u = upload_samples_[i];
+      if (u.pending) continue;
+      if (!u.start) u.start = device::event_create_timed();
+      if (!u.end) u.end = device::event_create_timed();
+      if (!u.start || !u.end) break;
+      if (!device::event_record(u.start, staging_)) break;
+      u.bytes = 0;
+      sample = i;
+      break;
+    }
+  }
 
   auto put = [this](const void* host, uint64_t handle, uint64_t bytes) {
     if (staging_) return device::staging_upload(staging_, host, handle, bytes);
@@ -939,6 +986,16 @@ std::expected<void, std::string> ExpertPool::select(
     sel_host_[j] = slot;
   }
 
+  // Close this node's copy span. The end mark goes before the selection-buffer
+  // write so the span and the bytes booked below cover the expert uploads only.
+  if (sample < kUploadSamples) {
+    UploadSample& u = upload_samples_[sample];
+    if (device::event_record(u.end, staging_))
+      u.pending = true;
+    else
+      sample = kUploadSamples;
+  }
+
   // Stamp every slot this node uses, once, and count the use of its key. A key
   // the host computes has no slot and left the pool unchanged.
   for (int64_t key : needed) {
@@ -961,15 +1018,23 @@ std::expected<void, std::string> ExpertPool::select(
   // entries found theirs resident. Bookkeeping only; residency is unchanged.
   note_routing(blocks_[block], ids, node_hits, rows);
   // Upload throughput, for the gate's byte term: only calls that moved bytes
-  // are samples (a fully resident node says nothing about bandwidth).
+  // are samples (a fully resident node says nothing about bandwidth). The bytes
+  // go to the node's completion-timed sample, booked when a later select() sees
+  // its end mark complete; the measured rate is the link's, not the issue
+  // thread's. The synchronous fallback has no copy stream, so its host span is
+  // the completion time.
   const uint64_t moved = stats_.bytes - bytes_before;
   if (moved > 0) {
-    const double dt = std::chrono::duration<double>(
-                          std::chrono::steady_clock::now() - select_t0)
-                          .count();
-    if (dt > 0.0) {
-      const double bw = double(moved) / dt;
-      upload_bw_ = upload_bw_ > 0.0 ? 0.75 * upload_bw_ + 0.25 * bw : bw;
+    if (sample < kUploadSamples) {
+      upload_samples_[sample].bytes = moved;
+    } else if (!staging_ && !graph_capturing()) {
+      const double dt = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - select_t0)
+                            .count();
+      if (dt > 0.0) {
+        const double bw = double(moved) / dt;
+        upload_bw_ = upload_bw_ > 0.0 ? 0.75 * upload_bw_ + 0.25 * bw : bw;
+      }
     }
   }
   return {};

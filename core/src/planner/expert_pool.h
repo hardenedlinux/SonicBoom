@@ -396,7 +396,22 @@ class ExpertPool {
   std::vector<uint64_t> entry_events_;
   std::vector<uint64_t> event_handles_;
   // Upload throughput: the mean bytes/s over the selection calls that moved
-  // bytes, an EWMA (alpha 0.25) of each such call's own rate.
+  // bytes, an EWMA (alpha 0.25) of each such call's copy completion span. A
+  // node's bytes are booked when a later select() finds its end mark complete,
+  // so the sample is the link's physical rate, not the host's issue rate. The
+  // span is a start/end timed-event pair on the copy stream; four slots hold the
+  // samples that can be in flight at once.
+  struct UploadSample {
+    uint64_t start = 0;
+    uint64_t end = 0;
+    uint64_t bytes = 0;
+    bool pending = false;
+  };
+  static constexpr size_t kUploadSamples = 4;
+  std::array<UploadSample, kUploadSamples> upload_samples_{};
+  // Book every completed sample; called at select() entry. The synchronous
+  // fallback has no copy stream, so it books its host span instead.
+  void collect_upload_samples();
   double upload_bw_ = 0.0;
 
   Stats stats_;

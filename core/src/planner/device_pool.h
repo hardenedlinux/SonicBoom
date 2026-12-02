@@ -151,6 +151,17 @@ uint64_t event_create();
 void event_destroy(uint64_t ev);
 bool event_record(uint64_t ev, Staging* s);
 
+// Measurement marks, as opposed to ordering marks. event_create_timed() makes
+// an event with timing enabled; recording it on a pipeline's copy stream (with
+// event_record above) places it among the copies. Create a pair, record the
+// start before the node's copies and the end after its last one, and read the
+// span later with event_elapsed_timed(): it is false while the end has not
+// completed, so a caller samples completion time (the copies' own GPU span)
+// rather than the host thread's issue time, which can be far shorter. The span
+// excludes work the copy stream waited on before the start mark.
+uint64_t event_create_timed();
+bool event_elapsed_timed(uint64_t start, uint64_t end, double* seconds);
+
 // Block until all device work is complete.
 bool synchronize();
 
