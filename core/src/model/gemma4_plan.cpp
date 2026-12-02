@@ -10226,6 +10226,7 @@ bool score_spine_cuda_prefill_trace(const Gemma4Model&,
   n_scored = 0;
   return false;  // built without CUDA: no device scoring
 }
+void spec_session_decay(planner::KvCacheSession&) {}
 #endif
 
 } // namespace sonicboom::model
