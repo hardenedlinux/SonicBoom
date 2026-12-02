@@ -2865,17 +2865,20 @@ boom_status boom_llm_prefill(boom_llm_session *session, const boom_token *tokens
 
         // The auto policy's evidence records this session's recent accept
         // pattern. It carries over a prefill that continues the session's
-        // history (the previous prompt plus the tokens generated since) and is
-        // dropped when the new prompt is not a continuation, so one
+        // history (the previous prompt plus the tokens generated since) and
+        // decays when the new prompt is not a continuation, so one
         // conversation's evidence does not steer an unrelated request. The
         // evidence only affects how many drafts are proposed and when; it
-        // never changes the emitted tokens.
-        {
+        // never changes the emitted tokens. On the CUDA path the prefill
+        // function itself owns this decision (it is also called directly by
+        // harnesses), so the decay here is only for the CPU fallback that never
+        // reaches it.
+        if (!quant::cuda_available()) {
           const std::vector<uint64_t>& history = session->kv.filled_tokens;
           const bool continuation =
               !history.empty() && n >= history.size() &&
               std::equal(history.begin(), history.end(), tokens);
-          if (!continuation) session->kv.spec_evidence.reset();
+          if (!continuation) model::spec_session_decay(session->kv);
         }
 
         // Update the stored prompt first, then remember it as the previous

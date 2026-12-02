@@ -2229,6 +2229,12 @@ struct SpecLengthPolicy {
   size_t obs_count = 0;
   size_t obs_next = 0;
   double alpha = 0.5;          // diagnostics only: accepted/drafted EMA
+  // Censoring-aware continuation estimate (plan.h: SpecCensorEst). A full run
+  // (accepted == k) is right-censored, not a sample of length k, so the gate
+  // must not price deep lengths from the window mean. This session-wide
+  // estimate replaces the reach curve's window-mean cap. The per-bucket array
+  // below answers proposals of one match length from their own rounds.
+  SpecCensorEst censor;
   int64_t warm_next = -1;      // next k to warm up, < 0 when done
   bool warm_primed = false;    // the first pass at warm_next has run
   // B7 v2 bootstrap: real drafter proposals (at the affordable depth) until
@@ -2300,6 +2306,10 @@ struct SpecLengthPolicy {
   std::array<std::array<uint32_t, kBucketWindow>, kBuckets> b_proposed{};
   std::array<std::array<uint32_t, kBucketWindow>, kBuckets> b_accepted{};
   std::array<size_t, kBuckets> b_count{};
+  // Per-bucket censoring-aware estimates: a bucket with enough observations
+  // answers proposals like it from its own accepted/rejected rounds, the same
+  // way b_proposed/b_accepted do for the reach curve.
+  std::array<SpecCensorEst, kBuckets> b_censor{};
   // Each bucket's realized gain: the tokens its verifies emitted times this
   // band's plain step, over the verify's own time, EWMA'd. The hazards say
   // whether a proposal's positions are accepted; the gain says whether
@@ -2636,6 +2646,16 @@ constexpr uint64_t kShadowSteps = 256;
 constexpr uint64_t kShadowSparseEvery = 8;
 constexpr double kShadowSparseBelow = 0.5;
 constexpr double kShadowDenseAbove = 0.75;
+
+// The closed gate scores a held proposal against the plain path's own emitted
+// tokens, one position per plain step. A long proposal (up to the full cap)
+// would hold the round open for that many steps and record a call-end
+// cut-short, so only the first kShadowEvalCap positions are scored: a prefix
+// that matches all of them is a right-censored full run of kShadowEvalCap (the
+// continuation reached at least that far), recorded as (cap, cap). This bounds
+// the shadow horizon without biasing the estimate — the censoring-aware
+// estimator reads a full run as "at least this long", not "rejected here".
+constexpr uint32_t kShadowEvalCap = 8;
 
 // SONICBOOM_SPEC_FORCE_CLOSED=1 (test seam): keep the gate closed for the whole
 // process and take the plain step. The cell must equal `off` within noise; the
@@ -3351,6 +3371,12 @@ struct SpecEvidenceSlot {
   double w_plain_us = 0.0;
   std::array<double, size_t(SpecLengthPolicy::kMax) + 1> w_verify_us{};
   SpecStopLoss loss;
+  // The censoring-aware continuation evidence and the gate's open state. Carried
+  // so a reused KV slot serves consecutive stateless turns (code-edit) without
+  // re-paying cold start; decayed, not dropped, on a non-continuing request.
+  SpecCensorEst censor;
+  std::array<SpecCensorEst, SpecLengthPolicy::kBuckets> b_censor{};
+  bool gate_open = false;
 };
 
 // The session's slot, created on first use.
@@ -3391,12 +3417,17 @@ static bool spec_evidence_load(planner::KvCacheSession& session,
   p.t_verify_us = s.t_verify_us;
   p.w_plain_us = s.w_plain_us;
   p.w_verify_us = s.w_verify_us;
+  p.censor = s.censor;
+  p.b_censor = s.b_censor;
   // The stop-loss window is the session's; its tuning (the window length) is
   // this process's.
   const size_t window = p.loss.window;
   p.loss = s.loss;
   p.loss.window = window;
-  return s.count >= kSpecBootstrapObs;
+  // The gate's open state carries only while the stop loss is not closed and
+  // the forced-closed knob is off.
+  p.gate_open = s.gate_open && !p.loss.closed() && !spec_force_closed();
+  return s.count >= kSpecBootstrapObs || s.censor.obs >= kSpecBootstrapObs;
 }
 
 static void spec_evidence_store(planner::KvCacheSession& session,
@@ -3418,7 +3449,40 @@ static void spec_evidence_store(planner::KvCacheSession& session,
   s.w_plain_us = p.w_plain_us;
   s.w_verify_us = p.w_verify_us;
   s.loss = p.loss;
+  s.censor = p.censor;
+  s.b_censor = p.b_censor;
+  s.gate_open = p.gate_open && !p.loss.closed();
 }
+
+// Decay a KV session's speculative acceptance evidence on a non-continuing
+// request (topic/file change on a reused KV slot), without discarding its
+// measured step timings or forcing a full cold start. The continuation
+// estimate halves, the per-bucket estimates halve with their sample counts,
+// and the stop-loss window clears. `gate_open` survives unless the stop loss
+// has closed, so a reused slot serves consecutive stateless code-edit turns
+// without re-paying cold start while old-topic evidence fades.
+void spec_session_decay(planner::KvCacheSession& session) {
+  if (!session.spec_evidence) return;
+  auto& s = *static_cast<SpecEvidenceSlot*>(session.spec_evidence.get());
+  s.censor.decay(0.5);
+  for (size_t b = 0; b < SpecLengthPolicy::kBuckets; ++b) {
+    s.b_censor[b].decay(0.5);
+    s.bucket_gain_n[b] /= 2;
+  }
+  s.loss.clear_window();
+  if (s.loss.closed()) s.gate_open = false;
+  // Keep s.gate_open (when not closed by stop-loss), s.ratio, s.ratio_all,
+  // s.t_plain_us, s.t_verify_us, s.w_plain_us, s.w_verify_us intact: timings
+  // belong to the model/device shape, and keeping gate_open lets a reused KV
+  // slot serve consecutive stateless code-edit turns without re-paying cold
+  // start while halving old topic evidence (a, r).
+}
+
+// Window forgetting constants for the censoring-aware estimate, sized to match
+// the existing windows: the session-wide estimate forgets over the 64-round
+// ring (kWindow), a bucket over its 16-round ring (kBucketWindow).
+constexpr double kSpecCensorForget = 63.0 / 64.0;
+constexpr double kSpecBucketForget = 15.0 / 16.0;
 
 // Record one proposal's proposal/accept outcome into the bounded window and
 // refresh the diagnostic EMA. The outcome is a real verify's, or a closed
@@ -3440,41 +3504,17 @@ static void spec_policy_observe(SpecLengthPolicy& p, size_t k, size_t accepted) 
   else
     p.full_run = 0;
   ++p.since_probe;
+  p.censor.observe(k, accepted, kSpecCensorForget);
 }
 
-// Part 2: the window's mean acceptance, the calibration scale the reach curve
-// is held to. The reach estimate keeps a proposal's block structure, but its
-// weak prior is paid once per position: summed over a 64-row proposal the
-// prior alone promises several tokens no observation supports. Measured on
-// Gemma chat: the gate opened at k = 63 on E = 8.61 against a realized 4.23
-// accepted, paying 6.3 plain steps to emit 5.2 tokens (each such verify lost
-// ~30 ms), and on a novel it opened at k = 63 from the prior alone. The
-// window's mean acceptance is the unbiased scale for proposals like these.
-static double spec_window_mean(std::span<const uint32_t> proposed,
-                               std::span<const uint32_t> accepted, int64_t k) {
-  const size_t obs = std::min(proposed.size(), accepted.size());
-  if (obs == 0 || k <= 0) return 0.0;
-  double sum = 0.0;
-  for (size_t i = 0; i < obs; ++i)
-    sum += std::min<uint32_t>(accepted[i], uint32_t(k));
-  return sum / double(obs);
-}
-
-// The estimate the decision reads: the reach curve's shape, capped at the
-// window's measured scale. With no observations the cap makes every length
-// worth exactly the plain step's one token, so the gate starts closed (Part
-// 2b) instead of opening on the neutral prior's phantom depth.
-static double spec_expectation(std::span<const uint32_t> proposed,
-                               std::span<const uint32_t> accepted, int64_t k) {
-  if (k <= 0) return 1.0;
-  const double shape = spec_expected_run(proposed, accepted, k) - 1.0;
-  return 1.0 + std::min(shape, spec_window_mean(proposed, accepted, k));
-}
-
+// The expected emitted tokens at draft length k: the censoring-aware
+// continuation estimate (plan.h: SpecCensorEst). A fully accepted short run is
+// right-censored — it says the continuation reached at least k — and the old
+// window mean read it as a sample of length k, so the gate could never learn
+// that a deeper verify pays (round 22: all 32 k=3 verifies were full runs and
+// the veto priced k=63 at E=4).
 static double spec_policy_expected(const SpecLengthPolicy& p, int64_t k) {
-  return spec_expectation(
-      std::span<const uint32_t>(p.proposed.data(), p.obs_count),
-      std::span<const uint32_t>(p.accepted.data(), p.obs_count), k);
+  return p.censor.expected_run(k);
 }
 
 // The drafter-confidence window: a bucket with enough rounds answers for a
@@ -3497,11 +3537,8 @@ static double spec_bucket_expected(const SpecLengthPolicy& p, int64_t k,
   if (p.bucket_gain_n[bucket] >= kSpecBucketMin &&
       p.bucket_gain[bucket] < 1.0 + spec_gate_margin())
     return 1.0;
-  if (p.b_count[bucket] < kSpecBucketMin) return e;
-  const size_t n = std::min(p.b_count[bucket], SpecLengthPolicy::kBucketWindow);
-  return spec_expectation(
-      std::span<const uint32_t>(p.b_proposed[bucket].data(), n),
-      std::span<const uint32_t>(p.b_accepted[bucket].data(), n), k);
+  if (p.b_censor[bucket].obs < kSpecBucketMin) return e;
+  return p.b_censor[bucket].expected_run(k);
 }
 
 // Record one proposal (a real verify, or a shadow-scored round) in its
@@ -3513,6 +3550,7 @@ static void spec_bucket_observe(SpecLengthPolicy& p, size_t bucket, size_t k,
   p.b_proposed[bucket][slot] = uint32_t(k);
   p.b_accepted[bucket][slot] = uint32_t(accepted);
   ++p.b_count[bucket];
+  p.b_censor[bucket].observe(k, accepted, kSpecBucketForget);
 }
 
 // A closed gate's scored round is evidence like a verify's, but it chose no
@@ -3536,11 +3574,12 @@ static void spec_diag_live_choice(int64_t max_k, int64_t chosen,
   if (!spec_diag_enabled()) return;
   std::fprintf(stderr,
                "[spec-choice] max_k=%lld chosen=%lld current=%lld obs=%zu "
-               "full_run=%llu t_plain=%.0f bw=%.0f hit=%.3f closed=%llu "
-               "E=",
+               "full_run=%llu a=%.2f r=%.2f q=%.4f t_plain=%.0f bw=%.0f "
+               "hit=%.3f closed=%llu E=",
                (long long)max_k, (long long)chosen, (long long)current,
-               p.obs_count, (unsigned long long)p.full_run, plain_us,
-               p.bw_live, p.hit_rate, (unsigned long long)p.loss.closed_left);
+               p.obs_count, (unsigned long long)p.full_run, p.censor.a,
+               p.censor.r, p.censor.q(), plain_us, p.bw_live, p.hit_rate,
+               (unsigned long long)p.loss.closed_left);
   for (int64_t k = 0; k <= kSpecMaxDrafts; ++k)
     std::fprintf(stderr, "%s%.2f", k ? "," : "", expected[size_t(k)]);
   std::fprintf(stderr, " c=");
@@ -4259,12 +4298,16 @@ static uint64_t run_spec_program_steps(
               if (spec_diag_enabled())
                 std::fprintf(stderr,
                              "[spec-veto] n=%zu b=%zu rounds=%zu gain=%.2f/%llu "
-                             "chosen=%lld got=%lld E_b=%.2f c=%.0f "
+                             "a=%.2f r=%.2f q=%.4f b_a=%.2f b_r=%.2f "
+                             "b_q=%.4f chosen=%lld got=%lld E_b=%.2f c=%.0f "
                              "again=%lld\n",
                              match_n, b, policy.b_count[b],
                              policy.bucket_gain[b],
                              (unsigned long long)policy.bucket_gain_n[b],
-                             (long long)chosen, (long long)k, e_b[size_t(k)],
+                             policy.censor.a, policy.censor.r, policy.censor.q(),
+                             policy.b_censor[b].a, policy.b_censor[b].r,
+                             policy.b_censor[b].q(), (long long)chosen,
+                             (long long)k, e_b[size_t(k)],
                              prices[size_t(k)], (long long)again);
               if (again > 0) {
                 policy.current_k = again;
@@ -4434,13 +4477,23 @@ static uint64_t run_spec_program_steps(
         const bool expected = L == policy.sh_base + policy.sh_pos;
         if (expected && policy.sh_pos < policy.sh_len &&
             policy.sh_drafts[policy.sh_pos] == uint64_t(next)) {
-          if (++policy.sh_pos == policy.sh_len) {
-            spec_shadow_observe(policy, policy.sh_bucket, policy.sh_len,
-                                policy.sh_len);
+          // Score only the first kShadowEvalCap positions: a prefix that
+          // matches all of them is a right-censored full run (the continuation
+          // reached at least that far), recorded as (cap, cap) — not a run that
+          // ended in a rejection.
+          const uint32_t target =
+              std::min<uint32_t>(policy.sh_len, kShadowEvalCap);
+          if (++policy.sh_pos >= target) {
+            spec_shadow_observe(policy, policy.sh_bucket, policy.sh_pos,
+                                policy.sh_pos);
             policy.sh_pending = false;
           }
         } else if (expected) {
-          spec_shadow_observe(policy, policy.sh_bucket, policy.sh_len,
+          // A miss inside the scored horizon: accepted < k is an uncensored
+          // rejection, recorded against the same k the full-run branch would
+          // have used.
+          spec_shadow_observe(policy, policy.sh_bucket,
+                              std::min<uint32_t>(policy.sh_len, kShadowEvalCap),
                               policy.sh_pos);
           policy.sh_pending = false;
         } else if (L > policy.sh_base + policy.sh_pos) {
@@ -4703,11 +4756,13 @@ static uint64_t run_spec_program_steps(
   // A shadow round the call ended inside is evidence too: the plain path
   // confirmed the round's first sh_pos drafts in order — a miss would have
   // ended the round — so a verify of the same proposal would have accepted at
-  // least that many. Recording the lower bound carries the call's measurement
-  // to the next call instead of discarding it; a round cut short is not a
-  // mis-measurement, it is an unfinished one.
+  // least that many. It is right-censored at sh_pos, so record (sh_pos,
+  // sh_pos): a full run of sh_pos, not a rejection of sh_len. Recording the
+  // lower bound carries the call's measurement to the next call instead of
+  // discarding it; a round cut short is not a mis-measurement, it is an
+  // unfinished one.
   if (adaptive && policy.sh_pending && policy.sh_pos > 0) {
-    spec_shadow_observe(policy, policy.sh_bucket, policy.sh_len, policy.sh_pos);
+    spec_shadow_observe(policy, policy.sh_bucket, policy.sh_pos, policy.sh_pos);
     policy.sh_pending = false;
   }
   // A run that ended before the warm-up finished stores what it measured; the
@@ -9887,6 +9942,16 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
   // then yields the reuse length R.
   const uint64_t common =
       (start_pos == 0) ? session.common_prefix_len(prompt) : 0;
+
+  // Spec-gate evidence is session state (plan.h). A request that reuses the
+  // whole recorded prefix continues the same text, so the acceptance estimate
+  // still describes it and the evidence carries; a request that does not
+  // either branches or changes topic, so the evidence decays rather than
+  // transfers. A fresh session holds nothing to decay. The C API's CPU fallback
+  // decays for the path that never reaches this function.
+  const bool spec_continues = start_pos == 0 && !session.filled_tokens.empty() &&
+                              common == session.filled_tokens.size();
+  if (!spec_continues) spec_session_decay(session);
 
   // Continuation policy (see plan.h). Live: a request that extends the whole
   // recorded session starts right after it, from the state the session already

@@ -741,6 +741,54 @@ double spec_break_even_near(std::span<const double> cost_us,
                             double plain_us, int64_t max_k,
                             double margin = 0.05);
 
+// Right-censored geometric continuation estimator for speculative decoding.
+// `a` accumulates accepted draft tokens; `r` accumulates rounds that ended
+// in a rejection (accepted < k). A full run (accepted == k) is right-censored
+// and adds 0 to `r`. Both `a` and `r` multiply by `forget` on each observed
+// k > 0 round so the estimate tracks workload changes over a bounded window.
+//
+// Per-token continuation probability:
+//   q = a / (a + r + 1.0)
+// Expected emitted run at draft length k:
+//   expected_run(k) = 1.0 + sum_{i=1..k} q^i
+// Notice: when a == 0 (no accepted draft observed yet, or all proposals
+// rejected at position 0), q == 0 and expected_run(k) == 1.0 (never opens on
+// a prior pseudocount alone); as k -> inf, sum q^i -> a / (r + 1).
+struct SpecCensorEst {
+  double a = 0.0;
+  double r = 0.0;
+  uint64_t obs = 0;
+
+  void observe(size_t k, size_t accepted, double forget) noexcept {
+    if (k == 0) return;
+    a = a * forget + double(accepted);
+    r = r * forget + (accepted < k ? 1.0 : 0.0);
+    ++obs;
+  }
+
+  void decay(double factor = 0.5) noexcept {
+    a *= factor;
+    r *= factor;
+  }
+
+  double q() const noexcept {
+    return a > 0.0 ? a / (a + r + 1.0) : 0.0;
+  }
+
+  double expected_run(int64_t k) const noexcept {
+    if (k <= 0 || !(a > 0.0)) return 1.0;
+    const double p_cont = q();
+    double sum = 0.0;
+    double p = 1.0;
+    for (int64_t i = 1; i <= k; ++i) {
+      p *= p_cont;
+      sum += p;
+    }
+    return 1.0 + sum;
+  }
+};
+
+
 // The realized-gain stop loss: a verify's gain is the emitted tokens times the
 // plain-step time divided by the verify's own time. Each verified round is fed
 // in; once the mean of the last `window` gains is below 1.0 the gate closes for
@@ -774,6 +822,11 @@ struct SpecStopLoss {
   bool closed() const { return closed_left > 0; }
   void clear_window();
 };
+
+// Decay a KV session's speculative acceptance evidence on a non-continuing
+// request (topic/file change on a reused KV slot), without discarding its
+// measured step timings or forcing a full cold start.
+void spec_session_decay(planner::KvCacheSession& session);
 
 // P0: the cost-cache record key and its plausibility check, exposed so a test
 // can prove that a record written by an older binary (or under a different
