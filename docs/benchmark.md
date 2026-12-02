@@ -251,8 +251,8 @@ the split at which its rows through 16K context fit this card.
 
 | model | workload | SonicBoom spec off | SonicBoom default | llama.cpp no spec | llama.cpp ngram-mod |
 |---|---|---:|---:|---:|---:|
-| Gemma 4 E4B Q5_K_M | chat | 45.3 | 42.9 | 46.5 | 46.4 |
-| Gemma 4 E4B Q5_K_M | code edit | 45.0 (45.9) | 287.0 (366.8) | 45.8 | 473.8 |
+| Gemma 4 E4B Q5_K_M | chat | 45.2 | 43.0 | 46.5 | 46.4 |
+| Gemma 4 E4B Q5_K_M | code edit | 45.0 (45.9) | 411.1 (602.1) | 45.8 | 473.8 |
 | Qwen2.5-7B Q4_K_M | chat | 39.2 | 38.0 | 42.7 | 42.5 |
 | Qwen2.5-7B Q4_K_M | code edit | 37.4 (38.5) | 316.7 (485.5) | 41.7 | 383.9 |
 | Qwen3.6-35B-A3B Q4_K_M | chat | 18.9 | 18.9 | 22.0 | 22.0 |
@@ -261,7 +261,7 @@ the split at which its rows through 16K context fit this card.
 SonicBoom's default arm is bit-identical to its own spec-off arm on all ten
 turns for every model and workload: Output Decay 0.0000%, run-to-run floor
 0.0000%. Speculation buys 8.5× on the Qwen2.5-7B code-edit aggregate (12.6×
-decode to decode), 6.4× on Gemma's (8.0× decode to decode) and 2.3× on
+decode to decode), 9.1× on Gemma's (13.1× decode to decode) and 2.3× on
 Qwen3.6's (2.5× decode to decode), and costs a little on chat, where drafting
 rarely pays.
 
