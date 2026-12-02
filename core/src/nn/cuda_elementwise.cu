@@ -511,8 +511,11 @@ __global__ void gemv_bf16_v(const uint16_t* __restrict__ W,
 // the shuffle tree are the single-row kernel's verbatim, so row i is
 // bit-identical to the grid.y launch (and to the plain decode step).
 //
-// The tile width is fixed at the verify envelope (k + 1 <= 16); a wider call
-// falls back to the per-position launches.
+// The tile width is T = kDenseReuseRows (16). A call with n_rows > 16 tiles
+// the activation rows across blockIdx.y in chunks of T (each chunk keeps the
+// exact per-row dot/FMA/shuffle reduction order of the n_rows = 1 kernel), so
+// a wide verify step still reads every weight row once per tile instead of
+// once per position.
 constexpr int kDenseReuseRows = 16;
 // Output rows per warp in the row-batched dense gemv. Each warp holds the
 // activation chunk of every verify row in registers and streams R weight rows
@@ -532,6 +535,12 @@ __global__ void gemv_dense_f32_v_reuse(const float* __restrict__ W,
   if (row0 >= rows) return;
   const int lane = threadIdx.x & 31;
 
+  const int pos0 = blockIdx.y * T;
+  if (pos0 >= n_rows) return;
+  const int local_n = min(T, n_rows - pos0);
+  x += (size_t)pos0 * (size_t)cols;
+  dst += (size_t)pos0 * (size_t)rows * (size_t)k_split;
+
   const int nv = cols >> 2;                       // float4 per row
   const int chunk_nv = (nv + k_split - 1) / k_split;
   const int v_begin = chunk * chunk_nv;
@@ -549,7 +558,7 @@ __global__ void gemv_dense_f32_v_reuse(const float* __restrict__ W,
     float4 xv[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
-      if (t < n_rows) xv[t] = xv0[(size_t)t * x_stride + (size_t)i];
+      if (t < local_n) xv[t] = xv0[(size_t)t * x_stride + (size_t)i];
     }
 #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -559,7 +568,7 @@ __global__ void gemv_dense_f32_v_reuse(const float* __restrict__ W,
       const float4 w = wv[v_begin + i];
 #pragma unroll
       for (int t = 0; t < T; ++t)
-        if (t < n_rows)
+        if (t < local_n)
           acc[r][t] = __fadd_rn(acc[r][t], dense_dot_f32_4(w, xv[t]));
     }
   }
@@ -569,7 +578,7 @@ __global__ void gemv_dense_f32_v_reuse(const float* __restrict__ W,
     if (row0 + r >= rows) continue;
 #pragma unroll
     for (int t = 0; t < T; ++t) {
-      if (t >= n_rows) break;
+      if (t >= local_n) break;
       float s = acc[r][t];
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
@@ -592,6 +601,12 @@ __global__ void gemv_bf16_v_reuse(const uint16_t* __restrict__ W,
   if (row0 >= rows) return;
   const int lane = threadIdx.x & 31;
 
+  const int pos0 = blockIdx.y * T;
+  if (pos0 >= n_rows) return;
+  const int local_n = min(T, n_rows - pos0);
+  x += (size_t)pos0 * (size_t)cols;
+  dst += (size_t)pos0 * (size_t)rows * (size_t)k_split;
+
   const int nv = cols >> 3;                       // uint4 (8 bf16) per row
   const int chunk_nv = (nv + k_split - 1) / k_split;
   const int v_begin = chunk * chunk_nv;
@@ -609,7 +624,7 @@ __global__ void gemv_bf16_v_reuse(const uint16_t* __restrict__ W,
     float4 xa[T], xb[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
-      if (t < n_rows) {
+      if (t < local_n) {
         xa[t] = xv0[(size_t)t * x_stride + (i << 1)];
         xb[t] = xv0[(size_t)t * x_stride + (i << 1) + 1];
       }
@@ -622,7 +637,7 @@ __global__ void gemv_bf16_v_reuse(const uint16_t* __restrict__ W,
       const uint4 w = wv[v_begin + i];
 #pragma unroll
       for (int t = 0; t < T; ++t)
-        if (t < n_rows)
+        if (t < local_n)
           acc[r][t] = __fadd_rn(acc[r][t], dense_dot_bf16_8(w, xa[t], xb[t]));
     }
   }
@@ -632,7 +647,7 @@ __global__ void gemv_bf16_v_reuse(const uint16_t* __restrict__ W,
     if (row0 + r >= rows) continue;
 #pragma unroll
     for (int t = 0; t < T; ++t) {
-      if (t >= n_rows) break;
+      if (t >= local_n) break;
       float s = acc[r][t];
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
@@ -3402,10 +3417,11 @@ bool rope_neox_heads_dev_pos(float* x, int head_dim, int heads,
   return cudaGetLastError() == cudaSuccess;
 }
 
-// `n_rows` > 1 is the verify step's multi-position form: one launch over a tile
-// of activation rows. The weight is uploaded once and each warp reads its weight
-// block once for the whole tile (gemv_dense_f32_v_reuse); the per-position
-// launch form remains for tiles wider than the verify envelope.
+// `n_rows` > 1 is the verify step's multi-position form: one launch over the
+// activation rows, tiled in chunks of T across blockIdx.y when n_rows > T. The
+// weight is uploaded once and each warp reads its weight block once per tile
+// (gemv_dense_f32_v_reuse), so every weight row is read once per chunk rather
+// than once per position.
 bool matvec_f32_dev(std::span<const float> W, int cols, const float* x,
                     float* y, int rows, int n_rows) {
   if (!available()) return false;
@@ -3415,7 +3431,7 @@ bool matvec_f32_dev(std::span<const float> W, int cols, const float* x,
   if (!d_w) return false;
   if ((cols & 3) == 0) {
     const int k_split = gemv_k_split(rows);
-    if (n_rows > 1 && n_rows <= kDenseReuseRows) {
+    if (n_rows > 1) {
       float* dst = y;
       float* partial = nullptr;
       if (k_split > 1) {
@@ -3431,9 +3447,11 @@ bool matvec_f32_dev(std::span<const float> W, int cols, const float* x,
       const int n_warps_needed = rows * k_split;
       const int R = n_warps_needed >= 8192 ? 2 : 1;
       const int row_tiles = (rows + R - 1) / R;
-      const dim3 grid(gemv_grid(row_tiles, k_split));
+      const int T = n_rows <= 2 ? 2 : n_rows <= 4 ? 4 : n_rows <= 8 ? 8
+                                : kDenseReuseRows;
+      const int y_tiles = (n_rows + T - 1) / T;
+      const dim3 grid(gemv_grid(row_tiles, k_split), y_tiles);
       const int block = kGemvWarpsPerBlock * 32;
-      const int T = n_rows <= 2 ? 2 : n_rows <= 4 ? 4 : n_rows <= 8 ? 8 : 16;
       BOOM_NOTE_LAUNCH(gemv_dense_f32_v_reuse, grid, block, 0, cur_stream());
 #define BOOM_LAUNCH_REUSE(RR, TT)                                              \
   gemv_dense_f32_v_reuse<RR, TT><<<grid, block, 0, cur_stream()>>>(                          \
@@ -3499,7 +3517,7 @@ bool matvec_bf16_dev(std::span<const uint16_t> W, int cols, const float* x,
   if (!d_w) return false;
   if ((cols & 7) == 0) {
     const int k_split = gemv_k_split(rows);
-    if (n_rows > 1 && n_rows <= kDenseReuseRows) {
+    if (n_rows > 1) {
       float* dst = y;
       float* partial = nullptr;
       if (k_split > 1) {
@@ -3515,9 +3533,11 @@ bool matvec_bf16_dev(std::span<const uint16_t> W, int cols, const float* x,
       const int n_warps_needed = rows * k_split;
       const int R = n_warps_needed >= 8192 ? 2 : 1;
       const int row_tiles = (rows + R - 1) / R;
-      const dim3 grid(gemv_grid(row_tiles, k_split));
+      const int T = n_rows <= 2 ? 2 : n_rows <= 4 ? 4 : n_rows <= 8 ? 8
+                                : kDenseReuseRows;
+      const int y_tiles = (n_rows + T - 1) / T;
+      const dim3 grid(gemv_grid(row_tiles, k_split), y_tiles);
       const int block = kGemvWarpsPerBlock * 32;
-      const int T = n_rows <= 2 ? 2 : n_rows <= 4 ? 4 : n_rows <= 8 ? 8 : 16;
       BOOM_NOTE_LAUNCH(gemv_bf16_v_reuse, grid, block, 0, cur_stream());
 #define BOOM_LAUNCH_REUSE(RR, TT)                                              \
   gemv_bf16_v_reuse<RR, TT><<<grid, block, 0, cur_stream()>>>(                          \
