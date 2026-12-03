@@ -14,8 +14,9 @@ from different harnesses cannot separate the engine from the workload shape.
 
 | published metric | owning harness | engines it runs | what it fixes |
 |---|---|---|---|
-| code-edit rate, Output Decay, run-to-run floor | the Output Decay harness, through `tools/community-bench.sh --od` | SonicBoom spec off / default; llama.cpp no spec / ngram-mod; PolyStrata off / on | one frozen ten-turn prompt set, one rendered-bytes and token-id snapshot for every engine, OD by text bytes |
-| chat rate, Output Decay, run-to-run floor | the same harness, chat prompt set | the same engines | the same, over ten fixed general prompts at a 512-token budget |
+| code-edit rate | `tools/bench.sh --spec` (`codeedit-chat.scm` in-process on SonicBoom; `llama-codeedit.scm --chat` + `llama-server` on llama.cpp) | SonicBoom spec off / auto; llama.cpp no spec / ngram-mod | ten frozen edit requests, each one chat-templated user message, one generation length per turn; decode-only, the median of the turns' rates (pooled also printed) on both engines |
+| code-edit and chat Output Decay, run-to-run floor | the Output Decay harness, through `tools/community-bench.sh --od` | SonicBoom spec off / default; llama.cpp no spec / ngram-mod; PolyStrata off / on | one frozen ten-turn prompt set, one rendered-bytes and token-id snapshot for every engine, OD by text bytes |
+| chat rate | the same harness, chat prompt set | the same engines | the same, over ten fixed general prompts at a 512-token budget |
 | decode at depth: `tg64`, d512, d4096, d16384, d32768 | `tools/community-bench.sh` (`longctx_bench`; `llama-bench` on the llama.cpp side) | SonicBoom, llama.cpp | one whole-call definition at each depth, speculation off |
 | prefill whole-call: pp512, pp2048, pp8192 | `tools/community-bench.sh` (`prefill_bench`; `llama-bench -p n -n 0`) | SonicBoom, llama.cpp | `N / t_N` from position 0, the same definition as llama-bench `avg_ts` |
 | agent multi-turn session trace | `workload_bench --workload codeedit` | SonicBoom | per-turn TTFT, decode and wall time over a sequence of edit requests in one session |
@@ -33,8 +34,17 @@ numbers are never mistaken for the cross-engine code-edit row.
 
 ## Running a cross-engine row
 
-The Output Decay harness is the only cross-engine owner of the code-edit and
-chat rows. It lives with the engine runners, outside this tree, and
+The code-edit rate row is owned by `tools/bench.sh --spec`: SonicBoom runs
+in-process through `codeedit-chat.scm` and the public C ABI (the Guile
+binding's real backend, no HTTP), llama.cpp through `llama-server --chat`,
+both on the same ten frozen requests rendered by the model's own chat template
+and the same per-turn generation lengths. Decode time starts when prefill
+returns, the definition llama-server reports as `predicted_ms`; the published
+figure is the median of the ten turns' decode-only rates, and the pooled rate
+over the ten turns is printed beside it.
+
+The Output Decay harness owns the published Output Decay rows and the chat
+rows. It lives with the engine runners, outside this tree, and
 `community-bench.sh` drives it:
 
 ```sh
@@ -54,10 +64,11 @@ prompt snapshot is rendered and tokenized by llama-server's own template, so it
 is the authority every engine is checked against. PolyStrata is run when
 `--poly-strata` or `SONICBOOM_POLYSTRATA_BIN` names its binary.
 
-The `--spec` step that `community-bench.sh` already runs prints the SonicBoom
-arms' OD and floor from `tools/output-decay` for the same prompt set. It is the
-quick, local check; the `--od` step is the one whose rows are published,
-because it runs every engine through the same snapshot.
+The `--spec` step that `community-bench.sh` already runs is the published
+code-edit rate row, and it prints the SonicBoom arms' OD and floor from
+`tools/output-decay` for the same prompt set. The `--od` step is the published
+Output Decay record: it runs every engine through one rendered snapshot,
+including llama.cpp's ngram-mod decay.
 
 ## Prompt sets and Output Decay
 

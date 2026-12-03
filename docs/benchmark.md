@@ -116,7 +116,8 @@ GPU, one quant file.
 
 The decode and prefill tables below cover two language models: Gemma 4 E4B
 (d64 dense) and Qwen2.5-7B-Instruct-1M (d128 grouped-query attention, GQA-7).
-The code-editing table adds Qwen3.6-35B-A3B (routed experts). The Gemma table
+The code-editing table covers Gemma 4 E4B and Qwen2.5-7B; Qwen3.6-35B-A3B
+(routed experts) appears in the chat rows. The Gemma table
 below was recorded with the Q3_K_M file; the file the tools default to, and the
 model list in [Conditions](#conditions), name Q5_K_M. The prefill rows in these
 two tables were recorded under the pre-round-14 per-token definition and are
@@ -188,20 +189,25 @@ remaining gap, and it is where the next prefill work lands.
 The code-editing measurement is ten frozen edit requests in
 [`tools/bench/codeedit`](../tools/bench/codeedit). `manifest.tsv` lists each
 turn's index, source path, sha256 and `add_special` flag; `NN.instruction` is
-the edit request and `NN.file` the pasted source. A turn's prompt is the
-instruction bytes followed by the file bytes (only the first turn carries a
-special token), and its generation length is the pasted file's own token count,
-so the reply has to return the whole file.
+the edit request and `NN.file` the pasted source. A turn is one user message —
+the instruction text followed by the file text — rendered through the model's
+own chat template exactly as the shipped server renders it, and its generation
+length is the pasted file's own token count, so the reply has to return the
+whole file.
 
-`codeedit_bench` runs the turns through the public C ABI on one session
-(`--warm-session`, `--warmup`, greedy, seed 1234), two prefills per turn the
-way a stateless request API re-sends the file: prefill(prompt), decode one
-token, prefill(prompt + that token), decode the file's token count. The
-speculative arm is chosen with `SONICBOOM_SPEC=off|auto`; `--ctx-only` prints
-the smallest context that holds the largest request with its generation,
-`max_t(prompt_tokens_t + gen_tokens_t + 1) + 2`.
+`tools/bench/codeedit-chat.scm` runs the turns in-process through the Guile
+binding's real backend (the public C ABI, no HTTP) on one session, greedy,
+seed 1234: prefill the rendered prompt, then decode the file's token count.
+Decode time starts when prefill returns, the definition llama-server reports
+as `predicted_ms`, so the two engines are timed from the same point. The
+speculative arm is chosen with `SONICBOOM_SPEC=off|auto`. Each turn prints its
+prompt length, generation length, decode time and a cumulative token hash, and
+each rep prints the pooled rate over the ten turns; the published figure is
+the median of the ten turns' decode-only rates, which `bench.sh` computes for
+every arm.
 
-`tools/bench/llama-codeedit.scm` runs the same requests through llama-server:
+`tools/bench/llama-codeedit.scm --chat` runs the same turns through
+llama-server:
 
 ```sh
 llama-server -m GGUF -ngl 99 -fa on -np 1 --no-webui --seed 1234 \
@@ -209,61 +215,74 @@ llama-server -m GGUF -ngl 99 -fa on -np 1 --no-webui --seed 1234 \
 ```
 
 with every other speculative option at its server default. Each turn posts to
-`/completion` with `temperature` 0, `top_k` 1, `top_p` 1.0, `min_p` 0.0,
-`repeat_penalty` 1.0, `seed` 1234, `cache_prompt` true, `ignore_eos` true,
-`stream` true, the manifest's `add_special`, and the turn's `n_predict`;
-`prompt_n`, `predicted_n` and `predicted_ms` are read from the reply's
-`timings`.
+`/v1/chat/completions` with the turn as the sole user message, `temperature`
+0, `top_k` 1, `top_p` 1.0, `min_p` 0.0, `repeat_penalty` 1.0, `seed` 1234,
+`cache_prompt` true, the file's token count as `max_tokens`, and stops at the
+turn-end token; `prompt_n`, `predicted_n` and `predicted_ms` are read from the
+reply's `timings`. Before a turn is timed, the server renders the same message
+through `/apply-template` and tokenizes it through `/tokenize`, so both engines
+are shown to receive the same request. The context `tools/bench.sh --spec`
+passes is `codeedit_bench --ctx-only`'s smallest raw context plus 128 tokens of
+template margin.
 
-The arms are SonicBoom spec off (1 rep, deterministic), SonicBoom spec auto
-(`--runs` reps), llama.cpp no spec (1 rep) and llama.cpp ngram-mod (`--runs`
-reps, a fresh server per rep because the n-gram container is per server).
-Identity is per turn: a SonicBoom auto rep is identical to the off arm when all
-ten token hashes match, and a llama.cpp ngram-mod rep is identical when all ten
-generated texts match the no-spec arm byte for byte. `tools/bench.sh MODEL
---spec` runs all four arms and prints the table.
+The arms are SonicBoom spec off and spec auto and, unless `--no-llama`,
+llama.cpp no spec and ngram-mod, each `--runs` times (ngram-mod starts a fresh
+server per rep because the n-gram container is per server). Identity is per
+turn: a SonicBoom auto rep is identical to the off arm when all ten token
+hashes match, and a llama.cpp ngram-mod rep is identical when all ten generated
+texts match the no-spec arm byte for byte. `tools/bench.sh MODEL --spec` runs
+all four arms and prints the table.
 
 The same table carries the SonicBoom arms' Output Decay. Each SonicBoom rep
-also writes every turn's generated text (`codeedit_bench --out DIR`, one file
-per turn under `DIR/repR/`), and [`tools/output-decay`](../tools/output-decay)
-compares the spec-off and spec-auto rep 0 directories turn by turn over text
-bytes — the [Output Decay](output-decay.md) definition, not a token-id
-surrogate. The row next to the auto arm's rate is OD auto vs off (0% means the
-accelerated answer is byte-for-byte the plain one), and the line under the
-table is the run-to-run floor: the same comparison between two auto reps, the
-engine's own reproducibility with no setting changed. `--runs 1` measures no
-floor; the default `--runs 3` does. llama.cpp's arms are not given an OD
-column here: its outputs are already compared against its own no-spec run by
-the identity count.
+writes every turn's generated text (`--out DIR`, one file per turn under
+`DIR/repR/`), and [`tools/output-decay`](../tools/output-decay) compares the
+spec-off and spec-auto rep 0 directories turn by turn over text bytes — the
+[Output Decay](output-decay.md) definition, not a token-id surrogate. The row
+next to the auto arm's rate is OD auto vs off (0% means the accelerated answer
+is byte-for-byte the plain one), and the line under the table is the
+run-to-run floor: the same comparison between two auto reps, the engine's own
+reproducibility with no setting changed. `--runs 1` measures no floor; the
+default `--runs 3` does. llama.cpp's arms are not given an OD column here: its
+outputs are already compared against its own no-spec run by the identity
+count.
+
+`codeedit_bench` (the same turn set with the raw, unwrapped prompt) remains the
+release gate's own instrument; its numbers are not a cross-engine row.
 
 ### Published numbers
 
-The cross-engine code-edit and chat rows are the Output Decay harness's
-([benchmarks.md](benchmarks.md)); one rendered prompt snapshot feeds every
-engine, and SonicBoom's arms are measured through its own OpenAI-compatible
-server. Medians over the harness's runs. SonicBoom's code-edit cells are the
-server aggregate — generated tokens over the summed wall time from each
-request to its last streamed token, time to first token included — with the
-decode-side rate in parentheses; llama.cpp's cells are decode only
-(`predicted_n / predicted_ms`). Chat cells are request-to-last-token
-aggregates on both engines. The Qwen3.6 llama.cpp cells use `--n-cpu-moe 30`,
-the split at which its rows through 16K context fit this card.
+The code-edit rows are `tools/bench.sh --spec`'s ([benchmarks.md](benchmarks.md)):
+SonicBoom runs in-process through the Guile binding's real backend (the public
+C ABI, no HTTP), llama.cpp through `llama-server --chat`, on the same ten
+frozen turns, each one user message rendered through the model's own chat
+template. Decode time starts when prefill returns, the definition llama-server
+reports as `predicted_ms`; each cell is the median of the ten turns' decode-only
+rates, and every arm ran three times (the pooled rate is printed beside it).
 
-| model | workload | SonicBoom spec off | SonicBoom default | llama.cpp no spec | llama.cpp ngram-mod |
-|---|---|---:|---:|---:|---:|
-| Gemma 4 E4B Q5_K_M | chat | 45.2 | 43.0 | 46.5 | 46.4 |
-| Gemma 4 E4B Q5_K_M | code edit | 45.0 (45.9) | 411.1 (602.1) | 45.8 | 473.8 |
-| Qwen2.5-7B Q4_K_M | chat | 39.2 | 38.0 | 42.7 | 42.5 |
-| Qwen2.5-7B Q4_K_M | code edit | 37.4 (38.5) | 316.7 (485.5) | 41.7 | 383.9 |
-| Qwen3.6-35B-A3B Q4_K_M | chat | 18.9 | 18.9 | 22.0 | 22.0 |
-| Qwen3.6-35B-A3B Q4_K_M | code edit | 14.7 (16.1) | 34.3 (39.8) | 23.3 | 35.0 |
+| model | SonicBoom spec off | SonicBoom default | llama.cpp no spec | llama.cpp ngram-mod |
+|---|---:|---:|---:|---:|
+| Gemma 4 E4B Q5_K_M | 46.3 | 657.3 | 45.5 | 471.3 |
+| Qwen2.5-7B Q4_K_M | 38.8 | 518.6 | 41.6 | 376.2 |
 
 SonicBoom's default arm is bit-identical to its own spec-off arm on all ten
-turns for every model and workload: Output Decay 0.0000%, run-to-run floor
-0.0000%. Speculation buys 8.5× on the Qwen2.5-7B code-edit aggregate (12.6×
-decode to decode), 9.1× on Gemma's (13.1× decode to decode) and 2.3× on
-Qwen3.6's (2.5× decode to decode), and costs a little on chat, where drafting
-rarely pays.
+turns for both models: Output Decay 0.0000%, run-to-run floor 0.0000%.
+Speculation buys 13.4× on Qwen2.5-7B's decode (38.8 → 518.6 tok/s) and 14.2×
+on Gemma 4 E4B's (46.3 → 657.3). Qwen3.6-35B-A3B's code-edit row predates this
+basis and is not re-published; its chat row is below.
+
+The chat rows are the Output Decay harness's: one rendered prompt snapshot
+feeds every engine, each cell is the request-to-last-token aggregate with time
+to first token included, and the budget is 512 tokens. The Qwen3.6 llama.cpp
+cells use `--n-cpu-moe 30`, the split at which its rows through 16K context fit
+this card.
+
+| model | SonicBoom spec off | SonicBoom default | llama.cpp no spec | llama.cpp ngram-mod |
+|---|---:|---:|---:|---:|
+| Gemma 4 E4B Q5_K_M | 45.2 | 43.0 | 46.5 | 46.4 |
+| Qwen2.5-7B Q4_K_M | 39.2 | 38.0 | 42.7 | 42.5 |
+| Qwen3.6-35B-A3B Q4_K_M | 18.9 | 18.9 | 22.0 | 22.0 |
+
+On chat, where drafting rarely pays, speculation costs a little.
 
 llama.cpp's ngram-mod changes its own plain output: Gemma 11.93% mean /
 12.30% pooled of reply bytes (turns 01 and 07; 13.26% / 13.44% excluding
@@ -275,9 +294,9 @@ spelling); the harness reports them separately rather than silently.
 llama.cpp's run-to-run floor is 0.0000% on every row, so that decay is the
 speculation, not noise.
 
-The numbers above are the published rows; `tools/bench.sh --spec` (described
-above) is the quick local check, and its SonicBoom arms carry the same Output
-Decay and floor.
+The numbers above are the published rows; `tools/bench.sh MODEL --spec` prints
+the code-edit rows on your GPU, and the Output Decay harness prints the chat
+and Output Decay rows.
 
 ## Server streaming
 
@@ -296,8 +315,8 @@ editing measurement) goes as the sole user message and the chat template owns
 the special tokens. The request is greedy (`temperature` 0, `top_k` 1), streams
 (`stream` true), and asks for usage (`stream_options.include_usage`): a turn's
 generated-token count is the server's own `completion_tokens`, not a count of
-chunks. Each turn's `max_tokens` is the pasted file's token count from
-`codeedit_bench`, the same source `tools/bench.sh --spec` uses.
+chunks. Each turn's `max_tokens` is the pasted file's own token count, the
+same per-turn budget the code-edit row uses.
 
 The arms are SonicBoom spec off (`SONICBOOM_SPEC=off`) and default (unset, the
 startup probe decides). Each arm runs `--runs` (default 3) fresh server
@@ -353,7 +372,7 @@ on/off on the public models).
 | Host | Desktop, Ubuntu 24.04, Linux 6.8, x86-64, g++-13, build type Release |
 | Gemma model | [`unsloth/gemma-4-e4b-it-GGUF`](https://huggingface.co/unsloth/gemma-4-e4b-it-GGUF) → `gemma-4-E4B-it-Q5_K_M.gguf` (5,481,798,784 bytes, sha256 `a5d6e634db151368d2caa4270fd32ab604d96c2d1291950586989f46d8e17d36`) |
 | Qwen2.5-7B model | [`ngxson/Qwen2.5-7B-Instruct-1M-Q4_K_M-GGUF`](https://huggingface.co/ngxson/Qwen2.5-7B-Instruct-1M-Q4_K_M-GGUF) → `qwen2.5-7b-instruct-1m-q4_k_m.gguf` (4,683,073,888 bytes, sha256 `6dba997502a27b5f0c840346f45d9d62c0a04e6eb3cf72adc6c7ceb18804f380`) |
-| llama.cpp | commit `43fe9c64281`, CUDA 13.0 build (`build-cuda13`), `llama-bench -ngl 99` |
+| llama.cpp | commit `43fe9c642`, CUDA 13.0 build (`build-cuda13`), `llama-bench -ngl 99` |
 | SonicBoom build | `tools/sb-report.sh`: git commit, CUDA archs actually compiled, LLVM version |
 
 The comparison is against llama.cpp at the commit above; newer versions may be
