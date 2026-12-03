@@ -1,8 +1,10 @@
 # Scope
 
-SonicBoom v0.0.6 is a working runtime, not a drop-in replacement for
-llama.cpp. It adds speculative decoding through every entry point — the C ABI,
-Guile and the OpenAI-compatible server — to the v0.0.5 runtime. Its limits:
+SonicBoom v0.1.0 is a working runtime, not a drop-in replacement for
+llama.cpp. It adds routed-expert and hybrid recurrent models (Qwen3.6-35B-A3B,
+with experts streamed from pinned host memory on an 8 GB card), a reproducible
+serving API, and a generated documentation site to the v0.0.6 runtime. Its
+limits:
 
 - **Three benchmarked language-model families:** Gemma 4 E4B-it Q5_K_M,
   Qwen2.5-7B-Instruct-1M Q4_K_M and Qwen3.6-35B-A3B Q4_K_M. All run end to
@@ -82,7 +84,7 @@ Guile and the OpenAI-compatible server — to the v0.0.5 runtime. Its limits:
   `boom_build_info()` / `tools/sb-report.sh`, so a binary never has to be taken on
   trust about which SMs it contains. One community report ran on an RTX 4060 Ti
   (Ada) with decode tokens identical to the sm_86 results, see the README's
-  *Community results*. A CPU path exists but is a reference implementation, not
+  *Thanks* section. A CPU path exists but is a reference implementation, not
   a fast one.
 - **Sampling:** greedy is the zero-valued default and stays bit-identical to
   the historical argmax path. `boom_llm_sampling` adds seeded temperature, top-k,

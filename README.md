@@ -10,6 +10,9 @@ llama.cpp's fastest speculative mode. Its output is identical, bit for bit,
 with speculation on or off; llama.cpp's differs from its own plain output on
 2 of the 10 turns.
 
+It also runs Qwen3.6-35B-A3B — 35B parameters, 3B active, 20.5 GB of weights —
+on the same 8 GB card, streaming its experts from pinned host memory.
+
 SonicBoom is written from the ground up in C++ and CUDA, exposed through a
 stable C ABI, with GNU Guile as its first-class language. No Python
 interpreter, pip or wheel tree is involved in inference.
@@ -53,15 +56,15 @@ floor; llama.cpp is at 11.93% on Gemma 4 E4B and 10.36% on Qwen2.5-7B.
 
 | Workload | SonicBoom | llama.cpp | Ratio |
 |---|---:|---:|---:|
-| Decode, context 512 | 40.6 tok/s | 43.3 tok/s | 0.94× |
+| Decode, context 512 | 40.6 tok/s | 43.2 tok/s | 0.94× |
 | Decode, context 4K | 38.3 tok/s | 41.4 tok/s | 0.92× |
 | Prefill, 512-token prompt | 1600 tok/s | 1594 tok/s | 1.00× |
 | Prefill, 8K-token prompt | 1008 tok/s | 1425 tok/s | 0.71× |
 
 Both runtimes run the same GGUF on the same machine: RTX 3050 8 GB (sm_86),
-Ryzen 5 5500, llama.cpp `43fe9c642` with `-ngl 99 -fa on`. Each figure is the
-median of its harness's process runs. Prefill is wall-clock time for the whole
-prompt.
+Ryzen 5 5500, llama.cpp `43fe9c642` with `-ngl 99 -fa on`. Each figure in the
+general-inference table is the median of its harness's process runs. Prefill is
+wall-clock time for the whole prompt.
 
 ¹ The code-editing workload is ten turns, each asking for an edit of a
 100–300-line source file; generation is greedy, as long as the file. Each turn
@@ -79,7 +82,9 @@ that owns it: the code-edit, decode and prefill rows from `tools/bench.sh`
 figures from the Output Decay harness. Model files, checksums and the
 long-context tiers are in [docs/benchmark.md](docs/benchmark.md). Models under
 2B parameters are no longer benchmarked, because they have little practical
-use. Qwen3.6-35B-A3B runs as well.
+use. Qwen3.6-35B-A3B, a 35B-parameter routed-expert model, runs on the same
+8 GB card with its experts streamed from host memory: 18.9 tok/s on the
+512-token chat set against llama.cpp's 22.0.
 
 ## Reproducible
 
@@ -95,18 +100,42 @@ another machine with the same GPU. Batched execution is not covered yet.
 
 Details: [docs/reproducibility.md](docs/reproducibility.md).
 
-## What's new in v0.0.6
+## What's new in v0.1.0
 
-- Speculative decoding runs through every entry point: the C ABI, Guile and
-  the OpenAI-compatible server, which makes one decode call per reply and
-  streams verified tokens as they are accepted.
-- `tools/bench.sh --spec` reproduces the code-editing comparison against
-  llama-server on your own GPU, and `--tune-export` / `--tune-import` carry the
-  warm-up table between machines.
-- Speculative decoding is on by default and verifies up to 64 drafted tokens
-  per step; a long-match drafter targets code and document edits.
-- Grammar- and JSON-constrained decoding computes only the LM-head rows the
-  grammar allows.
+- **Routed-expert models on one card.** Qwen3.6-35B-A3B runs on the 8 GB
+  card: its experts stream from pinned host memory by direct DMA through a
+  bounded device pool, with prefetch of predicted experts, least-used
+  eviction and a device-memory ledger. Its gated-delta-net blocks run on new
+  CPU and CUDA scan kernels with per-sequence state, checkpointed at prefill
+  segment boundaries.
+- **A speculative gate that prices itself.** Auto prices each verify against
+  the plain step it replaces and learns the cost curve from the requests it
+  sees. Verify rows tile past 16 tokens, routed-expert verify rows run
+  grouped and bit-identically, and a verify that cannot allocate falls back to
+  the plain step.
+- **Reproducible replies.** The server keys a reply to a seed and reports the
+  fingerprint — engine, build, GPU, driver, tune table and model — inside
+  which the same request gives the same bytes. `--replay-store` with
+  `POST /sonicboom/replay/:id` regenerates a stored reply, and
+  `tools/repro-conformance` checks any OpenAI-compatible server the same way.
+  Every reply also carries its own timing.
+- **Serving.** Sampling parameters travel over HTTP and the reply carries the
+  seed it was drawn with; one model stays resident on the device and switches
+  on request; image generation streams its steps and can be cancelled.
+- **A documentation site.** Generated from the sources, with full-text search
+  over pages and symbols, extracted reference pages for every Guile module, a
+  PyTorch-name lookup, and the models-tested record. `ctest -L docs` keeps the
+  docstrings, examples, name map and site consistent.
+- **One harness per metric.** `tools/community-bench.sh` runs the canonical
+  comparison into one log; the code-edit rate is in-process, chat-templated
+  and decode-only, reproducible with `tools/bench.sh --spec`; Output Decay has
+  its own harness, tool and charts; `tools/bench-toolcall.sh` covers
+  constrained JSON tool calls.
+- **A smaller binary surface.** Every exported C symbol carries the `boom_`
+  prefix, and implementation symbols are hidden from the dynamic table of
+  `libsonicboom.so`.
+- **CUDA 13.0** is the default toolkit, and the build targets the host GPU's
+  architecture as SASS.
 
 ## Quick start
 
@@ -217,11 +246,15 @@ The server's streamed code-edit rate is
 `tools/bench-serve.sh MODEL --runs 3`; it is listed separately, not as a ratio
 against llama.cpp. The protocols are described in
 [docs/benchmarks.md](docs/benchmarks.md) and
-[docs/benchmark.md](docs/benchmark.md#code-editing). Post your run in the
-[v0.0.6 results issue]({{ISSUE_URL}}); earlier runs are in issues
+[docs/benchmark.md](docs/benchmark.md#code-editing). Post your run under the
+`benchmark` label in
+[the issue tracker](https://github.com/hardenedlinux/SonicBoom/issues?q=is%3Aissue+label%3Abenchmark);
+earlier runs are in issues
 [#1](https://github.com/hardenedlinux/SonicBoom/issues/1),
-[#2](https://github.com/hardenedlinux/SonicBoom/issues/2) and
-[#3](https://github.com/hardenedlinux/SonicBoom/issues/3).
+[#2](https://github.com/hardenedlinux/SonicBoom/issues/2),
+[#3](https://github.com/hardenedlinux/SonicBoom/issues/3),
+[#4](https://github.com/hardenedlinux/SonicBoom/issues/4) and
+[#5](https://github.com/hardenedlinux/SonicBoom/issues/5).
 
 ### Build the documentation
 
@@ -249,6 +282,10 @@ also surfaced the CUDA 12.9/13.x build and benchmark-harness fixes.
 - **Runtime.** Each decode step is one CUDA Graph replay, with an on-device KV
   cache and exact prefix reuse: a continued prompt gives the same tokens as
   recomputing it from scratch.
+- **Models.** Dense and routed-expert families run through the same planner
+  and backends. Qwen3.6-35B-A3B streams its experts from pinned host memory
+  through a bounded device pool, and its recurrent blocks carry per-sequence
+  state across prefill segments.
 - **Kernels.** SonicBoom's own attention kernels (`boom_fattn` for prefill,
   `boom_fdec` for decode and verification) and ggml-derived quantized
   matmuls. 8.8% of the engine's code is line-identical to llama.cpp (commit

@@ -152,10 +152,9 @@ continuation is token-identical to a full prefill (`test_guarantees` covers the
 public contract; the exhaustive prefix-length sweep is an engine regression
 suite maintained separately).
 
-The v0.0.3 values for the two original families are kept in the
-[README numbers table](../README.md#numbers) so the release-over-release change
-stays visible; the doc here reports the latest published measurement of each
-model (Gemma 4 from v0.0.4; Qwen2.5-7B from the v0.0.6 run).
+The doc here reports the latest published measurement of each model (Gemma 4
+from v0.0.4; Qwen2.5-7B from the v0.0.6 run); the current release's code-edit
+and chat rows are in [Code editing](#code-editing).
 
 SM clock medians over the published runs: 1927 MHz (Gemma, v0.0.4), 1867 MHz
 (Qwen2.5-7B, code-edit run) and 1882 MHz (Qwen2.5-7B, long-context run); the
