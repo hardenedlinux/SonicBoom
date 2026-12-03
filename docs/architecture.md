@@ -141,7 +141,7 @@ SonicBoom ports a small set of kernels from ggml/llama.cpp under the MIT
 license. They live in `ggml_derived/` directories, with the details in
 [`NOTICE`](../NOTICE) and [`LICENSES/ggml-MIT.txt`](../LICENSES/ggml-MIT.txt).
 
-About 10% of the engine's code is identical to llama.cpp (commit `43fe9c642`),
+8.8% of the engine's code is line-identical to llama.cpp (commit `43fe9c642`),
 counted as lines that sit in runs of four or more lines matching upstream
 (`tools/provenance/ggml-share.py`). Almost all of it is the quantized
 matrix-multiplication kernels in `core/src/quant/ggml_derived/`, which holds

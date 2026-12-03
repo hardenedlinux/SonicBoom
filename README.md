@@ -251,8 +251,8 @@ also surfaced the CUDA 12.9/13.x build and benchmark-harness fixes.
   recomputing it from scratch.
 - **Kernels.** SonicBoom's own attention kernels (`boom_fattn` for prefill,
   `boom_fdec` for decode and verification) and ggml-derived quantized
-  matmuls. About 10% of the engine's code is identical to llama.cpp, almost
-  all of it these matmuls (measured by
+  matmuls. 8.8% of the engine's code is line-identical to llama.cpp (commit
+  `43fe9c642`), almost all of it these matmuls (measured by
   [tools/provenance](tools/provenance/README.md)). The ggml code is
   MIT-attributed in [NOTICE](NOTICE) and is not linked as a dependency.
 - **Compiler.** An MLIR dialect, Boom IR, that lowers fused glue kernels
