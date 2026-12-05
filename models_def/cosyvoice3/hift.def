@@ -1,0 +1,287 @@
+(model-def
+  :version 1
+  :name "cosyvoice3-hift"
+  :params ((B 1) (T 178) (L 85440))
+  :inputs
+    ( (mel float32 (B 80 T)) (noise float32 (B L 9)) )
+  :outputs ((wav float32 (B 1 L)))
+  :ops
+    (
+      (define-op leaky (a s)
+        (sub (relu a)
+          (mul (relu (mul a (weight "sb.neg_one" float32 (1)))) s)
+        )
+      )
+      (define-op snake (x a ai)
+        (let
+          ( (s (sin (mul x a))) )
+          (add x (mul (mul s s) ai))
+        )
+      )
+      (define-op cconv (x wn bn C ci k pad dil)
+        (conv1d (pad x :pads (0 0 pad 0 0 0) :value 0.0)
+          (weight wn float32 (C ci k)) (weight bn float32 (C))
+          :stride 1 :padding 0 :dilation dil :groups 1
+        )
+      )
+      (define-op upconv (x wn bn C ci k rep pad)
+        (conv1d
+          (pad (repeat_interleave x :repeats rep :axis 2) :pads
+            (0 0 pad 0 0 0) :value 0.0
+          ) (weight wn float32 (C ci k)) (weight bn float32 (C))
+          :stride 1 :padding 0 :dilation 1 :groups 1
+        )
+      )
+      (define-op dconv (x wn bn C ci k st pad)
+        (conv1d (pad x :pads (0 0 pad 0 0 0) :value 0.0)
+          (weight wn float32 (C ci k)) (weight bn float32 (C))
+          :stride st :padding 0 :dilation 1 :groups 1
+        )
+      )
+      (define-op rb (x pfx C k p0 p1 p2 p3)
+        (let
+          (
+            (s0
+              (snake x (weight (cat pfx ".a1.0") float32 (1 C 1))
+                (weight (cat pfx ".a1i.0") float32 (1 C 1))
+              )
+            )
+            (y0
+              (cconv s0 (cat pfx ".c1.0.w") (cat pfx ".c1.0.b") C C k p0 1)
+            )
+            (z0
+              (snake y0 (weight (cat pfx ".a2.0") float32 (1 C 1))
+                (weight (cat pfx ".a2i.0") float32 (1 C 1))
+              )
+            )
+            (x1
+              (add (cconv z0 (cat pfx ".c2.0.w") (cat pfx ".c2.0.b") C C k p3
+                  1
+                ) x
+              )
+            )
+            (s1
+              (snake x1 (weight (cat pfx ".a1.1") float32 (1 C 1))
+                (weight (cat pfx ".a1i.1") float32 (1 C 1))
+              )
+            )
+            (y1
+              (cconv s1 (cat pfx ".c1.1.w") (cat pfx ".c1.1.b") C C k p1 3)
+            )
+            (z1
+              (snake y1 (weight (cat pfx ".a2.1") float32 (1 C 1))
+                (weight (cat pfx ".a2i.1") float32 (1 C 1))
+              )
+            )
+            (x2
+              (add (cconv z1 (cat pfx ".c2.1.w") (cat pfx ".c2.1.b") C C k p3
+                  1
+                ) x1
+              )
+            )
+            (s2
+              (snake x2 (weight (cat pfx ".a1.2") float32 (1 C 1))
+                (weight (cat pfx ".a1i.2") float32 (1 C 1))
+              )
+            )
+            (y2
+              (cconv s2 (cat pfx ".c1.2.w") (cat pfx ".c1.2.b") C C k p2 5)
+            )
+            (z2
+              (snake y2 (weight (cat pfx ".a2.2") float32 (1 C 1))
+                (weight (cat pfx ".a2i.2") float32 (1 C 1))
+              )
+            )
+            (x3
+              (add (cconv z2 (cat pfx ".c2.2.w") (cat pfx ".c2.2.b") C C k p3
+                  1
+                ) x2
+              )
+            )
+          ) x3
+        )
+      )
+    )
+  :body
+    (
+      (let
+        (
+          (f0c0
+            (elu
+              (conv1d (pad mel :pads (0 0 0 0 0 3) :value 0.0)
+                (weight "f0.c0.w" float32 (512 80 4))
+                (weight "f0.c0.b" float32 (512)) :stride 1 :padding 0
+                :dilation 1 :groups 1 :compensated 1
+              )
+            )
+          )
+          (f0c1
+            (elu
+              (conv1d (pad f0c0 :pads (0 0 2 0 0 0) :value 0.0)
+                (weight "f0.c1.w" float32 (512 512 3))
+                (weight "f0.c1.b" float32 (512)) :stride 1 :padding 0
+                :dilation 1 :groups 1 :compensated 1
+              )
+            )
+          )
+          (f0c2
+            (elu
+              (conv1d (pad f0c1 :pads (0 0 2 0 0 0) :value 0.0)
+                (weight "f0.c2.w" float32 (512 512 3))
+                (weight "f0.c2.b" float32 (512)) :stride 1 :padding 0
+                :dilation 1 :groups 1 :compensated 1
+              )
+            )
+          )
+          (f0c3
+            (elu
+              (conv1d (pad f0c2 :pads (0 0 2 0 0 0) :value 0.0)
+                (weight "f0.c3.w" float32 (512 512 3))
+                (weight "f0.c3.b" float32 (512)) :stride 1 :padding 0
+                :dilation 1 :groups 1 :compensated 1
+              )
+            )
+          )
+          (f0c4
+            (elu
+              (conv1d (pad f0c3 :pads (0 0 2 0 0 0) :value 0.0)
+                (weight "f0.c4.w" float32 (512 512 3))
+                (weight "f0.c4.b" float32 (512)) :stride 1 :padding 0
+                :dilation 1 :groups 1 :compensated 1
+              )
+            )
+          )
+          (f0cl
+            (conv1d f0c4 (weight "f0.cls.w" float32 (1 512 1))
+              (weight "f0.cls.b" float32 (1)) :stride 1 :padding 0
+              :dilation 1 :groups 1 :compensated 1
+            )
+          )
+          (f0m
+            (add (relu f0cl)
+              (relu (mul f0cl (weight "sb.neg_one" float32 (1))))
+            )
+          )
+          (fn (mul f0m (weight "sb.harm" float32 (1 9 1))))
+          (rd
+            (remainder (div fn (weight "sb.sr" float32 (1)))
+              (weight "sb.one" float32 (1))
+            )
+          )
+          (cs (cumsum rd :axis 2))
+          (ph
+            (mul
+              (mul (mul cs (weight "sb.two" float32 (1)))
+                (weight "sb.pi" float32 (1))
+              ) (weight "sb.h480" float32 (1))
+            )
+          )
+          (phu (repeat_interleave ph :repeats 480 :axis 2))
+          (sn0 (mul (sin phu) (weight "sb.amp" float32 (1))))
+          (sn1 (permute sn0 :dims (0 2 1)))
+          (uv0 (greater f0m (weight "sb.thr" float32 (1))))
+          (uv1
+            (permute (repeat_interleave uv0 :repeats 480 :axis 2) :dims
+              (0 2 1)
+            )
+          )
+          (om (sub (weight "sb.one" float32 (1)) uv1))
+          (na
+            (add (mul uv1 (weight "sb.sigma" float32 (1)))
+              (div (mul om (weight "sb.amp" float32 (1)))
+                (weight "sb.three" float32 (1))
+              )
+            )
+          )
+          (nz (mul na noise))
+          (sw (add (mul sn1 uv1) nz))
+          (mg
+            (tanh
+              (reshape
+                (gemm (reshape sw :dims (-1 9))
+                  (weight "sin.w" float32 (1 9))
+                  (weight "sin.b" float32 (1)) :transB 1
+                ) :dims (B L 1)
+              )
+            )
+          )
+          (sig (reshape mg :dims (B L)))
+          (st
+            (stft sig (weight "sb.stft_basis" float32 (18 16)) :n_fft 16
+              :hop 4
+            )
+          )
+          (x0
+            (conv1d (pad mel :pads (0 0 0 0 0 4) :value 0.0)
+              (weight "pre.w" float32 (512 80 5)) (weight "pre.b" float32
+                (512)
+              ) :stride 1 :padding 0 :dilation 1 :groups 1 :compensated 1
+            )
+          )
+          (a0 (leaky x0 (weight "sb.slope" float32 (1))))
+          (u0 (upconv a0 "ups.0.w" "ups.0.b" 256 512 16 8 15))
+          (d0 (dconv st "sd.0.w" "sd.0.b" 256 18 30 15 14))
+          (si0 (rb d0 "srb.0" 256 7 6 18 30 6))
+          (h0 (add u0 si0))
+          (g0 (rb h0 "rb.0" 256 3 2 6 10 2))
+          (g1 (rb h0 "rb.1" 256 7 6 18 30 6))
+          (g2 (rb h0 "rb.2" 256 11 10 30 50 10))
+          (x1
+            (div (add (add g0 g1) g2) (weight "sb.three" float32 (1)))
+          )
+          (a1 (leaky x1 (weight "sb.slope" float32 (1))))
+          (u1 (upconv a1 "ups.1.w" "ups.1.b" 128 256 11 5 10))
+          (d1 (dconv st "sd.1.w" "sd.1.b" 128 18 6 3 2))
+          (si1 (rb d1 "srb.1" 128 7 6 18 30 6))
+          (h1 (add u1 si1))
+          (g3 (rb h1 "rb.3" 128 3 2 6 10 2))
+          (g4 (rb h1 "rb.4" 128 7 6 18 30 6))
+          (g5 (rb h1 "rb.5" 128 11 10 30 50 10))
+          (x2
+            (div (add (add g3 g4) g5) (weight "sb.three" float32 (1)))
+          )
+          (a2 (leaky x2 (weight "sb.slope" float32 (1))))
+          (u2 (upconv a2 "ups.2.w" "ups.2.b" 64 128 7 3 6))
+          (rp
+            (concat (slice u2 :starts (1) :ends (2) :axes (2)) u2 :axis 2)
+          )
+          (d2 (dconv st "sd.2.w" "sd.2.b" 64 18 1 1 0))
+          (si2 (rb d2 "srb.2" 64 11 10 30 50 10))
+          (h2 (add rp si2))
+          (g6 (rb h2 "rb.6" 64 3 2 6 10 2))
+          (g7 (rb h2 "rb.7" 64 7 6 18 30 6))
+          (g8 (rb h2 "rb.8" 64 11 10 30 50 10))
+          (x3
+            (div (add (add g6 g7) g8) (weight "sb.three" float32 (1)))
+          )
+          (po
+            (cconv (leaky x3 (weight "sb.slope01" float32 (1)))
+              "post.w" "post.b" 18 64 7 6 1
+            )
+          )
+          (mag
+            (clamp (exp (slice po :starts (0) :ends (9) :axes (1))) :max
+              100.0
+            )
+          )
+          (pha (sin (slice po :starts (9) :ends (18) :axes (1))))
+          (re (mul mag (cos pha)))
+          (im (mul mag (sin pha)))
+          (sp (concat re im :axis 1))
+          (bs
+            (repeat_interleave
+              (reshape (weight "sb.istft_basis" float32 (16 18)) :dims
+                (1 16 18)
+              ) :repeats B :axis 0
+            )
+          )
+          (fr (bmm bs sp))
+          (ol
+            (overlap_add (permute fr :dims (0 2 1))
+              (weight "sb.hann16" float32 (16)) :hop 4
+            )
+          )
+        ) (clamp ol :min -0.99 :max 0.99)
+      )
+    )
+)

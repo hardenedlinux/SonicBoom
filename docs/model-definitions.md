@@ -181,15 +181,26 @@ is reported at compile rather than silently miscompiled.
 | `layer_norm` | 1–3 (`x`, scale, bias) | `axis` (default -1), `epsilon` | same shape |
 | `rms_norm` | 1–2 (`x`, scale) | `axis`, `epsilon` | same shape |
 | `embedding` | indices (int32/int64), table `[rows,dim]` | — | `indices.dims + [dim]` |
-| `conv1d` | `[B,C,L]`, `[O,C/groups,k]`, optional bias `[O]` | `stride`, `padding`, `dilation`, `groups` | `[B,O,Lout]` |
+| `conv1d` | `[B,C,L]`, `[O,C/groups,k]`, optional bias `[O]` | `stride`, `padding`, `dilation`, `groups`, `compensated` | `[B,O,Lout]` |
 | `pad` | 1 | `pads` (2·rank non-negative), `value` | constant-padded shape |
 | `repeat_interleave` | 1 | `repeats` (>0), `axis` (default 0) | axis × repeats |
 | `chunk` | 1 | `chunks` (>0), `axis` (default 0) | tuple, ONNX split sizes |
 | `l2_normalize` | 1 | `axis` (default -1), `epsilon` | same shape |
 | `scale` | 1 | `factor` | same shape |
 | `add_bias` | 2 (`x`, bias) | — | same shape as `x` |
+| `elu` | 1 float32 | — | same shape (`x > 0 ? x : expm1(x)`) |
+| `sub`, `div`, `greater`, `remainder` | 2, same dtype | — | NumPy broadcast; `greater` yields 0/1 and `remainder` follows `torch.remainder` |
+| `clamp` | 1 float32 | `min`, `max` | same shape, NaN-propagating |
+| `cumsum` | 1 float32 | `axis` (default -1) | same shape, inclusive prefix sum |
+| `stft` | `x` `[B,L]`, basis `[n_fft+2, n_fft]` | `n_fft` (even), `hop` | `[B, n_fft+2, 1 + L/hop]`, centre reflect padding |
+| `overlap_add` | frames `[B,TT,n]`, window `[n]` | `hop` | `[B,1,hop·(TT−1)]` |
 
 `conv1d` computes `Lout = (L + 2·padding − dilation·(k−1) − 1) / stride + 1`.
+`compensated` (default 0) runs the direct FP32 kernel with Kahan compensation:
+one accumulator per output element in the same ascending `(channel, tap)`
+order, never the TF32 tensor-core path. It is the escape hatch for a
+convolution whose stored weights make plain FP32 summation miss the accuracy
+its consumer needs (the HiFT F0 predictor's dilated convs).
 `pad` lists a begin and an end for every axis, begins first (`(0 1 0 2)` pads a
 rank-2 tensor by 1 at the start and 2 at the end of axis 1). `chunk` mirrors
 ONNX `Split` with `chunks` outputs: the chunk size is `ceil(dim/chunks)` and
@@ -379,6 +390,32 @@ and its mask input carries the valid length. If a model cannot express that
 mask (its attention would read the padded keys), the bucket sizes are a
 correctness choice, not a packing trick: compile only the sizes the model
 supports.
+
+### CosyVoice3 HiFT vocoder (`hift.def`)
+
+`models_def/cosyvoice3/hift.def` is the CosyVoice3 HiFT vocoder as a forward
+graph: the F0 predictor (dilated `conv1d` with `compensated`), SineGen2 (the
+sine source plus its harmonic merge), three `repeat_interleave` + `conv1d`
+upsampling stages, three Snake/leaky-ReLU residual blocks, and the iSTFT. It
+loads, compiles and binds exactly like any other definition; its weight store
+is produced offline by `models_def/cosyvoice3/convert_hift_pt.py`.
+
+The noise is an **input**. SineGen2 multiplies a random unvoiced noise buffer
+into its source; the definition takes that buffer as a tensor input `noise`
+instead of drawing random numbers, so the `.def` path is deterministic by
+construction and two runs of the same inputs are byte-identical. The
+`rand_ini` initial-phase buffer does not affect the causal path. The constant
+spectra the two transform ops consume (`hann16`, the real `stft` basis and its
+inverse) and the Snake alphas are appended to the store by the converter as
+ordinary weight tensors, so the definition contains no computed constants.
+
+The two transforms are plain operators over those constants: `stft` is a
+matrix product of each reflect-padded frame against the analysis basis, and
+`overlap_add` is the windowed, frame-ascending sum divided by the squared
+window envelope — one owner per output sample, no atomics. The vocoder is
+usually run on the mel the Flow `.def` produces; feeding that mel through
+`hift.def` reproduces the reference waveform within the waveform tolerance
+(SNR ≥ 35 dB against PyTorch CUDA).
 
 ## Errors
 
