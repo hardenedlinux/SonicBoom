@@ -1,0 +1,15 @@
+; A two-layer MLP, the model both the Guile binding and the Python proof of
+; concept run in test_python_poc. The topology is the .def's alone; the
+; weights are named here and supplied from the safetensors store.
+(model-def
+  :version 1
+  :name "mlp2"
+  :inputs ((x float32 (2 4)))
+  :outputs ((y float32 (2 3)))
+  :body
+    ((let ((h0 (matmul x (weight "fc1.weight" float32 (4 8))))
+           (h1 (add h0 (weight "fc1.bias" float32 (8))))
+           (h2 (relu h1))
+           (y0 (matmul h2 (weight "fc2.weight" float32 (8 3))))
+           (y1 (add y0 (weight "fc2.bias" float32 (3)))))
+       (values y1))))

@@ -433,3 +433,7 @@ add_subdirectory(tests/core)
 # Guile binding (Layer 3): Scheme sources + tests. The binding targets Guile
 # 3.0.9+.
 add_subdirectory(bindings/guile)
+
+# Python proof of concept (Layer 3): a stdlib-only ctypes client showing that
+# the .def format and the C ABI are language-neutral. Not a supported binding.
+add_subdirectory(bindings/python)
