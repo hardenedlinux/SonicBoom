@@ -1946,14 +1946,19 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode) {
     slot_live_until[slot] = std::max(slot_live_until[slot], live_until(rid));
   }
   // A rewrite can leave a tensor with no producer and no consumer (the fused
-  // attention span's T x T intermediates). Those get no storage at all: only
-  // the graph's inputs and outputs and whatever a surviving node reads are
-  // live.
+  // attention span's T x T intermediates). Those get no storage at all. What
+  // stays live is the graph's inputs and outputs, every tensor a surviving
+  // node reads, and every tensor a surviving node writes: a dispatch writes
+  // all of its results, and a multi-result node's unconsumed result (the
+  // cross-entropy backward's per-row scratch) is still a destination. Only a
+  // tensor that no surviving node mentions loses its storage.
   std::vector<bool> live(g.tensors.size(), false);
   for (TensorId id : g.inputs) live[id.value] = true;
   for (TensorId id : g.outputs) live[id.value] = true;
   for (const GraphNodeDesc& n : g.nodes)
     for (TensorId in : n.inputs) live[in.value] = true;
+  for (const GraphNodeDesc& n : g.nodes)
+    for (TensorId out : n.outputs) live[out.value] = true;
 
   for (std::size_t t = 0; t < g.tensors.size(); ++t) {
     if (slot_of[t] >= 0) continue;
