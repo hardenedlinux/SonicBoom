@@ -67,8 +67,12 @@ echo "running LeakSanitizer over native C++ suites"
 # ResNet-18 fixture dependency runs a Python generator; neither is a native
 # C++ suite, and both would report leaks owned by their runtime. `-E` also
 # prevents CTest from pulling the resnet18_artifacts fixture in for a test
-# that was filtered out.
-lsan_filter=(-R '^test_' -E 'resnet18|adamw_lr_input')
+# that was filtered out. test_python_poc runs a Python client and spawns
+# Guile for the byte-identity comparison; both children inherit the ASan
+# preload and their runtimes' process-lifetime allocations are reported as
+# leaks owned by libguile, libgc and CPython, so it is not a native suite
+# either.
+lsan_filter=(-R '^test_' -E 'resnet18|adamw_lr_input|python_poc')
 lsan_supp="$BOOM_Q_DIR/lsan.supp"
 lsan_opts="print_suppressions=0"
 if [ -f "$lsan_supp" ]; then
