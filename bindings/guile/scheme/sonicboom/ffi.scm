@@ -223,6 +223,13 @@ PyTorch: none"
                                           (list '* size_t '* '*)))
                (boom_compile . ,(foreign-proc "boom_compile" int
                                             (list '* '* '* '*)))
+               ;; language-neutral .def model definitions (see capi.h)
+               (boom_model_def_expand
+                . ,(foreign-proc "boom_model_def_expand" int
+                                 (list '* size_t '* size_t '* '* '*)))
+               (boom_model_def_canonicalize
+                . ,(foreign-proc "boom_model_def_canonicalize" int
+                                 (list '* size_t '* size_t '* '*)))
                (boom_input_info . ,(foreign-proc "boom_input_info" int
                                                (list '* '* '* '* '*)))
                (boom_output_info . ,(foreign-proc "boom_output_info" int

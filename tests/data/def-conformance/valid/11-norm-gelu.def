@@ -1,0 +1,8 @@
+(model-def
+  :version 1
+  :name "norm-gelu"
+  :params ((D 8))
+  :inputs ((x float32 (2 D)) (w float32 (D)) (b float32 (D)))
+  :outputs ((y float32 (2 D)))
+  :body ((gelu (layer_norm x w b :axis 1 :epsilon 1e-05)
+               :approximate "tanh")))

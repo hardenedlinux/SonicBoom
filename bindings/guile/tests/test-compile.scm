@@ -31,6 +31,7 @@
              (srfi srfi-34)
              (srfi srfi-64)
              (rnrs bytevectors)
+             (system foreign)
              (sonicboom compile)
              (sonicboom error)
              (sonicboom ffi)
@@ -346,6 +347,88 @@
                                 #:backend 'tpu)))))
   (test-assert "an unknown backend is rejected"
                (and msg (string-contains msg "backend")))
+  (free-weights! store))
+
+;;; --- 8. the .def export round trip -------------------------------------------
+
+;; Expand, compile, bind and run a .def text on the CPU interpreter, returning
+;; the output bytes. The weights are the generated fixture's w and b.
+(define (run-def-text text input)
+  (let* ((bytes (string->utf8 text))
+         (doc (make-slot))
+         (err (make-slot))
+         (st ((proc 'boom_model_def_expand)
+              (bytevector->pointer bytes) (bytevector-length bytes)
+              (string->pointer "") 0 (string->pointer "")
+              (slot-ptr doc) (slot-ptr err))))
+    (sb-check! st err "test-compile: model_def_expand")
+    (let ((exe (make-slot)))
+      (sb-check! ((proc 'boom_compile) (slot-ref doc) (string->pointer "")
+                  (slot-ptr exe) (slot-ptr err))
+                 err "test-compile: compile")
+      (let ((count (make-bytevector 8 0)))
+        (sb-check! ((proc 'boom_executable_parameter_count) (slot-ref exe)
+                    (bytevector->pointer count) (slot-ptr err))
+                   err "test-compile: parameter count")
+        (let loop ((i 0))
+          (when (< i (bytevector-u64-native-ref count 0))
+            (let ((name-slot (make-slot)))
+              (sb-check! ((proc 'boom_executable_parameter_name_at)
+                          (slot-ref exe) i (slot-ptr name-slot) (slot-ptr err))
+                         err "test-compile: parameter name")
+              (let* ((name (pointer->string (slot-ref name-slot)))
+                     (vals (cond ((string=? name "w") w-values)
+                                 ((string=? name "b") b-values)
+                                 (else (error "unexpected .def parameter" name))))
+                     (data (float-bytes vals)))
+                (sb-check! ((proc 'boom_bind_parameter) (slot-ref exe)
+                            (string->pointer name) (bytevector->pointer data)
+                            (bytevector-length data) (slot-ptr err))
+                           err "test-compile: bind parameter")))
+            (loop (+ 1 i)))))
+      (let* ((in-bv (ctensor-data input))
+             (out-len (make-bytevector 8 0)))
+        (let ((null (make-pointer 0)))
+          (sb-check! ((proc 'boom_output_info) (slot-ref exe) null null null
+                      (bytevector->pointer out-len))
+                   err "test-compile: output info")
+        (let* ((n (bytevector-u64-native-ref out-len 0))
+               (out (make-bytevector n 0))
+               (written (make-bytevector 8 0)))
+          (sb-check! ((proc 'boom_bind_input) (slot-ref exe)
+                      (bytevector->pointer in-bv) (bytevector-length in-bv)
+                      (slot-ptr err))
+                     err "test-compile: bind input")
+          (sb-check! ((proc 'boom_execute) (slot-ref exe) (slot-ptr err))
+                     err "test-compile: execute")
+          (sb-check! ((proc 'boom_retrieve_output) (slot-ref exe)
+                      (bytevector->pointer out) n
+                      (bytevector->pointer written) (slot-ptr err))
+                     err "test-compile: retrieve")
+          ((proc 'boom_executable_free) (slot-ref exe))
+          ((proc 'boom_document_free) (slot-ref doc))
+          out))))))
+
+(let* ((store (load-model f32-path))
+       (direct (compile-forward store '((x float32 (2 3))) forward
+                                #:backend 'cpu))
+       (text (export-model-def '((x float32 (2 3))) forward))
+       (direct-bv (ctensor-data (direct x-input)))
+       (def-bv (run-def-text text x-input)))
+  (test-assert "the exported text is a version 1 model definition"
+               (and (string-contains text "(model-def")
+                    (string-contains text ":version 1")))
+  (test-equal "the .def round trip is bit-identical to compile-forward"
+              direct-bv def-bv)
+  (let ((msg (guard-error
+              (lambda ()
+                (export-model-def
+                 '((x float32 (2 3)))
+                 (lambda (x w)
+                   (neg (matmul x (w "w" 'float32 '(3 2))))))))))
+    (test-assert "an operator outside the .def vocabulary is reported"
+                 (and msg (string-contains msg ".def form"))))
+  (free-compiled-forward! direct)
   (free-weights! store))
 
 ;;; --- cleanup -----------------------------------------------------------------

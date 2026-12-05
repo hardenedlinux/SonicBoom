@@ -1,0 +1,6 @@
+; leading comment
+(model-def :version 1 :name "comments"
+  :inputs ((x float32 (4)))
+  :outputs ((y float32 (4)))
+  :body ((sin x) ; first, discarded
+         (cos x))) ; last wins

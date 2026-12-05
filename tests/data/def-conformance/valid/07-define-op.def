@@ -1,0 +1,9 @@
+(model-def
+  :version 1
+  :name "affine"
+  :params ((D 4))
+  :ops ((define-op affine (a w b)
+           (add (matmul a w) b)))
+  :inputs ((x float32 (2 D)) (w float32 (D D)) (b float32 (D)))
+  :outputs ((y float32 (2 D)))
+  :body ((affine x w b)))

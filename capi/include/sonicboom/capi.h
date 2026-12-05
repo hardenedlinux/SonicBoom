@@ -1195,6 +1195,32 @@ boom_status boom_explain_table(char *buf, size_t cap, size_t *len_out,
 boom_status boom_explain_json(char *buf, size_t cap, size_t *len_out,
                           boom_error **err_out);
 
+/* --- Language-neutral model definitions (.def) -----------------------------
+ *
+ * The `.def` reader documented in docs/model-definitions.md. It is part of the
+ * core and behaves identically in CPU-only and CUDA builds; no CUDA,
+ * native-torch or Guile type crosses this boundary. */
+
+/* Expand a `.def` text into a standard S-Expr v0.1 document: define-op bodies
+ * are inlined, repeat loops unrolled, parameters substituted, and weight forms
+ * become `(data :bound "<state-dict name>")` parameters. The returned handle is
+ * owned by the caller (boom_document_free). `weights_map_text` may be NULL when
+ * `map_len` is 0; `param_overrides` is NULL or a NUL-terminated `.def` list
+ * `((name value) ...)` used to select a bucket. On failure *doc_out is NULL. */
+boom_status boom_model_def_expand(const char *def_text, size_t def_len,
+                              const char *weights_map_text, size_t map_len,
+                              const char *param_overrides,
+                              boom_document **doc_out, boom_error **err_out);
+
+/* Validate a `.def` text completely and write its canonical text (two-space
+ * indentation, single spaces, shortest exact float32 literals, fixed header
+ * order, LF endings, one trailing LF). Two-call sizing as in
+ * boom_llm_detokenize: *len_out receives the byte count excluding the NUL
+ * terminator; a NULL or too-small buffer answers BOOM_ERR_BINDING. */
+boom_status boom_model_def_canonicalize(const char *def_text, size_t def_len,
+                                    char *out, size_t cap, size_t *len_out,
+                                    boom_error **err_out);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

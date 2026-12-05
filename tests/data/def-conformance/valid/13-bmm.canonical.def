@@ -1,0 +1,8 @@
+(model-def
+  :version 1
+  :name "bmm"
+  :params ((B 2) (M 3) (K 4) (N 5))
+  :inputs ((a float32 (B M K)) (b float32 (B K N)))
+  :outputs ((y float32 (B M N)))
+  :body ((bmm a b))
+)

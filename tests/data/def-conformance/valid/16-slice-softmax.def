@@ -1,0 +1,8 @@
+(model-def
+  :version 1
+  :name "slice-softmax"
+  :params ((T 6) (D 4))
+  :inputs ((x float32 (1 D T)))
+  :outputs ((y float32 (1 D 3)))
+  :body ((softmax (slice x :starts (3) :ends (6) :axes (2))
+                  :axis 2)))

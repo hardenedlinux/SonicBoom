@@ -1,0 +1,7 @@
+(model-def
+  :version 1
+  :name "pad-repeat"
+  :inputs ((x float32 (2 3)))
+  :outputs ((y float32 (2 12)))
+  :body ((repeat_interleave (pad x :pads (0 1 0 2) :value 0.0)
+                            :repeats 2 :axis 1)))

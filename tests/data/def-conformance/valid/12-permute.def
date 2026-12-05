@@ -1,0 +1,7 @@
+(model-def
+  :version 1
+  :name "permute"
+  :params ((B 2) (H 2) (T 3) (D 4))
+  :inputs ((x float32 (B H T D)))
+  :outputs ((y float32 (B T H D)))
+  :body ((permute x :dims (0 2 1 3))))

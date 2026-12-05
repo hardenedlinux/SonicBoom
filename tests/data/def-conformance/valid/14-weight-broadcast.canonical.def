@@ -1,0 +1,8 @@
+(model-def
+  :version 1
+  :name "weight-broadcast"
+  :params ((D 4))
+  :inputs ((x float32 (2 D)))
+  :outputs ((y float32 (2 D)))
+  :body ((add x (weight "bias" float32 (D))))
+)

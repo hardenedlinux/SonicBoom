@@ -1,0 +1,9 @@
+(model-def
+  :version 1
+  :name "floats"
+  :params ((big 1e3) (tiny 1e-05) (negzero -0.0) (piish 3.14159265)
+           (wide 12345678.0))
+  :inputs ((x float32 (2 3)))
+  :outputs ((y float32 (2 3)))
+  :body ((relu x :flag #t :tags ("a" "b"))
+         (scale x :factor 1e-05)))

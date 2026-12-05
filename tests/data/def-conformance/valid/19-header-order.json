@@ -1,0 +1,1 @@
+{"list":[{"sym":"model-def"},{"sym":":name"},{"str":"header-order"},{"sym":":body"},{"list":[{"list":[{"sym":"relu"},{"sym":"x"}]}]},{"sym":":outputs"},{"list":[{"list":[{"sym":"y"},{"sym":"float32"},{"list":[{"int":"2"}]}]}]},{"sym":":version"},{"int":"1"},{"sym":":inputs"},{"list":[{"list":[{"sym":"x"},{"sym":"float32"},{"list":[{"int":"2"}]}]}]}]}

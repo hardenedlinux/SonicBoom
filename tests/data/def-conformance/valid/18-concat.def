@@ -1,0 +1,7 @@
+(model-def
+  :version 1
+  :name "concat"
+  :params ((C 2))
+  :inputs ((a float32 (2 C)) (b float32 (2 C)))
+  :outputs ((y float32 (2 4)))
+  :body ((concat a b :axis 1)))

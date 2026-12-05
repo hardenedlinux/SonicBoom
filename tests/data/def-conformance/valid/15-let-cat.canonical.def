@@ -1,0 +1,13 @@
+(model-def
+  :version 1
+  :name "let-cat"
+  :params ((H 4) (D 4))
+  :inputs ((x float32 (H D)))
+  :outputs ((y float32 (H D)))
+  :body
+    (
+      (let ((p (prefix "blk.")) (w (weight (cat p "proj") float32 (D D))))
+        (add x w)
+      )
+    )
+)

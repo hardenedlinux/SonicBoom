@@ -1,0 +1,8 @@
+(model-def
+  :version 1
+  :name "repeat"
+  :params ((H 4) (D 8))
+  :inputs ((x float32 (H D)))
+  :outputs ((y float32 (H D)))
+  :body ((repeat (j 0 H) (acc x)
+           (add acc (weight "bias.{j}" float32 (D))))))

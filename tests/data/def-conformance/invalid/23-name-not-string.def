@@ -1,0 +1,1 @@
+(model-def :version 1 :name bad :inputs ((x float32 (1))) :outputs ((y float32 (1))) :body ((relu x)))

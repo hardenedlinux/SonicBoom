@@ -1,0 +1,6 @@
+(model-def
+  :version 1
+  :name "strings \"quoted\" \\ tab\t nl\n unicode π"
+  :inputs ((x float32 (1)))
+  :outputs ((y float32 (1)))
+  :body ((sigmoid x)))

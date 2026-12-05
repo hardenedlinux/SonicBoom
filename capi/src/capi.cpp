@@ -36,6 +36,7 @@
 #include <sonicboom/scalar_type.h>
 #include <sonicboom/sx/exec.h>
 #include <sonicboom/sx/ir.h>
+#include <sonicboom/sx/model_def.h>
 #include <sonicboom/sx/parser.h>
 #include <sonicboom/tensor.h>
 #include <sonicboom/training/clip_grad_norm.h>
@@ -3872,6 +3873,73 @@ boom_status boom_explain_json(char *buf, size_t cap, size_t *len_out,
         planner::decisions::seed_static_knobs();
         return copy_explain_text(planner::decisions::dump_json(), buf, cap,
                                  len_out, err_out);
+      },
+      err_out);
+}
+
+// --- Language-neutral model definitions (.def) ------------------------------
+
+boom_status boom_model_def_expand(const char *def_text, size_t def_len,
+                              const char *weights_map_text, size_t map_len,
+                              const char *param_overrides,
+                              boom_document **doc_out, boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!def_text || !doc_out)
+          return fail_arg(err_out);
+        *doc_out = nullptr;
+        if (!weights_map_text && map_len != 0)
+          return fail_arg(err_out);
+
+        const std::string_view def_view(def_text, def_len);
+        const std::string_view map_view =
+            weights_map_text ? std::string_view(weights_map_text, map_len)
+                             : std::string_view();
+        const std::string_view overrides_view =
+            param_overrides ? std::string_view(param_overrides)
+                            : std::string_view();
+
+        auto res =
+            sx::model_def_expand(def_view, overrides_view, map_view);
+        if (!res) {
+          set_error(err_out, parse_errkind(res.error().category),
+                    res.error().message.c_str());
+          return BOOM_ERR_PARSE;
+        }
+
+        auto *doc = new boom_document();
+        doc->doc = std::move(*res);
+        *doc_out = doc;
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_model_def_canonicalize(const char *def_text, size_t def_len,
+                                    char *out, size_t cap, size_t *len_out,
+                                    boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!def_text || !len_out)
+          return fail_arg(err_out);
+
+        auto res = sx::model_def_canonicalize(
+            std::string_view(def_text, def_len));
+        if (!res) {
+          set_error(err_out, parse_errkind(res.error().category),
+                    res.error().message.c_str());
+          return BOOM_ERR_PARSE;
+        }
+        const std::string &s = *res;
+
+        // cap must hold the text plus a NUL terminator.
+        *len_out = s.size();
+        if (cap <= s.size())
+          return BOOM_ERR_BINDING;
+        if (!s.empty())
+          std::memcpy(out, s.data(), s.size());
+        out[s.size()] = '\0';
+        return BOOM_OK;
       },
       err_out);
 }

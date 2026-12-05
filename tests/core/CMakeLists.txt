@@ -79,6 +79,14 @@ foreach(test_name IN ITEMS test_schema test_value test_operator test_backend tes
   boom_add_cpp_test(${test_name})
 endforeach()
 
+# The `.def` conformance suite reads its corpus and the reference parser from
+# the source tree and needs no model or GPU: a quick, CPU-only test.
+add_executable(test_model_def test_model_def.cpp)
+target_link_libraries(test_model_def PRIVATE sonicboom)
+target_compile_definitions(test_model_def PRIVATE
+  SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+boom_add_cpp_test(test_model_def)
+
 # test_clip_grad_norm exercises the fused device kernels directly when the
 # library was built with CUDA (the internal kernel header is CUDA-only).
 if(SONICBOOM_USE_CUDA)

@@ -1,0 +1,7 @@
+(model-def
+  :version 1
+  :name "header-order"
+  :inputs ((x float32 (2)))
+  :outputs ((y float32 (2)))
+  :body ((relu x))
+)

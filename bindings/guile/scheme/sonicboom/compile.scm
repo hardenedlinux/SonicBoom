@@ -40,7 +40,9 @@
 (define-module (sonicboom compile)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
+  #:use-module (srfi srfi-13)
   #:use-module (rnrs bytevectors)
+  #:use-module (rnrs io ports)
   #:use-module (system foreign)
   #:use-module (ice-9 threads)
   #:use-module (sonicboom ffi)
@@ -53,7 +55,8 @@
   #:export (load-model weights? weights-path free-weights! reap-weights!
             compile-forward compiled-forward?
             compiled-forward-memory-stats compiled-forward-backend
-            free-compiled-forward! reap-compiled-forwards!))
+            free-compiled-forward! reap-compiled-forwards!
+            export-model-def))
 
 (define %null %null-pointer)
 
@@ -267,6 +270,258 @@ rename the input" clash))
     (unless (equal? (delete-duplicates names) names)
       (error "compile-forward: an output is returned more than once" names))
     (values nodes params outputs (sym? result))))
+
+;;; --- .def export -------------------------------------------------------------
+
+;; The operators whose traced form the `.def` loader also has, with the same
+;; meaning. `reshape` and `slice` are spelled differently on the two sides and
+;; are translated in `model-def-node-attrs`; everything else is rejected by name
+;; rather than written as text the loader would refuse.
+(define %model-def-ops
+  '(add mul matmul bmm relu sigmoid silu tanh exp sqrt gelu permute concat
+    reshape slice))
+
+(define (model-def-keyword name)
+  (string->symbol (string-append ":" name)))
+
+(define (model-def-escape s)
+  (let loop ((i 0) (acc '()))
+    (if (= i (string-length s))
+        (apply string-append (reverse acc))
+        (let ((c (string-ref s i)))
+          (loop (+ i 1)
+                (cons (case c
+                        ((#\") "\\\"")
+                        ((#\\) "\\\\")
+                        ((#\newline) "\\n")
+                        ((#\tab) "\\t")
+                        ((#\return) "\\r")
+                        (else (string c)))
+                      acc))))))
+
+;; A datum where strings are string literals and symbols are vocabulary;
+;; identifiers (inputs, values, outputs) are already symbols.
+(define (model-def-atom x)
+  (cond ((string? x) (string-append "\"" (model-def-escape x) "\""))
+        ((integer? x) (number->string x))
+        ((eq? x #t) "#t")
+        ((eq? x #f) "#f")
+        ((symbol? x) (symbol->string x))
+        (else (error "export-model-def: cannot write" x))))
+
+(define (model-def-text x)
+  (if (pair? x)
+      (string-append "(" (string-join (map model-def-text x) " ") ")")
+      (model-def-atom x)))
+
+(define (model-def-attr-value tagged)
+  (case (car tagged)
+    ((int float string bool) (cadr tagged))
+    ((ints floats strings bools) (cdr tagged))
+    (else (error "export-model-def: unknown attribute tag" (car tagged)))))
+
+(define (model-def-attr-raw attrs name)
+  (let ((a (assq name attrs)))
+    (and a (model-def-attr-value (cadr a)))))
+
+(define (model-def-reject-attrs op attrs allowed)
+  (for-each (lambda (a)
+              (unless (or (eq? (car a) 'aten) (memq (car a) allowed))
+                (error "export-model-def:" op "attribute" (car a)
+                       "has no .def spelling")))
+            attrs))
+
+;; The attribute tokens of one node, keyword and value alternating. ATEN is
+;; dropped: it names the PyTorch operator this one mirrors and is not part of
+;; the definition language.
+(define (model-def-node-attrs op attrs)
+  (case op
+    ((reshape)
+     (model-def-reject-attrs op attrs '(shape))
+     (let ((dims (model-def-attr-raw attrs 'shape)))
+       (unless (and (list? dims) (every integer? dims))
+         (error "export-model-def: reshape without an integer shape"))
+       (list (model-def-keyword "dims") dims)))
+    ((permute)
+     (model-def-reject-attrs op attrs '(dims))
+     (let ((dims (model-def-attr-raw attrs 'dims)))
+       (unless (and (list? dims) (every integer? dims))
+         (error "export-model-def: permute without an integer permutation"))
+       (list (model-def-keyword "dims") dims)))
+    ((concat)
+     (model-def-reject-attrs op attrs '(axis))
+     (let ((axis (model-def-attr-raw attrs 'axis)))
+       (unless (integer? axis)
+         (error "export-model-def: concat without an integer axis"))
+       (list (model-def-keyword "axis") axis)))
+    ((slice)
+     ;; The trace form slices one axis with (axis, start, end); the .def form
+     ;; takes starts/ends/axes lists. Reject anything the loader cannot express
+     ;; exactly (a negative or reversed range).
+     (model-def-reject-attrs op attrs '(axis start end))
+     (let ((axis (model-def-attr-raw attrs 'axis))
+           (start (model-def-attr-raw attrs 'start))
+           (end (model-def-attr-raw attrs 'end)))
+       (unless (and (integer? axis) (integer? start) (integer? end)
+                    (<= 0 start) (<= start end))
+         (error "export-model-def: slice range" start ".." end
+                "has no non-negative .def spelling"))
+       (list (model-def-keyword "starts") (list start)
+             (model-def-keyword "ends") (list end)
+             (model-def-keyword "axes") (list axis))))
+    (else
+     (model-def-reject-attrs op attrs '())
+     '())))
+
+;; Map every traced value (and declared input) name to a .def-safe identifier.
+;; Traced names are user strings in the store namespace and may contain
+;; characters the definition language does not allow in a symbol; identifiers
+;; are generated instead, one per value, and every reference goes through the
+;; map.
+(define (model-def-value-table inputs params nodes)
+  (append
+   (map (lambda (spec i)
+          (cons (car spec)
+                (string->symbol (string-append "in" (number->string i)))))
+        inputs (iota (length inputs)))
+   (map (lambda (p i)
+          (cons (gparam-name p)
+                (string->symbol (string-append "wt" (number->string i)))))
+        params (iota (length params)))
+   (append-map
+    (lambda (n i)
+      (let ((outs (gnode-output-names n)))
+        (unless (= 1 (length outs))
+          (error "export-model-def: a multi-output operator has no .def form"
+                 (gnode-op n)))
+        (list (cons (car outs)
+                    (string->symbol (string-append "t" (number->string i)))))))
+    nodes (iota (length nodes)))))
+
+(define (model-def-ref table name)
+  (let ((hit (assoc name table)))
+    (unless hit
+      (error "export-model-def: unknown value" name))
+    (cdr hit)))
+
+(define (model-def-weight p)
+  "The (weight ...) form of a traced parameter; inline constants have no form."
+  (unless (gparam-bound p)
+    (error "export-model-def: an inline constant cannot be written in .def; \
+load it from the weight store instead"))
+  (list 'weight (gparam-bound p) (gparam-dtype p) (gparam-shape p)))
+
+(define (model-def-body table params nodes outputs)
+  "The body form of the definition: one sequential let over weights and nodes."
+  (let ((bindings
+         (append
+          (map (lambda (p i)
+                 (list (model-def-ref table (gparam-name p))
+                       (model-def-weight p)))
+               params (iota (length params)))
+          (map (lambda (n i)
+                (let* ((op (gnode-op n))
+                       (form (append
+                              (begin
+                                (unless (memq op %model-def-ops)
+                                  (error "export-model-def: operator" op
+                                         "has no .def form"))
+                                (cons op
+                                      (map (lambda (v) (model-def-ref table v))
+                                           (gnode-inputs n))))
+                              (model-def-node-attrs op (gnode-attrs n)))))
+                  (list (model-def-ref table
+                                       (car (gnode-output-names n)))
+                        form)))
+              nodes (iota (length nodes)))))
+        (results (map (lambda (o) (model-def-ref table (sym-name o))) outputs)))
+    `(let ,bindings (values ,@results))))
+
+(define (model-def-canonical-text text)
+  "Validate TEXT through the C ABI and return its canonical form.
+
+The two-call sizing of boom_model_def_canonicalize mirrors
+boom_llm_detokenize: a NULL buffer answers BOOM_ERR_BINDING with the required
+byte count (excluding the NUL)."
+  (let* ((bytes (string->utf8 text))
+         (len (bytevector-length bytes))
+         (len-bv (make-bytevector 8 0))
+         (sizing (make-slot))
+         (st ((proc 'boom_model_def_canonicalize) (bytevector->pointer bytes)
+              len %null 0 (bytevector->pointer len-bv) (slot-ptr sizing))))
+    (unless (and (= st BOOM_ERR_BINDING)
+                 (positive? (bytevector-u64-native-ref len-bv 0)))
+      (sb-check! st sizing "export-model-def"))
+    (let* ((want (bytevector-u64-native-ref len-bv 0))
+           (cap (+ want 1))
+           (out (make-bytevector cap 0))
+           (slot (make-slot))
+           (st ((proc 'boom_model_def_canonicalize) (bytevector->pointer bytes)
+                len (bytevector->pointer out) cap
+                (bytevector->pointer len-bv) (slot-ptr slot))))
+      (sb-check! st slot "export-model-def")
+      ;; The written byte count excludes the NUL; copy only the text into a
+      ;; port and decode it as UTF-8 (Guile 3.0.9's utf8->string is one-arg).
+      (let* ((written (bytevector-u64-native-ref len-bv 0))
+             (text (make-bytevector written 0)))
+        (let loop ((i 0))
+          (when (< i written)
+            (bytevector-u8-set! text i (bytevector-u8-ref out i))
+            (loop (+ i 1))))
+        (let ((port (open-bytevector-input-port text)))
+          (set-port-encoding! port "UTF-8")
+          (get-string-all port))))))
+
+(define* (export-model-def inputs proc #:key (name "forward"))
+  "Trace a forward function and return its language-neutral .def text.
+
+The arguments and the weight accessor are those of compile-forward: one
+symbolic tensor per INPUTS entry, then (w NAME DTYPE SHAPE). Every weight must
+come from the accessor, because .def carries weight names and shapes but not
+their bytes. The result is canonical .def text: it validates by expanding back
+into an S-Expr v0.1 document, and loading it with boom_model_def_expand and
+running it gives the same arithmetic as the traced compile-forward graph.
+Args:
+  inputs: a list of (name dtype shape), as for compile-forward.
+  proc: the forward procedure, as for compile-forward.
+  name: keyword; the :name of the definition (default \"forward\").
+Returns: the canonical .def text, ending in a newline.
+Example:
+  (use-modules (sonicboom compile) (sonicboom trace symbolic))
+  (let ((text (export-model-def
+               '((x float32 (2 3)))
+               (lambda (x w) (matmul x (w \"w\" 'float32 '(3 2)))))))
+    (string? text))
+  => #t
+PyTorch: torch.export.export
+Note: torch.export writes a Python ExportedProgram; export-model-def writes
+the small language-neutral format any SonicBoom binding can load."
+  (call-with-values
+   (lambda () (trace-forward inputs proc))
+   (lambda (nodes params outputs single?)
+    (let ((table (model-def-value-table inputs params nodes)))
+      (let* ((input-forms
+              (map (lambda (spec)
+                     (list (model-def-ref table (car spec))
+                           (cadr spec) (caddr spec)))
+                   inputs))
+             (output-forms
+              (map (lambda (o i)
+                     (list (string->symbol
+                            (string-append "out" (number->string i)))
+                           (sym-dtype o) (sym-shape o)))
+                   outputs (iota (length outputs))))
+             (body (model-def-body table params nodes outputs))
+             (doc
+              `(model-def
+                ,(model-def-keyword "version") 1
+                ,(model-def-keyword "name") ,name
+                ,(model-def-keyword "inputs") ,input-forms
+                ,(model-def-keyword "outputs") ,output-forms
+                ,(model-def-keyword "body") (,body))))
+        (when (null? output-forms)
+          (error "export-model-def: the forward function has no outputs"))
+        (model-def-canonical-text (model-def-text doc)))))))
 
 (define (forward-text inputs outputs params nodes)
   "Emit the S-Expr document text of a traced forward graph.

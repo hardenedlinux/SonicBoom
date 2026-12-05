@@ -1,0 +1,7 @@
+(model-def
+  :version 1
+  :name "params"
+  :params ((B 2) (T 8) (D 16) (eps 1e-05))
+  :inputs ((x float32 (B T D)))
+  :outputs ((y float32 (B T D)))
+  :body ((rms_norm x :axis 2 :epsilon eps)))

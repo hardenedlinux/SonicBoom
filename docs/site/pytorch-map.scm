@@ -151,8 +151,9 @@
      (note "The weight is [in, out] and is used without transposing; PyTorch's weight is [out, in]. The bias is required."))
    (torch "torch.tril" (status missing))
    (torch "torch.export.export"
-     (status missing)
-     (note "The nearest operation returns a traced graph in the binding's own form."))
+     (status supported)
+     (use ((sonicboom compile) export-model-def))
+     (note "Traces one Scheme forward function and writes canonical .def text: a small language-neutral definition with weights named, not embedded. torch.export writes a Python ExportedProgram."))
    (torch "torch.broadcast_shapes"
      (status supported)
      (use ((sonicboom trace ops) broadcast-shapes)))
