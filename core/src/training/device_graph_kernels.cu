@@ -17,11 +17,39 @@
 // CUDA kernels of the training graph executor.
 //
 // The graphs are small (a ≤4-layer transformer over a 32-token sequence in the
-// R6 milestone), so these are straightforward correctness-first kernels: one
-// thread per output element, double accumulation where a reduction is involved,
-// and no tiling. The hot fused adjoints are not here — they are the training
-// module's own kernels (backward_internal.h), which this executor calls
-// directly.
+// R6 milestone), so the training kernels are straightforward correctness-first
+// kernels: one thread per output element, double accumulation where a reduction
+// is involved, and no tiling. The hot fused adjoints are not here — they are
+// the training module's own kernels (backward_internal.h), which this executor
+// calls directly.
+//
+// Forward-mode kernels carry validated model data (the `.def` device graph) and
+// follow these determinism rules. Every forward kernel this file launches obeys
+// all five.
+//
+//   R1. No atomics, no split-K, no split reduction. Each output element has
+//       exactly one owner: within a block, one thread's slot of the reduction,
+//       or the single block that computes it.
+//   R2. Fixed lane mapping L. The mapping of elements to lanes is a
+//       compile-time constant (L = blockDim.x = kThreads, 256) or otherwise
+//       independent of the tensor's T; lane i accumulates the elements
+//       i, i+L, i+2L, ... in ascending index order. The combine is a fixed
+//       shuffle/tree over fixed slots, never an order that depends on the row
+//       length. Padding therefore contributes exact zeros and does not move any
+//       other element's partial sum.
+//   R3. A tensor-core contraction consumes K strictly in ascending order from
+//       k=0 with a fixed k-step size (m16n8k8 steps k in 8s), so the
+//       accumulation order is a function of K alone.
+//   R4. Every mask and zeroing stays in place. A masked frame keeps its
+//       -1e9 score, and a padded row is still reduced over the full bucket
+//       width; the masked terms are exact zeros.
+//   R5. No library call with a heuristic algorithm choice (cuBLAS, cuDNN) on
+//       the Flow/HiFT path. Kernels are selected by the graph, not by a
+//       vendor heuristic.
+//
+// Numerics profile: SONICBOOM_FIDELITY=strict selects plain FP32 FMA (no TF32)
+// under the same rules; the default profile uses TF32 tensor-core GEMMs. The
+// reduction kernels below are FP32 in both profiles (R1/R2 fix their order).
 //
 // Every buffer argument is a device pointer carried as the opaque uint64_t the
 // training module already uses (training_internal.h), so no CUDA type leaves
@@ -93,11 +121,33 @@ __device__ inline double block_reduce(double v, double* sh, Op op) {
   return sh[0];
 }
 
+// The forward-mode reductions' fixed lane mapping (R2): lane i owns the
+// elements i, i+kThreads, ... in ascending order and the combine tree is over
+// fixed slots, so the summation order never depends on the tensor's T.
+template <typename Op>
+__device__ inline float block_reduce_f(float v, float* sh, Op op) {
+  const int tid = threadIdx.x;
+  sh[tid] = v;
+  __syncthreads();
+  for (int off = kThreads / 2; off > 0; off >>= 1) {
+    if (tid < off)
+      sh[tid] = op(sh[tid], sh[tid + off]);
+    __syncthreads();
+  }
+  return sh[0];
+}
+
 struct AddOp {
   __device__ double operator()(double a, double b) const { return a + b; }
 };
 struct MaxOp {
   __device__ double operator()(double a, double b) const { return fmax(a, b); }
+};
+struct AddOpF {
+  __device__ float operator()(float a, float b) const { return a + b; }
+};
+struct MaxOpF {
+  __device__ float operator()(float a, float b) const { return fmaxf(a, b); }
 };
 
 // --- forward kernels --------------------------------------------------------
@@ -301,44 +351,42 @@ __global__ void permute_kernel(float* __restrict__ out,
 
 __global__ void softmax_kernel(float* __restrict__ out,
                                const float* __restrict__ in, std::int64_t cols) {
-  __shared__ double sh[kThreads];
+  __shared__ float sh[kThreads];
   const std::int64_t r = blockIdx.x;
   const float* x = in + r * cols;
   float* y = out + r * cols;
 
-  double m = -INFINITY;
+  float m = -INFINITY;
   for (std::int64_t c = threadIdx.x; c < cols; c += blockDim.x)
-    m = fmax(m, static_cast<double>(x[c]));
-  m = block_reduce(m, sh, MaxOp{});
+    m = fmaxf(m, x[c]);
+  m = block_reduce_f(m, sh, MaxOpF{});
   __syncthreads();
 
-  double s = 0.0;
+  float s = 0.0f;
   for (std::int64_t c = threadIdx.x; c < cols; c += blockDim.x)
-    s += exp(static_cast<double>(x[c]) - m);
-  const double sum = block_reduce(s, sh, AddOp{});
+    s += expf(x[c] - m);
+  const float sum = block_reduce_f(s, sh, AddOpF{});
 
   for (std::int64_t c = threadIdx.x; c < cols; c += blockDim.x)
-    y[c] = static_cast<float>(exp(static_cast<double>(x[c]) - m) / sum);
+    y[c] = expf(x[c] - m) / sum;
 }
 
 __global__ void rms_norm_kernel(float* __restrict__ out,
                                 const float* __restrict__ x,
                                 const float* __restrict__ w,
                                 std::int64_t dim, float eps) {
-  __shared__ double sh[kThreads];
+  __shared__ float sh[kThreads];
   const std::int64_t r = blockIdx.x;
   const float* xr = x + r * dim;
   float* yr = out + r * dim;
 
-  double ss = 0.0;
+  float ss = 0.0f;
   for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x)
-    ss += static_cast<double>(xr[d]) * static_cast<double>(xr[d]);
-  ss = block_reduce(ss, sh, AddOp{});
-  const double rinv =
-      1.0 / std::sqrt(ss / static_cast<double>(dim) + static_cast<double>(eps));
+    ss += xr[d] * xr[d];
+  ss = block_reduce_f(ss, sh, AddOpF{});
+  const float rinv = 1.0f / sqrtf(ss / static_cast<float>(dim) + eps);
   for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x)
-    yr[d] = static_cast<float>(static_cast<double>(xr[d]) * rinv *
-                               static_cast<double>(w[d]));
+    yr[d] = xr[d] * rinv * w[d];
 }
 
 __global__ void silu_mul_kernel(float* __restrict__ out,
@@ -349,9 +397,9 @@ __global__ void silu_mul_kernel(float* __restrict__ out,
   for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
                         threadIdx.x;
        i < n; i += stride) {
-    const double gi = static_cast<double>(g[i]);
-    const double sig = 1.0 / (1.0 + exp(-gi));
-    out[i] = static_cast<float>(gi * sig * static_cast<double>(u[i]));
+    const float gi = g[i];
+    const float sig = 1.0f / (1.0f + expf(-gi));
+    out[i] = gi * sig * u[i];
   }
 }
 
@@ -552,18 +600,18 @@ __global__ void conv1d_kernel(float* __restrict__ out,
     const std::int64_t o = (i / Lout) % O;
     const std::int64_t b = i / (Lout * O);
     const std::int64_t c0 = (o / opg) * cpg;
-    double acc = 0.0;
+    float acc = 0.0f;
     for (std::int64_t c = 0; c < cpg; ++c) {
       const float* xr = x + (b * C + c0 + c) * L;
       const float* wr = w + (o * cpg + c) * K;
       for (std::int64_t k = 0; k < K; ++k) {
         const std::int64_t pos = l * stride - padding + k * dilation;
         if (pos >= 0 && pos < L)
-          acc += static_cast<double>(xr[pos]) * static_cast<double>(wr[k]);
+          acc = fmaf(xr[pos], wr[k], acc);
       }
     }
-    if (bias != nullptr) acc += static_cast<double>(bias[o]);
-    out[i] = static_cast<float>(acc);
+    if (bias != nullptr) acc += bias[o];
+    out[i] = acc;
   }
 }
 
@@ -657,30 +705,30 @@ __global__ void layer_norm_kernel(float* __restrict__ out,
                                   const float* __restrict__ w,
                                   const float* __restrict__ b,
                                   std::int64_t dim, float eps) {
-  __shared__ double sh[kThreads];
+  __shared__ float sh[kThreads];
   const std::int64_t r = blockIdx.x;
   const float* xr = x + r * dim;
   float* yr = out + r * dim;
 
-  double mean = 0.0;
+  float mean = 0.0f;
   for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x)
-    mean += static_cast<double>(xr[d]);
-  mean = block_reduce(mean, sh, AddOp{}) / static_cast<double>(dim);
+    mean += xr[d];
+  mean = block_reduce_f(mean, sh, AddOpF{}) / static_cast<float>(dim);
   __syncthreads(); // every thread has read sh[0] before the second reduction
 
-  double var = 0.0;
+  float var = 0.0f;
   for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x) {
-    const double t = static_cast<double>(xr[d]) - mean;
+    const float t = xr[d] - mean;
     var += t * t;
   }
-  var = block_reduce(var, sh, AddOp{}) / static_cast<double>(dim);
-  const double inv = 1.0 / sqrt(var + static_cast<double>(eps));
+  var = block_reduce_f(var, sh, AddOpF{}) / static_cast<float>(dim);
+  const float inv = 1.0f / sqrtf(var + eps);
 
   for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x) {
-    double y = (static_cast<double>(xr[d]) - mean) * inv;
-    if (w != nullptr) y *= static_cast<double>(w[d]);
-    if (b != nullptr) y += static_cast<double>(b[d]);
-    yr[d] = static_cast<float>(y);
+    float y = (xr[d] - mean) * inv;
+    if (w != nullptr) y *= w[d];
+    if (b != nullptr) y += b[d];
+    yr[d] = y;
   }
 }
 
@@ -694,46 +742,44 @@ __global__ void l2_normalize_kernel(float* __restrict__ out,
        i < numel; i += step) {
     const std::int64_t slot = (i / inner) % dim;
     const std::int64_t base = i - slot * inner;
-    double ss = 0.0;
+    float ss = 0.0f;
     for (std::int64_t k = 0; k < dim; ++k) {
-      const double v = static_cast<double>(in[base + k * inner]);
+      const float v = in[base + k * inner];
       ss += v * v;
     }
-    const double denom = fmax(sqrt(ss), static_cast<double>(eps));
-    out[i] = static_cast<float>(static_cast<double>(in[i]) / denom);
+    const float denom = fmaxf(sqrtf(ss), eps);
+    out[i] = in[i] / denom;
   }
 }
 
-__device__ float unary_dev(int kind, float xin) {
-  const double v = static_cast<double>(xin);
+__device__ float unary_dev(int kind, float v) {
   switch (kind) {
   case 0: // Sin
-    return static_cast<float>(sin(v));
+    return sinf(v);
   case 1: // Cos
-    return static_cast<float>(cos(v));
+    return cosf(v);
   case 2: // Tanh
-    return static_cast<float>(tanh(v));
+    return tanhf(v);
   case 3: // Exp
-    return static_cast<float>(exp(v));
+    return expf(v);
   case 4: // Sqrt
-    return static_cast<float>(sqrt(v));
+    return sqrtf(v);
   case 5: { // Mish
-    const double sp = v > 20.0 ? v : log1p(exp(v));
-    return static_cast<float>(v * tanh(sp));
+    const float sp = v > 20.0f ? v : log1pf(expf(v));
+    return v * tanhf(sp);
   }
   case 6: // GeluExact
-    return static_cast<float>(0.5 * v *
-                              (1.0 + erf(v * 0.7071067811865476)));
+    return 0.5f * v * (1.0f + erff(v * 0.7071067811865476f));
   case 7: // GeluTanh
-    return static_cast<float>(
-        0.5 * v * (1.0 + tanh(0.7978845608028654 *
-                              (v + 0.044715 * v * v * v))));
+    return 0.5f * v *
+           (1.0f +
+            tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
   case 8: // Sigmoid
-    return static_cast<float>(1.0 / (1.0 + exp(-v)));
+    return 1.0f / (1.0f + expf(-v));
   case 9: // Silu
-    return static_cast<float>(v / (1.0 + exp(-v)));
+    return v / (1.0f + expf(-v));
   default:
-    return xin;
+    return v;
   }
 }
 
