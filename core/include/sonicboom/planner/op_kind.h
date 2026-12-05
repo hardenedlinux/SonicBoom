@@ -283,6 +283,41 @@ enum class OpKind : uint8_t {
   // q/k/v [batch*heads, T, 64], mask [T] and scale [1]. Appended last for the
   // same reason as ClipGradNorm.
   FlashMaskedAttention,
+
+  // Forward-mode primitives of the HiFT vocoder `.def` (round 26). Like the
+  // round-25 forward vocabulary they are dispatched by the CPU interpreter and
+  // the device inference graph; no inference plan emits them.
+  //
+  // cumsum: inclusive prefix sum along `axis` (default -1). Each output element
+  //   is one accumulator summed ascending from index 0, so a result depends on
+  //   nothing but its own prefix (R1) and the order never varies with the
+  //   shape's other axes (R2).
+  // greater: elementwise `a > b` (numpy broadcasting), result float32 0/1.
+  // stft: frames of a short-time Fourier transform against a constant basis
+  //   [2F, n_fft] that already carries the analysis window; the `center`
+  //   reflect padding, n_fft and hop are its attributes. Result [B, 2F, TT],
+  //   frequency-major like a conv1d input.
+  // overlap_add: the inverse half of the same transform. Frames [B, TT, n]
+  //   (the inverse DFT itself is a `bmm` against the constant inverse basis),
+  //   a window [n] and the hop; each output sample sums its contributing
+  //   frames ascending and divides by the summed squared window.
+  // elu: x > 0 ? x : expm1(x), elementwise.
+  // remainder: elementwise torch.remainder (numpy broadcasting); SineGen2 wraps
+  //   its fractional phase increment with it.
+  // clamp: elementwise min(max(x, lo), hi) with the `min`/`max` float
+  //   attributes (NaN propagates); the HiFT magnitude and waveform bounds.
+  // sub, div: elementwise a - b and a / b (numpy broadcasting), the two
+  //   primitives SineGen2 and the resblock average spell directly.
+  // Appended last for the same reason as ClipGradNorm.
+  Cumsum,
+  Greater,
+  Stft,
+  OverlapAdd,
+  Elu,
+  Remainder,
+  Clamp,
+  Sub,
+  Div,
 };
 
 // Map a canonical operator name (e.g. "conv", "rms_norm") to its OpKind;

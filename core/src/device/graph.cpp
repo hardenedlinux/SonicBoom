@@ -978,7 +978,104 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
               n.inputs.size() == 3 ? buf(n.inputs[2]) : 0, x[0], x[1], x[2],
               out[1], w[2], out[2], int_attr(n, "stride", 1),
               int_attr(n, "padding", 0), int_attr(n, "dilation", 1),
-              int_attr(n, "groups", 1), s.tf32))
+              int_attr(n, "groups", 1), s.tf32,
+              int_attr(n, "compensated", 0) != 0))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Cumsum: {
+      if (!arity(1, 1)) return false;
+      const auto in = shape(n.inputs[0]);
+      auto axis = int_attr(n, "axis", -1);
+      if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+      std::int64_t outer = 1, inner = 1;
+      for (std::int64_t d = 0; d < axis; ++d) outer *= in[d];
+      for (std::size_t d = axis + 1; d < in.size(); ++d) inner *= in[d];
+      if (!detail::graph_cumsum(buf(n.outputs[0]), buf(n.inputs[0]), outer,
+                                in[axis], inner))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Greater: {
+      if (!arity(2, 1)) return false;
+      const auto out = shape(n.outputs[0]);
+      const auto sa = broadcast_strides(out, shape(n.inputs[0]));
+      const auto sb = broadcast_strides(out, shape(n.inputs[1]));
+      if (!detail::graph_greater(buf(n.outputs[0]), buf(n.inputs[0]),
+                                 buf(n.inputs[1]), sa.data(), sb.data(),
+                                 out.data(),
+                                 static_cast<std::int64_t>(out.size()),
+                                 numel(n.outputs[0])))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Remainder: {
+      if (!arity(2, 1)) return false;
+      const auto out = shape(n.outputs[0]);
+      const auto sa = broadcast_strides(out, shape(n.inputs[0]));
+      const auto sb = broadcast_strides(out, shape(n.inputs[1]));
+      if (!detail::graph_remainder(buf(n.outputs[0]), buf(n.inputs[0]),
+                                   buf(n.inputs[1]), sa.data(), sb.data(),
+                                   out.data(),
+                                   static_cast<std::int64_t>(out.size()),
+                                   numel(n.outputs[0])))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Sub: {
+      if (!arity(2, 1)) return false;
+      const auto out = shape(n.outputs[0]);
+      const auto sa = broadcast_strides(out, shape(n.inputs[0]));
+      const auto sb = broadcast_strides(out, shape(n.inputs[1]));
+      if (!detail::graph_sub(buf(n.outputs[0]), buf(n.inputs[0]),
+                             buf(n.inputs[1]), sa.data(), sb.data(),
+                             out.data(),
+                             static_cast<std::int64_t>(out.size()),
+                             numel(n.outputs[0])))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Div: {
+      if (!arity(2, 1)) return false;
+      const auto out = shape(n.outputs[0]);
+      const auto sa = broadcast_strides(out, shape(n.inputs[0]));
+      const auto sb = broadcast_strides(out, shape(n.inputs[1]));
+      if (!detail::graph_div(buf(n.outputs[0]), buf(n.inputs[0]),
+                             buf(n.inputs[1]), sa.data(), sb.data(),
+                             out.data(),
+                             static_cast<std::int64_t>(out.size()),
+                             numel(n.outputs[0])))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Clamp: {
+      if (!arity(1, 1)) return false;
+      if (!detail::graph_clamp(buf(n.outputs[0]), buf(n.inputs[0]),
+                               numel(n.outputs[0]),
+                               float_attr(n, "min", -1e38f),
+                               float_attr(n, "max", 1e38f)))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Stft: {
+      if (!arity(2, 1)) return false;
+      const auto x = shape(n.inputs[0]);
+      const auto out = shape(n.outputs[0]);
+      if (!detail::graph_stft(buf(n.outputs[0]), buf(n.inputs[0]),
+                              buf(n.inputs[1]), x[0], x[1],
+                              int_attr(n, "n_fft", 0),
+                              int_attr(n, "hop", 1), out[2]))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::OverlapAdd: {
+      if (!arity(2, 1)) return false;
+      const auto fr = shape(n.inputs[0]);
+      const auto win = shape(n.inputs[1]);
+      const auto out = shape(n.outputs[0]);
+      if (!detail::graph_overlap_add(buf(n.outputs[0]), buf(n.inputs[0]),
+                                     buf(n.inputs[1]), fr[0], fr[1],
+                                     win[0], int_attr(n, "hop", 0), out[2]))
         return fail("kernel launch failed");
       return true;
     }
@@ -1124,7 +1221,8 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
     case OpKind::Mish:
     case OpKind::Gelu:
     case OpKind::Sigmoid:
-    case OpKind::Silu: {
+    case OpKind::Silu:
+    case OpKind::Elu: {
       if (!arity(1, 1)) return false;
       detail::UnaryKind kind = detail::UnaryKind::Sin;
       switch (n.op) {
@@ -1136,6 +1234,7 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       case OpKind::Mish: kind = detail::UnaryKind::Mish; break;
       case OpKind::Sigmoid: kind = detail::UnaryKind::Sigmoid; break;
       case OpKind::Silu: kind = detail::UnaryKind::Silu; break;
+      case OpKind::Elu: kind = detail::UnaryKind::Elu; break;
       case OpKind::Gelu: {
         bool tanh_approx = false;
         if (const sx::Attribute* a = find_attr(n, "approximate")) {
@@ -1458,6 +1557,111 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
                ? true
                : fail("conv1d operates on float32");
   }
+  case OpKind::Cumsum: {
+    if (!arity(1, 1)) return false;
+    const auto& in = shape(n.inputs[0]);
+    if (in.empty()) return fail("cumsum expects a ranked tensor");
+    if (dtype(n.inputs[0]) != sx::DType::Float32 ||
+        dtype(n.outputs[0]) != sx::DType::Float32)
+      return fail("cumsum operates on float32");
+    auto axis = int_attr(n, "axis", -1);
+    if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+    if (axis < 0 || static_cast<std::size_t>(axis) >= in.size())
+      return fail("cumsum `axis` out of range");
+    if (shape(n.outputs[0]) != in)
+      return fail("cumsum keeps the operand shape");
+    return true;
+  }
+  case OpKind::Greater: {
+    if (!arity(2, 1)) return false;
+    const auto& out = shape(n.outputs[0]);
+    if (shape(n.inputs[0]).size() > out.size() ||
+        shape(n.inputs[1]).size() > out.size())
+      return fail("operand rank exceeds the result rank");
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.inputs[1]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("greater operates on float32");
+  }
+  case OpKind::Remainder: {
+    if (!arity(2, 1)) return false;
+    const auto& out = shape(n.outputs[0]);
+    if (shape(n.inputs[0]).size() > out.size() ||
+        shape(n.inputs[1]).size() > out.size())
+      return fail("operand rank exceeds the result rank");
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.inputs[1]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("remainder operates on float32");
+  }
+  case OpKind::Sub:
+  case OpKind::Div: {
+    if (!arity(2, 1)) return false;
+    const auto& out = shape(n.outputs[0]);
+    if (shape(n.inputs[0]).size() > out.size() ||
+        shape(n.inputs[1]).size() > out.size())
+      return fail("operand rank exceeds the result rank");
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.inputs[1]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail(std::string(op_kind_name(n.op)) +
+                      " operates on float32");
+  }
+  case OpKind::Clamp: {
+    if (!arity(1, 1)) return false;
+    if (shape(n.outputs[0]) != shape(n.inputs[0]))
+      return fail("clamp keeps the operand shape");
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("clamp operates on float32");
+  }
+  case OpKind::Stft: {
+    if (!arity(2, 1)) return false;
+    const auto& x = shape(n.inputs[0]);
+    const auto& basis = shape(n.inputs[1]);
+    const auto& out = shape(n.outputs[0]);
+    const std::int64_t n_fft = int_attr(n, "n_fft", 0);
+    const std::int64_t hop = int_attr(n, "hop", 0);
+    if (x.size() != 2 || basis.size() != 2 || out.size() != 3)
+      return fail("stft expects a [B, L] signal, a [2F, n_fft] basis and a "
+                  "[B, 2F, frames] result");
+    if (n_fft < 2 || n_fft % 2 != 0 || hop <= 0)
+      return fail("stft needs an even `n_fft` >= 2 and a positive `hop`");
+    if (basis[0] != n_fft + 2 || basis[1] != n_fft)
+      return fail("the stft basis must be [n_fft + 2, n_fft]");
+    if (out[0] != x[0] || out[1] != basis[0] ||
+        out[2] != 1 + x[1] / hop)
+      return fail("stft result shape does not match the transform");
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.inputs[1]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("stft operates on float32");
+  }
+  case OpKind::OverlapAdd: {
+    if (!arity(2, 1)) return false;
+    const auto& fr = shape(n.inputs[0]);
+    const auto& win = shape(n.inputs[1]);
+    const auto& out = shape(n.outputs[0]);
+    const std::int64_t hop = int_attr(n, "hop", 0);
+    if (fr.size() != 3 || win.size() != 1 || out.size() != 3)
+      return fail("overlap_add expects [B, TT, n] frames, an [n] window and "
+                  "a [B, 1, hop*(TT-1)] result");
+    if (hop <= 0 || fr[1] < 1 || fr[2] < 2 || win[0] != fr[2])
+      return fail("overlap_add needs positive `hop`, TT >= 1, n >= 2 and a "
+                  "window of n taps");
+    if (out[0] != fr[0] || out[1] != 1 || out[2] != hop * (fr[1] - 1))
+      return fail("overlap_add result shape does not match the geometry");
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.inputs[1]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("overlap_add operates on float32");
+  }
   case OpKind::Pad: {
     if (!arity(1, 1)) return false;
     const auto& in = shape(n.inputs[0]);
@@ -1685,7 +1889,8 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
   case OpKind::Mish:
   case OpKind::Gelu:
   case OpKind::Sigmoid:
-  case OpKind::Silu: {
+  case OpKind::Silu:
+  case OpKind::Elu: {
     if (!arity(1, 1)) return false;
     if (shape(n.outputs[0]) != shape(n.inputs[0]))
       return fail("an elementwise activation keeps the operand shape");

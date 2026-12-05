@@ -1199,7 +1199,8 @@ const char* const kBuiltinOps[] = {
     "reshape",  "permute",   "slice",    "concat",  "softmax",
     "layer_norm", "rms_norm", "embedding", "conv1d", "pad",
     "repeat_interleave",     "chunk",    "l2_normalize",
-    "scale",    "add_bias",
+    "scale",    "add_bias",  "elu",      "cumsum",  "greater",
+    "stft",     "overlap_add", "remainder", "clamp", "sub", "div",
 };
 
 bool is_builtin(std::string_view name) {
@@ -1636,12 +1637,25 @@ std::expected<Value, Error> apply_builtin(std::string_view op,
 
   if (op == "relu" || op == "sigmoid" || op == "silu" || op == "tanh" ||
       op == "exp" || op == "sin" || op == "cos" || op == "sqrt" ||
-      op == "mish") {
+      op == "mish" || op == "elu") {
     if (!need_args(1, 1)) return fail(std::string(op) + ": expects 1 input");
     auto x = tensor(0);
     if (!x) return std::unexpected(x.error());
     if (!is_float_dtype(x->type.dtype))
       return fail(std::string(op) + ": input must be float32");
+    return unary_same(x->type.shape.dims);
+  }
+  if (op == "clamp") {
+    if (!need_args(1, 1)) return fail("clamp: expects 1 input");
+    auto x = tensor(0);
+    if (!x) return std::unexpected(x.error());
+    if (!is_float_dtype(x->type.dtype))
+      return fail("clamp: input must be float32");
+    auto lo = attr_float(attrs, "min", -1e38, loc, op);
+    auto hi = attr_float(attrs, "max", 1e38, loc, op);
+    if (!lo) return std::unexpected(lo.error());
+    if (!hi) return std::unexpected(hi.error());
+    if (*lo > *hi) return fail("clamp: min is greater than max");
     return unary_same(x->type.shape.dims);
   }
   if (op == "gelu") {
@@ -2064,6 +2078,107 @@ std::expected<Value, Error> apply_builtin(std::string_view op,
     if (!b) return std::unexpected(b.error());
     TensorV t = make_tensor(st, x->type.dtype, x->type.shape.dims);
     return emit_node(st, op, {*x, *b}, t, attrs);
+  }
+  if (op == "cumsum") {
+    if (!need_args(1, 1)) return fail("cumsum: expects 1 input");
+    auto x = tensor(0);
+    if (!x) return std::unexpected(x.error());
+    if (!is_float_dtype(x->type.dtype))
+      return fail("cumsum: input must be float32");
+    auto axis = attr_int(attrs, "axis", -1, loc, op);
+    if (!axis) return std::unexpected(axis.error());
+    std::int64_t ax = *axis;
+    const auto rank = static_cast<std::int64_t>(x->type.shape.dims.size());
+    if (ax < 0) ax += rank;
+    if (ax < 0 || ax >= rank) return fail("cumsum: axis out of range");
+    TensorV t = make_tensor(st, DType::Float32, x->type.shape.dims);
+    return emit_node(st, op, {*x}, t, attrs);
+  }
+  if (op == "greater") {
+    if (!need_args(2, 2)) return fail("greater: expects 2 inputs");
+    auto a = tensor(0);
+    auto b = tensor(1);
+    if (!a) return std::unexpected(a.error());
+    if (!b) return std::unexpected(b.error());
+    if (!is_float_dtype(a->type.dtype) || !is_float_dtype(b->type.dtype))
+      return fail("greater: operands must be float32");
+    auto dims = broadcast_dims(a->type.shape.dims, b->type.shape.dims);
+    if (!dims) return fail("greater: shapes do not broadcast");
+    TensorV t = make_tensor(st, DType::Float32, std::move(*dims));
+    return emit_node(st, op, {*a, *b}, t, attrs);
+  }
+  if (op == "remainder") {
+    if (!need_args(2, 2)) return fail("remainder: expects 2 inputs");
+    auto a = tensor(0);
+    auto b = tensor(1);
+    if (!a) return std::unexpected(a.error());
+    if (!b) return std::unexpected(b.error());
+    if (!is_float_dtype(a->type.dtype) || !is_float_dtype(b->type.dtype))
+      return fail("remainder: operands must be float32");
+    auto dims = broadcast_dims(a->type.shape.dims, b->type.shape.dims);
+    if (!dims) return fail("remainder: shapes do not broadcast");
+    TensorV t = make_tensor(st, DType::Float32, std::move(*dims));
+    return emit_node(st, op, {*a, *b}, t, attrs);
+  }
+  if (op == "sub" || op == "div") {
+    if (!need_args(2, 2))
+      return fail(std::string(op) + ": expects 2 inputs");
+    auto a = tensor(0);
+    auto b = tensor(1);
+    if (!a) return std::unexpected(a.error());
+    if (!b) return std::unexpected(b.error());
+    if (!is_float_dtype(a->type.dtype) || !is_float_dtype(b->type.dtype))
+      return fail(std::string(op) + ": operands must be float32");
+    auto dims = broadcast_dims(a->type.shape.dims, b->type.shape.dims);
+    if (!dims) return fail(std::string(op) + ": shapes do not broadcast");
+    TensorV t = make_tensor(st, DType::Float32, std::move(*dims));
+    return emit_node(st, op, {*a, *b}, t, attrs);
+  }
+  if (op == "stft") {
+    if (!need_args(2, 2)) return fail("stft: expects signal and basis");
+    auto x = tensor(0);
+    auto basis = tensor(1);
+    if (!x) return std::unexpected(x.error());
+    if (!basis) return std::unexpected(basis.error());
+    if (x->type.shape.dims.size() != 2)
+      return fail("stft: signal must be [B, L]");
+    if (!is_float_dtype(x->type.dtype) || !is_float_dtype(basis->type.dtype))
+      return fail("stft: operands must be float32");
+    auto n_fft = attr_int(attrs, "n_fft", 0, loc, op);
+    auto hop = attr_int(attrs, "hop", 0, loc, op);
+    if (!n_fft) return std::unexpected(n_fft.error());
+    if (!hop) return std::unexpected(hop.error());
+    if (*n_fft < 2 || *n_fft % 2 != 0 || *hop <= 0)
+      return fail("stft: n_fft must be even and positive, hop positive");
+    const auto& bd = basis->type.shape.dims;
+    if (bd.size() != 2 || bd[0] != *n_fft + 2 || bd[1] != *n_fft)
+      return fail("stft: basis must be [n_fft + 2, n_fft]");
+    const std::int64_t frames = 1 + x->type.shape.dims[1] / *hop;
+    TensorV t = make_tensor(st, DType::Float32,
+                            {x->type.shape.dims[0], *n_fft + 2, frames});
+    return emit_node(st, op, {*x, *basis}, t, attrs);
+  }
+  if (op == "overlap_add") {
+    if (!need_args(2, 2)) return fail("overlap_add: expects frames and window");
+    auto frames = tensor(0);
+    auto window = tensor(1);
+    if (!frames) return std::unexpected(frames.error());
+    if (!window) return std::unexpected(window.error());
+    const auto& fd = frames->type.shape.dims;
+    if (fd.size() != 3) return fail("overlap_add: frames must be [B, TT, n]");
+    if (window->type.shape.dims.size() != 1 || window->type.shape.dims[0] != fd[2])
+      return fail("overlap_add: window must have n elements");
+    auto hop = attr_int(attrs, "hop", 0, loc, op);
+    if (!hop) return std::unexpected(hop.error());
+    if (*hop <= 0) return fail("overlap_add: hop must be positive");
+    if (fd[1] < 1 || fd[2] < 2)
+      return fail("overlap_add: frames must hold at least one full frame");
+    if (!is_float_dtype(frames->type.dtype) ||
+        !is_float_dtype(window->type.dtype))
+      return fail("overlap_add: operands must be float32");
+    TensorV t = make_tensor(st, DType::Float32,
+                            {fd[0], 1, *hop * (fd[1] - 1)});
+    return emit_node(st, op, {*frames, *window}, t, attrs);
   }
   return fail("unknown op '" + std::string(op) + "'");
 }

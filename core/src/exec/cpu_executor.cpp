@@ -398,6 +398,7 @@ enum class UnaryFn {
   GeluTanh,
   Sigmoid,
   Silu,
+  Elu,
 };
 
 float unary_value(UnaryFn fn, float xin) {
@@ -430,6 +431,8 @@ float unary_value(UnaryFn fn, float xin) {
     return static_cast<float>(1.0 / (1.0 + std::exp(-v)));
   case UnaryFn::Silu:
     return static_cast<float>(v / (1.0 + std::exp(-v)));
+  case UnaryFn::Elu:
+    return static_cast<float>(v > 0.0 ? v : std::expm1(v));
   }
   return 0.0f;
 }
@@ -531,6 +534,132 @@ void conv1d_kernel(const float* x, const float* w, const float* bias,
         if (bias != nullptr) acc += static_cast<double>(bias[o]);
         out[(b * O + o) * Lout + l] = static_cast<float>(acc);
       }
+    }
+  }
+}
+
+void greater_broadcast_kernel(const float* a, const float* b, float* out,
+                              const std::int64_t* dims,
+                              const std::int64_t* sa,
+                              const std::int64_t* sb, int64_t rank,
+                              std::int64_t n) {
+  for (std::int64_t i = 0; i < n; ++i) {
+    std::int64_t rem = i, oa = 0, ob = 0;
+    for (int64_t d = rank; d-- > 0;) {
+      const std::int64_t c = rem % dims[d];
+      rem /= dims[d];
+      oa += c * sa[d];
+      ob += c * sb[d];
+    }
+    out[i] = a[oa] > b[ob] ? 1.0f : 0.0f;
+  }
+}
+
+void remainder_broadcast_kernel(const float* a, const float* b, float* out,
+                                const std::int64_t* dims,
+                                const std::int64_t* sa,
+                                const std::int64_t* sb, int64_t rank,
+                                std::int64_t n) {
+  for (std::int64_t i = 0; i < n; ++i) {
+    std::int64_t rem = i, oa = 0, ob = 0;
+    for (int64_t d = rank; d-- > 0;) {
+      const std::int64_t c = rem % dims[d];
+      rem /= dims[d];
+      oa += c * sa[d];
+      ob += c * sb[d];
+    }
+    const double x = a[oa], y = b[ob];
+    double r = std::fmod(x, y);
+    if (r != 0.0 && ((r < 0.0) != (y < 0.0))) r += y;
+    out[i] = static_cast<float>(r);
+  }
+}
+
+template <bool kDivide>
+void sub_div_broadcast_kernel(const float* a, const float* b, float* out,
+                              const std::int64_t* dims,
+                              const std::int64_t* sa,
+                              const std::int64_t* sb, int64_t rank,
+                              std::int64_t n) {
+  for (std::int64_t i = 0; i < n; ++i) {
+    std::int64_t rem = i, oa = 0, ob = 0;
+    for (int64_t d = rank; d-- > 0;) {
+      const std::int64_t c = rem % dims[d];
+      rem /= dims[d];
+      oa += c * sa[d];
+      ob += c * sb[d];
+    }
+    out[i] = kDivide ? a[oa] / b[ob] : a[oa] - b[ob];
+  }
+}
+
+void clamp_kernel(const float* in, float* out, std::int64_t n, float lo,
+                  float hi) {
+  for (std::int64_t i = 0; i < n; ++i) {
+    float v = in[i];
+    if (v < lo) v = lo;
+    else if (v > hi) v = hi;
+    out[i] = v;
+  }
+}
+
+void cumsum_kernel(const float* in, float* out, std::int64_t outer,
+                   std::int64_t dim, std::int64_t inner) {
+  for (std::int64_t o = 0; o < outer; ++o)
+    for (std::int64_t c = 0; c < inner; ++c) {
+      double acc = 0.0;
+      for (std::int64_t d = 0; d < dim; ++d) {
+        acc += static_cast<double>(in[(o * dim + d) * inner + c]);
+        out[(o * dim + d) * inner + c] = static_cast<float>(acc);
+      }
+    }
+}
+
+// torch.stft centre mode: reflect padding by n_fft/2, frames at t*hop.
+void stft_kernel(const float* x, const float* basis, float* out,
+                 std::int64_t B, std::int64_t L, std::int64_t n_fft,
+                 std::int64_t hop, std::int64_t frames, std::int64_t rows) {
+  const std::int64_t centre = n_fft / 2;
+  for (std::int64_t b = 0; b < B; ++b) {
+    const float* xr = x + b * L;
+    for (std::int64_t r = 0; r < rows; ++r) {
+      const float* br = basis + r * n_fft;
+      for (std::int64_t t = 0; t < frames; ++t) {
+        double acc = 0.0;
+        for (std::int64_t n = 0; n < n_fft; ++n) {
+          std::int64_t pos = t * hop + n - centre;
+          if (pos < 0)
+            pos = -pos;
+          else if (pos >= L)
+            pos = 2 * (L - 1) - pos;
+          acc += static_cast<double>(xr[pos]) * static_cast<double>(br[n]);
+        }
+        out[(b * rows + r) * frames + t] = static_cast<float>(acc);
+      }
+    }
+  }
+}
+
+// torch.istft centre mode: full-length overlap-add, then trim n/2.
+void overlap_add_kernel(const float* frames, const float* window, float* out,
+                        std::int64_t B, std::int64_t TT, std::int64_t n,
+                        std::int64_t hop, std::int64_t out_len) {
+  const std::int64_t centre = n / 2;
+  for (std::int64_t b = 0; b < B; ++b) {
+    const float* fr = frames + b * TT * n;
+    for (std::int64_t t = 0; t < out_len; ++t) {
+      const std::int64_t u = t + centre;
+      double acc = 0.0, env = 0.0;
+      for (std::int64_t f = 0; f < TT; ++f) {
+        const std::int64_t m = u - f * hop;
+        if (m < 0) break;
+        if (m < n) {
+          acc += static_cast<double>(window[m]) *
+                 static_cast<double>(fr[f * n + m]);
+          env += static_cast<double>(window[m]) * static_cast<double>(window[m]);
+        }
+      }
+      out[b * out_len + t] = env > 0.0 ? static_cast<float>(acc / env) : 0.0f;
     }
   }
 }
@@ -1156,6 +1285,86 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
                   int_attr(n, "dilation", 1), groups);
     return true;
   }
+  case OpKind::Cumsum: {
+    if (!arity(1, 1)) return false;
+    const auto in = shape(n.inputs[0]);
+    auto axis = int_attr(n, "axis", -1);
+    if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+    std::int64_t outer = 1, inner = 1;
+    for (std::int64_t d = 0; d < axis; ++d) outer *= in[d];
+    for (std::size_t d = axis + 1; d < in.size(); ++d) inner *= in[d];
+    cumsum_kernel(f32c(n.inputs[0]), f32(n.outputs[0]), outer, in[axis],
+                  inner);
+    return true;
+  }
+  case OpKind::Greater: {
+    if (!arity(2, 1)) return false;
+    const auto out = shape(n.outputs[0]);
+    const auto sa = broadcast_strides(out, shape(n.inputs[0]));
+    const auto sb = broadcast_strides(out, shape(n.inputs[1]));
+    greater_broadcast_kernel(f32c(n.inputs[0]), f32c(n.inputs[1]),
+                             f32(n.outputs[0]), out.data(), sa.data(),
+                             sb.data(),
+                             static_cast<std::int64_t>(out.size()),
+                             numel(n.outputs[0]));
+    return true;
+  }
+  case OpKind::Remainder: {
+    if (!arity(2, 1)) return false;
+    const auto out = shape(n.outputs[0]);
+    const auto sa = broadcast_strides(out, shape(n.inputs[0]));
+    const auto sb = broadcast_strides(out, shape(n.inputs[1]));
+    remainder_broadcast_kernel(f32c(n.inputs[0]), f32c(n.inputs[1]),
+                               f32(n.outputs[0]), out.data(), sa.data(),
+                               sb.data(),
+                               static_cast<std::int64_t>(out.size()),
+                               numel(n.outputs[0]));
+    return true;
+  }
+  case OpKind::Sub:
+  case OpKind::Div: {
+    if (!arity(2, 1)) return false;
+    const auto out = shape(n.outputs[0]);
+    const auto sa = broadcast_strides(out, shape(n.inputs[0]));
+    const auto sb = broadcast_strides(out, shape(n.inputs[1]));
+    if (n.op == OpKind::Div)
+      sub_div_broadcast_kernel<true>(
+          f32c(n.inputs[0]), f32c(n.inputs[1]), f32(n.outputs[0]),
+          out.data(), sa.data(), sb.data(),
+          static_cast<std::int64_t>(out.size()), numel(n.outputs[0]));
+    else
+      sub_div_broadcast_kernel<false>(
+          f32c(n.inputs[0]), f32c(n.inputs[1]), f32(n.outputs[0]),
+          out.data(), sa.data(), sb.data(),
+          static_cast<std::int64_t>(out.size()), numel(n.outputs[0]));
+    return true;
+  }
+  case OpKind::Clamp: {
+    if (!arity(1, 1)) return false;
+    clamp_kernel(f32c(n.inputs[0]), f32(n.outputs[0]), numel(n.outputs[0]),
+                 float_attr(n, "min", -1e38f), float_attr(n, "max", 1e38f));
+    return true;
+  }
+  case OpKind::Stft: {
+    if (!arity(2, 1)) return false;
+    const auto x = shape(n.inputs[0]);
+    const auto out = shape(n.outputs[0]);
+    const std::int64_t n_fft = int_attr(n, "n_fft", 0);
+    stft_kernel(f32c(n.inputs[0]), f32c(n.inputs[1]), f32(n.outputs[0]),
+                x[0], x[1], n_fft, int_attr(n, "hop", 1), out[2],
+                n_fft + 2);
+    return true;
+  }
+  case OpKind::OverlapAdd: {
+    if (!arity(2, 1)) return false;
+    const auto fr = shape(n.inputs[0]);
+    const auto win = shape(n.inputs[1]);
+    const auto out = shape(n.outputs[0]);
+    overlap_add_kernel(f32c(n.inputs[0]), f32c(n.inputs[1]),
+                       f32(n.outputs[0]), fr[0], fr[1], win[0],
+                       int_attr(n, "hop", 0), out[2]);
+    return true;
+  }
   case OpKind::Pad: {
     if (!arity(1, 1)) return false;
     const auto in = shape(n.inputs[0]);
@@ -1285,7 +1494,8 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
   case OpKind::Mish:
   case OpKind::Gelu:
   case OpKind::Sigmoid:
-  case OpKind::Silu: {
+  case OpKind::Silu:
+  case OpKind::Elu: {
     if (!arity(1, 1)) return false;
     UnaryFn fn = UnaryFn::Sin;
     switch (n.op) {
@@ -1297,6 +1507,7 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
     case OpKind::Mish: fn = UnaryFn::Mish; break;
     case OpKind::Sigmoid: fn = UnaryFn::Sigmoid; break;
     case OpKind::Silu: fn = UnaryFn::Silu; break;
+    case OpKind::Elu: fn = UnaryFn::Elu; break;
     case OpKind::Gelu: {
       bool tanh_approx = false;
       if (const Attribute* a = find_attr(n, "approximate")) {
@@ -1569,6 +1780,83 @@ bool validate_node(const planner::Graph& g, const GraphNodeDesc& n, std::string*
     if (n.inputs.size() == 3)
       if (shape(n.inputs[2]).size() != 1 || shape(n.inputs[2])[0] != w[0])
         return fail("conv1d bias must be one vector of the output channels");
+    return f32_in(n.inputs[0]) && f32_in(n.inputs[1]) && f32_in(n.outputs[0]);
+  }
+  case OpKind::Cumsum: {
+    if (!arity(1, 1)) return false;
+    const auto& in = shape(n.inputs[0]);
+    if (in.empty()) return fail("cumsum expects a ranked tensor");
+    auto axis = int_attr(n, "axis", -1);
+    if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+    if (axis < 0 || static_cast<std::size_t>(axis) >= in.size())
+      return fail("cumsum `axis` out of range");
+    if (shape(n.outputs[0]) != in)
+      return fail("cumsum keeps the operand shape");
+    return f32_in(n.inputs[0]) && f32_in(n.outputs[0]);
+  }
+  case OpKind::Greater: {
+    if (!arity(2, 1)) return false;
+    const auto& out = shape(n.outputs[0]);
+    if (shape(n.inputs[0]).size() > out.size() ||
+        shape(n.inputs[1]).size() > out.size())
+      return fail("operand rank exceeds the result rank");
+    return f32_in(n.inputs[0]) && f32_in(n.inputs[1]) && f32_in(n.outputs[0]);
+  }
+  case OpKind::Remainder: {
+    if (!arity(2, 1)) return false;
+    const auto& out = shape(n.outputs[0]);
+    if (shape(n.inputs[0]).size() > out.size() ||
+        shape(n.inputs[1]).size() > out.size())
+      return fail("operand rank exceeds the result rank");
+    return f32_in(n.inputs[0]) && f32_in(n.inputs[1]) && f32_in(n.outputs[0]);
+  }
+  case OpKind::Sub:
+  case OpKind::Div: {
+    if (!arity(2, 1)) return false;
+    const auto& out = shape(n.outputs[0]);
+    if (shape(n.inputs[0]).size() > out.size() ||
+        shape(n.inputs[1]).size() > out.size())
+      return fail("operand rank exceeds the result rank");
+    return f32_in(n.inputs[0]) && f32_in(n.inputs[1]) && f32_in(n.outputs[0]);
+  }
+  case OpKind::Clamp: {
+    if (!arity(1, 1)) return false;
+    if (shape(n.outputs[0]) != shape(n.inputs[0]))
+      return fail("clamp keeps the operand shape");
+    return f32_in(n.inputs[0]) && f32_in(n.outputs[0]);
+  }
+  case OpKind::Stft: {
+    if (!arity(2, 1)) return false;
+    const auto& x = shape(n.inputs[0]);
+    const auto& basis = shape(n.inputs[1]);
+    const auto& out = shape(n.outputs[0]);
+    const std::int64_t n_fft = int_attr(n, "n_fft", 0);
+    const std::int64_t hop = int_attr(n, "hop", 0);
+    if (x.size() != 2 || basis.size() != 2 || out.size() != 3)
+      return fail("stft expects a [B, L] signal, a [2F, n_fft] basis and a "
+                  "[B, 2F, frames] result");
+    if (n_fft < 2 || n_fft % 2 != 0 || hop <= 0)
+      return fail("stft needs an even `n_fft` >= 2 and a positive `hop`");
+    if (basis[0] != n_fft + 2 || basis[1] != n_fft)
+      return fail("the stft basis must be [n_fft + 2, n_fft]");
+    if (out[0] != x[0] || out[1] != basis[0] || out[2] != 1 + x[1] / hop)
+      return fail("stft result shape does not match the transform");
+    return f32_in(n.inputs[0]) && f32_in(n.inputs[1]) && f32_in(n.outputs[0]);
+  }
+  case OpKind::OverlapAdd: {
+    if (!arity(2, 1)) return false;
+    const auto& fr = shape(n.inputs[0]);
+    const auto& win = shape(n.inputs[1]);
+    const auto& out = shape(n.outputs[0]);
+    const std::int64_t hop = int_attr(n, "hop", 0);
+    if (fr.size() != 3 || win.size() != 1 || out.size() != 3)
+      return fail("overlap_add expects [B, TT, n] frames, an [n] window and "
+                  "a [B, 1, hop*(TT-1)] result");
+    if (hop <= 0 || fr[1] < 1 || fr[2] < 2 || win[0] != fr[2])
+      return fail("overlap_add needs positive `hop`, TT >= 1, n >= 2 and a "
+                  "window of n taps");
+    if (out[0] != fr[0] || out[1] != 1 || out[2] != hop * (fr[1] - 1))
+      return fail("overlap_add result shape does not match the geometry");
     return f32_in(n.inputs[0]) && f32_in(n.inputs[1]) && f32_in(n.outputs[0]);
   }
   case OpKind::Pad: {

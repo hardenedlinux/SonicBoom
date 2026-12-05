@@ -171,6 +171,24 @@ std::optional<OpKind> op_kind_from_name(std::string_view name) noexcept {
     return OpKind::Gelu;
   if (name == "flash_masked_attention")
     return OpKind::FlashMaskedAttention;
+  if (name == "cumsum")
+    return OpKind::Cumsum;
+  if (name == "greater")
+    return OpKind::Greater;
+  if (name == "stft")
+    return OpKind::Stft;
+  if (name == "overlap_add")
+    return OpKind::OverlapAdd;
+  if (name == "elu")
+    return OpKind::Elu;
+  if (name == "remainder")
+    return OpKind::Remainder;
+  if (name == "clamp")
+    return OpKind::Clamp;
+  if (name == "sub")
+    return OpKind::Sub;
+  if (name == "div")
+    return OpKind::Div;
   return std::nullopt;
 }
 
@@ -253,6 +271,15 @@ const char* op_kind_name(OpKind k) noexcept {
     case OpKind::Mish: return "mish";
     case OpKind::Gelu: return "gelu";
     case OpKind::FlashMaskedAttention: return "flash_masked_attention";
+    case OpKind::Cumsum: return "cumsum";
+    case OpKind::Greater: return "greater";
+    case OpKind::Stft: return "stft";
+    case OpKind::OverlapAdd: return "overlap_add";
+    case OpKind::Elu: return "elu";
+    case OpKind::Remainder: return "remainder";
+    case OpKind::Clamp: return "clamp";
+    case OpKind::Sub: return "sub";
+    case OpKind::Div: return "div";
   }
   return "?";
 }

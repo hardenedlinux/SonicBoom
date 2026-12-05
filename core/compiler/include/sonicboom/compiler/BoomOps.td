@@ -618,10 +618,42 @@ def Boom_SinOp : Boom_Op<"sin", "sine",
     [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
 def Boom_CosOp : Boom_Op<"cos", "cosine",
     [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
+def Boom_TanhOp : Boom_Op<"tanh", "hyperbolic tangent",
+    [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
+def Boom_ExpOp : Boom_Op<"exp", "elementwise exponential",
+    [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
 def Boom_MishOp : Boom_Op<"mish", "Mish activation",
     [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
 def Boom_GeluOp : Boom_Op<"gelu",
     "GELU activation (tanh approximate or exact)",
+    [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
+
+//--- forward-mode primitives of the HiFT vocoder ----------------------------
+//
+// cumsum is a prefix reduction (one ascending f32 accumulator per output
+// element, R1/R2); its `axis` rides on node_attrs. stft reduces one frame
+// against a constant basis and overlap_add gathers its contributing frames
+// ascending, so neither is RowIndependent and both stay generic Boom_Ops.
+def Boom_CumsumOp : Boom_Op<"cumsum",
+    "inclusive prefix sum along `axis`", [NoMemoryEffect]>;
+def Boom_GreaterOp : Boom_Op<"greater",
+    "elementwise a > b (numpy broadcasting), result 0/1",
+    [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
+def Boom_RemainderOp : Boom_Op<"remainder",
+    "elementwise torch.remainder(a, b) (numpy broadcasting)",
+    [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
+def Boom_SubOp : Boom_Op<"sub", "elementwise a - b (numpy broadcasting)",
+    [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
+def Boom_DivOp : Boom_Op<"div", "elementwise a / b (numpy broadcasting)",
+    [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
+def Boom_ClampOp : Boom_Op<"clamp",
+    "elementwise min/max clamp from `min`/`max` attrs, NaN propagates",
+    [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
+def Boom_StftOp : Boom_Op<"stft",
+    "short-time Fourier transform against a constant basis (center reflect pad)">;
+def Boom_OverlapAddOp : Boom_Op<"overlap_add",
+    "windowed overlap-add of inverse-DFT frames, ascending frame order">;
+def Boom_EluOp : Boom_Op<"elu", "ELU activation, expm1 in the negative branch",
     [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
 
 //--- training operators -----------------------------------------------------

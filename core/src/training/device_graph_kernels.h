@@ -165,11 +165,13 @@ bool graph_scale_copy(DevBuf out, DevBuf in, std::int64_t n, double scale);
 // accumulation runs in a fixed (channel, tap) order in float.
 // `use_tf32` runs the convolution as a TF32 implicit GEMM (one group per
 // block index); the strict profile keeps the direct FP32 kernel.
+// `compensated` runs the direct kernel with Kahan compensation (one accumulator
+// per output element, same ascending order); it never uses TF32.
 bool graph_conv1d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
                   std::int64_t C, std::int64_t L, std::int64_t O,
                   std::int64_t K, std::int64_t Lout, std::int64_t stride,
                   std::int64_t padding, std::int64_t dilation,
-                  std::int64_t groups, bool use_tf32);
+                  std::int64_t groups, bool use_tf32, bool compensated);
 // Fused masked self-attention, one node for
 // softmax(scale * q k^T + mask) v over the trailing axis. q, k and v are
 // [batch*heads, seq, head_dim] (float32, head_dim == 64), mask [seq], scale
@@ -222,7 +224,53 @@ enum class UnaryKind : int {
   GeluTanh,
   Sigmoid,
   Silu,
+  Elu,
 };
 bool graph_unary(DevBuf out, DevBuf in, std::int64_t n, UnaryKind kind);
+
+// Inclusive prefix sum along `axis` of an [outer, dim, inner] view: each output
+// element is one ascending float accumulator starting from index 0.
+bool graph_cumsum(DevBuf out, DevBuf in, std::int64_t outer, std::int64_t dim,
+                  std::int64_t inner);
+// out = a > b ? 1 : 0, with the same numpy broadcasting as graph_add.
+bool graph_greater(DevBuf out, DevBuf a, DevBuf b,
+                   const std::int64_t* a_strides,
+                   const std::int64_t* b_strides,
+                   const std::int64_t* out_dims, std::int64_t rank,
+                   std::int64_t out_numel);
+// out = a - b and out = a / b, with the same numpy broadcasting as graph_add.
+bool graph_sub(DevBuf out, DevBuf a, DevBuf b,
+               const std::int64_t* a_strides,
+               const std::int64_t* b_strides,
+               const std::int64_t* out_dims, std::int64_t rank,
+               std::int64_t out_numel);
+bool graph_div(DevBuf out, DevBuf a, DevBuf b,
+               const std::int64_t* a_strides,
+               const std::int64_t* b_strides,
+               const std::int64_t* out_dims, std::int64_t rank,
+               std::int64_t out_numel);
+// out = a - floor(a / b) * b (torch.remainder), same broadcasting as
+// graph_add. The SineGen2 phase increment wraps its fractional part this way.
+bool graph_remainder(DevBuf out, DevBuf a, DevBuf b,
+                     const std::int64_t* a_strides,
+                     const std::int64_t* b_strides,
+                     const std::int64_t* out_dims, std::int64_t rank,
+                     std::int64_t out_numel);
+// out = min(max(in, lo), hi) elementwise; NaN propagates.
+bool graph_clamp(DevBuf out, DevBuf in, std::int64_t n, float lo, float hi);
+// Short-time Fourier transform against a constant basis (torch.stft geometry,
+// centre reflect padding). `x` is [B, L] row-major; `basis` is [2*F, n_fft]
+// with `n_fft` even; the result is [B, 2*F, frames] where `frames` is
+// 1 + L / hop (the element count is the caller's contract). Each output reads
+// the reflect-padded signal at t*hop + n - n_fft/2 and accumulates n ascending.
+bool graph_stft(DevBuf out, DevBuf x, DevBuf basis, std::int64_t B,
+                std::int64_t L, std::int64_t n_fft, std::int64_t hop,
+                std::int64_t frames);
+// Windowed overlap-add of time-domain frames [B, TT, n]: out[b, t] sums the
+// contributing frames in ascending frame order, and the result is divided by
+// the window-squared envelope. The output holds hop * (TT - 1) samples.
+bool graph_overlap_add(DevBuf out, DevBuf frames, DevBuf window,
+                       std::int64_t B, std::int64_t TT, std::int64_t n,
+                       std::int64_t hop, std::int64_t out_len);
 
 } // namespace sonicboom::training::detail
