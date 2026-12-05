@@ -174,6 +174,137 @@ const std::vector<std::int64_t>& shape_of(const Graph& g, TensorId id) {
   return g.tensors[id.value].shape;
 }
 
+// Fuse a masked self-attention span of a forward graph into one online-softmax
+// node. The span is exactly
+//
+//   sc  = bmm(q3, permute(k3, [0,2,1]))     q3, k3, v3 all [H, T, 64]
+//   mo  = mul(sc, scale)                    scale one element
+//   sm  = add(mo, mask)                     mask [T], broadcast over keys
+//   pr  = softmax(sm, last axis)
+//   cx  = bmm(pr, v3)
+//
+// with every intermediate read exactly once, float32 throughout, and the
+// permute consumed only by the first bmm. The replacement (OpKind::
+// FlashMaskedAttention) reads q3/k3/v3 contiguously and writes only cx: the
+// T x T score and probability tensors are never produced, and the permute and
+// the four elementwise/normalising nodes disappear. Anything that deviates
+// from the exact span is left alone; the executor then runs the unfused nodes.
+// The rewrite is deterministic (first match in node order, repeated to a fixed
+// point) and only ever runs on an inference graph.
+void fuse_flash_attention(Graph& g) {
+  const std::vector<std::int64_t> kPermDims = {0, 2, 1};
+  for (;;) {
+    std::vector<std::vector<std::size_t>> uses(g.tensors.size());
+    std::vector<std::size_t> producer(g.tensors.size(), 0);
+    for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+      for (TensorId in : g.nodes[i].inputs) uses[in.value].push_back(i);
+      for (TensorId out : g.nodes[i].outputs) producer[out.value] = i;
+    }
+    auto single_use = [&](TensorId t) { return uses[t.value].size() == 1; };
+
+    bool fused = false;
+    for (std::size_t i = 0; i < g.nodes.size() && !fused; ++i) {
+      const GraphNodeDesc& b1 = g.nodes[i];
+      if (b1.op != OpKind::Bmm || b1.inputs.size() != 2 ||
+          b1.outputs.size() != 1)
+        continue;
+      const TensorId q3 = b1.inputs[0];
+      const TensorId kt = b1.inputs[1];
+      const TensorId sc = b1.outputs[0];
+      const auto& qs = shape_of(g, q3);
+      const auto& ks = shape_of(g, kt);
+      if (qs.size() != 3 || ks.size() != 3) continue;
+      if (ks[0] != qs[0] || ks[1] != qs[2] || ks[2] != qs[1]) continue;
+      const std::int64_t heads = qs[0];
+      const std::int64_t seq = qs[1];
+      if (qs[2] != 64 || heads <= 0 || seq <= 0) continue;
+      if (!is_f32(g, q3) || !is_f32(g, kt) || !is_f32(g, sc)) continue;
+      if (!single_use(sc)) continue;
+
+      const std::size_t j = uses[sc.value][0];
+      const GraphNodeDesc& mul = g.nodes[j];
+      if (mul.op != OpKind::Mul || mul.inputs.size() != 2 ||
+          mul.outputs.size() != 1)
+        continue;
+      TensorId scale;
+      if (mul.inputs[0] == sc) scale = mul.inputs[1];
+      else if (mul.inputs[1] == sc) scale = mul.inputs[0];
+      else continue;
+      if (numel_of(shape_of(g, scale)) != 1 || !is_f32(g, scale)) continue;
+      const TensorId mout = mul.outputs[0];
+      if (!single_use(mout)) continue;
+
+      const std::size_t l = uses[mout.value][0];
+      const GraphNodeDesc& add = g.nodes[l];
+      if (add.op != OpKind::Add || add.inputs.size() != 2 ||
+          add.outputs.size() != 1)
+        continue;
+      TensorId mask;
+      if (add.inputs[0] == mout) mask = add.inputs[1];
+      else if (add.inputs[1] == mout) mask = add.inputs[0];
+      else continue;
+      const auto& msh = shape_of(g, mask);
+      if (msh.size() != 1 || msh[0] != seq || !is_f32(g, mask)) continue;
+      const TensorId aout = add.outputs[0];
+      if (!single_use(aout)) continue;
+
+      const std::size_t s = uses[aout.value][0];
+      const GraphNodeDesc& soft = g.nodes[s];
+      if (soft.op != OpKind::Softmax || soft.inputs.size() != 1 ||
+          soft.outputs.size() != 1)
+        continue;
+      // The kernel softmaxes the key axis (the last one); accept the model's
+      // `axis 2` (or its negative/absent spelling) only.
+      const std::int64_t axis = int_attr(soft, "axis", 2);
+      if (axis != 2 && axis != -1) continue;
+      const TensorId pr = soft.outputs[0];
+      if (!single_use(pr)) continue;
+
+      const std::size_t m = uses[pr.value][0];
+      const GraphNodeDesc& b2 = g.nodes[m];
+      if (b2.op != OpKind::Bmm || b2.inputs.size() != 2 ||
+          b2.outputs.size() != 1 || b2.inputs[0] != pr)
+        continue;
+      const TensorId v3 = b2.inputs[1];
+      const TensorId cx = b2.outputs[0];
+      if (shape_of(g, v3) != qs || shape_of(g, cx) != qs) continue;
+      if (!is_f32(g, v3) || !is_f32(g, cx)) continue;
+
+      // K must be the transpose of a [H, T, 64] tensor that only this
+      // permute produces and only the first bmm consumes: then the fused
+      // kernel reads keys contiguously and the permute is dead.
+      if (!single_use(kt)) continue;
+      const std::size_t p = producer[kt.value];
+      const GraphNodeDesc& perm = g.nodes[p];
+      if (perm.op != OpKind::Permute || perm.inputs.size() != 1 ||
+          perm.outputs.size() != 1 || perm.outputs[0] != kt)
+        continue;
+      if (ints_attr(perm, "dims") != kPermDims) continue;
+      const TensorId k3 = perm.inputs[0];
+      if (shape_of(g, k3) != qs || !is_f32(g, k3)) continue;
+      if (uses[k3.value].size() != 1) continue;
+
+      GraphNodeDesc f = b2;
+      f.op = OpKind::FlashMaskedAttention;
+      f.inputs = {q3, k3, v3, mask, scale};
+      f.attributes.clear();
+
+      std::vector<GraphNodeDesc> nodes;
+      nodes.reserve(g.nodes.size() - 5);
+      for (std::size_t x = 0; x < g.nodes.size(); ++x) {
+        if (x == i || x == j || x == l || x == s || x == p) continue;
+        if (x == m)
+          nodes.push_back(std::move(f));
+        else
+          nodes.push_back(std::move(g.nodes[x]));
+      }
+      g.nodes = std::move(nodes);
+      fused = true;
+    }
+    if (!fused) break;
+  }
+}
+
 // --- constants --------------------------------------------------------------
 
 // Host bytes of an inline parameter, in the tensor's own element layout.
@@ -486,6 +617,26 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
               : detail::graph_bmm(buf(n.outputs[0]), buf(n.inputs[0]),
                                   buf(n.inputs[1]), a[0], a[1], a[2], b[2]);
       if (!ok) return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::FlashMaskedAttention: {
+      if (n.inputs.size() != 5 || n.outputs.size() != 1)
+        return fail("attention expects q, k, v, mask and scale operands");
+      const auto q = shape(n.inputs[0]);
+      if (q.size() != 3 || q[2] != 64)
+        return fail("attention computes a 64-wide head");
+      if (shape(n.inputs[1]) != q || shape(n.inputs[2]) != q)
+        return fail("q, k and v must share their shape");
+      const auto m = shape(n.inputs[3]);
+      if (m.size() != 1 || m[0] != q[1])
+        return fail("the mask must be one vector of the key positions");
+      if (numel(n.inputs[4]) != 1)
+        return fail("the scale must hold one element");
+      if (!detail::graph_attention(buf(n.outputs[0]), buf(n.inputs[0]),
+                                   buf(n.inputs[1]), buf(n.inputs[2]),
+                                   buf(n.inputs[3]), buf(n.inputs[4]), q[0],
+                                   q[1], q[2], s.tf32))
+        return fail("kernel launch failed");
       return true;
     }
     case OpKind::Gemm: {
@@ -1098,6 +1249,26 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
            (shape(n.inputs[0]).size() == 3 && shape(n.inputs[1]).size() == 3
                 ? true
                 : fail("expects rank-3 operands"));
+  case OpKind::FlashMaskedAttention: {
+    if (n.inputs.size() != 5 || n.outputs.size() != 1)
+      return fail("attention expects q, k, v, mask and scale operands");
+    const auto& q = shape(n.inputs[0]);
+    if (q.size() != 3 || q[2] != 64)
+      return fail("attention computes a 64-wide head");
+    if (shape(n.inputs[1]) != q || shape(n.inputs[2]) != q)
+      return fail("q, k and v must share their shape");
+    const auto& m = shape(n.inputs[3]);
+    if (m.size() != 1 || m[0] != q[1])
+      return fail("the mask must be one vector of the key positions");
+    if (numel(n.inputs[4]) != 1)
+      return fail("the scale must hold one element");
+    if (shape(n.outputs[0]) != q)
+      return fail("the result must have the q shape");
+    for (std::size_t x = 0; x < 5; ++x)
+      if (dtype(n.inputs[x]) != sx::DType::Float32)
+        return fail("attention operands must be float32");
+    return true;
+  }
   case OpKind::Gemm: {
     if (n.inputs.size() < 2 || n.inputs.size() > 3)
       return fail("gemm expects 2 or 3 inputs");
@@ -1655,6 +1826,10 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode) {
   s.mode = mode;
   s.graph = std::move(*lowered);
 
+  // The Forward phase's semantic-neutral passes leave the attention span as
+  // five nodes; fuse it so the T x T score tensor is never produced.
+  if (inference) fuse_flash_attention(s.graph);
+
   const Graph& g = s.graph;
 
   std::map<std::string, const sx::Parameter*> params;
@@ -1714,8 +1889,10 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode) {
   // the device from step to step and need no upload.
   std::vector<int64_t> slot_of(g.tensors.size(), -1);
   std::vector<std::uint64_t> slot_bytes;
+  std::vector<int64_t> slot_live_until;  // the latest live_until in the slot
   auto new_slot = [&](std::uint64_t bytes) {
     slot_bytes.push_back(bytes);
+    slot_live_until.push_back(-1);
     return static_cast<int64_t>(slot_bytes.size()) - 1;
   };
   std::map<int64_t, int64_t> class_slot;
@@ -1723,6 +1900,18 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode) {
   std::vector<int64_t> last_use(g.tensors.size(), -1);
   for (std::size_t i = 0; i < g.nodes.size(); ++i)
     for (TensorId in : g.nodes[i].inputs) last_use[in.value] = int64_t(i);
+
+  // A rewrite (the attention fusion) lengthens a tensor's live range past the
+  // last use the pass that assigned the buffer classes saw. Class reuse is
+  // therefore checked against *this* graph's liveness: a node only takes a
+  // class slot once every tensor already in it is dead at that node, and it
+  // takes a private slot otherwise. A graph output lives to the end.
+  std::vector<bool> is_output(g.tensors.size(), false);
+  for (TensorId id : g.outputs) is_output[id.value] = true;
+  auto live_until = [&](TensorId id) {
+    return is_output[id.value] ? std::numeric_limits<int64_t>::max()
+                               : last_use[id.value];
+  };
 
   for (std::size_t i = 0; i < g.nodes.size(); ++i) {
     const GraphNodeDesc& n = g.nodes[i];
@@ -1732,27 +1921,44 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode) {
     if (bytes == 0)
       return std::unexpected("tensor '" + g.tensors[rid.value].name +
                              "' has no storage");
+    const int64_t here = int64_t(i);
     int64_t slot = -1;
     if (int_attr(n, "inplace", 0) == 1 && !n.inputs.empty() &&
-        slot_of[n.inputs[0].value] >= 0)
+        slot_of[n.inputs[0].value] >= 0 &&
+        slot_live_until[slot_of[n.inputs[0].value]] <= here)
       slot = slot_of[n.inputs[0].value];
     if (slot < 0) {
       const int64_t cls = int_attr(n, "buf", -1);
       if (cls >= 0) {
         auto it = class_slot.find(cls);
-        if (it == class_slot.end())
-          it = class_slot.emplace(cls, new_slot(bytes)).first;
-        slot = it->second;
+        if (it != class_slot.end() && slot_live_until[it->second] > here) {
+          slot = new_slot(bytes);  // the class slot still holds a live tensor
+        } else {
+          if (it == class_slot.end())
+            it = class_slot.emplace(cls, new_slot(bytes)).first;
+          slot = it->second;
+        }
       }
     }
     if (slot < 0) slot = new_slot(bytes);
     slot_of[rid.value] = slot;
     slot_bytes[slot] = std::max(slot_bytes[slot], bytes);
+    slot_live_until[slot] = std::max(slot_live_until[slot], live_until(rid));
   }
+  // A rewrite can leave a tensor with no producer and no consumer (the fused
+  // attention span's T x T intermediates). Those get no storage at all: only
+  // the graph's inputs and outputs and whatever a surviving node reads are
+  // live.
+  std::vector<bool> live(g.tensors.size(), false);
+  for (TensorId id : g.inputs) live[id.value] = true;
+  for (TensorId id : g.outputs) live[id.value] = true;
+  for (const GraphNodeDesc& n : g.nodes)
+    for (TensorId in : n.inputs) live[in.value] = true;
+
   for (std::size_t t = 0; t < g.tensors.size(); ++t) {
     if (slot_of[t] >= 0) continue;
     // An external weight has no slot: its buffer is the store's, bound later.
-    if (external[t]) continue;
+    if (external[t] || !live[t]) continue;
     if (g.tensors[t].size_bytes == 0)
       return std::unexpected("tensor '" + g.tensors[t].name +
                              "' has no storage");
@@ -1788,6 +1994,7 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode) {
   for (std::size_t t = 0; t < g.tensors.size(); ++t) {
     if (external[t]) continue;
     const int64_t sl = slot_of[t];
+    if (sl < 0) continue;  // left without storage by the rewrite
     if (slot_remap[sl] < 0) {
       const std::uint64_t b = detail::dev_alloc(slot_bytes[sl]);
       if (b == 0)
@@ -1858,7 +2065,7 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode) {
     return std::unexpected("cannot create the training step's CUDA stream");
 #endif
   for (const TensorDesc& t : g.tensors) {
-    if (!t.is_constant || external[t.id.value]) continue;
+    if (!t.is_constant || external[t.id.value] || !live[t.id.value]) continue;
     auto it = params.find(t.name);
     if (it == params.end())
       return std::unexpected("constant tensor '" + t.name +

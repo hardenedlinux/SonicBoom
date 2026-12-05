@@ -170,6 +170,15 @@ bool graph_conv1d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
                   std::int64_t K, std::int64_t Lout, std::int64_t stride,
                   std::int64_t padding, std::int64_t dilation,
                   std::int64_t groups, bool use_tf32);
+// Fused masked self-attention, one node for
+// softmax(scale * q k^T + mask) v over the trailing axis. q, k and v are
+// [batch*heads, seq, head_dim] (float32, head_dim == 64), mask [seq], scale
+// [1]. The key axis is swept in fixed blocks with an online softmax; no
+// seq x seq tensor is written. `use_tf32` selects the TF32 tensor-core
+// contractions, otherwise FP32 FMA, both under R1-R5.
+bool graph_attention(DevBuf out, DevBuf q, DevBuf k, DevBuf v, DevBuf mask,
+                     DevBuf scale, std::int64_t batch_heads,
+                     std::int64_t seq, std::int64_t head_dim, bool use_tf32);
 // Constant padding. `begins[d]`/`ends[d]` pad axis d; sources are host arrays
 // read at launch, `value` fills the padding. Rank <= 8.
 bool graph_pad(DevBuf out, DevBuf in, const std::int64_t* out_dims,

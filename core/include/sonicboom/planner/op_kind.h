@@ -274,6 +274,15 @@ enum class OpKind : uint8_t {
   Sqrt,             // elementwise square root
   Mish,             // x * tanh(softplus(x))
   Gelu,             // exact or tanh-approximate GELU (`approximate`)
+
+  // Forward-pass graph rewrite (round 26): the five-node masked self-attention
+  // chain bmm(q, k^T) -> mul(scale) -> add(mask) -> softmax -> bmm(., v) as one
+  // online-softmax node that never materialises the T x T score tensor. It is
+  // synthesized by the device graph compiler from the span itself, never parsed
+  // from a model or emitted by a plan; operands are [q, k, v, mask, scale] with
+  // q/k/v [batch*heads, T, 64], mask [T] and scale [1]. Appended last for the
+  // same reason as ClipGradNorm.
+  FlashMaskedAttention,
 };
 
 // Map a canonical operator name (e.g. "conv", "rms_norm") to its OpKind;

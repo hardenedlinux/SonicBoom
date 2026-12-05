@@ -58,6 +58,7 @@
 #include "device_graph_kernels.h"
 
 #include "../nn/cuda_resident.h"
+#include "attn_flash.cuh"
 #include "conv_tf32.cuh"
 #include "gemm_tf32.cuh"
 #include "../nn/cuda_stream.h"
@@ -958,6 +959,7 @@ bool launch_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
 void graph_forward_init() {
   tf32::init_gemm_tiles();
   tf32::init_conv_tiles();
+  tf32::init_attn_tiles();
 }
 
 bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
@@ -1189,6 +1191,23 @@ bool graph_conv1d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
       bias != 0 ? ptr<const float>(bias) : nullptr, B, C, L, O, K, Lout,
       stride, padding, dilation, groups);
   return ok();
+}
+
+bool graph_attention(DevBuf out, DevBuf q, DevBuf k, DevBuf v, DevBuf mask,
+                     DevBuf scale, std::int64_t batch_heads, std::int64_t seq,
+                     std::int64_t head_dim, bool use_tf32) {
+  constexpr std::int64_t kIntMax = std::numeric_limits<int>::max();
+  if (batch_heads <= 0 || seq <= 0 || batch_heads > kIntMax ||
+      seq > kIntMax)
+    return false;
+  return tf32::launch_attention(ptr<float>(out), ptr<const float>(q),
+                                ptr<const float>(k), ptr<const float>(v),
+                                ptr<const float>(mask),
+                                ptr<const float>(scale),
+                                static_cast<int>(batch_heads),
+                                static_cast<int>(seq),
+                                static_cast<int>(head_dim), use_tf32,
+                                cur_stream());
 }
 
 bool graph_pad(DevBuf out, DevBuf in, const std::int64_t* out_dims,

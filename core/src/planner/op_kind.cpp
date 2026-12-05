@@ -169,6 +169,8 @@ std::optional<OpKind> op_kind_from_name(std::string_view name) noexcept {
     return OpKind::Mish;
   if (name == "gelu")
     return OpKind::Gelu;
+  if (name == "flash_masked_attention")
+    return OpKind::FlashMaskedAttention;
   return std::nullopt;
 }
 
@@ -250,6 +252,7 @@ const char* op_kind_name(OpKind k) noexcept {
     case OpKind::Sqrt: return "sqrt";
     case OpKind::Mish: return "mish";
     case OpKind::Gelu: return "gelu";
+    case OpKind::FlashMaskedAttention: return "flash_masked_attention";
   }
   return "?";
 }
