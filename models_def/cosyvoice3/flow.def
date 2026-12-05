@@ -1,0 +1,264 @@
+(model-def
+  :version 1
+  :name "cosyvoice3-flow"
+  :params ((B 2) (T 384) (NT 176) (P 174) (TP 32) (TCP 210))
+  :inputs
+    ( (tokens int32 (B NT)) (x float32 (B T 80)) (t float32 (B))
+      (prompt_feat float32 (B P 80)) (spk float32 (B 192))
+      (cfg float32 (B 1 1)) (mask float32 (T)) (pos float32 (T))
+    )
+  :outputs ((velocity float32 (B 80 T)))
+  :ops
+    (
+      (define-op linear_row (a w b n d)
+        (reshape (gemm (reshape a :dims (-1 d)) w b :transB 1) :dims (B n))
+      )
+      (define-op linear_seq (a w b n d)
+        (reshape (gemm (reshape a :dims (-1 d)) w b :transB 1) :dims (B T n)
+        )
+      )
+      (define-op leaky (a)
+        (add (relu a)
+          (mul (relu (mul a (weight "sb.neg_one" float32 (1))))
+            (weight "sb.neg_slope" float32 (1))
+          )
+        )
+      )
+      (define-op modulate (a s h)
+        (add (mul a (add s (weight "sb.one" float32 (1)))) h)
+      )
+      (define-op rope64 (a)
+        (let
+          (
+            (ang
+              (mul (reshape pos :dims (T 1))
+                (weight "rope.inv" float32 (32))
+              )
+            ) (sn (sin ang)) (cs (cos ang))
+            (s4 (reshape sn :dims (1 T 32 1)))
+            (c4 (reshape cs :dims (1 T 32 1)))
+            (lo (slice a :starts (0 0 0) :ends (B T 64) :axes (0 1 2)))
+            (hi (slice a :starts (0 0 64) :ends (B T 1024) :axes (0 1 2)))
+            (pr (reshape lo :dims (B T 32 2)))
+            (p1
+              (slice pr :starts (0 0 0 1) :ends (B T 32 2) :axes (0 1 2 3))
+            )
+            (p0
+              (slice pr :starts (0 0 0 0) :ends (B T 32 1) :axes (0 1 2 3))
+            )
+            (rot
+              (concat (mul p1 (weight "sb.neg_one" float32 (1))) p0 :axis 3)
+            )
+          )
+          (concat (reshape (add (mul pr c4) (mul rot s4)) :dims (B T 64)) hi
+            :axis 2
+          )
+        )
+      )
+      (define-op ditblock (a temb)
+        (let
+          ( (n (layer_norm a :axis 2 :epsilon 1e-06))
+            (ada
+              (linear_row (silu temb)
+                (weight "blk.{i}.ada.w" float32 (6144 1024))
+                (weight "blk.{i}.ada.b" float32 (6144)) 6144 1024
+              )
+            )
+            (shift_msa
+              (reshape (slice ada :starts (0) :ends (1024) :axes (1)) :dims
+                (B 1 1024)
+              )
+            )
+            (scale_msa
+              (reshape (slice ada :starts (1024) :ends (2048) :axes (1))
+                :dims (B 1 1024)
+              )
+            )
+            (gate_msa
+              (reshape (slice ada :starts (2048) :ends (3072) :axes (1))
+                :dims (B 1 1024)
+              )
+            )
+            (shift_mlp
+              (reshape (slice ada :starts (3072) :ends (4096) :axes (1))
+                :dims (B 1 1024)
+              )
+            )
+            (scale_mlp
+              (reshape (slice ada :starts (4096) :ends (5120) :axes (1))
+                :dims (B 1 1024)
+              )
+            )
+            (gate_mlp
+              (reshape (slice ada :starts (5120) :ends (6144) :axes (1))
+                :dims (B 1 1024)
+              )
+            ) (h (modulate n scale_msa shift_msa))
+            (q
+              (linear_seq h (weight "blk.{i}.q.w" float32 (1024 1024))
+                (weight "blk.{i}.q.b" float32 (1024)) 1024 1024
+              )
+            )
+            (k
+              (linear_seq h (weight "blk.{i}.k.w" float32 (1024 1024))
+                (weight "blk.{i}.k.b" float32 (1024)) 1024 1024
+              )
+            )
+            (v
+              (linear_seq h (weight "blk.{i}.v.w" float32 (1024 1024))
+                (weight "blk.{i}.v.b" float32 (1024)) 1024 1024
+              )
+            ) (qh (reshape (rope64 q) :dims (B T 16 64)))
+            (kh (reshape (rope64 k) :dims (B T 16 64)))
+            (q3 (reshape (permute qh :dims (0 2 1 3)) :dims (-1 T 64)))
+            (k3 (reshape (permute kh :dims (0 2 1 3)) :dims (-1 T 64)))
+            (kt (permute k3 :dims (0 2 1)))
+            (sc (mul (bmm q3 kt) (weight "sb.attn.scale" float32 (1))))
+            (scm (add sc mask)) (pr (softmax scm :axis 2))
+            (v3
+              (reshape
+                (permute (reshape v :dims (B T 16 64)) :dims (0 2 1 3))
+                :dims (-1 T 64)
+              )
+            ) (cx (bmm pr v3))
+            (co
+              (reshape
+                (permute (reshape cx :dims (-1 16 T 64)) :dims (0 2 1 3))
+                :dims (B T 1024)
+              )
+            )
+            (ao
+              (linear_seq co (weight "blk.{i}.o.w" float32 (1024 1024))
+                (weight "blk.{i}.o.b" float32 (1024)) 1024 1024
+              )
+            ) (x1 (add a (mul ao gate_msa)))
+            (nf
+              (modulate (layer_norm x1 :axis 2 :epsilon 1e-06) scale_mlp
+                shift_mlp
+              )
+            )
+            (f1
+              (gelu
+                (linear_seq nf (weight "blk.{i}.f0.w" float32 (2048 1024))
+                  (weight "blk.{i}.f0.b" float32 (2048)) 2048 1024
+                ) :approximate "tanh"
+              )
+            )
+            (f2
+              (linear_seq f1 (weight "blk.{i}.f2.w" float32 (1024 2048))
+                (weight "blk.{i}.f2.b" float32 (1024)) 1024 2048
+              )
+            )
+          ) (add x1 (mul f2 gate_mlp))
+        )
+      )
+    )
+  :body
+    (
+      (let
+        ( (h0 (embedding tokens (weight "tok.emb" float32 (6561 80))))
+          (hp (permute h0 :dims (0 2 1)))
+          (c1
+            (leaky
+              (conv1d (pad hp :pads (0 0 0 0 0 3) :value 0.0)
+                (weight "look.c1w" float32 (1024 80 4))
+                (weight "look.c1b" float32 (1024)) :stride 1 :padding 0
+                :dilation 1 :groups 1
+              )
+            )
+          )
+          (c2
+            (conv1d (pad c1 :pads (0 0 2 0 0 0) :value 0.0)
+              (weight "look.c2w" float32 (80 1024 3))
+              (weight "look.c2b" float32 (80)) :stride 1 :padding 0
+              :dilation 1 :groups 1
+            )
+          ) (tokh (add (permute c2 :dims (0 2 1)) h0))
+          (mup
+            (pad (repeat_interleave tokh :repeats 2 :axis 1) :pads
+              (0 0 0 0 TP 0) :value 0.0
+            )
+          )
+          (spk2
+            (mul
+              (linear_row (l2_normalize spk :axis 1 :epsilon 1e-12)
+                (weight "spk.w" float32 (80 192))
+                (weight "spk.b" float32 (80)) 80 192
+              ) (reshape cfg :dims (B 1))
+            )
+          )
+          (spkt
+            (permute
+              (repeat_interleave (reshape spk2 :dims (B 80 1)) :repeats T
+                :axis 2
+              ) :dims (0 2 1)
+            )
+          )
+          (condp
+            (mul (pad prompt_feat :pads (0 0 0 0 TCP 0) :value 0.0) cfg)
+          ) (cat (concat x condp (mul mup cfg) spkt :axis 2))
+          (p
+            (linear_seq cat (weight "in.w" float32 (1024 320))
+              (weight "in.b" float32 (1024)) 1024 320
+            )
+          )
+          (cp1
+            (mish
+              (conv1d
+                (pad (permute p :dims (0 2 1)) :pads (0 0 30 0 0 0) :value
+                  0.0
+                ) (weight "pc0.w" float32 (1024 64 31))
+                (weight "pc0.b" float32 (1024)) :stride 1 :padding 0
+                :dilation 1 :groups 16
+              )
+            )
+          )
+          (cp2
+            (mish
+              (conv1d (pad cp1 :pads (0 0 30 0 0 0) :value 0.0)
+                (weight "pc1.w" float32 (1024 64 31))
+                (weight "pc1.b" float32 (1024)) :stride 1 :padding 0
+                :dilation 1 :groups 16
+              )
+            )
+          ) (ci (add (permute cp2 :dims (0 2 1)) p))
+          (z
+            (mul
+              (mul (reshape t :dims (B 1)) (weight "sb.t1000" float32 (1)))
+              (weight "sb.time.emb" float32 (128))
+            )
+          ) (te (concat (sin z) (cos z) :axis 1))
+          (temb
+            (linear_row
+              (silu
+                (linear_row te (weight "t0.w" float32 (1024 256))
+                  (weight "t0.b" float32 (1024)) 1024 256
+                )
+              ) (weight "t2.w" float32 (1024 1024))
+              (weight "t2.b" float32 (1024)) 1024 1024
+            )
+          ) (xb (repeat (i 0 22) (acc ci) (ditblock acc temb)))
+          (fo
+            (linear_row (silu temb) (weight "out.w" float32 (2048 1024))
+              (weight "out.b" float32 (2048)) 2048 1024
+            )
+          )
+          (fsc
+            (reshape (slice fo :starts (0) :ends (1024) :axes (1)) :dims
+              (B 1 1024)
+            )
+          )
+          (fsh
+            (reshape (slice fo :starts (1024) :ends (2048) :axes (1)) :dims
+              (B 1 1024)
+            )
+          ) (fn (modulate (layer_norm xb :axis 2 :epsilon 1e-06) fsc fsh))
+          (po
+            (linear_seq fn (weight "proj.w" float32 (80 1024))
+              (weight "proj.b" float32 (80)) 80 1024
+            )
+          )
+        ) (permute po :dims (0 2 1))
+      )
+    )
+)

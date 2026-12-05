@@ -606,6 +606,8 @@ def Boom_RepeatInterleaveOp : Boom_Op<"repeat_interleave",
     "repeat each element `repeats` times along `axis`">;
 def Boom_ChunkOp : Boom_Op<"chunk",
     "one ceil-sized chunk of `chunks` along `axis`">;
+def Boom_ConcatOp : Boom_Op<"concat",
+    "concatenate two or more tensors along `axis`", [NoMemoryEffect]>;
 def Boom_LayerNormOp : Boom_Op<"layer_norm",
     "layer normalisation over `axis` with optional affine",
     [NoMemoryEffect, Boom_RowIndependent]>;
