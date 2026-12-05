@@ -18,7 +18,7 @@
 //
 // The graphs are small (a ≤4-layer transformer over a 32-token sequence in the
 // R6 milestone), so the training kernels are straightforward correctness-first
-// kernels: one thread per output element, double accumulation where a reduction
+// kernels: one thread per output element, float accumulation where a reduction
 // is involved, and no tiling. The hot fused adjoints are not here — they are
 // the training module's own kernels (backward_internal.h), which this executor
 // calls directly.
