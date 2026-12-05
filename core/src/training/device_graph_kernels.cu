@@ -58,6 +58,7 @@
 #include "device_graph_kernels.h"
 
 #include "../nn/cuda_resident.h"
+#include "conv_tf32.cuh"
 #include "gemm_tf32.cuh"
 #include "../nn/cuda_stream.h"
 
@@ -956,6 +957,7 @@ bool launch_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
 
 void graph_forward_init() {
   tf32::init_gemm_tiles();
+  tf32::init_conv_tiles();
 }
 
 bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
@@ -1164,10 +1166,24 @@ bool graph_conv1d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
                   std::int64_t C, std::int64_t L, std::int64_t O,
                   std::int64_t K, std::int64_t Lout, std::int64_t stride,
                   std::int64_t padding, std::int64_t dilation,
-                  std::int64_t groups) {
+                  std::int64_t groups, bool use_tf32) {
   if (B <= 0 || C <= 0 || L <= 0 || O <= 0 || K <= 0 || Lout <= 0) return false;
   if (stride <= 0 || padding < 0 || dilation <= 0 || groups <= 0) return false;
   if (C % groups != 0 || O % groups != 0) return false;
+  // int-range guard for the implicit-GEMM geometry (the direct kernel below
+  // takes int64 and has no such limit).
+  constexpr std::int64_t kIntMax = std::numeric_limits<int>::max();
+  if (use_tf32 && B <= kIntMax && C <= kIntMax && L <= kIntMax &&
+      O <= kIntMax && K <= kIntMax && Lout <= kIntMax && stride <= kIntMax &&
+      padding <= kIntMax && dilation <= kIntMax && groups <= kIntMax &&
+      tf32::launch_conv1d(
+          ptr<float>(out), ptr<const float>(x), ptr<const float>(w),
+          bias != 0 ? ptr<const float>(bias) : nullptr, static_cast<int>(B),
+          static_cast<int>(C), static_cast<int>(L), static_cast<int>(O),
+          static_cast<int>(K), static_cast<int>(Lout),
+          static_cast<int>(stride), static_cast<int>(padding),
+          static_cast<int>(dilation), static_cast<int>(groups), cur_stream()))
+    return true;
   conv1d_kernel<<<grid_for(B * O * Lout), kThreads, 0, cur_stream()>>>(
       ptr<float>(out), ptr<const float>(x), ptr<const float>(w),
       bias != 0 ? ptr<const float>(bias) : nullptr, B, C, L, O, K, Lout,

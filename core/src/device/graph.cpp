@@ -827,7 +827,7 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
               n.inputs.size() == 3 ? buf(n.inputs[2]) : 0, x[0], x[1], x[2],
               out[1], w[2], out[2], int_attr(n, "stride", 1),
               int_attr(n, "padding", 0), int_attr(n, "dilation", 1),
-              int_attr(n, "groups", 1)))
+              int_attr(n, "groups", 1), s.tf32))
         return fail("kernel launch failed");
       return true;
     }

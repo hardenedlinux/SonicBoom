@@ -163,11 +163,13 @@ bool graph_scale_copy(DevBuf out, DevBuf in, std::int64_t n, double scale);
 
 // Grouped 1-D convolution, NCL layout. `bias` may be 0 (no bias). The
 // accumulation runs in a fixed (channel, tap) order in float.
+// `use_tf32` runs the convolution as a TF32 implicit GEMM (one group per
+// block index); the strict profile keeps the direct FP32 kernel.
 bool graph_conv1d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
                   std::int64_t C, std::int64_t L, std::int64_t O,
                   std::int64_t K, std::int64_t Lout, std::int64_t stride,
                   std::int64_t padding, std::int64_t dilation,
-                  std::int64_t groups);
+                  std::int64_t groups, bool use_tf32);
 // Constant padding. `begins[d]`/`ends[d]` pad axis d; sources are host arrays
 // read at launch, `value` fills the padding. Rank <= 8.
 bool graph_pad(DevBuf out, DevBuf in, const std::int64_t* out_dims,
