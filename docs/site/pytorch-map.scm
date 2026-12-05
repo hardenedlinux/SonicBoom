@@ -139,8 +139,9 @@
      (note "The axis defaults to the last axis; PyTorch's dim defaults to None and picks an axis by rank."))
    (torch "torch.nn.functional.layer_norm"
      (status supported)
-     (use ((sonicboom trace layers) layer-norm))
-     (note "Only the last axis is normalised; gamma and beta are required and the normalised shape comes from gamma."))
+     (use ((sonicboom trace layers) layer-norm)
+          ((sonicboom trace symbolic) layer-norm-prim))
+     (note "The composite normalises only the last axis; gamma and beta are required and the normalised shape comes from gamma. The fused primitive takes an axis and optional weight and bias, like the runtime node."))
    (torch "torch.nn.functional.embedding"
      (status supported)
      (use ((sonicboom trace layers) embedding))
@@ -235,7 +236,36 @@
    (torch "torch.nn.functional.gelu"
      (status supported)
      (use ((sonicboom trace symbolic) gelu))
-     (note "Uses the tanh approximation (approximate='tanh'); the default approximate='none' uses erf."))
+     (note "Uses the tanh approximation (approximate='tanh'); the traced kernel offers only that form, while the compiled runtime also has approximate='none' (erf)."))
+   (torch "torch.sin"
+     (status supported)
+     (use ((sonicboom trace symbolic) tsin)))
+   (torch "torch.cos"
+     (status supported)
+     (use ((sonicboom trace symbolic) tcos)))
+   (torch "torch.nn.functional.mish"
+     (status supported)
+     (use ((sonicboom trace symbolic) mish)))
+   (torch "torch.nn.functional.conv1d"
+     (status supported)
+     (use ((sonicboom trace symbolic) conv1d))
+     (note "stride, padding, dilation, groups and an optional bias only; PyTorch also accepts padding strings and padding_mode."))
+   (torch "torch.nn.functional.pad"
+     (status supported)
+     (use ((sonicboom trace symbolic) pad))
+     (note "Constant padding only; PyTorch also offers reflect, replicate and circular modes."))
+   (torch "torch.repeat_interleave"
+     (status supported)
+     (use ((sonicboom trace symbolic) repeat-interleave))
+     (note "One integer repeat count for the whole axis; a per-element count tensor is not offered."))
+   (torch "torch.chunk"
+     (status supported)
+     (use ((sonicboom trace symbolic) chunk))
+     (note "Returns slices of the same tensor, each of the ceil(length/chunks) size except the last."))
+   (torch "torch.nn.functional.normalize"
+     (status supported)
+     (use ((sonicboom trace symbolic) l2-normalize))
+     (note "p=2 only, with the norm floored at 1e-12; PyTorch's eps defaults to 1e-12 and it also offers other p values."))
    (torch "torch.amax"
      (status supported)
      (use ((sonicboom trace symbolic) amax)))

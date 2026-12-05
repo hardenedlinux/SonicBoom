@@ -253,6 +253,27 @@ enum class OpKind : uint8_t {
   // routing has been seen (see expert_fetch.h). Appended last for the same
   // reason as ClipGradNorm.
   ExpertFetch,
+
+  // Forward-mode operators (round 25) of the `.def` operator catalog: the
+  // primitives a diffusion/flow estimator and similar forward-only models use
+  // beyond the transformer vocabulary above. Each canonical name matches the
+  // `.def` operator table (docs/model-definitions.md); the CPU interpreter and
+  // the device inference graph both dispatch them, and no inference plan emits
+  // them. Appended last for the same reason as ClipGradNorm.
+  Conv1d,           // grouped 1-D convolution (stride/padding/dilation/groups)
+  Pad,              // constant padding (`pads`, `value`)
+  RepeatInterleave, // repeat each element of one axis (`repeats`, `axis`)
+  Chunk,            // one chunk of a split (`chunks`, `axis`, `index`)
+  LayerNorm,        // normalise over trailing dims from `axis`, optional affine
+  L2Normalize,      // L2 normalise over `axis` (default last), `epsilon`
+  Concat,           // concatenate operands along `axis`
+  Sin,              // elementwise sine
+  Cos,              // elementwise cosine
+  Tanh,             // elementwise hyperbolic tangent
+  Exp,              // elementwise exponential
+  Sqrt,             // elementwise square root
+  Mish,             // x * tanh(softplus(x))
+  Gelu,             // exact or tanh-approximate GELU (`approximate`)
 };
 
 // Map a canonical operator name (e.g. "conv", "rms_norm") to its OpKind;

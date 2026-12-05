@@ -592,6 +592,36 @@ def Boom_SyncPrefetchOp : Boom_Op<"sync_prefetch",
 def Boom_FusedRegionOp : Boom_Op<"fused_region",
     "compiler-generated glue region (e.g. rms_norm_quantize_q8_1)">;
 
+//--- forward-mode operators (CosyVoice3 Flow) -------------------------------
+//
+// The v1 forward (inference) vocabulary: small, deterministic primitives the
+// Flow estimator composes. Their extra attributes (stride/padding/dilation/
+// groups, pads, repeats/axis, chunks/axis/index, axis/epsilon, approximate)
+// are strings/integers on node_attrs, like every op's.
+def Boom_Conv1dOp : Boom_Op<"conv1d",
+    "forward-mode 1-D convolution (groups/stride/padding/dilation)">;
+def Boom_PadOp : Boom_Op<"pad",
+    "constant padding (split-halves pads, value on node_attrs)">;
+def Boom_RepeatInterleaveOp : Boom_Op<"repeat_interleave",
+    "repeat each element `repeats` times along `axis`">;
+def Boom_ChunkOp : Boom_Op<"chunk",
+    "one ceil-sized chunk of `chunks` along `axis`">;
+def Boom_LayerNormOp : Boom_Op<"layer_norm",
+    "layer normalisation over `axis` with optional affine",
+    [NoMemoryEffect, Boom_RowIndependent]>;
+def Boom_L2NormalizeOp : Boom_Op<"l2_normalize",
+    "L2 normalisation over `axis` (p=2, epsilon)",
+    [NoMemoryEffect, Boom_RowIndependent]>;
+def Boom_SinOp : Boom_Op<"sin", "sine",
+    [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
+def Boom_CosOp : Boom_Op<"cos", "cosine",
+    [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
+def Boom_MishOp : Boom_Op<"mish", "Mish activation",
+    [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
+def Boom_GeluOp : Boom_Op<"gelu",
+    "GELU activation (tanh approximate or exact)",
+    [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;
+
 //--- training operators -----------------------------------------------------
 
 // AdamW: one fused parameter update written as a pure function. Operands are

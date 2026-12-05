@@ -743,6 +743,195 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       if (!ok) return fail("kernel launch failed");
       return true;
     }
+    case OpKind::Conv1d: {
+      if (n.inputs.size() != 2 && n.inputs.size() != 3)
+        return fail("conv1d expects 2 or 3 inputs");
+      if (n.outputs.size() != 1) return fail("conv1d expects one result");
+      const auto x = shape(n.inputs[0]);
+      const auto w = shape(n.inputs[1]);
+      const auto out = shape(n.outputs[0]);
+      if (!detail::graph_conv1d(
+              buf(n.outputs[0]), buf(n.inputs[0]), buf(n.inputs[1]),
+              n.inputs.size() == 3 ? buf(n.inputs[2]) : 0, x[0], x[1], x[2],
+              out[1], w[2], out[2], int_attr(n, "stride", 1),
+              int_attr(n, "padding", 0), int_attr(n, "dilation", 1),
+              int_attr(n, "groups", 1)))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Pad: {
+      if (!arity(1, 1)) return false;
+      const auto in = shape(n.inputs[0]);
+      const auto out = shape(n.outputs[0]);
+      const auto pads = ints_attr(n, "pads");
+      if (pads.size() != 2 * in.size())
+        return fail("`pads` must hold a begin and an end per axis");
+      const std::vector<std::int64_t> begins(pads.begin(),
+                                             pads.begin() + in.size());
+      if (!detail::graph_pad(buf(n.outputs[0]), buf(n.inputs[0]), out.data(),
+                             in.data(), begins.data(),
+                             static_cast<std::int64_t>(in.size()),
+                             numel(n.outputs[0]),
+                             float_attr(n, "value", 0.0f)))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::RepeatInterleave: {
+      if (!arity(1, 1)) return false;
+      const auto in = shape(n.inputs[0]);
+      const auto out = shape(n.outputs[0]);
+      auto axis = int_attr(n, "axis", 0);
+      if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+      if (!detail::graph_repeat_interleave(
+              buf(n.outputs[0]), buf(n.inputs[0]), out.data(), in.data(),
+              static_cast<std::int64_t>(in.size()), axis,
+              int_attr(n, "repeats", 1), numel(n.outputs[0])))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Chunk: {
+      if (!arity(1, 1)) return false;
+      const auto in = shape(n.inputs[0]);
+      const auto out = shape(n.outputs[0]);
+      auto axis = int_attr(n, "axis", 0);
+      if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+      const std::int64_t chunks = int_attr(n, "chunks", 1);
+      const std::int64_t per = (in[axis] + chunks - 1) / chunks;
+      std::vector<std::int64_t> starts(in.size(), 0);
+      starts[axis] = int_attr(n, "index", 0) * per;
+      const auto src = row_major_strides(in);
+      if (!detail::graph_slice_copy(buf(n.outputs[0]), buf(n.inputs[0]),
+                                    out.data(), src.data(), starts.data(),
+                                    static_cast<std::int64_t>(in.size()),
+                                    numel(n.outputs[0])))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Slice: {
+      if (!arity(1, 1)) return false;
+      const auto in = shape(n.inputs[0]);
+      const auto out = shape(n.outputs[0]);
+      const auto src = row_major_strides(in);
+      std::vector<std::int64_t> starts(in.size(), 0);
+      std::vector<std::int64_t> strides(src);
+      if (find_attr(n, "starts") != nullptr) {
+        const auto s_attr = ints_attr(n, "starts");
+        const auto axes_attr = ints_attr(n, "axes");
+        const bool has_axes = find_attr(n, "axes") != nullptr;
+        for (std::size_t k = 0; k < s_attr.size(); ++k) {
+          std::int64_t a = has_axes ? axes_attr[k]
+                                    : static_cast<std::int64_t>(k);
+          if (a < 0) a += static_cast<std::int64_t>(in.size());
+          std::int64_t s = s_attr[k];
+          if (s < 0) s += in[a];
+          starts[static_cast<std::size_t>(a)] = s;
+        }
+      } else if (find_attr(n, "start") != nullptr) {
+        auto axis = int_attr(n, "axis", -1);
+        if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+        starts[static_cast<std::size_t>(axis)] = int_attr(n, "start", 0);
+      } else {
+        starts.back() = int_attr(n, "offset", 0);
+        strides.back() = int_attr(n, "stride", 1);
+      }
+      if (!detail::graph_slice_copy(buf(n.outputs[0]), buf(n.inputs[0]),
+                                    out.data(), strides.data(), starts.data(),
+                                    static_cast<std::int64_t>(in.size()),
+                                    numel(n.outputs[0])))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Concat: {
+      if (n.inputs.empty() || n.outputs.size() != 1)
+        return fail("concat expects at least one operand and one result");
+      const auto out = shape(n.outputs[0]);
+      auto axis = int_attr(n, "axis", 0);
+      if (axis < 0) axis += static_cast<std::int64_t>(out.size());
+      std::int64_t offset = 0;
+      for (TensorId id : n.inputs) {
+        const auto in = shape(id);
+        if (!detail::graph_concat_part(
+                buf(n.outputs[0]), buf(id), in.data(), out.data(),
+                static_cast<std::int64_t>(out.size()), axis, offset,
+                numel_of(in)))
+          return fail("kernel launch failed");
+        offset += in[static_cast<std::size_t>(axis)];
+      }
+      return true;
+    }
+    case OpKind::LayerNorm: {
+      if (n.inputs.empty() || n.inputs.size() > 3)
+        return fail("layer_norm expects 1 to 3 inputs");
+      if (n.outputs.size() != 1) return fail("layer_norm expects one result");
+      const auto in = shape(n.inputs[0]);
+      auto axis = int_attr(n, "axis", -1);
+      if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+      std::int64_t dim = 1;
+      for (std::size_t d = static_cast<std::size_t>(axis); d < in.size(); ++d)
+        dim *= in[d];
+      const float eps = find_attr(n, "epsilon") != nullptr
+                            ? float_attr(n, "epsilon", 1e-5f)
+                            : float_attr(n, "eps", 1e-5f);
+      if (!detail::graph_layer_norm(
+              buf(n.outputs[0]), buf(n.inputs[0]),
+              n.inputs.size() > 1 ? buf(n.inputs[1]) : 0,
+              n.inputs.size() > 2 ? buf(n.inputs[2]) : 0,
+              numel(n.inputs[0]) / dim, dim, eps))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::L2Normalize: {
+      if (!arity(1, 1)) return false;
+      const auto in = shape(n.inputs[0]);
+      auto axis = int_attr(n, "axis", -1);
+      if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+      const std::int64_t inner =
+          row_major_strides(in)[static_cast<std::size_t>(axis)];
+      if (!detail::graph_l2_normalize(buf(n.outputs[0]), buf(n.inputs[0]),
+                                      numel(n.inputs[0]), in[axis], inner,
+                                      float_attr(n, "epsilon", 1e-12f)))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Sin:
+    case OpKind::Cos:
+    case OpKind::Tanh:
+    case OpKind::Exp:
+    case OpKind::Sqrt:
+    case OpKind::Mish:
+    case OpKind::Gelu:
+    case OpKind::Sigmoid:
+    case OpKind::Silu: {
+      if (!arity(1, 1)) return false;
+      detail::UnaryKind kind = detail::UnaryKind::Sin;
+      switch (n.op) {
+      case OpKind::Sin: kind = detail::UnaryKind::Sin; break;
+      case OpKind::Cos: kind = detail::UnaryKind::Cos; break;
+      case OpKind::Tanh: kind = detail::UnaryKind::Tanh; break;
+      case OpKind::Exp: kind = detail::UnaryKind::Exp; break;
+      case OpKind::Sqrt: kind = detail::UnaryKind::Sqrt; break;
+      case OpKind::Mish: kind = detail::UnaryKind::Mish; break;
+      case OpKind::Sigmoid: kind = detail::UnaryKind::Sigmoid; break;
+      case OpKind::Silu: kind = detail::UnaryKind::Silu; break;
+      case OpKind::Gelu: {
+        bool tanh_approx = false;
+        if (const sx::Attribute* a = find_attr(n, "approximate")) {
+          if (const auto* v = std::get_if<std::string>(&a->value))
+            tanh_approx = *v == "tanh";
+          else if (const auto* v = std::get_if<bool>(&a->value))
+            tanh_approx = *v;
+        }
+        kind = tanh_approx ? detail::UnaryKind::GeluTanh
+                           : detail::UnaryKind::GeluExact;
+        break;
+      }
+      default: break;
+      }
+      if (!detail::graph_unary(buf(n.outputs[0]), buf(n.inputs[0]),
+                               numel(n.outputs[0]), kind))
+        return fail("kernel launch failed");
+      return true;
+    }
     case OpKind::ClipGradNorm: {
       if (n.inputs.empty() || n.outputs.size() != n.inputs.size())
         return fail("expects one result per gradient operand");
@@ -958,6 +1147,287 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
     }
     return true;
   }
+
+  // --- forward-mode primitives (round 25) ---------------------------------
+  case OpKind::Conv1d: {
+    if (n.inputs.size() != 2 && n.inputs.size() != 3)
+      return fail("conv1d expects 2 or 3 inputs");
+    if (n.outputs.size() != 1) return fail("conv1d expects one result");
+    const auto& x = shape(n.inputs[0]);
+    const auto& w = shape(n.inputs[1]);
+    if (x.size() != 3 || w.size() != 3)
+      return fail("conv1d expects [B, C, L] input and [O, C/groups, K] weight");
+    const std::int64_t stride = int_attr(n, "stride", 1);
+    const std::int64_t padding = int_attr(n, "padding", 0);
+    const std::int64_t dilation = int_attr(n, "dilation", 1);
+    const std::int64_t groups = int_attr(n, "groups", 1);
+    if (stride <= 0 || dilation <= 0 || groups <= 0 || padding < 0)
+      return fail("conv1d stride/dilation/groups must be positive, padding "
+                  "non-negative");
+    if (w[0] % groups != 0 || x[1] % groups != 0 || w[1] * groups != x[1])
+      return fail("conv1d groups do not divide the channels");
+    const std::int64_t lout =
+        (x[2] + 2 * padding - dilation * (w[2] - 1) - 1) / stride + 1;
+    if (lout <= 0) return fail("conv1d kernel is larger than the input");
+    const auto& out = shape(n.outputs[0]);
+    if (out.size() != 3 || out[0] != x[0] || out[1] != w[0] || out[2] != lout)
+      return fail("conv1d result shape does not match the convolution");
+    if (n.inputs.size() == 3)
+      if (shape(n.inputs[2]).size() != 1 || shape(n.inputs[2])[0] != w[0])
+        return fail("conv1d bias must be one vector of the output channels");
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.inputs[1]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("conv1d operates on float32");
+  }
+  case OpKind::Pad: {
+    if (!arity(1, 1)) return false;
+    const auto& in = shape(n.inputs[0]);
+    if (in.empty()) return fail("pad expects a non-scalar input");
+    if (in.size() > 8) return fail("pad supports at most rank 8");
+    const auto pads = ints_attr(n, "pads");
+    if (pads.size() != 2 * in.size())
+      return fail("`pads` must hold a begin and an end per axis");
+    for (std::int64_t p : pads)
+      if (p < 0) return fail("only non-negative constant padding is supported");
+    const auto& out = shape(n.outputs[0]);
+    if (out.size() != in.size()) return fail("pad kept the rank but not the shape");
+    for (std::size_t d = 0; d < in.size(); ++d)
+      if (out[d] != in[d] + pads[d] + pads[d + in.size()])
+        return fail("pad result shape does not match `pads`");
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("pad operates on float32");
+  }
+  case OpKind::RepeatInterleave: {
+    if (!arity(1, 1)) return false;
+    const auto& in = shape(n.inputs[0]);
+    if (in.empty()) return fail("repeat_interleave expects a non-scalar input");
+    if (in.size() > 8) return fail("repeat_interleave supports at most rank 8");
+    auto axis = int_attr(n, "axis", 0);
+    if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+    if (axis < 0 || static_cast<std::size_t>(axis) >= in.size())
+      return fail("`axis` out of range");
+    const std::int64_t repeats = int_attr(n, "repeats", 1);
+    if (repeats <= 0) return fail("`repeats` must be positive");
+    const auto& out = shape(n.outputs[0]);
+    if (out.size() != in.size() || out[axis] != in[axis] * repeats)
+      return fail("repeat_interleave result shape does not match `repeats`");
+    for (std::size_t d = 0; d < in.size(); ++d)
+      if (d != static_cast<std::size_t>(axis) && out[d] != in[d])
+        return fail("repeat_interleave changed an unselected axis");
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("repeat_interleave operates on float32");
+  }
+  case OpKind::Chunk: {
+    if (!arity(1, 1)) return false;
+    const auto& in = shape(n.inputs[0]);
+    if (in.empty()) return fail("chunk expects a non-scalar input");
+    if (in.size() > 8) return fail("chunk supports at most rank 8");
+    auto axis = int_attr(n, "axis", 0);
+    if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+    if (axis < 0 || static_cast<std::size_t>(axis) >= in.size())
+      return fail("`axis` out of range");
+    const std::int64_t chunks = int_attr(n, "chunks", 0);
+    const std::int64_t index = int_attr(n, "index", 0);
+    if (chunks <= 0) return fail("`chunks` must be positive");
+    if (index < 0 || index >= chunks) return fail("`index` out of range");
+    const std::int64_t per = (in[axis] + chunks - 1) / chunks;
+    const std::int64_t want =
+        std::min(per, std::max<std::int64_t>(in[axis] - index * per, 0));
+    const auto& out = shape(n.outputs[0]);
+    if (out.size() != in.size() || out[axis] != want)
+      return fail("chunk result shape does not match the split");
+    for (std::size_t d = 0; d < in.size(); ++d)
+      if (d != static_cast<std::size_t>(axis) && out[d] != in[d])
+        return fail("chunk changed an unsplit axis");
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("chunk operates on float32");
+  }
+  case OpKind::Slice: {
+    if (!arity(1, 1)) return false;
+    const auto& in = shape(n.inputs[0]);
+    const auto& out = shape(n.outputs[0]);
+    if (in.empty() || out.size() != in.size())
+      return fail("slice expects a non-scalar input and a same-rank result");
+    if (in.size() > 8) return fail("slice supports at most rank 8");
+    if (find_attr(n, "starts") != nullptr) {
+      const auto starts = ints_attr(n, "starts");
+      const auto ends = ints_attr(n, "ends");
+      if (starts.size() != ends.size())
+        return fail("`starts` and `ends` must have the same length");
+      const auto axes_attr = ints_attr(n, "axes");
+      const bool has_axes = find_attr(n, "axes") != nullptr;
+      if (has_axes && axes_attr.size() != starts.size())
+        return fail("`axes` must have the same length as `starts`");
+      for (std::size_t k = 0; k < starts.size(); ++k) {
+        std::int64_t a = has_axes ? axes_attr[k] : static_cast<std::int64_t>(k);
+        if (a < 0) a += static_cast<std::int64_t>(in.size());
+        if (a < 0 || static_cast<std::size_t>(a) >= in.size())
+          return fail("`axes` out of range");
+        std::int64_t s = starts[k];
+        std::int64_t e = ends[k];
+        if (s < 0) s += in[a];
+        if (e < 0) e += in[a];
+        if (s < 0 || e < s || e > in[a])
+          return fail("slice bounds out of range");
+        if (out[a] != e - s)
+          return fail("slice result length does not match the bounds");
+      }
+      for (std::size_t d = 0; d < in.size(); ++d) {
+        bool touched = false;
+        for (std::size_t k = 0; k < starts.size(); ++k) {
+          std::int64_t a = has_axes ? axes_attr[k] : static_cast<std::int64_t>(k);
+          if (a < 0) a += static_cast<std::int64_t>(in.size());
+          if (static_cast<std::size_t>(a) == d) touched = true;
+        }
+        if (!touched && out[d] != in[d])
+          return fail("slice changed an unlisted axis");
+      }
+    } else if (find_attr(n, "start") != nullptr) {
+      auto axis = int_attr(n, "axis", -1);
+      if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+      if (axis < 0 || static_cast<std::size_t>(axis) >= in.size())
+        return fail("`axis` out of range");
+      std::int64_t s = int_attr(n, "start", 0);
+      std::int64_t e = int_attr(n, "end", in[static_cast<std::size_t>(axis)]);
+      if (s < 0) s += in[static_cast<std::size_t>(axis)];
+      if (e < 0) e += in[static_cast<std::size_t>(axis)];
+      if (s < 0 || e < s || e > in[static_cast<std::size_t>(axis)])
+        return fail("slice bounds out of range");
+      if (out[static_cast<std::size_t>(axis)] != e - s)
+        return fail("slice result length does not match the bounds");
+      for (std::size_t d = 0; d < in.size(); ++d)
+        if (d != static_cast<std::size_t>(axis) && out[d] != in[d])
+          return fail("slice changed an unlisted axis");
+    } else {
+      const std::int64_t offset = int_attr(n, "offset", 0);
+      const std::int64_t length = int_attr(n, "length", 0);
+      const std::int64_t stride = int_attr(n, "stride", 1);
+      if (offset < 0 || length < 0 || stride <= 0)
+        return fail("slice offset/length/stride out of range");
+      const std::int64_t last =
+          length == 0 ? offset : offset + (length - 1) * stride;
+      if (length == 0 ? offset > in.back() : last >= in.back())
+        return fail("slice span leaves the last axis");
+      if (out.back() != length)
+        return fail("slice result length does not match `length`");
+      for (std::size_t d = 0; d + 1 < in.size(); ++d)
+        if (out[d] != in[d])
+          return fail("slice changed a leading axis");
+    }
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("slice operates on float32");
+  }
+  case OpKind::Concat: {
+    if (n.inputs.empty()) return fail("concat expects at least one operand");
+    if (n.outputs.size() != 1) return fail("concat expects one result");
+    const auto& out = shape(n.outputs[0]);
+    if (out.empty() || out.size() > 8)
+      return fail("concat supports ranks 1 to 8");
+    auto axis = int_attr(n, "axis", 0);
+    if (axis < 0) axis += static_cast<std::int64_t>(out.size());
+    if (axis < 0 || static_cast<std::size_t>(axis) >= out.size())
+      return fail("`axis` out of range");
+    std::int64_t sum = 0;
+    for (TensorId id : n.inputs) {
+      const auto& in = shape(id);
+      if (in.size() != out.size())
+        return fail("concat operands must share the result's rank");
+      for (std::size_t d = 0; d < in.size(); ++d)
+        if (d != static_cast<std::size_t>(axis) && in[d] != out[d])
+          return fail("concat operands differ on a non-concatenated axis");
+      if (dtype(id) != sx::DType::Float32)
+        return fail("concat operands must be float32");
+      sum += in[axis];
+    }
+    if (sum != out[axis])
+      return fail("concat result length does not match the operands");
+    return dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("concat results must be float32");
+  }
+  case OpKind::LayerNorm: {
+    if (n.inputs.empty() || n.inputs.size() > 3)
+      return fail("layer_norm expects 1 to 3 inputs");
+    if (n.outputs.size() != 1) return fail("layer_norm expects one result");
+    const auto& in = shape(n.inputs[0]);
+    if (in.empty()) return fail("layer_norm expects a non-scalar input");
+    auto axis = int_attr(n, "axis", -1);
+    if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+    if (axis < 0 || static_cast<std::size_t>(axis) >= in.size())
+      return fail("`axis` out of range");
+    std::int64_t dim = 1;
+    for (std::size_t d = static_cast<std::size_t>(axis); d < in.size(); ++d)
+      dim *= in[d];
+    if (shape(n.outputs[0]) != in)
+      return fail("layer_norm keeps the operand shape");
+    if (n.inputs.size() > 1)
+      if (shape(n.inputs[1]).size() != 1 || shape(n.inputs[1])[0] != dim)
+        return fail("layer_norm weight must be one vector of the normalised span");
+    if (n.inputs.size() > 2)
+      if (shape(n.inputs[2]).size() != 1 || shape(n.inputs[2])[0] != dim)
+        return fail("layer_norm bias must be one vector of the normalised span");
+    for (TensorId id : n.inputs)
+      if (dtype(id) != sx::DType::Float32)
+        return fail("layer_norm operates on float32");
+    return dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("layer_norm results must be float32");
+  }
+  case OpKind::L2Normalize: {
+    if (!arity(1, 1)) return false;
+    const auto& in = shape(n.inputs[0]);
+    if (in.empty()) return fail("l2_normalize expects a non-scalar input");
+    if (in.size() > 8) return fail("l2_normalize supports at most rank 8");
+    auto axis = int_attr(n, "axis", -1);
+    if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+    if (axis < 0 || static_cast<std::size_t>(axis) >= in.size())
+      return fail("`axis` out of range");
+    if (shape(n.outputs[0]) != in) return fail("l2_normalize keeps the shape");
+    if (float_attr(n, "epsilon", 1e-12f) < 0.0f)
+      return fail("`epsilon` must be non-negative");
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("l2_normalize operates on float32");
+  }
+  case OpKind::Sin:
+  case OpKind::Cos:
+  case OpKind::Tanh:
+  case OpKind::Exp:
+  case OpKind::Sqrt:
+  case OpKind::Mish:
+  case OpKind::Gelu:
+  case OpKind::Sigmoid:
+  case OpKind::Silu: {
+    if (!arity(1, 1)) return false;
+    if (shape(n.outputs[0]) != shape(n.inputs[0]))
+      return fail("an elementwise activation keeps the operand shape");
+    if (n.op == OpKind::Gelu) {
+      if (const sx::Attribute* a = find_attr(n, "approximate")) {
+        if (const auto* v = std::get_if<std::string>(&a->value)) {
+          if (*v != "none" && *v != "tanh")
+            return fail("`approximate` must be \"none\" or \"tanh\"");
+        } else if (std::get_if<bool>(&a->value) == nullptr) {
+          return fail("`approximate` must be a string or a boolean");
+        }
+      }
+    }
+    return dtype(n.inputs[0]) == sx::DType::Float32 &&
+           dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("activations operate on float32");
+  }
+
   default:
     return fail("not supported by the device graph executor");
   }

@@ -139,4 +139,59 @@ bool graph_adamw_step_lr(DevBuf param_out, DevBuf m1_out, DevBuf m2_out,
 bool graph_sumsq_acc(DevBuf acc, DevBuf x, std::int64_t n);
 bool graph_scale_copy(DevBuf out, DevBuf in, std::int64_t n, double scale);
 
+// --- forward-mode primitives (round 25) -------------------------------------
+
+// Grouped 1-D convolution, NCL layout. `bias` may be 0 (no bias). The
+// accumulation runs in a fixed (channel, tap) order in double.
+bool graph_conv1d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
+                  std::int64_t C, std::int64_t L, std::int64_t O,
+                  std::int64_t K, std::int64_t Lout, std::int64_t stride,
+                  std::int64_t padding, std::int64_t dilation,
+                  std::int64_t groups);
+// Constant padding. `begins[d]`/`ends[d]` pad axis d; sources are host arrays
+// read at launch, `value` fills the padding. Rank <= 8.
+bool graph_pad(DevBuf out, DevBuf in, const std::int64_t* out_dims,
+               const std::int64_t* in_dims, const std::int64_t* begins,
+               std::int64_t rank, std::int64_t out_numel, float value);
+// Each element of `axis` repeated `repeats` times.
+bool graph_repeat_interleave(DevBuf out, DevBuf in,
+                             const std::int64_t* out_dims,
+                             const std::int64_t* in_dims, std::int64_t rank,
+                             std::int64_t axis, std::int64_t repeats,
+                             std::int64_t out_numel);
+// Rank-preserving slice: out[o] reads in[sum_d (o[d] + starts[d]) *
+// src_strides[d]]. Serves ONNX-style slice, chunk and the legacy last-axis
+// offset/length/stride form.
+bool graph_slice_copy(DevBuf out, DevBuf in, const std::int64_t* out_dims,
+                      const std::int64_t* src_strides,
+                      const std::int64_t* starts, std::int64_t rank,
+                      std::int64_t out_numel);
+// One concatenation operand written at `axis_offset` along `axis`.
+bool graph_concat_part(DevBuf out, DevBuf in, const std::int64_t* in_dims,
+                       const std::int64_t* out_dims, std::int64_t rank,
+                       std::int64_t axis, std::int64_t axis_offset,
+                       std::int64_t in_numel);
+// Layer normalisation over the trailing `dim` floats of each row; `w`/`b` may
+// be 0. Mean and biased variance accumulate in double.
+bool graph_layer_norm(DevBuf out, DevBuf x, DevBuf w, DevBuf b,
+                      std::int64_t rows, std::int64_t dim, float eps);
+// L2 normalise vectors of length `dim` spaced `inner` floats apart, dividing by
+// max(||v||_2, eps).
+bool graph_l2_normalize(DevBuf out, DevBuf in, std::int64_t numel,
+                        std::int64_t dim, std::int64_t inner, float eps);
+// Elementwise activations; the kind matches UnaryKind in the implementation.
+enum class UnaryKind : int {
+  Sin = 0,
+  Cos,
+  Tanh,
+  Exp,
+  Sqrt,
+  Mish,
+  GeluExact,
+  GeluTanh,
+  Sigmoid,
+  Silu,
+};
+bool graph_unary(DevBuf out, DevBuf in, std::int64_t n, UnaryKind kind);
+
 } // namespace sonicboom::training::detail

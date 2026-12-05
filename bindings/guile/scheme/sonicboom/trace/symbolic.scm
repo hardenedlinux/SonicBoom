@@ -50,7 +50,9 @@
             equal-to logical-and logical-or logical-not
             div transpose permute reshape expand apply-op
             texp tlog ttanh tsqrt gelu amax mean bmm
-            index-select index-add gather scatter-add concat slice))
+            index-select index-add gather scatter-add concat slice
+            tsin tcos mish conv1d pad repeat-interleave chunk
+            layer-norm-prim l2-normalize))
 
 ;;; --- symbolic tensor ------------------------------------------------------------
 
@@ -727,18 +729,192 @@ Example:
   => (2.0)
 PyTorch: torch.sqrt"
   (apply-op 'sqrt (list x) '()))
-(define (gelu x)
+(define* (gelu x #:key (approximate "tanh"))
   "The elementwise Gaussian error linear unit of X.
+
+APPROXIMATE selects the tanh approximation, the only form the eager
+interpreter and the traced kernel implement; the exact erf form is available
+in the compiled runtime through the APPROXIMATE attribute of the .def form.
 
 Args:
   x: a tensor.
+  approximate: keyword; the approximation, which must be \"tanh\"
+    (default: \"tanh\").
 Returns: a tensor with X's shape.
 Example:
   (use-modules (sonicboom trace tensor) (sonicboom trace symbolic))
   (ctensor->list (gelu (list->ctensor '(0.0))))
   => (0.0)
 PyTorch: torch.nn.functional.gelu"
-  (apply-op 'gelu (list x) '()))
+  (unless (equal? approximate "tanh")
+    (error "gelu: the traced kernel implements approximate=\"tanh\" only"
+           approximate))
+  (apply-op 'gelu (list x) `((approximate (string ,approximate)))))
+(define (tsin x)
+  "The elementwise sine of X.
+
+Named with a t prefix so that the R7RS `sin` on numbers is not shadowed.
+
+Args:
+  x: a tensor.
+Returns: a tensor with X's shape.
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace symbolic))
+  (ctensor->list (tsin (list->ctensor '(0.0))))
+  => (0.0)
+PyTorch: torch.sin"
+  (apply-op 'sin (list x) '()))
+(define (tcos x)
+  "The elementwise cosine of X.
+
+Named with a t prefix so that the R7RS `cos` on numbers is not shadowed.
+
+Args:
+  x: a tensor.
+Returns: a tensor with X's shape.
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace symbolic))
+  (ctensor->list (tcos (list->ctensor '(0.0))))
+  => (1.0)
+PyTorch: torch.cos"
+  (apply-op 'cos (list x) '()))
+(define (mish x)
+  "The elementwise Mish activation of X.
+
+Computes x * tanh(softplus(x)).
+
+Args:
+  x: a tensor.
+Returns: a tensor with X's shape.
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace symbolic))
+  (ctensor->list (mish (list->ctensor '(0.0))))
+  => (0.0)
+PyTorch: torch.nn.functional.mish"
+  (apply-op 'mish (list x) '()))
+(define* (conv1d x weight #:optional bias
+                 #:key (stride 1) (padding 0) (dilation 1) (groups 1))
+  "The 1-D convolution of X with WEIGHT, optionally adding BIAS.
+
+X has shape [batch, in-channels, length] and WEIGHT has shape
+[out-channels, in-channels/groups, kernel]. The output length is
+(length + 2*padding - dilation*(kernel-1) - 1) / stride + 1.
+
+Args:
+  x: a tensor of shape [batch, in-channels, length].
+  weight: a tensor of shape [out-channels, in-channels/groups, kernel].
+  bias: optional; a tensor of shape [out-channels].
+  stride: keyword; the convolution stride (default: 1).
+  padding: keyword; zero padding on both sides of the length (default: 0).
+  dilation: keyword; the kernel dilation (default: 1).
+  groups: keyword; the convolution groups (default: 1).
+Returns: a tensor of shape [batch, out-channels, out-length].
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace symbolic))
+  (ctensor-shape (conv1d (make-ctensor 'float32 '(1 2 5) (iota 10))
+                         (make-ctensor 'float32 '(1 2 1) '(1.0 1.0))))
+  => (1 1 5)
+PyTorch: torch.nn.functional.conv1d"
+  (apply-op 'conv1d (if bias (list x weight bias) (list x weight))
+            `((stride (int ,stride)) (padding (int ,padding))
+              (dilation (int ,dilation)) (groups (int ,groups)))))
+(define* (pad x pads #:key (value 0.0))
+  "X padded with the constant VALUE on every axis.
+
+PADS lists a begin and an end for every axis, begins first; for a [rows, cols]
+tensor (1 0 2 3) pads one row above, two columns left and three right.
+
+Args:
+  x: a tensor.
+  pads: a list of 2*rank non-negative integers.
+  value: keyword; the padding value (default: 0.0).
+Returns: the padded tensor.
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace symbolic))
+  (ctensor->list (pad (list->ctensor '(1.0)) '(0 1)))
+  => (1.0 0.0)
+PyTorch: torch.nn.functional.pad"
+  (apply-op 'pad (list x) `((pads (ints ,@pads)) (value (float ,value)))))
+(define* (repeat-interleave x repeats #:optional (axis 0))
+  "X with every element of AXIS repeated REPEATS times.
+
+Args:
+  x: a tensor.
+  repeats: the repeat count along AXIS.
+  axis: optional; the repeated axis (default: 0).
+Returns: the tensor with AXIS multiplied by REPEATS.
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace symbolic))
+  (ctensor->list (repeat-interleave (list->ctensor '(1.0 2.0)) 2))
+  => (1.0 1.0 2.0 2.0)
+PyTorch: torch.repeat_interleave"
+  (apply-op 'repeat_interleave (list x)
+            `((repeats (int ,repeats)) (axis (int ,axis)))))
+(define* (chunk x chunks #:optional (axis 0))
+  "The consecutive chunks of X along AXIS.
+
+Every chunk has the ceil(length/chunks) size of AXIS except the last, as in
+torch.chunk. The chunks are slices of the same tensor.
+
+Args:
+  x: a tensor.
+  chunks: the number of chunks.
+  axis: optional; the split axis (default: 0).
+Returns: a list of tensors.
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace symbolic))
+  (map ctensor-shape (chunk (make-ctensor 'float32 '(5) (iota 5)) 2))
+  => ((3) (2))
+PyTorch: torch.chunk"
+  (let* ((n (list-ref (shape-of x) axis))
+         (per (quotient (+ n (- chunks 1)) chunks)))
+    (let loop ((start 0) (acc '()))
+      (if (>= start n)
+          (reverse acc)
+          (loop (+ start per)
+                (cons (slice x axis start (min n (+ start per))) acc))))))
+(define* (layer-norm-prim x #:optional weight bias #:key (axis -1) (epsilon 1e-5))
+  "The single-node layer normalisation of X over the trailing axes of AXIS.
+
+Computes (x - mean) / sqrt(var + epsilon), scaled by WEIGHT and shifted by
+BIAS when they are given. The mean and the biased variance are taken over
+every trailing axis from AXIS on. This is the fused runtime form; the
+composite `layer-norm` of (sonicboom trace layers) composes the same
+arithmetic from elementary ops.
+
+Args:
+  x: a tensor.
+  weight: optional; the scale, a 1-D tensor of the normalised length.
+  bias: optional; the shift, a 1-D tensor of the normalised length.
+  axis: keyword; the first normalised axis (default: -1).
+  epsilon: keyword; added to the variance (default: 1e-5).
+Returns: a tensor with X's shape.
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace symbolic))
+  (ctensor->list (layer-norm-prim (list->ctensor '(1.0 1.0))))
+  => (0.0 0.0)
+PyTorch: torch.nn.functional.layer_norm"
+  (apply-op 'layer_norm (if weight (if bias (list x weight bias)
+                                      (list x weight))
+                            (list x))
+            `((axis (int ,axis)) (epsilon (float ,epsilon)))))
+(define* (l2-normalize x #:key (axis -1) (epsilon 1e-12))
+  "X with every vector along AXIS normalised to unit L2 norm.
+
+Computes x / max(||x||_2, epsilon).
+
+Args:
+  x: a tensor.
+  axis: keyword; the vector axis (default: -1).
+  epsilon: keyword; the norm floor (default: 1e-12).
+Returns: a tensor with X's shape.
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace symbolic))
+  (ctensor->list (l2-normalize (list->ctensor '(3.0 4.0))))
+  => (0.6000000238418579 0.800000011920929)
+PyTorch: torch.nn.functional.normalize"
+  (apply-op 'l2_normalize (list x)
+            `((axis (int ,axis)) (epsilon (float ,epsilon)))))
 (define* (amax x #:key (axes '()) (keepdims #f))
   "The maximum of X over AXES.
 

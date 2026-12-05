@@ -411,6 +411,222 @@ __global__ void scale_copy_kernel(float* __restrict__ out,
   }
 }
 
+// --- forward-mode primitive kernels (round 25) ------------------------------
+
+__global__ void conv1d_kernel(float* __restrict__ out,
+                              const float* __restrict__ x,
+                              const float* __restrict__ w,
+                              const float* __restrict__ bias, std::int64_t B,
+                              std::int64_t C, std::int64_t L, std::int64_t O,
+                              std::int64_t K, std::int64_t Lout,
+                              std::int64_t stride, std::int64_t padding,
+                              std::int64_t dilation, std::int64_t groups) {
+  const std::int64_t total = B * O * Lout;
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  const std::int64_t cpg = C / groups;
+  const std::int64_t opg = O / groups;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < total; i += step) {
+    const std::int64_t l = i % Lout;
+    const std::int64_t o = (i / Lout) % O;
+    const std::int64_t b = i / (Lout * O);
+    const std::int64_t c0 = (o / opg) * cpg;
+    double acc = 0.0;
+    for (std::int64_t c = 0; c < cpg; ++c) {
+      const float* xr = x + (b * C + c0 + c) * L;
+      const float* wr = w + (o * cpg + c) * K;
+      for (std::int64_t k = 0; k < K; ++k) {
+        const std::int64_t pos = l * stride - padding + k * dilation;
+        if (pos >= 0 && pos < L)
+          acc += static_cast<double>(xr[pos]) * static_cast<double>(wr[k]);
+      }
+    }
+    if (bias != nullptr) acc += static_cast<double>(bias[o]);
+    out[i] = static_cast<float>(acc);
+  }
+}
+
+struct PadRef {
+  std::int64_t out_dims[kMaxRank];
+  std::int64_t in_dims[kMaxRank];
+  std::int64_t in_strides[kMaxRank];
+  std::int64_t begins[kMaxRank];
+  std::int64_t rank;
+};
+
+__global__ void pad_kernel(float* __restrict__ out, const float* __restrict__ in,
+                           PadRef p, std::int64_t out_numel, float value) {
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t o = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       o < out_numel; o += step) {
+    std::int64_t rem = o;
+    std::int64_t src = 0;
+    bool inside = true;
+    for (std::int64_t d = p.rank - 1; d >= 0; --d) {
+      const std::int64_t c = rem % p.out_dims[d];
+      rem /= p.out_dims[d];
+      const std::int64_t s = c - p.begins[d];
+      if (s < 0 || s >= p.in_dims[d]) {
+        inside = false;
+        break;
+      }
+      src += s * p.in_strides[d];
+    }
+    out[o] = inside ? in[src] : value;
+  }
+}
+
+struct RepeatRef {
+  std::int64_t out_dims[kMaxRank];
+  std::int64_t in_strides[kMaxRank];
+  std::int64_t rank;
+  std::int64_t axis;
+  std::int64_t repeats;
+};
+
+__global__ void repeat_interleave_kernel(float* __restrict__ out,
+                                         const float* __restrict__ in,
+                                         RepeatRef r, std::int64_t out_numel) {
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t o = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       o < out_numel; o += step) {
+    std::int64_t rem = o;
+    std::int64_t src = 0;
+    for (std::int64_t d = r.rank - 1; d >= 0; --d) {
+      std::int64_t c = rem % r.out_dims[d];
+      rem /= r.out_dims[d];
+      if (d == r.axis) c /= r.repeats;
+      src += c * r.in_strides[d];
+    }
+    out[o] = in[src];
+  }
+}
+
+struct ConcatRef {
+  std::int64_t in_dims[kMaxRank];
+  std::int64_t out_strides[kMaxRank];
+  std::int64_t rank;
+  std::int64_t axis;
+  std::int64_t axis_offset;
+};
+
+__global__ void concat_part_kernel(float* __restrict__ out,
+                                   const float* __restrict__ in, ConcatRef r,
+                                   std::int64_t in_numel) {
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < in_numel; i += step) {
+    std::int64_t rem = i;
+    std::int64_t dst = 0;
+    for (std::int64_t d = r.rank - 1; d >= 0; --d) {
+      const std::int64_t c = rem % r.in_dims[d];
+      rem /= r.in_dims[d];
+      const std::int64_t oc = d == r.axis ? c + r.axis_offset : c;
+      dst += oc * r.out_strides[d];
+    }
+    out[dst] = in[i];
+  }
+}
+
+__global__ void layer_norm_kernel(float* __restrict__ out,
+                                  const float* __restrict__ x,
+                                  const float* __restrict__ w,
+                                  const float* __restrict__ b,
+                                  std::int64_t dim, float eps) {
+  __shared__ double sh[kThreads];
+  const std::int64_t r = blockIdx.x;
+  const float* xr = x + r * dim;
+  float* yr = out + r * dim;
+
+  double mean = 0.0;
+  for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x)
+    mean += static_cast<double>(xr[d]);
+  mean = block_reduce(mean, sh, AddOp{}) / static_cast<double>(dim);
+  __syncthreads(); // every thread has read sh[0] before the second reduction
+
+  double var = 0.0;
+  for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x) {
+    const double t = static_cast<double>(xr[d]) - mean;
+    var += t * t;
+  }
+  var = block_reduce(var, sh, AddOp{}) / static_cast<double>(dim);
+  const double inv = 1.0 / sqrt(var + static_cast<double>(eps));
+
+  for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x) {
+    double y = (static_cast<double>(xr[d]) - mean) * inv;
+    if (w != nullptr) y *= static_cast<double>(w[d]);
+    if (b != nullptr) y += static_cast<double>(b[d]);
+    yr[d] = static_cast<float>(y);
+  }
+}
+
+__global__ void l2_normalize_kernel(float* __restrict__ out,
+                                    const float* __restrict__ in,
+                                    std::int64_t numel, std::int64_t dim,
+                                    std::int64_t inner, float eps) {
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < numel; i += step) {
+    const std::int64_t slot = (i / inner) % dim;
+    const std::int64_t base = i - slot * inner;
+    double ss = 0.0;
+    for (std::int64_t k = 0; k < dim; ++k) {
+      const double v = static_cast<double>(in[base + k * inner]);
+      ss += v * v;
+    }
+    const double denom = fmax(sqrt(ss), static_cast<double>(eps));
+    out[i] = static_cast<float>(static_cast<double>(in[i]) / denom);
+  }
+}
+
+__device__ float unary_dev(int kind, float xin) {
+  const double v = static_cast<double>(xin);
+  switch (kind) {
+  case 0: // Sin
+    return static_cast<float>(sin(v));
+  case 1: // Cos
+    return static_cast<float>(cos(v));
+  case 2: // Tanh
+    return static_cast<float>(tanh(v));
+  case 3: // Exp
+    return static_cast<float>(exp(v));
+  case 4: // Sqrt
+    return static_cast<float>(sqrt(v));
+  case 5: { // Mish
+    const double sp = v > 20.0 ? v : log1p(exp(v));
+    return static_cast<float>(v * tanh(sp));
+  }
+  case 6: // GeluExact
+    return static_cast<float>(0.5 * v *
+                              (1.0 + erf(v * 0.7071067811865476)));
+  case 7: // GeluTanh
+    return static_cast<float>(
+        0.5 * v * (1.0 + tanh(0.7978845608028654 *
+                              (v + 0.044715 * v * v * v))));
+  case 8: // Sigmoid
+    return static_cast<float>(1.0 / (1.0 + exp(-v)));
+  case 9: // Silu
+    return static_cast<float>(v / (1.0 + exp(-v)));
+  default:
+    return xin;
+  }
+}
+
+__global__ void unary_kernel(float* __restrict__ out,
+                             const float* __restrict__ in, std::int64_t n,
+                             int kind) {
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < n; i += step)
+    out[i] = unary_dev(kind, in[i]);
+}
+
 bool ok() { return cudaGetLastError() == cudaSuccess; }
 
 } // namespace
@@ -697,6 +913,132 @@ bool graph_scale_copy(DevBuf out, DevBuf in, std::int64_t n, double scale) {
   if (n <= 0) return true;
   scale_copy_kernel<<<grid_for(n), kThreads, 0, cur_stream()>>>(
       ptr<float>(out), ptr<const float>(in), n, scale);
+  return ok();
+}
+
+// --- forward-mode primitives (round 25) -------------------------------------
+
+bool graph_conv1d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
+                  std::int64_t C, std::int64_t L, std::int64_t O,
+                  std::int64_t K, std::int64_t Lout, std::int64_t stride,
+                  std::int64_t padding, std::int64_t dilation,
+                  std::int64_t groups) {
+  if (B <= 0 || C <= 0 || L <= 0 || O <= 0 || K <= 0 || Lout <= 0) return false;
+  if (stride <= 0 || padding < 0 || dilation <= 0 || groups <= 0) return false;
+  if (C % groups != 0 || O % groups != 0) return false;
+  conv1d_kernel<<<grid_for(B * O * Lout), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), ptr<const float>(x), ptr<const float>(w),
+      bias != 0 ? ptr<const float>(bias) : nullptr, B, C, L, O, K, Lout,
+      stride, padding, dilation, groups);
+  return ok();
+}
+
+bool graph_pad(DevBuf out, DevBuf in, const std::int64_t* out_dims,
+               const std::int64_t* in_dims, const std::int64_t* begins,
+               std::int64_t rank, std::int64_t out_numel, float value) {
+  if (rank < 0 || rank > kMaxRank || out_numel < 0) return false;
+  if (out_numel == 0) return true;
+  PadRef p{};
+  p.rank = rank;
+  std::int64_t stride = 1;
+  for (std::int64_t d = rank - 1; d >= 0; --d) {
+    p.out_dims[d] = out_dims[d];
+    p.in_dims[d] = in_dims[d];
+    p.in_strides[d] = stride;
+    p.begins[d] = begins[d];
+    stride *= in_dims[d];
+  }
+  pad_kernel<<<grid_for(out_numel), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), ptr<const float>(in), p, out_numel, value);
+  return ok();
+}
+
+bool graph_repeat_interleave(DevBuf out, DevBuf in,
+                             const std::int64_t* out_dims,
+                             const std::int64_t* in_dims, std::int64_t rank,
+                             std::int64_t axis, std::int64_t repeats,
+                             std::int64_t out_numel) {
+  if (rank <= 0 || rank > kMaxRank || out_numel < 0 || axis < 0 ||
+      axis >= rank || repeats <= 0)
+    return false;
+  if (out_numel == 0) return true;
+  RepeatRef r{};
+  r.rank = rank;
+  r.axis = axis;
+  r.repeats = repeats;
+  std::int64_t stride = 1;
+  for (std::int64_t d = rank - 1; d >= 0; --d) {
+    r.out_dims[d] = out_dims[d];
+    r.in_strides[d] = stride;
+    stride *= in_dims[d];
+  }
+  repeat_interleave_kernel<<<grid_for(out_numel), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), ptr<const float>(in), r, out_numel);
+  return ok();
+}
+
+bool graph_slice_copy(DevBuf out, DevBuf in, const std::int64_t* out_dims,
+                      const std::int64_t* src_strides,
+                      const std::int64_t* starts, std::int64_t rank,
+                      std::int64_t out_numel) {
+  if (rank <= 0 || rank > kMaxRank || out_numel < 0) return false;
+  if (out_numel == 0) return true;
+  std::int64_t pad = 0;
+  for (std::int64_t d = 0; d < rank; ++d) pad += starts[d] * src_strides[d];
+  const LayoutRef l = make_layout(out_dims, src_strides, nullptr, rank);
+  permute_kernel<<<grid_for(out_numel), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), ptr<const float>(in) + pad, l, out_numel);
+  return ok();
+}
+
+bool graph_concat_part(DevBuf out, DevBuf in, const std::int64_t* in_dims,
+                       const std::int64_t* out_dims, std::int64_t rank,
+                       std::int64_t axis, std::int64_t axis_offset,
+                       std::int64_t in_numel) {
+  if (rank <= 0 || rank > kMaxRank || in_numel < 0 || axis < 0 || axis >= rank)
+    return false;
+  if (in_numel == 0) return true;
+  ConcatRef r{};
+  r.rank = rank;
+  r.axis = axis;
+  r.axis_offset = axis_offset;
+  std::int64_t stride = 1;
+  for (std::int64_t d = rank - 1; d >= 0; --d) {
+    r.in_dims[d] = in_dims[d];
+    r.out_strides[d] = stride;
+    stride *= out_dims[d];
+  }
+  concat_part_kernel<<<grid_for(in_numel), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), ptr<const float>(in), r, in_numel);
+  return ok();
+}
+
+bool graph_layer_norm(DevBuf out, DevBuf x, DevBuf w, DevBuf b,
+                      std::int64_t rows, std::int64_t dim, float eps) {
+  if (rows <= 0 || dim <= 0) return false;
+  layer_norm_kernel<<<static_cast<unsigned>(rows), kThreads, 0,
+                      cur_stream()>>>(
+      ptr<float>(out), ptr<const float>(x),
+      w != 0 ? ptr<const float>(w) : nullptr,
+      b != 0 ? ptr<const float>(b) : nullptr, dim, eps);
+  return ok();
+}
+
+bool graph_l2_normalize(DevBuf out, DevBuf in, std::int64_t numel,
+                        std::int64_t dim, std::int64_t inner, float eps) {
+  if (numel < 0 || dim <= 0 || inner <= 0) return false;
+  if (numel == 0) return true;
+  l2_normalize_kernel<<<grid_for(numel), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), ptr<const float>(in), numel, dim, inner, eps);
+  return ok();
+}
+
+bool graph_unary(DevBuf out, DevBuf in, std::int64_t n, UnaryKind kind) {
+  const int k = static_cast<int>(kind);
+  if (n < 0 || k < 0 || k > 9) return false;
+  if (n == 0) return true;
+  unary_kernel<<<grid_for(n), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), ptr<const float>(in), n, k);
   return ok();
 }
 

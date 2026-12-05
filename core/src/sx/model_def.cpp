@@ -2028,7 +2028,16 @@ std::expected<Value, Error> apply_builtin(std::string_view op,
       auto d = x->type.shape.dims;
       d[static_cast<std::size_t>(ax)] = take;
       TensorV t = make_tensor(st, x->type.dtype, std::move(d));
-      emit_node(st, op, {*x}, t, attrs);
+      // Every chunk is the same node type over the same operand, so the
+      // executor needs to know which chunk this node is. `index` is that
+      // 0-based chunk number; the runtime derives its start from the same
+      // ceil-sized split the shape rule uses.
+      AttrList chunk_attrs = attrs;
+      AttrV index_attr;
+      index_attr.kind = AttrV::Kind::Int;
+      index_attr.i = k;
+      chunk_attrs.emplace_back("index", std::move(index_attr));
+      emit_node(st, op, {*x}, t, chunk_attrs);
       outs.push_back(std::move(t));
     }
     return TupleV{std::move(outs)};

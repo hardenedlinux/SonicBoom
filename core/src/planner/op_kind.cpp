@@ -141,6 +141,34 @@ std::optional<OpKind> op_kind_from_name(std::string_view name) noexcept {
     return OpKind::Steer;
   if (name == "expert_fetch")
     return OpKind::ExpertFetch;
+  if (name == "conv1d")
+    return OpKind::Conv1d;
+  if (name == "pad")
+    return OpKind::Pad;
+  if (name == "repeat_interleave")
+    return OpKind::RepeatInterleave;
+  if (name == "chunk")
+    return OpKind::Chunk;
+  if (name == "layer_norm")
+    return OpKind::LayerNorm;
+  if (name == "l2_normalize")
+    return OpKind::L2Normalize;
+  if (name == "concat")
+    return OpKind::Concat;
+  if (name == "sin")
+    return OpKind::Sin;
+  if (name == "cos")
+    return OpKind::Cos;
+  if (name == "tanh")
+    return OpKind::Tanh;
+  if (name == "exp")
+    return OpKind::Exp;
+  if (name == "sqrt")
+    return OpKind::Sqrt;
+  if (name == "mish")
+    return OpKind::Mish;
+  if (name == "gelu")
+    return OpKind::Gelu;
   return std::nullopt;
 }
 
@@ -208,6 +236,20 @@ const char* op_kind_name(OpKind k) noexcept {
     case OpKind::GdnScan: return "gdn_scan";
     case OpKind::Steer: return "steer";
     case OpKind::ExpertFetch: return "expert_fetch";
+    case OpKind::Conv1d: return "conv1d";
+    case OpKind::Pad: return "pad";
+    case OpKind::RepeatInterleave: return "repeat_interleave";
+    case OpKind::Chunk: return "chunk";
+    case OpKind::LayerNorm: return "layer_norm";
+    case OpKind::L2Normalize: return "l2_normalize";
+    case OpKind::Concat: return "concat";
+    case OpKind::Sin: return "sin";
+    case OpKind::Cos: return "cos";
+    case OpKind::Tanh: return "tanh";
+    case OpKind::Exp: return "exp";
+    case OpKind::Sqrt: return "sqrt";
+    case OpKind::Mish: return "mish";
+    case OpKind::Gelu: return "gelu";
   }
   return "?";
 }
