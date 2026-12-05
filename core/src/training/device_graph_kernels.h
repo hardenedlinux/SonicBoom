@@ -78,9 +78,17 @@ bool graph_bmm(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
 // Forward-mode GEMM/BMM: f32 accumulation in ascending k order (independent of
 // M/N/bucket), used only by Forward-mode graphs. `bias` is 0 for none;
 // otherwise `bias_full` selects a [m, n] bias over a per-column [n] bias.
+// `use_tf32` selects the TF32 tensor-core GEMM for the A-row-major /
+// B-transposed form; every other transposition, and the strict fidelity
+// profile, stays on the FP32 tiled kernel.
 bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
                 std::int64_t k, std::int64_t n, bool trans_a, bool trans_b,
-                float alpha, float beta, bool bias_full);
+                float alpha, float beta, bool bias_full, bool use_tf32);
+
+// One-time kernel setup that must not run inside a stream capture (the
+// shared-memory opt-in of the tensor-core tiles). The graph compiler calls
+// it before the first launch of a compiled graph.
+void graph_forward_init();
 bool graph_bmm_f32(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
                    std::int64_t m, std::int64_t k, std::int64_t n,
                    bool trans_b);
@@ -154,7 +162,7 @@ bool graph_scale_copy(DevBuf out, DevBuf in, std::int64_t n, double scale);
 // --- forward-mode primitives (round 25) -------------------------------------
 
 // Grouped 1-D convolution, NCL layout. `bias` may be 0 (no bias). The
-// accumulation runs in a fixed (channel, tap) order in double.
+// accumulation runs in a fixed (channel, tap) order in float.
 bool graph_conv1d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
                   std::int64_t C, std::int64_t L, std::int64_t O,
                   std::int64_t K, std::int64_t Lout, std::int64_t stride,

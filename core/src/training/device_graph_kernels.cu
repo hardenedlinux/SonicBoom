@@ -58,6 +58,7 @@
 #include "device_graph_kernels.h"
 
 #include "../nn/cuda_resident.h"
+#include "gemm_tf32.cuh"
 #include "../nn/cuda_stream.h"
 
 #include <cuda_runtime.h>
@@ -953,10 +954,29 @@ bool launch_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
 }
 }  // namespace
 
+void graph_forward_init() {
+  tf32::init_gemm_tiles();
+}
+
 bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
                 std::int64_t k, std::int64_t n, bool trans_a, bool trans_b,
-                float alpha, float beta, bool bias_full) {
+                float alpha, float beta, bool bias_full, bool use_tf32) {
   const int bf = bias_full ? 1 : 0;
+  // The `.def` model path multiplies A[M,K] (row-major) by B[N,K]^T, which is
+  // what the TF32 tile consumes directly. K must be a multiple of 4 so every
+  // 16-byte copy group lies wholly inside or wholly outside the row; the
+  // shapes the Flow graph produces all qualify. If the launch fails the
+  // FP32 tile below still runs.
+  if (use_tf32 && !trans_a && trans_b && k % 4 == 0 && m > 0 && n > 0 &&
+      k > 0 && m <= std::numeric_limits<int>::max() &&
+      k <= std::numeric_limits<int>::max() &&
+      n <= std::numeric_limits<int>::max() &&
+      tf32::launch_default(
+          ptr<float>(c), ptr<const float>(a), ptr<const float>(b),
+          bias == 0 ? nullptr : ptr<const float>(bias),
+          static_cast<int>(m), static_cast<int>(k), static_cast<int>(n), alpha,
+          beta, bf, cur_stream()))
+    return true;
   if (trans_a && trans_b)
     return launch_gemm<true, true>(c, a, b, bias, m, k, n, alpha, beta, bf);
   if (trans_a)

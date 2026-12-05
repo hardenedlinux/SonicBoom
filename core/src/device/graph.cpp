@@ -164,6 +164,16 @@ std::string op_text(const GraphNodeDesc& node) {
   return std::string(planner::op_kind_name(node.op));
 }
 
+// --- inference graph rewrites ----------------------------------------------
+
+bool is_f32(const Graph& g, TensorId id) {
+  return g.tensors[id.value].dtype == sx::DType::Float32;
+}
+
+const std::vector<std::int64_t>& shape_of(const Graph& g, TensorId id) {
+  return g.tensors[id.value].shape;
+}
+
 // --- constants --------------------------------------------------------------
 
 // Host bytes of an inline parameter, in the tensor's own element layout.
@@ -396,6 +406,9 @@ struct NodeContext {
   const std::vector<std::uint64_t>& buffers;
   std::uint64_t ce_scratch = 0;
   bool inference = false;
+  // Inference only: the default fidelity profile lets the contraction ops
+  // use TF32 tensor cores; strict keeps them on plain FP32.
+  bool tf32 = false;
 };
 
 // SONICBOOM_ADAMW_LR_ATTR=1 restores the pre-lr-tensor behaviour: a sixth
@@ -405,6 +418,14 @@ struct NodeContext {
 bool adamw_lr_attr_mode() {
   const char* e = std::getenv("SONICBOOM_ADAMW_LR_ATTR");
   return e && *e && !(e[0] == '0' && e[1] == '\0');
+}
+
+// The inference numerics profile. SONICBOOM_FIDELITY=strict keeps plain FP32
+// FMA; unset (or any other value) is the default TF32 profile. Read per
+// execution because a test drives both profiles from one process.
+bool tf32_fidelity() {
+  const char* e = std::getenv("SONICBOOM_FIDELITY");
+  return !(e && std::strcmp(e, "strict") == 0);
 }
 
 #ifdef SONICBOOM_USE_CUDA
@@ -492,7 +513,8 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       if (!detail::graph_gemm(buf(n.outputs[0]), buf(n.inputs[0]),
                               buf(n.inputs[1]), bias, M, K, N, trans_a,
                               trans_b, float_attr(n, "alpha", 1.0f),
-                              float_attr(n, "beta", 1.0f), bias_full))
+                              float_attr(n, "beta", 1.0f), bias_full,
+                              s.tf32))
         return fail("kernel launch failed");
       return true;
     }
@@ -1545,6 +1567,8 @@ std::string launch_config_key() {
   std::string key = aten ? aten : "";
   key += '|';
   key += adamw_lr_attr_mode() ? '1' : '0';
+  key += '|';
+  key += tf32_fidelity() ? '1' : '0';
   return key;
 }
 
@@ -1553,7 +1577,8 @@ bool execute_nodes(const Graph& graph,
                    std::uint64_t ce_scratch, bool capture_enabled,
                    bool inference, bool* capture_failed, void** graph_exec,
                    std::string* captured_key, std::string* error) {
-  const NodeContext ctx{graph, buffers, ce_scratch, inference};
+  const NodeContext ctx{graph, buffers, ce_scratch, inference,
+                        inference && tf32_fidelity()};
   auto launch_all = [&]() {
     for (const GraphNodeDesc& n : graph.nodes) {
       std::string why;
@@ -1622,6 +1647,9 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode) {
       std::string("SonicBoom was built without CUDA; the device ") +
       (inference ? "inference graph needs it" : "training graph needs it"));
 #else
+  // Configure the tensor-core tiles once, here and not on the launch path:
+  // their shared-memory opt-in is illegal while a stream is capturing.
+  detail::graph_forward_init();
   auto out = std::unique_ptr<DeviceGraph>(new DeviceGraph());
   Impl& s = *out->impl_;
   s.mode = mode;
