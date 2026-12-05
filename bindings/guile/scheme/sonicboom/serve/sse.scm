@@ -32,8 +32,7 @@
 ;;; first send returns #f), so it can always release what it holds.
 ;;;
 ;;; This relies on Artanis internals (register-proto!, the Ragnarok protocol
-;;; record), not on a public API; docs/artanis-streaming-notes.md describes
-;;; what Artanis would need to provide instead.
+;;; record), not on a public API.
 
 (define-module (sonicboom serve sse)
   #:use-module (rnrs bytevectors)

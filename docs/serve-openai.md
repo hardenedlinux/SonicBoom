@@ -564,8 +564,7 @@ while it generates.
 Streaming over Artanis: Artanis has no streaming body; `sse.scm` streams by
 switching the connection to its own Ragnarok protocol for one response, and
 the WebSocket replies are generated in a thread so the connection task can
-write each chunk. Details, and the Artanis changes that would replace both
-workarounds: [`artanis-streaming-notes.md`](artanis-streaming-notes.md).
+write each chunk. Both workarounds stay inside `serve/`.
 
 Options: `--backend real|mock`, `--model` (default
 `models/qwen2.5-7b-instruct-1m-q4_k_m.gguf`), `--model-id` (default
