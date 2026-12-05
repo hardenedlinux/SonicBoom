@@ -158,6 +158,126 @@ __global__ void bmm_kernel(float* __restrict__ c, const float* __restrict__ a,
   }
 }
 
+// --- forward-mode GEMM/BMM --------------------------------------------------
+//
+// A forward-mode graph (an inference estimator, or a traced forward written by
+// a binding) has to be fast and its valid output bytes have to be independent
+// of how the sequence is padded to a larger bucket. The naive kernels above
+// satisfy the second property but run at a few percent of peak (one thread per
+// output, double accumulation). These tiled kernels keep the property with f32
+// accumulation in a strictly ascending k order — the tile boundaries and the
+// row count never enter the sum — and are used only from a Forward-mode graph:
+// the training kernels and their goldens are untouched.
+constexpr int kGemmBM = 128;
+constexpr int kGemmBN = 128;
+constexpr int kGemmBK = 16;
+constexpr int kGemmTM = 8;
+constexpr int kGemmTN = 8;
+
+template <bool TA, bool TB>
+__device__ __forceinline__ void gemm_tile_body(
+    float* __restrict__ c, const float* __restrict__ a,
+    const float* __restrict__ b, const float* __restrict__ bias,
+    std::int64_t m, std::int64_t k, std::int64_t n, float alpha, float beta,
+    int bias_full) {
+  __shared__ float as[kGemmBM * kGemmBK];
+  __shared__ float bs[kGemmBK * kGemmBN];
+  const int tx = threadIdx.x & 15;
+  const int ty = threadIdx.x >> 4;
+  const std::int64_t row0 = static_cast<std::int64_t>(blockIdx.y) * kGemmBM;
+  const std::int64_t col0 = static_cast<std::int64_t>(blockIdx.x) * kGemmBN;
+  float acc[kGemmTM][kGemmTN];
+#pragma unroll
+  for (int i = 0; i < kGemmTM; ++i)
+#pragma unroll
+    for (int j = 0; j < kGemmTN; ++j) acc[i][j] = 0.0f;
+  for (std::int64_t k0 = 0; k0 < k; k0 += kGemmBK) {
+    for (int idx = threadIdx.x; idx < kGemmBM * kGemmBK; idx += blockDim.x) {
+      const int r = idx / kGemmBK;
+      const int kk = idx % kGemmBK;
+      const std::int64_t gr = row0 + r;
+      const std::int64_t gk = k0 + kk;
+      float v = 0.0f;
+      if (gr < m && gk < k) v = TA ? a[gk * m + gr] : a[gr * k + gk];
+      as[idx] = v;
+    }
+    for (int idx = threadIdx.x; idx < kGemmBK * kGemmBN; idx += blockDim.x) {
+      const int kk = idx / kGemmBN;
+      const int cc = idx % kGemmBN;
+      const std::int64_t gk = k0 + kk;
+      const std::int64_t gc = col0 + cc;
+      float v = 0.0f;
+      if (gk < k && gc < n) v = TB ? b[gc * k + gk] : b[gk * n + gc];
+      bs[idx] = v;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < kGemmBK; ++kk) {
+      float ar[kGemmTM];
+      float br[kGemmTN];
+#pragma unroll
+      for (int i = 0; i < kGemmTM; ++i) ar[i] = as[(ty * kGemmTM + i) * kGemmBK + kk];
+#pragma unroll
+      for (int j = 0; j < kGemmTN; ++j) br[j] = bs[kk * kGemmBN + tx * kGemmTN + j];
+#pragma unroll
+      for (int i = 0; i < kGemmTM; ++i)
+#pragma unroll
+        for (int j = 0; j < kGemmTN; ++j) acc[i][j] = fmaf(ar[i], br[j], acc[i][j]);
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int i = 0; i < kGemmTM; ++i) {
+    const std::int64_t gr = row0 + ty * kGemmTM + i;
+    if (gr >= m) continue;
+#pragma unroll
+    for (int j = 0; j < kGemmTN; ++j) {
+      const std::int64_t gc = col0 + tx * kGemmTN + j;
+      if (gc >= n) continue;
+      float v = alpha * acc[i][j];
+      if (bias != nullptr)
+        v += beta * (bias_full != 0 ? bias[gr * n + gc] : bias[gc]);
+      c[gr * n + gc] = v;
+    }
+  }
+}
+
+template <bool TA, bool TB>
+__global__ void gemm_tiled_kernel(float* __restrict__ c,
+                                  const float* __restrict__ a,
+                                  const float* __restrict__ b,
+                                  const float* __restrict__ bias,
+                                  std::int64_t m, std::int64_t k, std::int64_t n,
+                                  float alpha, float beta, int bias_full) {
+  gemm_tile_body<TA, TB>(c, a, b, bias, m, k, n, alpha, beta, bias_full);
+}
+
+template <bool TB>
+__global__ void bmm_tiled_kernel(float* __restrict__ c,
+                                 const float* __restrict__ a,
+                                 const float* __restrict__ b, std::int64_t m,
+                                 std::int64_t k, std::int64_t n) {
+  const std::int64_t z = blockIdx.z;
+  gemm_tile_body<false, TB>(c + z * m * n, a + z * m * k,
+                            b + z * (TB ? n * k : k * n), nullptr, m, k, n,
+                            1.0f, 0.0f, 0);
+}
+
+__global__ void embedding_kernel(float* __restrict__ out,
+                                 const int32_t* __restrict__ ids,
+                                 const float* __restrict__ table,
+                                 std::int64_t rows, std::int64_t dim) {
+  const std::int64_t total = rows * dim;
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < total; i += stride) {
+    const std::int64_t r = i / dim;
+    const std::int64_t col = i % dim;
+    out[i] = table[static_cast<std::int64_t>(ids[r]) * dim + col];
+  }
+}
+
 // out[o] = in[sum_d unravel(o, dims)[d] * strides_a[d]], where strides_a[d] is
 // the source stride of output axis d (0 on an axis the source broadcasts).
 __global__ void permute_kernel(float* __restrict__ out,
@@ -765,6 +885,62 @@ bool graph_bmm(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
   if (batch <= 0 || m <= 0 || k <= 0 || n <= 0) return false;
   bmm_kernel<<<grid_for(batch * m * n), kThreads, 0, cur_stream()>>>(
       ptr<float>(c), ptr<const float>(a), ptr<const float>(b), batch, m, k, n);
+  return ok();
+}
+
+namespace {
+dim3 gemm_grid(std::int64_t m, std::int64_t n) {
+  return dim3(static_cast<unsigned>((n + kGemmBN - 1) / kGemmBN),
+              static_cast<unsigned>((m + kGemmBM - 1) / kGemmBM), 1);
+}
+
+template <bool TA, bool TB>
+bool launch_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
+                 std::int64_t k, std::int64_t n, float alpha, float beta,
+                 int bias_full) {
+  if (m <= 0 || k <= 0 || n <= 0) return false;
+  gemm_tiled_kernel<TA, TB><<<gemm_grid(m, n), 256, 0, cur_stream()>>>(
+      ptr<float>(c), ptr<const float>(a), ptr<const float>(b),
+      bias == 0 ? nullptr : ptr<const float>(bias), m, k, n, alpha, beta,
+      bias_full);
+  return ok();
+}
+}  // namespace
+
+bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
+                std::int64_t k, std::int64_t n, bool trans_a, bool trans_b,
+                float alpha, float beta, bool bias_full) {
+  const int bf = bias_full ? 1 : 0;
+  if (trans_a && trans_b)
+    return launch_gemm<true, true>(c, a, b, bias, m, k, n, alpha, beta, bf);
+  if (trans_a)
+    return launch_gemm<true, false>(c, a, b, bias, m, k, n, alpha, beta, bf);
+  if (trans_b)
+    return launch_gemm<false, true>(c, a, b, bias, m, k, n, alpha, beta, bf);
+  return launch_gemm<false, false>(c, a, b, bias, m, k, n, alpha, beta, bf);
+}
+
+bool graph_bmm_f32(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
+                   std::int64_t m, std::int64_t k, std::int64_t n,
+                   bool trans_b) {
+  if (batch <= 0 || m <= 0 || k <= 0 || n <= 0) return false;
+  const dim3 grid(gemm_grid(m, n).x, gemm_grid(m, n).y,
+                  static_cast<unsigned>(batch));
+  if (trans_b)
+    bmm_tiled_kernel<true><<<grid, 256, 0, cur_stream()>>>(
+        ptr<float>(c), ptr<const float>(a), ptr<const float>(b), m, k, n);
+  else
+    bmm_tiled_kernel<false><<<grid, 256, 0, cur_stream()>>>(
+        ptr<float>(c), ptr<const float>(a), ptr<const float>(b), m, k, n);
+  return ok();
+}
+
+bool graph_embedding(DevBuf out, DevBuf ids, DevBuf table, std::int64_t rows,
+                     std::int64_t dim) {
+  if (rows <= 0 || dim <= 0) return rows == 0 || dim == 0;
+  embedding_kernel<<<grid_for(rows * dim), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), ptr<const int32_t>(ids), ptr<const float>(table), rows,
+      dim);
   return ok();
 }
 

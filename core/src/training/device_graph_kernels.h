@@ -75,6 +75,18 @@ bool graph_matmul(DevBuf c, DevBuf a, DevBuf b, std::int64_t m,
                   std::int64_t k, std::int64_t n);
 bool graph_bmm(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
                std::int64_t m, std::int64_t k, std::int64_t n);
+// Forward-mode GEMM/BMM: f32 accumulation in ascending k order (independent of
+// M/N/bucket), used only by Forward-mode graphs. `bias` is 0 for none;
+// otherwise `bias_full` selects a [m, n] bias over a per-column [n] bias.
+bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
+                std::int64_t k, std::int64_t n, bool trans_a, bool trans_b,
+                float alpha, float beta, bool bias_full);
+bool graph_bmm_f32(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
+                   std::int64_t m, std::int64_t k, std::int64_t n,
+                   bool trans_b);
+// out[r, :] = table[ids[r], :] with int32 ids (the forward Embedding node).
+bool graph_embedding(DevBuf out, DevBuf ids, DevBuf table, std::int64_t rows,
+                     std::int64_t dim);
 // `src_strides[d]` is the source's stride along output axis d; out_dims is
 // the output shape (rank entries).
 bool graph_permute(DevBuf out, DevBuf in, const std::int64_t* src_strides,

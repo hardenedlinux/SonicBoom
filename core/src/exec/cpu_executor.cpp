@@ -721,6 +721,13 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
                        f32(n.outputs[0]), ids[0], table[1]);
     return true;
   }
+  case OpKind::Embedding: {
+    if (!arity(2, 1)) return false;
+    const auto table = shape(n.inputs[1]);
+    gather_rows_kernel(f32c(n.inputs[1]), i32c(n.inputs[0]),
+                       f32(n.outputs[0]), numel(n.inputs[0]), table[1]);
+    return true;
+  }
   case OpKind::ReduceSum: {
     if (!arity(1, 1)) return false;
     const auto in = shape(n.inputs[0]);
@@ -1375,6 +1382,17 @@ bool validate_node(const planner::Graph& g, const GraphNodeDesc& n, std::string*
       return fail("expects a [rows, dim] table and 1-D indices");
     if (dtype(n.inputs[1]) != DType::Int32)
       return fail("indices must be int32");
+    return true;
+  case OpKind::Embedding:
+    if (!arity(2, 1)) return false;
+    if (dtype(n.inputs[0]) != DType::Int32)
+      return fail("indices must be int32");
+    if (shape(n.inputs[1]).size() != 2)
+      return fail("expects a [rows, dim] table");
+    if (!f32_in(n.inputs[1]) || !f32_in(n.outputs[0])) return false;
+    if (shape(n.outputs[0]).size() != shape(n.inputs[0]).size() + 1 ||
+        shape(n.outputs[0]).back() != shape(n.inputs[1]).back())
+      return fail("output must extend the indices' shape with the table dim");
     return true;
   case OpKind::ReduceSum: {
     if (!arity(1, 1)) return false;

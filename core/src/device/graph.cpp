@@ -395,6 +395,7 @@ struct NodeContext {
   const Graph& graph;
   const std::vector<std::uint64_t>& buffers;
   std::uint64_t ce_scratch = 0;
+  bool inference = false;
 };
 
 // SONICBOOM_ADAMW_LR_ATTR=1 restores the pre-lr-tensor behaviour: a sixth
@@ -453,8 +454,57 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       const auto b = shape(n.inputs[1]);
       if (a.size() != 3 || b.size() != 3)
         return fail("expects rank-3 operands");
-      if (!detail::graph_bmm(buf(n.outputs[0]), buf(n.inputs[0]),
-                             buf(n.inputs[1]), a[0], a[1], a[2], b[2]))
+      // A Forward-mode graph gets the tiled f32 kernel: the training kernel
+      // (double accumulation, one thread per output) is far too slow for an
+      // inference estimator, and would dominate a Flow decode.
+      const bool ok =
+          s.inference
+              ? detail::graph_bmm_f32(buf(n.outputs[0]), buf(n.inputs[0]),
+                                      buf(n.inputs[1]), a[0], a[1], a[2], b[2],
+                                      false)
+              : detail::graph_bmm(buf(n.outputs[0]), buf(n.inputs[0]),
+                                  buf(n.inputs[1]), a[0], a[1], a[2], b[2]);
+      if (!ok) return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Gemm: {
+      if (n.inputs.size() < 2 || n.inputs.size() > 3)
+        return fail("gemm expects 2 or 3 inputs");
+      const auto a = shape(n.inputs[0]);
+      const auto b = shape(n.inputs[1]);
+      const auto out = shape(n.outputs[0]);
+      if (a.size() != 2 || b.size() != 2 || out.size() != 2)
+        return fail("gemm requires rank-2 A, B and output");
+      const bool trans_a = int_attr(n, "transA", 0) != 0;
+      const bool trans_b = int_attr(n, "transB", 0) != 0;
+      const std::int64_t M = out[0], N = out[1];
+      const std::int64_t K = trans_a ? a[0] : a[1];
+      std::uint64_t bias = 0;
+      bool bias_full = false;
+      if (n.inputs.size() == 3) {
+        bias = buf(n.inputs[2]);
+        const std::int64_t bn = numel(n.inputs[2]);
+        if (bn == M * N)
+          bias_full = true;
+        else if (bn != N)
+          return fail("gemm bias must have N or M*N elements");
+      }
+      if (!detail::graph_gemm(buf(n.outputs[0]), buf(n.inputs[0]),
+                              buf(n.inputs[1]), bias, M, K, N, trans_a,
+                              trans_b, float_attr(n, "alpha", 1.0f),
+                              float_attr(n, "beta", 1.0f), bias_full))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Embedding: {
+      if (!arity(2, 1)) return false;
+      if (tensor(n.inputs[0]).dtype != sx::DType::Int32)
+        return fail("indices must be int32");
+      const auto table = shape(n.inputs[1]);
+      if (table.size() != 2) return fail("expects a [rows, dim] table");
+      if (!detail::graph_embedding(buf(n.outputs[0]), buf(n.inputs[0]),
+                                   buf(n.inputs[1]), numel(n.inputs[0]),
+                                   table[1]))
         return fail("kernel launch failed");
       return true;
     }
@@ -1026,6 +1076,40 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
            (shape(n.inputs[0]).size() == 3 && shape(n.inputs[1]).size() == 3
                 ? true
                 : fail("expects rank-3 operands"));
+  case OpKind::Gemm: {
+    if (n.inputs.size() < 2 || n.inputs.size() > 3)
+      return fail("gemm expects 2 or 3 inputs");
+    if (shape(n.inputs[0]).size() != 2 || shape(n.inputs[1]).size() != 2)
+      return fail("gemm requires rank-2 A and B");
+    const auto& a = shape(n.inputs[0]);
+    const auto& b = shape(n.inputs[1]);
+    const bool trans_a = int_attr(n, "transA", 0) != 0;
+    const bool trans_b = int_attr(n, "transB", 0) != 0;
+    const std::int64_t M = trans_a ? a[1] : a[0];
+    const std::int64_t K = trans_a ? a[0] : a[1];
+    if (K != (trans_b ? b[1] : b[0]))
+      return fail("gemm inner dimensions do not match");
+    const std::int64_t N = trans_b ? b[0] : b[1];
+    const auto& out = shape(n.outputs[0]);
+    if (out.size() != 2 || out[0] != M || out[1] != N)
+      return fail("gemm output shape does not match A x B");
+    if (n.inputs.size() == 3) {
+      const std::int64_t bn = numel(n.inputs[2]);
+      if (bn != N && bn != M * N)
+        return fail("gemm bias must have N or M*N elements");
+    }
+    return true;
+  }
+  case OpKind::Embedding:
+    if (!arity(2, 1)) return false;
+    if (dtype(n.inputs[0]) != sx::DType::Int32)
+      return fail("indices must be int32");
+    if (shape(n.inputs[1]).size() != 2)
+      return fail("expects a [rows, dim] table");
+    if (shape(n.outputs[0]).size() != shape(n.inputs[0]).size() + 1 ||
+        shape(n.outputs[0]).back() != shape(n.inputs[1]).back())
+      return fail("output must extend the indices' shape with the table dim");
+    return true;
   case OpKind::Permute: {
     if (!arity(1, 1)) return false;
     const auto& in = shape(n.inputs[0]);
@@ -1467,9 +1551,9 @@ std::string launch_config_key() {
 bool execute_nodes(const Graph& graph,
                    const std::vector<std::uint64_t>& buffers,
                    std::uint64_t ce_scratch, bool capture_enabled,
-                   bool* capture_failed, void** graph_exec,
+                   bool inference, bool* capture_failed, void** graph_exec,
                    std::string* captured_key, std::string* error) {
-  const NodeContext ctx{graph, buffers, ce_scratch};
+  const NodeContext ctx{graph, buffers, ce_scratch, inference};
   auto launch_all = [&]() {
     for (const GraphNodeDesc& n : graph.nodes) {
       std::string why;
@@ -1857,7 +1941,8 @@ bool DeviceGraph::run(const std::byte* const* input_data,
   }
 
   if (!execute_nodes(s.graph, s.buffers, s.ce_scratch, s.capture_enabled,
-                     &s.capture_failed, &s.graph_exec, &s.captured_key, error))
+                     s.mode == Mode::Inference, &s.capture_failed,
+                     &s.graph_exec, &s.captured_key, error))
     return false;
 
   if (!detail::dev_sync()) {
@@ -1965,7 +2050,8 @@ bool DeviceGraph::run_resident(
   }
 
   if (!execute_nodes(s.graph, s.buffers, s.ce_scratch, s.capture_enabled,
-                     &s.capture_failed, &s.graph_exec, &s.captured_key, error))
+                     s.mode == Mode::Inference, &s.capture_failed,
+                     &s.graph_exec, &s.captured_key, error))
     return false;
 
   if (!detail::dev_sync()) {
