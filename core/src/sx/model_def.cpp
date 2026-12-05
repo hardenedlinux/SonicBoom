@@ -1474,7 +1474,7 @@ std::expected<TensorV, Error> add_weight(ExpandState& st,
 
 TensorV emit_node(ExpandState& st, std::string_view op,
                   const std::vector<TensorV>& inputs, TensorV output,
-                  AttrList attrs) {
+                  const AttrList& attrs) {
   Node n;
   n.op_name = std::string(op);
   for (const auto& in : inputs) n.inputs.push_back(in.name);
