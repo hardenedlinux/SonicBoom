@@ -148,7 +148,7 @@ enum class TokKind : std::uint8_t {
 struct Token {
   TokKind kind;
   SourceLocation loc;
-  std::string text;
+  std::string text{};
   std::int64_t i = 0;
   float f = 0.0f;
   bool b = false;
@@ -1277,15 +1277,15 @@ struct Env {
 
 struct ExpandState {
   const ModelDef& def;
-  Graph graph;
-  std::map<std::string, ScalarV> params;
-  std::map<std::string, std::string> logical_to_state;
-  std::map<std::string, std::size_t> param_index;
-  std::set<std::string> used_names;
+  Graph graph{};
+  std::map<std::string, ScalarV> params{};
+  std::map<std::string, std::string> logical_to_state{};
+  std::map<std::string, std::size_t> param_index{};
+  std::set<std::string> used_names{};
   std::int64_t counter = 0;
   std::int64_t node_budget = 4000000;
-  std::vector<std::string> call_stack;
-  std::map<std::string, const OpDef*> op_map;
+  std::vector<std::string> call_stack{};
+  std::map<std::string, const OpDef*> op_map{};
 };
 
 std::string fresh_name(ExpandState& st) {
