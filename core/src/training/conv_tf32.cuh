@@ -142,7 +142,8 @@ __global__ __launch_bounds__(256) void conv1d_kernel(
       for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.0f;
 
   int stage = 0;
-  for (int k0 = 0; k0 < kg; k0 += kBK) {
+  det_mma_k_ascending<kBK>(kg, [&](std::int64_t k0_64) {
+    const int k0 = static_cast<int>(k0_64);
     const int next = k0 + kBK;
     if (next < kg) copy_stage(stage ^ 1, next);
     cp_commit();
@@ -179,7 +180,7 @@ __global__ __launch_bounds__(256) void conv1d_kernel(
     }
     __syncthreads();
     stage ^= 1;
-  }
+  });
 
   // Cm[m, n] is written to out[(b*Cout + g*Opg + n)*Lout + l].
 #pragma unroll

@@ -58,6 +58,7 @@
 #include "device_graph_kernels.h"
 
 #include "../nn/cuda_resident.h"
+#include "det_reduce.cuh"
 #include "attn_flash.cuh"
 #include "conv_tf32.cuh"
 #include "gemm_tf32.cuh"
@@ -124,35 +125,12 @@ __device__ inline double block_reduce(double v, double* sh, Op op) {
   return sh[0];
 }
 
-// The forward-mode reductions' fixed lane mapping (R2): lane i owns the
-// elements i, i+kThreads, ... in ascending order and the combine tree is over
-// fixed slots, so the summation order never depends on the tensor's T.
-template <typename Op>
-__device__ inline float block_reduce_f(float v, float* sh, Op op) {
-  const int tid = threadIdx.x;
-  sh[tid] = v;
-  __syncthreads();
-  for (int off = kThreads / 2; off > 0; off >>= 1) {
-    if (tid < off)
-      sh[tid] = op(sh[tid], sh[tid + off]);
-    __syncthreads();
-  }
-  return sh[0];
-}
-
 struct AddOp {
   __device__ double operator()(double a, double b) const { return a + b; }
 };
 struct MaxOp {
   __device__ double operator()(double a, double b) const { return fmax(a, b); }
 };
-struct AddOpF {
-  __device__ float operator()(float a, float b) const { return a + b; }
-};
-struct MaxOpF {
-  __device__ float operator()(float a, float b) const { return fmaxf(a, b); }
-};
-
 // --- forward kernels --------------------------------------------------------
 
 __global__ void index_select_kernel(float* __restrict__ out,
@@ -182,9 +160,10 @@ __global__ void matmul_kernel(float* __restrict__ c,
     const std::int64_t r = i / n;
     const std::int64_t col = i % n;
     double s = 0.0;
-    for (std::int64_t j = 0; j < k; ++j)
+    det_mma_k_ascending<1>(k, [&](std::int64_t j) {
       s += static_cast<double>(a[r * k + j]) *
            static_cast<double>(b[j * n + col]);
+    });
     c[i] = static_cast<float>(s);
   }
 }
@@ -204,9 +183,10 @@ __global__ void bmm_kernel(float* __restrict__ c, const float* __restrict__ a,
     const float* ab = a + bi * m * k;
     const float* bb = b + bi * k * n;
     double s = 0.0;
-    for (std::int64_t j = 0; j < k; ++j)
+    det_mma_k_ascending<1>(k, [&](std::int64_t j) {
       s += static_cast<double>(ab[r * k + j]) *
            static_cast<double>(bb[j * n + col]);
+    });
     c[i] = static_cast<float>(s);
   }
 }
@@ -244,7 +224,7 @@ __device__ __forceinline__ void gemm_tile_body(
   for (int i = 0; i < kGemmTM; ++i)
 #pragma unroll
     for (int j = 0; j < kGemmTN; ++j) acc[i][j] = 0.0f;
-  for (std::int64_t k0 = 0; k0 < k; k0 += kGemmBK) {
+  det_mma_k_ascending<kGemmBK>(k, [&](std::int64_t k0) {
     for (int idx = threadIdx.x; idx < kGemmBM * kGemmBK; idx += blockDim.x) {
       const int r = idx / kGemmBK;
       const int kk = idx % kGemmBK;
@@ -278,7 +258,7 @@ __device__ __forceinline__ void gemm_tile_body(
         for (int j = 0; j < kGemmTN; ++j) acc[i][j] = fmaf(ar[i], br[j], acc[i][j]);
     }
     __syncthreads();
-  }
+  });
 #pragma unroll
   for (int i = 0; i < kGemmTM; ++i) {
     const std::int64_t gr = row0 + ty * kGemmTM + i;
@@ -359,16 +339,12 @@ __global__ void softmax_kernel(float* __restrict__ out,
   const float* x = in + r * cols;
   float* y = out + r * cols;
 
-  float m = -INFINITY;
-  for (std::int64_t c = threadIdx.x; c < cols; c += blockDim.x)
-    m = fmaxf(m, x[c]);
-  m = block_reduce_f(m, sh, MaxOpF{});
+  const float m =
+      det_lane_max<kThreads>(sh, cols, [&](std::int64_t c) { return x[c]; });
   __syncthreads();
 
-  float s = 0.0f;
-  for (std::int64_t c = threadIdx.x; c < cols; c += blockDim.x)
-    s += expf(x[c] - m);
-  const float sum = block_reduce_f(s, sh, AddOpF{});
+  const float sum = det_lane_reduce<kThreads>(
+      sh, cols, [&](std::int64_t c) { return expf(x[c] - m); });
 
   for (std::int64_t c = threadIdx.x; c < cols; c += blockDim.x)
     y[c] = expf(x[c] - m) / sum;
@@ -383,10 +359,8 @@ __global__ void rms_norm_kernel(float* __restrict__ out,
   const float* xr = x + r * dim;
   float* yr = out + r * dim;
 
-  float ss = 0.0f;
-  for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x)
-    ss += xr[d] * xr[d];
-  ss = block_reduce_f(ss, sh, AddOpF{});
+  const float ss = det_lane_reduce<kThreads>(
+      sh, dim, [&](std::int64_t d) { return xr[d] * xr[d]; });
   const float rinv = 1.0f / sqrtf(ss / static_cast<float>(dim) + eps);
   for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x)
     yr[d] = xr[d] * rinv * w[d];
@@ -502,7 +476,7 @@ __global__ void reduce_sum_kernel(float* __restrict__ out,
       red_total *= l.dims[red[k]];
 
     double s = 0.0;
-    for (std::int64_t t = 0; t < red_total; ++t) {
+    det_mma_k_ascending<1>(red_total, [&](std::int64_t t) {
       std::int64_t tt = t;
       for (std::int64_t k = 0; k < nred; ++k) {
         idx[red[k]] = tt % l.dims[red[k]];
@@ -512,7 +486,7 @@ __global__ void reduce_sum_kernel(float* __restrict__ out,
       for (std::int64_t d = 0; d < l.rank; ++d)
         off += idx[d] * l.strides_a[d];
       s += static_cast<double>(in[off]);
-    }
+    });
     out[o] = static_cast<float>(s);
   }
 }
@@ -604,15 +578,15 @@ __global__ void conv1d_kernel(float* __restrict__ out,
     const std::int64_t b = i / (Lout * O);
     const std::int64_t c0 = (o / opg) * cpg;
     float acc = 0.0f;
-    for (std::int64_t c = 0; c < cpg; ++c) {
+    det_mma_k_ascending<1>(cpg, [&](std::int64_t c) {
       const float* xr = x + (b * C + c0 + c) * L;
       const float* wr = w + (o * cpg + c) * K;
-      for (std::int64_t k = 0; k < K; ++k) {
+      det_mma_k_ascending<1>(K, [&](std::int64_t k) {
         const std::int64_t pos = l * stride - padding + k * dilation;
         if (pos >= 0 && pos < L)
           acc = fmaf(xr[pos], wr[k], acc);
-      }
-    }
+      });
+    });
     if (bias != nullptr) acc += bias[o];
     out[i] = acc;
   }
@@ -644,10 +618,10 @@ __global__ void conv1d_kahan_kernel(float* __restrict__ out,
     const std::int64_t c0 = (o / opg) * cpg;
     float acc = 0.0f;
     float comp = 0.0f;
-    for (std::int64_t c = 0; c < cpg; ++c) {
+    det_mma_k_ascending<1>(cpg, [&](std::int64_t c) {
       const float* xr = x + (b * C + c0 + c) * L;
       const float* wr = w + (o * cpg + c) * K;
-      for (std::int64_t k = 0; k < K; ++k) {
+      det_mma_k_ascending<1>(K, [&](std::int64_t k) {
         const std::int64_t pos = l * stride - padding + k * dilation;
         if (pos >= 0 && pos < L) {
           const float y = xr[pos] * wr[k] - comp;
@@ -655,8 +629,8 @@ __global__ void conv1d_kahan_kernel(float* __restrict__ out,
           comp = (t - acc) - y;
           acc = t;
         }
-      }
-    }
+      });
+    });
     if (bias != nullptr) acc += bias[o];
     out[i] = acc;
   }
@@ -757,18 +731,15 @@ __global__ void layer_norm_kernel(float* __restrict__ out,
   const float* xr = x + r * dim;
   float* yr = out + r * dim;
 
-  float mean = 0.0f;
-  for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x)
-    mean += xr[d];
-  mean = block_reduce_f(mean, sh, AddOpF{}) / static_cast<float>(dim);
+  const float mean = det_lane_reduce<kThreads>(
+                         sh, dim, [&](std::int64_t d) { return xr[d]; }) /
+                     static_cast<float>(dim);
   __syncthreads(); // every thread has read sh[0] before the second reduction
 
-  float var = 0.0f;
-  for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x) {
-    const float t = xr[d] - mean;
-    var += t * t;
-  }
-  var = block_reduce_f(var, sh, AddOpF{}) / static_cast<float>(dim);
+  const float var = det_lane_reduce<kThreads>(sh, dim, [&](std::int64_t d) {
+                      const float t = xr[d] - mean;
+                      return t * t;
+                    }) / static_cast<float>(dim);
   const float inv = 1.0f / sqrtf(var + eps);
 
   for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x) {
@@ -790,10 +761,10 @@ __global__ void l2_normalize_kernel(float* __restrict__ out,
     const std::int64_t slot = (i / inner) % dim;
     const std::int64_t base = i - slot * inner;
     float ss = 0.0f;
-    for (std::int64_t k = 0; k < dim; ++k) {
+    det_mma_k_ascending<1>(dim, [&](std::int64_t k) {
       const float v = in[base + k * inner];
       ss += v * v;
-    }
+    });
     const float denom = fmaxf(sqrtf(ss), eps);
     out[i] = in[i] / denom;
   }
@@ -857,7 +828,9 @@ __global__ void cumsum_kernel(float* __restrict__ out,
     const std::int64_t o = i / (inner * dim);
     const std::int64_t base = o * dim * inner + c;
     float acc = 0.0f;
-    for (std::int64_t j = 0; j <= d; ++j) acc += in[base + j * inner];
+    det_mma_k_ascending<1>(d + 1, [&](std::int64_t j) {
+      acc += in[base + j * inner];
+    });
     out[i] = acc;
   }
 }
@@ -985,13 +958,13 @@ __global__ void stft_kernel(float* __restrict__ out,
     const float* xr = x + b * L;
     const float* br = basis + r * n_fft;
     float acc = 0.0f;
-    for (std::int64_t n = 0; n < n_fft; ++n) {
+    det_mma_k_ascending<1>(n_fft, [&](std::int64_t n) {
       // torch.stft centre mode: reflect padding by n_fft/2 on both ends.
       std::int64_t pos = t * hop + n - centre;
       if (pos < 0) pos = -pos;
       else if (pos >= L) pos = 2 * (L - 1) - pos;
       acc = fmaf(xr[pos], br[n], acc);
-    }
+    });
     out[i] = acc;
   }
 }
@@ -1015,15 +988,11 @@ __global__ void overlap_add_kernel(float* __restrict__ out,
     const std::int64_t u = t + centre;
     float acc = 0.0f;
     float env = 0.0f;
-    for (std::int64_t f = 0; f < TT; ++f) {
-      const std::int64_t m = u - f * hop;
-      if (m < 0) break; // later frames sit further right
-      if (m < n) {
-        const float wn = window[m];
-        acc += wn * fr[f * n + m];
-        env += wn * wn;
-      }
-    }
+    det_overlap_add(TT, hop, u, n, [&](std::int64_t f, std::int64_t m) {
+      const float wn = window[m];
+      acc += wn * fr[f * n + m];
+      env += wn * wn;
+    });
     out[i] = env > 0.0f ? acc / env : 0.0f;
   }
 }

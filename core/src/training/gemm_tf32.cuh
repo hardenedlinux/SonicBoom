@@ -49,6 +49,8 @@
 
 #include <cstdint>
 
+#include "det_reduce.cuh"
+
 namespace sonicboom::training::detail::tf32 {
 
 // BK is fixed: the XOR swizzle below maps a 4-float copy group to another
@@ -161,7 +163,8 @@ __global__ __launch_bounds__(256) void gemm_kernel(
       for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.0f;
 
   int stage = 0;
-  for (int k0 = 0; k0 < k; k0 += kBK) {
+  det_mma_k_ascending<kBK>(k, [&](std::int64_t k0_64) {
+    const int k0 = static_cast<int>(k0_64);
     const int next = k0 + kBK;
     if (next < k) copy_stage(stage ^ 1, next);
     cp_commit();
@@ -198,7 +201,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(
     }
     __syncthreads();
     stage ^= 1;
-  }
+  });
 
 #pragma unroll
   for (int i = 0; i < MI; ++i) {

@@ -140,9 +140,7 @@ __global__ __launch_bounds__(kAttnWarps * 32) void attn_kernel(
 #pragma unroll
     for (int r = 0; r < 4; ++r) acc[j][r] = 0.0f;
 
-  const int kblocks = (seq + kBK - 1) / kBK;
-  for (int kb = 0; kb < kblocks; ++kb) {
-    const int k0 = kb * kBK;
+  det_online_softmax_blocks<kBK>(seq, [&](int kb, int k0) {
     // The previous block's P.V read V; do not overwrite it until every warp
     // has finished. (The first block has nothing to wait for.)
     if (kb != 0) __syncthreads();
@@ -300,7 +298,7 @@ __global__ __launch_bounds__(kAttnWarps * 32) void attn_kernel(
         acc[j][3] = a11;
       }
     }
-  }
+  });
 
   // --- store: out = acc / l, rows past the sequence are dropped ---
   const float invs[2] = {l0 > 0.0f ? 1.0f / l0 : 0.0f,
