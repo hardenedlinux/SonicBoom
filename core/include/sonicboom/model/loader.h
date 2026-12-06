@@ -34,8 +34,15 @@
 
 namespace sonicboom::model {
 
+struct Recipe;
+
 // A loaded, validated Gemma 4 model. All spans borrow the reader's buffer.
 struct Gemma4Model {
+  // Set by the loader when an LLM model definition (`.def`) is active
+  // (SONICBOOM_MODEL_DEF, model/llm_def.h). recipe_for returns it instead of
+  // building the recipe from the architecture; empty by default, so the C++
+  // path is unchanged. The pointed-to Recipe is immutable once loaded.
+  std::shared_ptr<const Recipe> recipe_override;
   Gemma4Config config;
   Gemma4Weights weights;
   std::vector<LayerConfig> plan;  // one per block, index == layer

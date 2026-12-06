@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include <sonicboom/model/loader.h>
+#include <sonicboom/model/llm_def.h>
 #include <sonicboom/model/plan.h>
 #include <sonicboom/quant/dequant.h>
 
@@ -1182,7 +1183,8 @@ std::expected<Gemma4Model, std::string> load_qwen35moe(const gguf::Reader& r) {
   return m;
 }
 
-std::expected<Gemma4Model, std::string> load_gemma4(const gguf::Reader& r) {
+static std::expected<Gemma4Model, std::string> load_gemma4_arch(
+    const gguf::Reader& r) {
   Gemma4Model m;
 
   // The architecture decides which weight directory to bind; the entry point
@@ -1320,6 +1322,18 @@ std::expected<Gemma4Model, std::string> load_gemma4(const gguf::Reader& r) {
   // choices are resolved by ensure_device_ready() on first device use, so a
   // caller can load and fork without leaving a CUDA context in the parent.
   return m;
+}
+
+std::expected<Gemma4Model, std::string> load_gemma4(const gguf::Reader& r) {
+  auto m = load_gemma4_arch(r);
+  if (!m) return std::move(m);
+  // Opt-in model definition (model/llm_def.h): when SONICBOOM_MODEL_DEF names
+  // one, its recipe replaces the architecture-derived recipe the emitter walks.
+  // Everything else about the loaded model, and every runtime feature built
+  // over the recipe, is unchanged. Unset, nothing here runs.
+  if (auto ok = maybe_apply_llm_def(r, *m); !ok)
+    return std::unexpected(std::move(ok.error()));
+  return std::move(m);
 }
 
 } // namespace sonicboom::model

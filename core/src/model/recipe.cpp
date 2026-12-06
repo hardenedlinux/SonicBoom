@@ -82,6 +82,10 @@ Traits traits_of(const Gemma4Config& cfg) {
 } // namespace
 
 Recipe recipe_for(const Gemma4Model& m) {
+  // A model definition (model/llm_def.h) supplies the recipe; the emitter and
+  // every phase below are the same either way. Absent by default.
+  if (m.recipe_override) return *m.recipe_override;
+
   const Gemma4Config& cfg = m.config;
   const Traits t = traits_of(cfg);
   const uint32_t d = cfg.embedding_length;
