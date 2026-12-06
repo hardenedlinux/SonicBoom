@@ -54,6 +54,12 @@ std::optional<compiler::ReduceMode> reduce_mode_env();
 // directory.
 std::string device_identity();
 
+// The compute capability as major*10+minor (sm_86 -> 86), 0 when the build has
+// no CUDA support or no device answers. This is the only device property a
+// numerics choice may depend on: the shipped canonical tune table is keyed by
+// (op, shape class, arch), never by a measured property of the host.
+int device_arch();
+
 // The root of the per-device decision / autotune cache.
 std::string decision_cache_root();
 

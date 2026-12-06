@@ -1914,6 +1914,45 @@ MmqChoice mmq_j_select(const char* w, const int* y, float* dst, int M, int n,
   // Canonical numerics: the policy decomposition and upstream's J rule, no
   // tune record read or written.
   if (::sonicboom::tune::canonical()) return fallback;
+  // Fixed numerics: the shipped table's answer for (class / n-bucket, arch),
+  // with canonical's values as the one fixed fallback when it has none. Never
+  // timed, never stored (the offline tuner is the only writer).
+  if (::sonicboom::tune::numerics_fixed()) {
+    MmqClassChoice cls{policy, 0};
+    if (!decomp_pinned) {
+      std::map<std::string, int> rec;
+      if (::sonicboom::tune::canonical_record(
+              "mmq-j", mmq_class_disk_key(Type, M, bpr), rec)) {
+        const auto dt = rec.find("decomp");
+        if (dt != rec.end() && dt->second >= int(MmqDecomp::Tiled) &&
+            dt->second <= int(MmqDecomp::StreamK)) {
+          cls.decomp = static_cast<MmqDecomp>(dt->second);
+          const auto st = rec.find("j_small");
+          cls.j_small = st != rec.end() ? st->second : 0;
+        }
+      }
+    }
+    int tile_j = heuristic;
+    if (n >= kMmqDecompProbeN) {
+      const int bucket =
+          cls.decomp == MmqDecomp::StreamK ? -1 : mmq_n_bucket(n);
+      std::map<std::string, int> rec;
+      if (::sonicboom::tune::canonical_record(
+              "mmq-j", mmq_tile_disk_key(Type, M, bpr, bucket), rec)) {
+        const auto jt = rec.find("j");
+        bool valid_j = false;
+        if (jt != rec.end())
+          for (int J : kMmqTuneJs) valid_j = valid_j || (J == jt->second);
+        if (valid_j) tile_j = jt->second;
+      }
+    }
+    MmqChoice c{n >= kMmqDecompProbeN
+                    ? tile_j
+                    : (cls.j_small > 0 ? cls.j_small : heuristic)};
+    c.decomp = cls.decomp;
+    c.j_small = cls.j_small;
+    return c;
+  }
   if (runtime::feature_disabled(runtime::Feature::Autotune)) return fallback;
   const long long build_fp = ::sonicboom::tune::build_fingerprint_key();
 
@@ -3066,10 +3105,10 @@ int verify_wp_measure(const VerifyWpShape& s, int n,
   double best_ms = 0.0;
   for (int wp : kVerifyWpMeasured) {
     if (!verify_wp_launchable(s.rows, wp)) continue;
-    const double ms = verify_wp_time_ms(
+    const double ms = tune::jitter_measured_ms(verify_wp_time_ms(
         s.qt, wp, static_cast<const uint8_t*>(b.dw),
         static_cast<const q8_1::block_q8_1*>(b.dxq),
-        static_cast<float*>(b.dy), s.bpr, s.rows, n);
+        static_cast<float*>(b.dy), s.bpr, s.rows, n));
     cudaGetLastError();
     if (ms > 0.0 && (best_ms <= 0.0 || ms < best_ms * 0.98)) {
       best = wp;
@@ -4488,6 +4527,20 @@ bool decode_family_cached(const VerifyWpShape& s, int build_key, bool* mmq) {
     *mmq = true;
     return true;
   }
+  if (::sonicboom::tune::numerics_fixed()) {
+    // Fixed numerics: the shipped table's answer for (shape, arch); the fixed
+    // fallback (the mmq family) when it has none. Never timed, never stored.
+    std::map<std::string, int> rec;
+    if (::sonicboom::tune::canonical_record("decode-family", key, rec)) {
+      const auto fi = rec.find("family");
+      if (fi != rec.end() && (fi->second == 0 || fi->second == 1)) {
+        *mmq = fi->second == 1;
+        return true;
+      }
+    }
+    *mmq = true;
+    return true;
+  }
   {
     std::lock_guard<std::mutex> lk(g_decode_family_mutex);
     const auto it = g_decode_family.find(key);
@@ -4648,6 +4701,20 @@ bool decode_family_group_cached(const std::string& key, int build_key,
                                 bool* mmq) {
   if (::sonicboom::tune::canonical()) {
     // Canonical numerics: the mmq family for every sibling group, no record.
+    *mmq = true;
+    return true;
+  }
+  if (::sonicboom::tune::numerics_fixed()) {
+    // Fixed numerics: the shipped table's answer for (group shape, arch), else
+    // the one fixed fallback (the mmq family). Never timed, never stored.
+    std::map<std::string, int> rec;
+    if (::sonicboom::tune::canonical_record("decode-family", key, rec)) {
+      const auto fi = rec.find("family");
+      if (fi != rec.end() && (fi->second == 0 || fi->second == 1)) {
+        *mmq = fi->second == 1;
+        return true;
+      }
+    }
     *mmq = true;
     return true;
   }

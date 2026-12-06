@@ -6536,7 +6536,8 @@ static DecodeRuntime* spec_resolve_probe(
       if (!spec_probe_measure(m, rt, n_ctx, pos, session, verify_cache_id,
                               plain_ms, verify_ms))
         return rt;  // no captured step (or no room): stay greedy, retry later
-      ratio = verify_ms / plain_ms;
+      ratio = ::sonicboom::tune::jitter_measured_ms(verify_ms) /
+              ::sonicboom::tune::jitter_measured_ms(plain_ms);
       measured = true;
     }
     (void)mlir_tune::store_ratio("spec_verify_ratio", ratio_key, ratio);

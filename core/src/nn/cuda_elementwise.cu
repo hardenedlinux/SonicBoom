@@ -5029,6 +5029,51 @@ void attn_fdec_resolve(int head_dim, int gqa, int n_heads_q, int n_heads_kv,
     remember_fdec_pick(key, p);
     return;
   }
+  if (::sonicboom::tune::numerics_fixed()) {
+    // Fixed numerics: the family and partition are the shipped table's answer
+    // for (class, arch). With no entry, canonical's values are the one fixed
+    // fallback (fdec with the reference partition). Never timed.
+    FdecPick p;
+    p.fdec = true;
+    p.part = sliding_window > 0 ? kFdecPartC64 : kFdecPartP1;
+    bool have = false;
+    std::map<std::string, int> rec;
+    if (::sonicboom::tune::canonical_record("decode-attn", key, rec)) {
+      const auto fam = rec.find("family");
+      const auto pit = rec.find("part");
+      const bool family_ok =
+          fam != rec.end() && (fam->second == 0 || fam->second == 1);
+      const bool part_ok =
+          pit != rec.end() && pit->second >= kFdecPartC32 &&
+          pit->second <= kFdecPartP2 &&
+          fdec_part_kt_ok(fdec_partition_of(pit->second), fdec_kt(head_dim));
+      if (family_ok && (fam->second == 0 || part_ok)) {
+        p.fdec = fam->second == 1;
+        p.part = p.fdec ? pit->second : 0;
+        have = true;
+      }
+    }
+    planner::decisions::Entry e;
+    e.name = "attention.decode-family";
+    e.scope = key;
+    e.value = p.fdec ? "fdec:" + std::string(fdec_part_name(p.part)) : "split";
+    e.source = have ? planner::decisions::Source::Cached
+                    : planner::decisions::Source::Default;
+    e.env = "SONICBOOM_TUNE";
+    e.inputs = have ? "shipped canonical table"
+                    : "no table entry: fixed fallback";
+    e.candidates = "fdec:" + std::string(fdec_part_name(p.part));
+    e.reason = "fixed numerics: the choice is a function of model, shape and "
+               "GPU architecture, never of process timing";
+    e.numerics =
+        "online softmax in fixed row order; a chunk's partials merge in "
+        "ascending absolute chunk index; chunk boundaries are absolute key "
+        "positions";
+    planner::decisions::record(std::move(e));
+    if (p.fdec) reserve_fdec_scratch();
+    remember_fdec_pick(key, p);
+    return;
+  }
   const std::map<std::string, int> cached = ::sonicboom::tune::lookup(
       "decode-attn", key, build_key, __builtin_FUNCTION());
   {
@@ -5391,6 +5436,65 @@ uint64_t attn_decode_plan_chunk_impl(int head_dim, int gqa, int n_heads_q,
     record(default_chunk, planner::decisions::Source::Default,
            "canonical numerics", "canonical numerics mode", 0);
     return remember(default_chunk);
+  }
+
+  if (::sonicboom::tune::numerics_fixed()) {
+    // Fixed numerics: the chunk (and, when the tier knobs are on, their
+    // per-tier picks) is the shipped table's answer for (class, arch). With no
+    // entry, or a record that lacks the tier fields, the class default (or
+    // the single pick for every tier) is the one fixed fallback. Never timed.
+    uint64_t chunk = default_chunk;
+    std::map<std::string, int> rec;
+    const bool have =
+        ::sonicboom::tune::canonical_record("attention-decode", key, rec);
+    if (have) {
+      const auto it = rec.find("chunk");
+      if (it != rec.end() && it->second > 0 &&
+          (uint64_t)it->second <=
+              (uint64_t)compiler::kAttentionDecodeMaxChunk)
+        chunk = uint64_t(it->second);
+    }
+    if (have && tier_w) {
+      std::array<uint64_t, kDecodeTierCount> cs{};
+      bool ok = true;
+      for (int t = 0; t < kDecodeTierCount; ++t) {
+        const auto it = rec.find("c" + std::to_string(t));
+        if (it == rec.end() || it->second <= 0 ||
+            (uint64_t)it->second >
+                (uint64_t)compiler::kAttentionDecodeMaxChunk) {
+          ok = false;
+          break;
+        }
+        cs[size_t(t)] = uint64_t(it->second);
+      }
+      if (ok) {
+        std::lock_guard<std::mutex> lk(g_attn_decode_key_mutex);
+        g_attn_decode_tier_chunk[key] = cs;
+      }
+    }
+    if (have && tier_p3) {
+      std::array<int, kDecodeTierCount> hs{};
+      bool ok = true;
+      for (int t = 0; t < kDecodeTierCount; ++t) {
+        const auto it = rec.find("h" + std::to_string(t));
+        if (it == rec.end() || it->second < 0) {
+          ok = false;
+          break;
+        }
+        hs[size_t(t)] = it->second;
+      }
+      if (ok) {
+        std::lock_guard<std::mutex> lk(g_attn_decode_key_mutex);
+        g_attn_decode_hpb[key] = hs;
+      }
+    }
+    record(chunk, have ? planner::decisions::Source::Cached
+                       : planner::decisions::Source::Default,
+           have ? "shipped canonical table" : "no table entry: fixed fallback",
+           "fixed numerics: the chunk is a function of model, shape and GPU "
+           "architecture, never of process timing",
+           0);
+    return remember(chunk);
   }
 
   const long long build_fp = ::sonicboom::tune::build_fingerprint_key();
@@ -6681,6 +6785,29 @@ FullResolution full_resolve_tiled(int head_dim, int gqa, int n_heads,
     return def;
   }
 
+  if (::sonicboom::tune::numerics_fixed()) {
+    // Fixed numerics: the tiling is the shipped table's answer for (class,
+    // arch); the static tiled default is the one fixed fallback. Never timed.
+    FullResolution choice = def;
+    bool have = false;
+    std::map<std::string, int> rec;
+    if (::sonicboom::tune::canonical_record("attention-full", key, rec)) {
+      if (const auto c = full_choice_from_values(rec, head_dim, gqa)) {
+        choice = *c;
+        have = true;
+      }
+    }
+    src = have ? planner::decisions::Source::Cached
+               : planner::decisions::Source::Default;
+    tune_s = 0.0;
+    candidate_count = 0;
+    {
+      std::lock_guard<std::mutex> lk(g_full_choice_mutex);
+      g_full_choice[key] = FullMemo{choice, src};
+    }
+    return choice;
+  }
+
   FullResolution choice = def;
   bool have = false;
   if (::sonicboom::tune::enabled()) {
@@ -7944,6 +8071,37 @@ DenseF32Choice dense_f32_resolve(int rows, int cols) {
     if (it != memo.end()) return it->second;
   }
 
+  if (::sonicboom::tune::numerics_fixed()) {
+    // Fixed numerics: the (impl, algo) pair is the shipped table's answer for
+    // (class, arch); the chunked sgemm is the one fixed fallback. A pinned
+    // ablation arm takes its deterministic choice (the heuristic's first
+    // candidate, what the pinned measurement kept when it could not time).
+    // Never timed.
+    DenseF32Choice choice = def;
+    if (pin >= 1) {
+      const std::vector<DenseF32Lt> c =
+          dense_f32_lt_candidates(lt, rows, cols, pin == 2);
+      if (!c.empty()) choice = {0, c.front()};
+    } else {
+      std::map<std::string, int> rec;
+      if (::sonicboom::tune::canonical_record("dense-f32", key, rec)) {
+        const auto impl = rec.find("impl");
+        const auto algo = rec.find("algo");
+        if (impl != rec.end() && impl->second == 1) {
+          choice = def;  // the chunked arm, decided by the table
+        } else if (impl != rec.end() && impl->second == 0 &&
+                   algo != rec.end()) {
+          const std::vector<DenseF32Lt> cands = build_cands();
+          if (algo->second >= 0 && algo->second < int(cands.size()))
+            choice = {0, cands[algo->second]};
+        }
+      }
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    memo[key] = choice;
+    return choice;
+  }
+
   // A pinned TF32 measurement (the ablation): TF32-only list, time-only pick,
   // never persisted -- it is not the class's decision and works under either
   // profile so the two arms can be compared directly.
@@ -8234,6 +8392,21 @@ DenseChoice dense_resolve(int rows, int cols) {
     std::lock_guard<std::mutex> lk(mu);
     const auto it = memo.find(key);
     if (it != memo.end()) return it->second;
+  }
+
+  if (::sonicboom::tune::numerics_fixed()) {
+    // Fixed numerics: the implementation/tile is the shipped table's answer
+    // for (class, arch); cuBLASLt (the static default) is the one fixed
+    // fallback. Never timed.
+    DenseChoice choice = def;
+    std::map<std::string, int> rec;
+    if (::sonicboom::tune::canonical_record("dense-gemm", key, rec))
+      (void)dense_choice_from_values(rec, choice);
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      memo[key] = choice;
+    }
+    return choice;
   }
 
   DenseChoice choice = def;

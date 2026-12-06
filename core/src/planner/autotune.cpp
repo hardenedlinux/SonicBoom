@@ -16,6 +16,7 @@
 
 #include "autotune.h"
 
+#include "canonical_tune_table.h"
 #include "decision_registry.h"
 #include "mlir_autotune.h"
 #include "reduce_mode.h"
@@ -181,8 +182,10 @@ NumericsClass numerics_class(std::string_view op) {
   if (op == "decode-family" || op == "mmq-splitk" || op == "decode-attn" ||
       op == "attention-decode")
     return NumericsClass::Affecting;
-  // attention-full, attention.class, boom_fattn, dense-gemm, dense-f32,
-  // mmq-j, and any op this table does not know: affecting, first-use.
+  // attention-full, attention.class, dense-gemm, dense-f32, mmq-j, and any op
+  // this table does not know: affecting, first-use. (boom_fattn is neutral in
+  // effect but never reaches these tables: it records in the JIT candidate
+  // file, which times only candidates byte-identical to the reference.)
   return NumericsClass::AffectingFirstUse;
 }
 
@@ -510,6 +513,36 @@ bool canonical() {
 
 void set_canonical(bool on) { g_canonical.store(on); }
 
+bool offline_mode() {
+  const char *e = std::getenv("SONICBOOM_TUNE");
+  return e != nullptr && std::strcmp(e, "offline") == 0;
+}
+
+// Fixed numerics is the default: an arithmetic-changing pick is read from the
+// shipped table, never timed. The offline tuner is the one mode that measures
+// such candidates, and it is the only one that may write their records.
+bool numerics_fixed() { return !offline_mode(); }
+
+bool numerics_neutral(std::string_view op) {
+  return numerics_class(op) == NumericsClass::Neutral;
+}
+
+bool canonical_record(std::string_view op, std::string_view key,
+                      std::map<std::string, int> &out) {
+  static const int arch = ::sonicboom::planner::device_arch();
+  if (arch <= 0) return false;
+  std::map<std::string, int> values;
+  if (!canonical_table_lookup(arch, op, key, values)) {
+    // The one fixed fallback: traced so the coverage check can tell a shipped
+    // answer from a key this build ships no entry for.
+    trace_line("table-miss", op, key, "-", "canonical_record");
+    return false;
+  }
+  out = std::move(values);
+  trace_line("table-hit", op, key, "-", "canonical_record");
+  return true;
+}
+
 const std::string &device_dir() {
   std::lock_guard<std::mutex> lk(g_mutex);
   return device_dir_locked();
@@ -602,11 +635,6 @@ void trace_event(std::string_view event, std::string_view op,
                  std::string_view key, std::string_view fp,
                  const char *caller) {
   trace_line(event, op, key, fp, caller);
-}
-
-void trace_deferred(std::string_view op, std::string_view key,
-                    std::string_view why, const char *caller) {
-  trace_line("store-deferred", op, key, "-", caller, why);
 }
 
 // --- machine quiet check ----------------------------------------------------
@@ -805,6 +833,28 @@ void set_quiet_override_for_test(int state) {
   g_quiet_override.store(state, std::memory_order_relaxed);
 }
 
+double jitter_measured_ms(double ms) {
+  static const bool on = [] {
+    const char *e = std::getenv("SONICBOOM_TUNE_JITTER");
+    return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+  }();
+  if (!on || !(ms > 0.0)) return ms;
+  // A per-thread xorshift: the values only have to differ between calls, the
+  // test asserts that numerics do not follow them.
+  thread_local uint64_t state = [] {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    uint64_t x = uint64_t(static_cast<unsigned long long>(::getpid())) *
+                     0x9e3779b97f4a7c15ull ^
+                 uint64_t(now.count());
+    return x | 1u;
+  }();
+  state ^= state << 13;
+  state ^= state >> 7;
+  state ^= state << 17;
+  const double u = double(state >> 11) / double(uint64_t(1) << 53);
+  return ms * (0.9 + 0.2 * u);
+}
+
 bool machine_quiet(std::string *why) {
   if (quiet_disabled()) return true;
   const int override_state = g_quiet_override.load(std::memory_order_relaxed);
@@ -881,11 +931,20 @@ std::map<std::string, int> lookup(std::string_view op, std::string_view key,
                                   long long expect_fp, const char *caller) {
   if (!enabled()) return {};
   const std::string fp_s = fp_text(expect_fp);
+  const bool neutral = numerics_class(op) == NumericsClass::Neutral;
   // Canonical numerics reads no record whose pick changes arithmetic: the
   // table's callers take their reference default instead. Neutral tables keep
   // reading (and writing) their picks.
-  if (canonical() && numerics_class(op) != NumericsClass::Neutral) {
+  if (canonical() && !neutral) {
     trace_line("canonical", op, key, fp_s, caller);
+    return {};
+  }
+  // Fixed numerics: an arithmetic-changing pick is never read from a measured
+  // record here. The caller takes the shipped canonical table
+  // (canonical_record()) or its fixed fallback. This is what makes the
+  // numerics independent of the timing conditions and cache state.
+  if (!neutral && numerics_fixed()) {
+    trace_line("table", op, key, fp_s, caller);
     return {};
   }
   if (force()) {
@@ -928,28 +987,36 @@ void store(std::string_view op, std::string_view key,
   if (!enabled()) return;
   const std::string op_s(op);
   const std::string key_s(key);
+  const bool neutral = numerics_class(op_s) == NumericsClass::Neutral;
   // Canonical numerics writes no record whose pick changes arithmetic: the
   // class keeps its reference default for this process. Neutral tables are
   // still measured and stored.
-  if (canonical() && numerics_class(op_s) != NumericsClass::Neutral) {
+  if (canonical() && !neutral) {
     trace_line("canonical", op_s, key_s, fp_text(fp), caller);
+    return;
+  }
+  // Fixed numerics neither stores nor times an arithmetic-changing pick at
+  // runtime; only the offline tuner (SONICBOOM_TUNE=offline) writes one.
+  if (!neutral && numerics_fixed()) {
+    trace_line("table", op_s, key_s, fp_text(fp), caller);
     return;
   }
   // The record's fingerprint: the explicit one, else the value the record
   // carries. A table without either is numerics-neutral by key.
   const long long new_fp = effective_fp(values, fp);
   const std::string fp_s = fp_text(new_fp);
-  // A timing record made while the machine is busy stays in this process. The
-  // table's registered TuneKeyPattern says whether its pick is numerics-neutral
-  // (the candidates produce the same bytes: MMQ tiles, gemv width, the
-  // spec-length curve), and only a neutral one may be deferred; a deferred
-  // record costs later processes a retune, never a different result.
-  // Numerics-affecting records have their own epoch rules and are never
-  // deferred: refusing an undecided choice would leave the model unbuilt.
-  bool deferred = false;
+  // A timing record made while the machine is busy is still persisted. The
+  // record is numerics-neutral (the registered TuneKeyPattern says its
+  // candidates produce the same bytes), so contention can only make the pick
+  // suboptimal, never wrong — and dropping it is worse: a host that is never
+  // quiet (a desktop, a container sharing a CPU with other work) then re-times
+  // every neutral table in every process, which is exactly the `cache=miss`
+  // report the v0.1.0 release produced. The contention is traced as
+  // write-contended; SONICBOOM_TUNE_QUIET=off skips even the check.
   std::string busy_why;
+  bool contended = false;
   if (registered_neutral(op_s) && !machine_quiet(&busy_why))
-    deferred = true;
+    contended = true;
   std::lock_guard<std::mutex> lk(g_mutex);
   // After the model-load epoch closed, a numerics-affecting table is read-only:
   // its choices were resolved at load and a write here means something missed.
@@ -999,22 +1066,16 @@ void store(std::string_view op, std::string_view key,
     }
     replaced = true;
   }
-  if (deferred) {
-    // In-memory only: this process uses the pick it just measured, and the
-    // next process measures again instead of inheriting a busy-machine one.
-    entries[key_s] = values;
-    g_cache[op_s] = std::move(entries);
-    g_loaded[op_s] = true;
-    trace_line("store-deferred", op_s, key_s, fp_s, caller, busy_why);
-    record_pick(op_s, key_s, values, planner::decisions::Source::Measured);
-    return;
-  }
   entries[key_s] = values;
   entries["__format__"] = {{"v", kJsonFormatVersion}};
   if (!write_op_file(path, entries)) return;
   g_cache[op_s] = std::move(entries);
   g_loaded[op_s] = true;
   trace_line(replaced ? "overwrite" : "write", op_s, key_s, fp_s, caller);
+  if (contended)
+    // The record is persisted anyway (see above); this line records that the
+    // host was busy when it was measured.
+    trace_line("write-contended", op_s, key_s, fp_s, caller, busy_why);
   record_pick(op_s, key_s, values, planner::decisions::Source::Measured);
 }
 
@@ -1158,7 +1219,7 @@ double median_launch_ms(const std::function<bool()> &launch,
   cudaEventDestroy(end);
   if (samples.empty()) return -1.0;
   std::sort(samples.begin(), samples.end());
-  return samples[samples.size() / 2];
+  return jitter_measured_ms(samples[samples.size() / 2]);
 }
 #else
 double median_launch_ms(const std::function<bool()> &launch, int warmups,

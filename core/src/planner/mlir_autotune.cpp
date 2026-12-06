@@ -453,15 +453,11 @@ bool AutotuneCache::store(std::string_view op, std::string_view shape_class,
                           const TileConfig& cfg, std::string_view name) {
   // Every record here is a timed pick among candidates that produce the same
   // bytes, so a busy machine can only spoil its quality, never a result. The
-  // record then stays in this process (the runner memoizes it); a later idle
-  // process measures and stores again.
+  // record is still persisted: dropping it made a host that is never quiet
+  // re-time every class in every process (the v0.1.0 `cache=miss` report).
+  // The contention is traced as write-contended.
   std::string busy_why;
-  if (!tune::machine_quiet(&busy_why)) {
-    tune::trace_deferred("autotune/" + sm_file_name(),
-                         std::string(op) + "|" + std::string(shape_class),
-                         busy_why, __builtin_FUNCTION());
-    return true;
-  }
+  const bool contended = !tune::machine_quiet(&busy_why);
   const int fd = open_cache_file();
   if (fd < 0) return false;
   bool ok = false;
@@ -532,11 +528,17 @@ bool AutotuneCache::store(std::string_view op, std::string_view shape_class,
                         .count();
           ok = ::msync(m, kFileBytes, MS_SYNC) == 0;
           ::munmap(m, kFileBytes);
-          if (ok)
+          if (ok) {
             tune::trace_event(replaced ? "overwrite" : "write",
                               "autotune/" + sm_file_name(),
                               std::string(op) + "|" + std::string(shape_class),
                               "-", __builtin_FUNCTION());
+            if (contended)
+              tune::trace_event(
+                  "write-contended", "autotune/" + sm_file_name(),
+                  std::string(op) + "|" + std::string(shape_class), "-",
+                  __builtin_FUNCTION());
+          }
         }
         if (refused) {
           ::munmap(m, kFileBytes);
@@ -742,14 +744,17 @@ std::string mmq_tc_shape_class(int m_tokens, int n_rows, int k) {
 }
 
 // The key patterns of this file's two tables, for the build fingerprint. Both
-// pick a launch/tile class for a generated kernel; the other candidates are
-// not claimed bit-identical, so both count as numerics-affecting.
+// pick a launch or tile class for a generated kernel and are numerics-neutral:
+// AutotuneRunner launches every candidate and keeps only those whose output is
+// byte-identical to candidates[0] (the static default), and the candidates
+// differ only in launch geometry (the per-output reduction order is fixed by
+// the key's blocks-per-row / K tiling), so the pick cannot change a result.
 [[maybe_unused]] const bool jit_key_patterns_registered = [] {
   ::sonicboom::tune::register_key_pattern(
-      {"autotune/sm_<NN>.bin", "gemv|bpr<bpr>-r<rows bucket>", true});
+      {"autotune/sm_<NN>.bin", "gemv|bpr<bpr>-r<rows bucket>", false});
   ::sonicboom::tune::register_key_pattern(
       {"autotune/sm_<NN>.bin",
-       "matmul_q8_tc|m<token bucket>-n<rows>-k<k>", true});
+       "matmul_q8_tc|m<token bucket>-n<rows>-k<k>", false});
   return true;
 }();
 
@@ -890,9 +895,10 @@ std::optional<TileConfig> AutotuneRunner::run(const Problem& problem) {
       else if (problem.sync)
         problem.sync();
       const auto t1 = std::chrono::steady_clock::now();
+      const double ms =
+          std::chrono::duration<double, std::milli>(t1 - t0).count();
       e.ns = std::min<uint64_t>(
-          e.ns,
-          std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+          e.ns, uint64_t(tune::jitter_measured_ms(ms) * 1e6));
     }
     ++rounds;
   }

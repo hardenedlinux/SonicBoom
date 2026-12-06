@@ -214,6 +214,18 @@ std::string device_identity() {
 #endif
 }
 
+int device_arch() {
+#ifdef SONICBOOM_USE_CUDA
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+  cudaDeviceProp prop{};
+  if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return 0;
+  return prop.major * 10 + prop.minor;
+#else
+  return 0;
+#endif
+}
+
 std::string decision_cache_root() {
   if (const char *e = std::getenv("SONICBOOM_TUNE_DIR"))
     if (*e != '\0') return e;

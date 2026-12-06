@@ -718,6 +718,25 @@ bool group_dispatch(const boom_cuda_props & props,
     return false;
 }
 
+// True when this build instantiates a group kernel for the tuple. A tuple
+// without one has no group/separate choice: the sibling path runs its members
+// separately whatever the policy says, so the group table has no entry for it
+// and the warm-up must not spend a timing window (or record a miss) failing to
+// launch a kernel that was never built.
+bool group_tuple_supported(const MmqUpType * types, int n_members) {
+    if (types == nullptr || n_members < 2 || n_members > 3) return false;
+    const MmqUpType t0 = types[0], t1 = types[1];
+    const MmqUpType t2 = n_members > 2 ? types[2] : t1;
+    return (t0 == MmqUpType::Q3_K && t1 == MmqUpType::Q3_K &&
+            t2 == MmqUpType::Q3_K) ||
+           (t0 == MmqUpType::Q4_K && t1 == MmqUpType::Q4_K &&
+            t2 == MmqUpType::Q4_K) ||
+           (t0 == MmqUpType::Q5_0 && t1 == MmqUpType::Q5_0 &&
+            t2 == MmqUpType::Q5_0) ||
+           (t0 == MmqUpType::Q5_0 && t1 == MmqUpType::Q5_0 &&
+            t2 == MmqUpType::Q8_0);
+}
+
 }  // namespace
 
 bool mmq_up_group_matmul(const sonicboom::quant::cuda::MmqGroupArgs & args,
@@ -1025,7 +1044,7 @@ double mmq_tune_time(const MmqTuneShape & s, const MmqTuneBuffers & b, int n,
     cudaEventDestroy(end);
     if (valid == 0) return -1.0;
     std::sort(times, times + valid);
-    return times[valid / 2];
+    return ::sonicboom::tune::jitter_measured_ms(times[valid / 2]);
 }
 
 // One shape's sweep: the tile configuration priced at the decode row count
@@ -1199,6 +1218,25 @@ MmqUpPin mmq_pin_measure(const MmqTuneShape & s, const MmqTuneBuffers & b,
     return pin;
 }
 
+// The numerics-neutral half of the pin: the tile configuration sweep only.
+// Fixed-numerics mode uses it because the split count then comes from the
+// shipped canonical table and must never be chosen by timing; only the
+// configuration, whose every candidate writes the same bytes, may be timed.
+MmqUpPin mmq_pin_measure_cfg(const MmqTuneShape & s, const MmqTuneBuffers & b,
+                             bool reduced) {
+    int cfgs8[MMQ_CFG_COUNT], cfgs16[MMQ_CFG_COUNT];
+    const int n8 = mmq_tune_cfgs(s, 8, reduced, cfgs8);
+    const int n16 = mmq_tune_cfgs(s, 16, reduced, cfgs16);
+    const MmqTuneResult r = mmq_tune_sweep(s, b, reduced);
+    MmqUpPin pin;
+    const int c8 = mmq_pick_cfg(r, 8, cfgs8, n8);
+    if (c8 < 0) return pin;  // nothing measured: keep the defaults
+    pin.cfg_j8 = c8;
+    const int c16 = mmq_pick_cfg(r, 16, cfgs16, n16);
+    pin.cfg_j16 = c16 >= 0 ? c16 : pin.cfg_j8;
+    return pin;
+}
+
 std::string mmq_splitk_key(const MmqTuneShape & s) {
     return "mmq-splitk|" + mmq_pin_key(s.type, s.rows, s.cols);
 }
@@ -1236,6 +1274,30 @@ bool mmq_pin_from_cache(const MmqTuneShape & s, int build_key, MmqUpPin * pin) {
         cfg[jj] = ci->second;
     }
     pin->split_k = S;
+    pin->cfg_j8 = cfg[0];
+    pin->cfg_j16 = cfg[1];
+    return true;
+}
+
+// The neutral half of the pin, read from this build's cache: the two tile
+// configurations. Fixed-numerics mode reads only these (the split count comes
+// from the shipped table), so a stale or foreign split record can never enter
+// the decision.
+bool mmq_cfg_from_cache(const MmqTuneShape & s, int build_key, MmqUpPin * pin) {
+    if (!tune::enabled() || build_key == 0) return false;
+    int cfg[2] = {0, 0};
+    for (int jj = 0; jj < 2; ++jj) {
+        const int J = jj == 0 ? 8 : 16;
+        const auto crec = tune::lookup("mmq-cfg", mmq_cfg_key(s, J), build_key,
+                                       __builtin_FUNCTION());
+        const auto ci = crec.find("cfg");
+        const auto ck = crec.find("k");
+        if (ci == crec.end() || ck == crec.end() || ck->second != build_key) {
+            return false;
+        }
+        if (!mmq_up_cfg_allowed(s.type, s.rows, J, ci->second)) return false;
+        cfg[jj] = ci->second;
+    }
     pin->cfg_j8 = cfg[0];
     pin->cfg_j16 = cfg[1];
     return true;
@@ -1445,7 +1507,7 @@ double mmq_group_sep_time(const MmqUpType * types, const int64_t * rows,
     cudaEventDestroy(end);
     if (valid == 0) return -1.0;
     std::sort(times, times + valid);
-    return times[valid / 2];
+    return ::sonicboom::tune::jitter_measured_ms(times[valid / 2]);
 }
 
 // Median of the timed group launches (3 warm-ups, 7 timings).
@@ -1490,7 +1552,7 @@ double mmq_group_tune_time(const boom_cuda_props & props, const MmqUpType * type
     cudaEventDestroy(end);
     if (valid == 0) return -1.0;
     std::sort(times, times + valid);
-    return times[valid / 2];
+    return ::sonicboom::tune::jitter_measured_ms(times[valid / 2]);
 }
 
 }  // namespace
@@ -1562,10 +1624,10 @@ void mmq_up_warm(const QuantizedTensor * const * weights, size_t count,
                 continue;
         }
         MmqUpPin pin;
-        const bool cached = tune::canonical()
-                                ? false
-                                : mmq_pin_from_cache(s, build_key, &pin);
-        if (!cached) {
+        if (tune::canonical()) {
+            // Canonical numerics: one K pass (S = 1). The tile configuration
+            // is numerics-neutral and still measured, but only its record is
+            // written.
             if (!reduced_mode && elapsed_s() > kMmqTuneBudgetS) {
                 reduced_mode = true;
                 std::fprintf(stderr,
@@ -1573,11 +1635,6 @@ void mmq_up_warm(const QuantizedTensor * const * weights, size_t count,
                              "measuring the remaining shapes with the reduced "
                              "set (cfgs {5,6})\n",
                              elapsed_s());
-            }
-            if (!tune::canonical()) {
-                tune::trace_event("measure", "mmq-splitk", mmq_splitk_key(s),
-                                  std::to_string(build_key),
-                                  __builtin_FUNCTION());
             }
             tune::trace_event("measure", "mmq-cfg", mmq_cfg_key(s, 8),
                               std::to_string(build_key), __builtin_FUNCTION());
@@ -1588,18 +1645,83 @@ void mmq_up_warm(const QuantizedTensor * const * weights, size_t count,
                 pin = mmq_pin_measure(s, b, reduced_mode);
                 mmq_tune_free(b);
             }
-            if (tune::canonical()) {
-                // Canonical numerics: one K pass (S = 1). The tile
-                // configuration is numerics-neutral and still measured, but
-                // only its record is written.
-                pin.split_k = 1;
+            pin.split_k = 1;
+            if (tune::enabled() && build_key != 0) {
+                tune::store("mmq-cfg", mmq_cfg_key(s, 8),
+                            {{"cfg", pin.cfg_j8}, {"k", build_key}});
+                tune::store("mmq-cfg", mmq_cfg_key(s, 16),
+                            {{"cfg", pin.cfg_j16}, {"k", build_key}});
+            }
+        } else if (tune::numerics_fixed()) {
+            // Fixed numerics: the split count is the shipped table's answer
+            // for (shape, arch), never a measurement of this process; with no
+            // entry the one fixed fallback is a single K pass. Only the
+            // numerics-neutral tile configuration is timed, and only when this
+            // build has no record for it yet.
+            int split = 1;
+            if (std::map<std::string, int> rec;
+                tune::canonical_record("mmq-splitk", mmq_splitk_key(s), rec)) {
+                const auto si = rec.find("S");
+                if (si != rec.end() &&
+                    (si->second == 1 || si->second == 2 || si->second == 4))
+                    split = si->second;
+            }
+            const bool have_cfg = mmq_cfg_from_cache(s, build_key, &pin);
+            if (!have_cfg) {
+                if (!reduced_mode && elapsed_s() > kMmqTuneBudgetS) {
+                    reduced_mode = true;
+                    std::fprintf(stderr,
+                                 "mmq_up_warm: %.2fs load budget reached; "
+                                 "measuring the remaining shapes with the "
+                                 "reduced set (cfgs {5,6})\n",
+                                 elapsed_s());
+                }
+                tune::trace_event("measure", "mmq-cfg", mmq_cfg_key(s, 8),
+                                  std::to_string(build_key),
+                                  __builtin_FUNCTION());
+                tune::trace_event("measure", "mmq-cfg", mmq_cfg_key(s, 16),
+                                  std::to_string(build_key),
+                                  __builtin_FUNCTION());
+                MmqTuneBuffers b;
+                if (mmq_tune_alloc(s, b)) {
+                    pin = mmq_pin_measure_cfg(s, b, reduced_mode);
+                    mmq_tune_free(b);
+                }
                 if (tune::enabled() && build_key != 0) {
                     tune::store("mmq-cfg", mmq_cfg_key(s, 8),
                                 {{"cfg", pin.cfg_j8}, {"k", build_key}});
                     tune::store("mmq-cfg", mmq_cfg_key(s, 16),
                                 {{"cfg", pin.cfg_j16}, {"k", build_key}});
                 }
-            } else {
+            }
+            pin.split_k = split;
+        } else {
+            // Offline mode: the only mode that may time the split candidates.
+            // It writes the records the shipped table is generated from.
+            const bool cached = mmq_pin_from_cache(s, build_key, &pin);
+            if (!cached) {
+                if (!reduced_mode && elapsed_s() > kMmqTuneBudgetS) {
+                    reduced_mode = true;
+                    std::fprintf(stderr,
+                                 "mmq_up_warm: %.2fs load budget reached; "
+                                 "measuring the remaining shapes with the "
+                                 "reduced set (cfgs {5,6})\n",
+                                 elapsed_s());
+                }
+                tune::trace_event("measure", "mmq-splitk", mmq_splitk_key(s),
+                                  std::to_string(build_key),
+                                  __builtin_FUNCTION());
+                tune::trace_event("measure", "mmq-cfg", mmq_cfg_key(s, 8),
+                                  std::to_string(build_key),
+                                  __builtin_FUNCTION());
+                tune::trace_event("measure", "mmq-cfg", mmq_cfg_key(s, 16),
+                                  std::to_string(build_key),
+                                  __builtin_FUNCTION());
+                MmqTuneBuffers b;
+                if (mmq_tune_alloc(s, b)) {
+                    pin = mmq_pin_measure(s, b, reduced_mode);
+                    mmq_tune_free(b);
+                }
                 // A shape whose probe buffers do not fit keeps the default
                 // configuration; the resolution is recorded so the split is a
                 // property of the build and not of this process's memory.
@@ -1632,17 +1754,32 @@ void mmq_up_group_warm_split(const MmqUpType * types, const int64_t * rows,
         std::lock_guard<std::mutex> lock(g_mmq_group_pin_mutex);
         if (g_mmq_group_pin.count(key) != 0) return;  // already warmed
     }
-    if (tune::canonical()) {
-        // Canonical numerics: one K pass (S = 1), no tune record. The group
-        // kernels' shared-memory opt-in is host-side setup, not a choice: run
-        // it here as the measuring path does, or the first grouped launch in
-        // the group-use resolution fails with an invalid launch argument.
+    if (tune::canonical() || tune::numerics_fixed()) {
+        // Canonical numerics: one K pass (S = 1), no tune record. Fixed
+        // numerics: the split count is the shipped table's answer for
+        // (group shape, arch), with one K pass when it has none. Neither may
+        // time the candidates. The group kernels' shared-memory opt-in is
+        // host-side setup, not a choice: run it here as the measuring path
+        // does, or the first grouped launch in the group-use resolution fails
+        // with an invalid launch argument.
+        int split = 1;
+        if (!tune::canonical()) {
+            if (std::map<std::string, int> rec;
+                tune::canonical_record(
+                    "mmq-splitk",
+                    mmq_group_splitk_key(types, rows, n_members, cols), rec)) {
+                const auto si = rec.find("S");
+                if (si != rec.end() &&
+                    (si->second == 1 || si->second == 2 || si->second == 4))
+                    split = si->second;
+            }
+        }
         const boom_cuda_props props = get_props();
         sonicboom::quant::cuda::MmqGroupArgs warm{};
         warm.n_members = n_members;
-        (void)group_dispatch(props, warm, types, 1, nullptr, /*warm=*/true);
+        (void)group_dispatch(props, warm, types, split, nullptr, /*warm=*/true);
         std::lock_guard<std::mutex> lock(g_mmq_group_pin_mutex);
-        g_mmq_group_pin[key] = 1;
+        g_mmq_group_pin[key] = split;
         return;
     }
 
@@ -1737,6 +1874,9 @@ bool mmq_up_group_use(const MmqUpType * types, const int64_t * rows,
     if (types == nullptr || rows == nullptr || n_members < 2 || n_members > 3) {
         return true;
     }
+    // No group kernel for this tuple: the choice does not exist, and the
+    // siblings' separate launches are what runs. Not a cache miss.
+    if (!group_tuple_supported(types, n_members)) return true;
     const std::string key =
         mmq_group_use_key(types, rows, n_members, cols,
                           n <= kMmqGroupSmallMaxN);
@@ -1756,6 +1896,9 @@ void mmq_up_group_warm_use(const MmqUpType * types, const int64_t * rows,
     }
     if (mmq_group_env() >= 0) return;  // the switch fixes the choice
     if (std::getenv("SONICBOOM_MMQ_CFG") != nullptr) return;
+    // No group kernel for this tuple: there is nothing to time or record.
+    // The members' separate launches are what the runtime takes.
+    if (!group_tuple_supported(types, n_members)) return;
     const std::string base = mmq_group_key(types, rows, n_members, cols);
     {
         std::lock_guard<std::mutex> lock(g_mmq_group_use_mutex);

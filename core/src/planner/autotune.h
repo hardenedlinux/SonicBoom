@@ -70,6 +70,24 @@ bool force();
 bool canonical();
 void set_canonical(bool on);
 
+// Fixed numerics (the default): a table whose pick changes arithmetic is never
+// timed at runtime. Its value comes from the shipped canonical table
+// (canonical_record()) or, when the table has no entry for the (shape, arch),
+// from the caller's one fixed fallback. Only SONICBOOM_TUNE=offline turns this
+// off: the offline tuner measures such candidates, writes records and is the
+// only mode that may produce a new shipped table.
+bool numerics_fixed();
+bool offline_mode();
+
+// True when the table's choice cannot change the arithmetic (the neutral
+// tables keep runtime autotuning even in fixed mode).
+bool numerics_neutral(std::string_view op);
+
+// The shipped canonical decision for (op, key) on this device's architecture.
+// False when no entry exists; the caller then takes its fixed fallback.
+bool canonical_record(std::string_view op, std::string_view key,
+                      std::map<std::string, int> &out);
+
 // The device directory name (<gpu-name>-sm<arch>-<driver>). Computed once.
 // "cpu" when the build has no CUDA support.
 const std::string &device_dir();
@@ -228,11 +246,12 @@ bool machine_quiet(std::string *why = nullptr);
 // the store rule with it; nothing in the runtime calls this.
 void set_quiet_override_for_test(int state);
 
-// Trace a timing record that was measured while the machine was busy and so
-// stayed in this process (event "store-deferred", with the reason last).
-void trace_deferred(std::string_view op, std::string_view key,
-                    std::string_view why,
-                    const char *caller = __builtin_FUNCTION());
+// Test-only: with SONICBOOM_TUNE_JITTER=1, multiplies a measured time by a
+// per-call pseudo-random factor in [0.9, 1.1). The identity suite uses it to
+// prove that a pick made from timing cannot move numerics (an arithmetic
+// pick never reads a runtime measurement). Without the env, or with it set to
+// "0", the input is returned unchanged.
+double jitter_measured_ms(double ms);
 
 #ifdef SONICBOOM_USE_CUDA
 // Median of `reps` individually timed launches after `warmups` untimed ones.

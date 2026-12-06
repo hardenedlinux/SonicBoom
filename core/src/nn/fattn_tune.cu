@@ -1428,7 +1428,8 @@ double median(std::vector<double> v) {
   if (v.empty()) return -1.0;
   std::sort(v.begin(), v.end());
   const size_t n = v.size();
-  return (n & 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+  const double m = (n & 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+  return ::sonicboom::tune::jitter_measured_ms(m);
 }
 
 // ---------------------------------------------------------------------------
