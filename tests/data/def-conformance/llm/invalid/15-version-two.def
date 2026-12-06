@@ -1,0 +1,7 @@
+(llm-model
+  :version "2"
+  :name "version-two"
+  :config
+  ((width 64) (vocab 128) (context-length 512) (block-count 1))
+  :schedule ((interval 1))
+  :blocks ((head :weight output)))

@@ -1,0 +1,9 @@
+(llm-model
+  :version "1"
+  :name "recurrent-not-bools"
+  :config
+  ((width 64) (vocab 128) (context-length 512) (block-count 2))
+  :schedule ((recurrent-layers (#t 1)))
+  :blocks ((gdn :norm attn-norm :qkv q :gate g :beta b :alpha a
+                :out o :conv c :dt dt :decay d :state-norm s)
+   (head :weight output)))

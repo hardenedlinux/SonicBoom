@@ -1,0 +1,57 @@
+; An explicit recurrent-layers array takes precedence over the interval, so no
+; metadata is consulted for the schedule. Exercises the optional config flags
+; and a tied head (the head uses the embedding tensor).
+(llm-model
+  :version "1"
+  :name "recurrent-list"
+
+  :config
+  ((width             32)
+   (vocab             128)
+   (context-length    512)
+   (block-count       4)
+   (heads-q           2)
+   (heads-kv          1)
+   (head-dim          16)
+   (rotary-dims       8)
+   (scale-embedding   #t)
+   (per-layer-input   32)
+   (v-norm            #t)
+   (post-mixer-norm   #t)
+   (post-ffn-norm     #t)
+   (tied-head         #t)
+   (feed-forward-length 64)
+   (gdn-heads-k       4)
+   (gdn-heads-v       4)
+   (gdn-head-dim      16)
+   (gdn-conv-kernel   3)
+   (activation        silu))
+
+  :schedule
+  ((recurrent-layers (#t #t #f #t))
+   (interval 2))
+
+  :blocks
+  ((gdn
+    :norm       attn-norm
+    :qkv        gdn-qkv
+    :gate       gdn-gate
+    :beta       gdn-beta
+    :alpha      gdn-alpha
+    :out        gdn-out
+    :conv       gdn-conv
+    :dt         gdn-dt
+    :decay      gdn-a
+    :state-norm gdn-norm)
+   (attention
+    :norm attn-norm
+    :q    attn-q
+    :k    attn-k
+    :v    attn-v
+    :out  attn-out)
+   (ffn-dense
+    :norm ffn-norm
+    :gate ffn-gate
+    :up   ffn-up
+    :down ffn-down)
+   (head :weight token-embd)))

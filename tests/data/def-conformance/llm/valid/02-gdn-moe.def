@@ -1,0 +1,64 @@
+; A hybrid decoder: gated DeltaNet blocks between full-attention blocks, a
+; mixture-of-experts feed-forward with a shared expert, per-head Q/K norm and a
+; gated attention output. Mirrors the shape models_def/qwen3.6-35b-a3b uses.
+(llm-model
+  :version "1"
+  :name "gdn-moe"
+
+  :config
+  ((width                (meta "demo.embedding_length"))
+   (vocab                (tensor-dim "token_embd.weight" 1))
+   (context-length       (meta "demo.context_length"))
+   (block-count          8)
+   (heads-q              16)
+   (heads-kv             2)
+   (head-dim             256)
+   (rotary-dims          64)
+   (qk-norm              #t)
+   (output-gate          #t)
+   (activation           silu)
+   (score-scale          (inv-sqrt head-dim))
+   (gdn-heads-k          16)
+   (gdn-heads-v          32)
+   (gdn-head-dim         128)
+   (gdn-conv-kernel      4)
+   (experts              256)
+   (experts-used         8)
+   (expert-ff            512)
+   (shared-expert-ff     512)
+   (expert-weight-scale  (meta "demo.expert_weights_scale" 1.0)))
+
+  :schedule
+  ((interval (meta "demo.full_attention_interval")))
+
+  :blocks
+  ((gdn
+    :norm       attn-norm
+    :qkv        gdn-qkv
+    :gate       gdn-gate
+    :beta       gdn-beta
+    :alpha      gdn-alpha
+    :out        gdn-out
+    :conv       gdn-conv
+    :dt         gdn-dt
+    :decay      gdn-a
+    :state-norm gdn-norm)
+   (attention
+    :norm   attn-norm
+    :q      attn-q
+    :k      attn-k
+    :v      attn-v
+    :out    attn-out
+    :q-norm attn-q-norm
+    :k-norm attn-k-norm)
+   (ffn-moe
+    :norm           ffn-norm
+    :router         expert-router
+    :gate           expert-gate
+    :up             expert-up
+    :down           expert-down
+    :shared-gate    shared-gate
+    :shared-up      shared-up
+    :shared-down    shared-down
+    :shared-gate-in shared-gate-in)
+   (head :weight output)))

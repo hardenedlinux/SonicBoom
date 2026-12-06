@@ -1,0 +1,36 @@
+; A decoder with full attention in every block and a dense feed-forward.
+; Exercises: metadata with a default, a tensor-derived dimension, the
+; inv-sqrt form, an interval schedule and the literal activation name.
+(llm-model
+  :version "1"
+  :name "attention-dense"
+
+  :config
+  ((width                (meta "demo.embedding_length" 64))
+   (vocab                (tensor-dim "token_embd.weight" 1))
+   (context-length       2048)
+   (block-count          2)
+   (heads-q              4)
+   (heads-kv             2)
+   (head-dim             16)
+   (rotary-dims          16)
+   (activation           gelu-fp16)
+   (score-scale          (inv-sqrt head-dim)))
+
+  ; Every block attends: (i + 1) % 1 == 0.
+  :schedule
+  ((interval 1))
+
+  :blocks
+  ((attention
+    :norm attn-norm
+    :q    attn-q
+    :k    attn-k
+    :v    attn-v
+    :out  attn-out)
+   (ffn-dense
+    :norm ffn-norm
+    :gate ffn-gate
+    :up   ffn-up
+    :down ffn-down)
+   (head :weight output)))

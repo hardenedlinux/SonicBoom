@@ -1,0 +1,11 @@
+(llm-model
+  :version "1"
+  :name "two-ffn"
+  :config
+  ((width 64) (vocab 128) (context-length 512) (block-count 1))
+  :schedule ((interval 1))
+  :blocks ((ffn-dense
+    :norm ffn-norm :gate ffn-gate :up ffn-up :down ffn-down)
+   (ffn-moe
+    :norm ffn-norm :router r :gate g :up u :down d)
+   (head :weight output)))

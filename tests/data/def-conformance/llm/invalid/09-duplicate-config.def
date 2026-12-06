@@ -1,0 +1,8 @@
+(llm-model
+  :version "1"
+  :name "duplicate-config"
+  :config
+  ((width 64) (width 128) (vocab 128) (context-length 512)
+   (block-count 1))
+  :schedule ((interval 1))
+  :blocks ((head :weight output)))

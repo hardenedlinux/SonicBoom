@@ -1,0 +1,14 @@
+(llm-model
+  :version "1"
+  :name "repeated-block-key"
+  :config
+  ((width 64) (vocab 128) (context-length 512) (block-count 1))
+  :schedule ((interval 1))
+  :blocks ((attention
+    :norm attn-norm
+    :q attn-q
+    :q attn-q2
+    :k attn-k
+    :v attn-v
+    :out attn-out)
+   (head :weight output)))

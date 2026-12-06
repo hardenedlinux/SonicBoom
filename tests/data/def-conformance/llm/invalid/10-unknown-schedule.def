@@ -1,0 +1,7 @@
+(llm-model
+  :version "1"
+  :name "unknown-schedule"
+  :config
+  ((width 64) (vocab 128) (context-length 512) (block-count 1))
+  :schedule ((stride 2))
+  :blocks ((head :weight output)))

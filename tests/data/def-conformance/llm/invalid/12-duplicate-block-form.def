@@ -1,0 +1,13 @@
+(llm-model
+  :version "1"
+  :name "duplicate-block"
+  :config
+  ((width 64) (vocab 128) (context-length 512) (block-count 1))
+  :schedule ((interval 1))
+  :blocks ((attention
+    :norm attn-norm :q q :k k :v v :out o)
+   (attention
+    :norm attn-norm :q q :k k :v v :out o)
+   (ffn-dense
+    :norm ffn-norm :gate g :up u :down d)
+   (head :weight output)))

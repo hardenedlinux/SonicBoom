@@ -1,0 +1,8 @@
+; The config block must declare width, vocab, context-length and block-count.
+(llm-model
+  :version "1"
+  :name "missing-width"
+  :config
+  ((vocab 128) (context-length 512) (block-count 1))
+  :schedule ((interval 1))
+  :blocks ((head :weight output)))

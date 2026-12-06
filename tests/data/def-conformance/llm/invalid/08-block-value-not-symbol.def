@@ -1,0 +1,10 @@
+; A block slot names a weight; a number is not a weight name.
+(llm-model
+  :version "1"
+  :name "number-slot"
+  :config
+  ((width 64) (vocab 128) (context-length 512) (block-count 1))
+  :schedule ((interval 1))
+  :blocks ((attention
+    :norm 1 :q attn-q :k attn-k :v attn-v :out attn-out)
+   (head :weight output)))

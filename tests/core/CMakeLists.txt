@@ -87,6 +87,19 @@ target_compile_definitions(test_model_def PRIVATE
   SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
 boom_add_cpp_test(test_model_def)
 
+# The LLM `.def` conformance suite (docs/model-definitions.md, "LLM model
+# definitions"): the corpus under tests/data/def-conformance/llm always runs;
+# the recipe-identity check against the C++ path runs when the Qwen3.6
+# checkpoint is configured through the environment at run time, and the suite
+# reports a skip otherwise.
+add_executable(test_llm_def test_llm_def.cpp)
+target_link_libraries(test_llm_def PRIVATE sonicboom)
+target_compile_definitions(test_llm_def PRIVATE
+  SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+boom_add_cpp_test(test_llm_def)
+set_tests_properties(test_llm_def PROPERTIES
+  SKIP_RETURN_CODE 77 LABELS model)
+
 # test_clip_grad_norm exercises the fused device kernels directly when the
 # library was built with CUDA (the internal kernel header is CUDA-only).
 if(SONICBOOM_USE_CUDA)

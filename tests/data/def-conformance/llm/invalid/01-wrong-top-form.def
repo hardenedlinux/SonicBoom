@@ -1,0 +1,7 @@
+; The document's top form must be (llm-model ...).
+(model-def
+  :version 1
+  :name "wrong"
+  :inputs ((x float32 (2 3)))
+  :outputs ((y float32 (2 3)))
+  :body ((relu x)))

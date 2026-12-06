@@ -1,0 +1,9 @@
+(llm-model
+  :version "1"
+  :name "unknown-block"
+  :config
+  ((width 64) (vocab 128) (context-length 512) (block-count 1))
+  :schedule ((interval 1))
+  :blocks ((mamba
+    :norm attn-norm)
+   (head :weight output)))

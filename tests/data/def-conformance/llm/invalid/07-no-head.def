@@ -1,0 +1,8 @@
+(llm-model
+  :version "1"
+  :name "no-head"
+  :config
+  ((width 64) (vocab 128) (context-length 512) (block-count 1))
+  :schedule ((interval 1))
+  :blocks ((attention
+    :norm attn-norm :q q :k k :v v :out o)))

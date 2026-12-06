@@ -1,0 +1,16 @@
+(llm-model
+  :version "1"
+  :name "unknown-key"
+  :config
+  ((width 64) (vocab 128) (context-length 512) (block-count 1))
+  :schedule ((interval 1))
+  :blocks ((attention
+    :norm attn-norm
+    :q    attn-q
+    :k    attn-k
+    :v    attn-v
+    :out  attn-out
+    :bias attn-bias)
+   (ffn-dense
+    :norm ffn-norm :gate ffn-gate :up ffn-up :down ffn-down)
+   (head :weight output)))

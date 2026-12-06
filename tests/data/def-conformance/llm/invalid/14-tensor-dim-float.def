@@ -1,0 +1,9 @@
+; (tensor-dim) only produces an integer config value.
+(llm-model
+  :version "1"
+  :name "tensor-dim-float"
+  :config
+  ((width 64) (vocab 128) (context-length 512) (block-count 1)
+   (score-scale (tensor-dim "token_embd.weight" 1)))
+  :schedule ((interval 1))
+  :blocks ((head :weight output)))

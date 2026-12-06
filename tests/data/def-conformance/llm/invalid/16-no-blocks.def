@@ -1,0 +1,6 @@
+(llm-model
+  :version "1"
+  :name "no-blocks"
+  :config
+  ((width 64) (vocab 128) (context-length 512) (block-count 1))
+  :schedule ((interval 1)))
