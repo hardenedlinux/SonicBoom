@@ -293,8 +293,9 @@ void fuse_flash_attention(Graph& g) {
       nodes.reserve(g.nodes.size() - 5);
       for (std::size_t x = 0; x < g.nodes.size(); ++x) {
         if (x == i || x == j || x == l || x == s || x == p) continue;
+        // f is built once; copy it so the move never sits in the loop.
         if (x == m)
-          nodes.push_back(std::move(f));
+          nodes.push_back(f);
         else
           nodes.push_back(std::move(g.nodes[x]));
       }
