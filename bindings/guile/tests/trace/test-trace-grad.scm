@@ -125,6 +125,12 @@ limited by H, not by the storage precision."
 (test-assert "grad div"       (grad-ok? (lambda (a b) (weighted (div a b))) (list a23 pos23) '(0 1)))
 (test-assert "grad neg"       (grad-ok? (lambda (a) (weighted (neg a))) (list a23) '(0)))
 (test-assert "grad matmul"    (grad-ok? (lambda (a m) (weighted (matmul a m))) (list a23 m32) '(0 1)))
+(test-assert "grad lora-linear (adapter factors)"
+  (grad-ok? (lambda (w a b)
+              (weighted (lora-linear (probe '(3 4) 'float64) w a b 0.5)))
+            (list (probe '(4 4) 'float64) (probe '(4 2) 'float64)
+                  (probe '(2 4) 'float64))
+            '(1 2)))
 (test-assert "grad relu"      (grad-ok? (lambda (a) (weighted (relu a))) (list a23) '(0)))
 (test-assert "grad sum (all)" (grad-ok? (lambda (a) (mul (sum a) (sum a))) (list a23) '(0)))
 (test-assert "grad sum (axis 0)"
@@ -256,6 +262,15 @@ limited by H, not by the storage precision."
   (grad-ok? (lambda (x) (mul (mean x) (mean x))) (list x34) '(0)))
 (test-assert "grad mean (axis 1)"
   (grad-ok? (lambda (x) (weighted (mean x #:axes '(1)))) (list x34) '(0)))
+(test-assert "grad sin"     (grad-ok? (lambda (x) (weighted (tsin x))) (list x34) '(0)))
+(test-assert "grad cos"     (grad-ok? (lambda (x) (weighted (tcos x))) (list x34) '(0)))
+(test-assert "grad mish"    (grad-ok? (lambda (x) (weighted (mish x))) (list x34) '(0)))
+(test-assert "grad pad (asymmetric, per axis)"
+  (grad-ok? (lambda (x) (weighted (pad x '(1 0 2 1)))) (list x34) '(0)))
+(test-assert "grad repeat-interleave (axis 1)"
+  (grad-ok? (lambda (x) (weighted (repeat-interleave x 3 1))) (list x34) '(0)))
+(test-assert "grad repeat-interleave (axis 0)"
+  (grad-ok? (lambda (x) (weighted (repeat-interleave x 2 0))) (list x34) '(0)))
 (test-assert "grad softmax"     (grad-ok? (lambda (x) (weighted (softmax x 1))) (list x34) '(0)))
 (test-assert "grad log-softmax" (grad-ok? (lambda (x) (weighted (log-softmax x 1))) (list x34) '(0)))
 (test-assert "grad index-select / embedding (repeated ids accumulate)"
@@ -284,6 +299,15 @@ limited by H, not by the storage precision."
 (test-assert "grad layer-norm (x, gamma, beta)"
   (grad-ok? (lambda (x g b) (weighted (layer-norm x g b)))
             (list x34 (t '(1.0 0.5 -0.3 2.0)) (t '(0.1 0.0 -0.2 0.3))) '(0 1 2)))
+(test-assert "grad layer-norm primitive (x, gamma, beta)"
+  (grad-ok? (lambda (x g b) (weighted (layer-norm-prim x g b)))
+            (list x34 (t '(1.0 0.5 -0.3 2.0)) (t '(0.1 0.0 -0.2 0.3))) '(0 1 2)))
+(test-assert "grad layer-norm primitive (x only)"
+  (grad-ok? (lambda (x) (weighted (layer-norm-prim x))) (list x34) '(0)))
+(test-assert "grad l2-normalize (axis 1)"
+  (grad-ok? (lambda (x) (weighted (l2-normalize x))) (list x34) '(0)))
+(test-assert "grad l2-normalize (axis 0)"
+  (grad-ok? (lambda (x) (weighted (l2-normalize x #:axis 0))) (list x34) '(0)))
 (test-assert "grad rms-norm (x, gamma)"
   (grad-ok? (lambda (x g) (weighted (rms-norm x g))) (list x34 (t '(1.0 0.5 -0.3 2.0))) '(0 1)))
 (test-assert "grad cross-entropy (logits)"

@@ -265,13 +265,13 @@ PyTorch: torch.broadcast_shapes"
     a))
 
 (define (layer-norm-prim-type types attrs)
-  (let ((t (car types)) (shape (cdr t)))
+  (let* ((t (car types)) (shape (cdr t)))
     (unless (pair? shape) (error "layer_norm: expected a non-scalar input"))
     (normalize-axis (attr-ref attrs 'axis -1) (length shape))
     t))
 
 (define (l2-normalize-type types attrs)
-  (let ((t (car types)) (shape (cdr t)))
+  (let* ((t (car types)) (shape (cdr t)))
     (unless (pair? shape) (error "l2_normalize: expected a non-scalar input"))
     (normalize-axis (attr-ref attrs 'axis -1) (length shape))
     t))
@@ -1212,7 +1212,114 @@ PyTorch: none"
          (kept (map (lambda (d i) (if (memv i axes) 1 d)) in-shape (iota rank))))
     (list (e 'expand (list (e 'reshape (list g) `((shape ,(apply ints kept)))))
              `((shape ,(apply ints in-shape)))))))
-(define (no-grad e shape ins out g attrs) (map (lambda (x) #f) ins))
+(define (grad-sin e shape ins out g attrs dtype)
+  (list (e 'mul (list g (e 'cos (list (car ins)) '())) '())))
+(define (grad-cos e shape ins out g attrs dtype)
+  (list (e 'mul (list g (e 'neg (list (e 'sin (list (car ins)) '())) '())) '())))
+(define (grad-mish e shape ins out g attrs dtype)
+  ;; d/dx x*tanh(softplus(x)) = t + x*(1 - t^2)*sigmoid(x),
+  ;; t = tanh(softplus(x)); sigmoid is written from exp and div.
+  (let* ((x (car ins))
+         (ex (e 'exp (list x) '()))
+         (enx (e 'exp (list (e 'neg (list x) '())) '()))
+         (sp (e 'log (list (e 'add (list ex 1) '())) '()))
+         (t (e 'tanh (list sp) '()))
+         (sig (e 'div (list 1 (e 'add (list 1 enx) '())) '()))
+         (t2 (e 'mul (list t t) '()))
+         (omt (e 'sub (list 1 t2) '()))
+         (term (e 'mul (list (e 'mul (list x omt) '()) sig) '())))
+    (list (e 'mul (list g (e 'add (list t term) '())) '()))))
+(define (grad-pad e shape ins out g attrs dtype)
+  ;; The adjoint of a constant pad is the interior slice of the upstream
+  ;; gradient: the padded positions have no input behind them.
+  (let* ((in-shape (shape (car ins)))
+         (pads (attr-ref attrs 'pads '()))
+         (rank (length in-shape)))
+    (list (let loop ((axis 0) (g g))
+            (if (= axis rank)
+                g
+                (let ((begin (list-ref pads axis))
+                      (dim (list-ref in-shape axis)))
+                  (loop (+ axis 1)
+                        (if (and (= begin 0)
+                                 (= 0 (list-ref pads (+ axis rank))))
+                            g
+                            (e 'slice (list g)
+                               `((axis (int ,axis)) (start (int ,begin))
+                                 (end (int ,(+ begin dim)))))))))))))
+(define (grad-repeat-interleave e shape ins out g attrs dtype)
+  ;; The output axis holds REPEATS ascending copies of each input position;
+  ;; the adjoint splits it into (position, copy) axes and sums over the copy
+  ;; axis in ascending order (a deterministic segment sum).
+  (let* ((in-shape (shape (car ins)))
+         (r (attr-ref attrs 'repeats 1))
+         (axis (attr-ref attrs 'axis 0))
+         (split (append (take in-shape axis)
+                        (list (list-ref in-shape axis) r)
+                        (drop in-shape (+ axis 1)))))
+    (list (e 'reduce_sum
+             (list (e 'reshape (list g) `((shape ,(apply ints split)))))
+             `((axes ,(apply ints (list (+ axis 1)))) (keepdims (int 0)))))))
+
+(define (grad-layer-norm-prim e shape ins out g attrs dtype)
+  ;; y = (x - mu) * inv * w + b, over the axes from AXIS on, biased variance.
+  ;; The three-term form is the standard layer-norm adjoint:
+  ;;   dx = inv * (ghat - mean_n(ghat) - xhat * mean_n(ghat * xhat))
+  ;; with ghat = g * w and mean_n over the normalised axes (keepdims).
+  (let* ((x (car ins))
+         (w (and (> (length ins) 1) (cadr ins)))
+         (b (and (> (length ins) 2) (caddr ins)))
+         (rank (length (shape x)))
+         (axis (normalize-axis (attr-ref attrs 'axis -1) rank))
+         (eps (attr-ref attrs 'epsilon 1e-5))
+         (norm-axes (iota (- rank axis) axis))
+         (lead-axes (iota axis))
+         (mean-n (lambda (t)
+                   (e 'reduce_mean (list t)
+                      `((axes ,(apply ints norm-axes)) (keepdims (int 1))))))
+         (sum-lead (lambda (t)
+                     (if (null? lead-axes)
+                         t
+                         (e 'reduce_sum (list t)
+                            `((axes ,(apply ints lead-axes))
+                              (keepdims (int 0)))))))
+         (mu (mean-n x))
+         (xc (e 'sub (list x mu) '()))
+         (var (mean-n (e 'mul (list xc xc) '())))
+         (inv (e 'div (list 1 (e 'sqrt (list (e 'add (list var eps) '())) '()))
+                   '()))
+         (xhat (e 'mul (list xc inv) '()))
+         (ghat (if w (e 'mul (list g w) '()) g))
+         (g1 (e 'sub (list ghat (mean-n ghat)) '()))
+         (g2 (e 'mul (list xhat
+                           (mean-n (e 'mul (list ghat xhat) '())))
+                 '()))
+         (gx (e 'mul (list inv (e 'sub (list g1 g2) '())) '())))
+    (append (list gx)
+            (if w (list (sum-lead (e 'mul (list g xhat) '()))) '())
+            (if b (list (sum-lead g)) '()))))
+(define (grad-l2-normalize e shape ins out g attrs dtype)
+  ;; y = x / max(||x||, eps) over AXIS. Above the clamp the adjoint removes
+  ;; the radial component; at or below it the denominator is the constant eps.
+  (let* ((x (car ins))
+         (rank (length (shape x)))
+         (axis (normalize-axis (attr-ref attrs 'axis -1) rank))
+         (eps (attr-ref attrs 'epsilon 1e-12))
+         (axes (list axis))
+         (sum-keep (lambda (t)
+                     (e 'reduce_sum (list t)
+                        `((axes ,(apply ints axes)) (keepdims (int 1))))))
+         (sq (sum-keep (e 'mul (list x x) '())))
+         (norm (e 'sqrt (list sq) '()))
+         (above (e 'greater (list norm eps) '()))
+         (proj (sum-keep (e 'mul (list g out) '())))
+         (radial (e 'div (list (e 'sub (list g (e 'mul (list out proj) '())) '())
+                               norm)
+                    '()))
+         (clamped (e 'div (list g eps) '())))
+    (list (e 'where (list above radial clamped) '()))))
+
+(define (no-grad e shape ins out g attrs dtype) (map (lambda (x) #f) ins))
 
 ;; Gradient rules see forward values through SHAPE only. Zero blocks take their
 ;; dtype from the incoming gradient G, which has the output's dtype (and, for
@@ -1264,19 +1371,19 @@ PyTorch: none"
     (gelu      1 ,(float-unary-type 'gelu) ,(unary-kernel gelu-tanh) "aten::gelu"
                ,grad-gelu #t)
     (sin       1 ,(float-unary-type 'sin) ,(unary-kernel sin) "aten::sin"
-               ,no-grad #t)
+               ,grad-sin #t)
     (cos       1 ,(float-unary-type 'cos) ,(unary-kernel cos) "aten::cos"
-               ,no-grad #t)
+               ,grad-cos #t)
     (mish      1 ,(float-unary-type 'mish) ,(unary-kernel mish!) "aten::mish"
-               ,no-grad #t)
+               ,grad-mish #t)
     (conv1d    (2 3) ,conv1d-type ,conv1d-kernel "aten::conv1d" ,no-grad #f)
-    (pad       1 ,pad-type ,pad-kernel "aten::constant_pad_nd" ,no-grad #f)
+    (pad       1 ,pad-type ,pad-kernel "aten::constant_pad_nd" ,grad-pad #f)
     (repeat_interleave 1 ,repeat-interleave-type ,repeat-interleave-kernel
-               "aten::repeat_interleave" ,no-grad #f)
+               "aten::repeat_interleave" ,grad-repeat-interleave #f)
     (layer_norm (1 2 3) ,layer-norm-prim-type ,layer-norm-prim-kernel
-               "aten::layer_norm" ,no-grad #f)
+               "aten::layer_norm" ,grad-layer-norm-prim #f)
     (l2_normalize 1 ,l2-normalize-type ,l2-normalize-kernel
-               "aten::linalg_vector_norm" ,no-grad #f)
+               "aten::linalg_vector_norm" ,grad-l2-normalize #f)
     (reduce_max 1 ,reduce-type ,(reduce-with -inf.0 max (lambda (x n) x)) "aten::amax"
                ,grad-reduce-max #f)
     (reduce_mean 1 ,reduce-type ,(reduce-with 0 + (lambda (x n) (/ x n))) "aten::mean.dim"

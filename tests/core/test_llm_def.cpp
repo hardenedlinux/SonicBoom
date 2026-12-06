@@ -22,14 +22,17 @@
 // consults.
 //
 // When SONICBOOM_QWEN36_GGUF names the Qwen3.6-35B-A3B checkpoint, the suite
-// also expands models_def/qwen3.6-35b-a3b/model.def and requires the result to
+// expands models_def/qwen3.6-35b-a3b/model.def and requires the result to
 // equal, field for field, the recipe the C++ architecture code builds for the
 // same file. That equality is what makes the definition a replacement for the
 // emitter: the emitter consumes only the recipe. The same run then loads the
 // model again with SONICBOOM_MODEL_DEF set and requires the loader to install
-// the expanded recipe as the override.
+// the expanded recipe as the override. SONICBOOM_QWEN05_GGUF does the same for
+// models_def/qwen2.5-0.5b-instruct; a file without output.weight ties its head,
+// which the C++ Qwen2 recipe does not express, so the head fields are compared
+// against the tie rule instead.
 //
-// Skips (exit 77) when the model is not configured.
+// Skips (exit 77) when no model is configured.
 
 #include <sonicboom/gguf/reader.h>
 #include <sonicboom/model/llm_def.h>
@@ -178,7 +181,7 @@ void compare_ffn(const sbm::FeedForward& a, const sbm::FeedForward& b,
 }
 
 void compare_recipes(const sbm::Recipe& a, const sbm::Recipe& b,
-                     const std::string& w) {
+                     const std::string& w, bool compare_head = true) {
   check(a.width == b.width, w + ": width");
   check(a.vocab == b.vocab, w + ": vocab");
   check(a.context_length == b.context_length, w + ": context_length");
@@ -190,9 +193,18 @@ void compare_recipes(const sbm::Recipe& a, const sbm::Recipe& b,
           w + ": per_layer_input width");
   check(a.caches == b.caches, w + ": caches");
   check(a.states == b.states, w + ": states");
-  check(a.head.weight == b.head.weight, w + ": head weight");
-  check(a.head.type == b.head.type, w + ": head type");
-  check(a.head.softcap == b.head.softcap, w + ": head softcap");
+  if (compare_head) {
+    check(a.head.weight == b.head.weight, w + ": head weight");
+    check(a.head.type == b.head.type, w + ": head type");
+    check(a.head.softcap == b.head.softcap, w + ": head softcap");
+  } else {
+    // The C++ Qwen2 path hardcodes an untied head; a file that omits
+    // output.weight ties it instead, and only the definition says so.
+    check(a.head.weight == sbm::WeightSlot::Output,
+          w + ": C++ head is untied");
+    check(b.head.weight == sbm::WeightSlot::TokenEmbd,
+          w + ": def head is tied");
+  }
   check(a.blocks.size() == b.blocks.size(), w + ": block count");
   if (a.blocks.size() != b.blocks.size()) return;
   for (std::size_t l = 0; l < a.blocks.size(); ++l) {
@@ -220,13 +232,12 @@ void compare_recipes(const sbm::Recipe& a, const sbm::Recipe& b,
 
 // ------------------------------------------------- model-gated expansion -----
 
-void test_model(const fs::path& src) {
-  const char* gguf = std::getenv("SONICBOOM_QWEN36_GGUF");
-  if (!gguf || !*gguf) {
-    std::printf("test_llm_def: no SONICBOOM_QWEN36_GGUF, "
-                "model-gated checks skipped\n");
-    return;
-  }
+// Expand the definition in DEFDIR against the checkpoint named by VAR and
+// compare it with the C++ recipe for the same file. Returns whether the
+// checkpoint was configured.
+bool test_model_against(const char* var, const fs::path& defdir) {
+  const char* gguf = std::getenv(var);
+  if (!gguf || !*gguf) return false;
 
   // The C++ path must be what loads by default: no definition in the
   // environment, no override on the model.
@@ -235,46 +246,59 @@ void test_model(const fs::path& src) {
   check(reader.has_value(),
         std::string("cannot read ") + gguf +
             (reader ? "" : ": " + reader.error().message));
-  if (!reader) return;
+  if (!reader) return true;
 
   auto model = sbm::load_gemma4(*reader);
   check(model.has_value(),
         std::string("cannot load ") + gguf +
             (model ? "" : ": " + model.error()));
-  if (!model) return;
+  if (!model) return true;
   check(!model->recipe_override,
         "the default load installed a recipe override");
 
-  const fs::path dir = src / "models_def/qwen3.6-35b-a3b";
-  const std::string def = read_file(dir / "model.def");
-  const std::string map = read_file(dir / "weights.map");
-  check(!def.empty(), "model.def is missing or empty");
-  check(!map.empty(), "weights.map is missing or empty");
+  const std::string def = read_file(defdir / "model.def");
+  const std::string map = read_file(defdir / "weights.map");
+  check(!def.empty(), defdir.filename().string() + ": model.def missing");
+  check(!map.empty(), defdir.filename().string() + ": weights.map missing");
 
   auto expanded = sbm::expand_llm_def(def, map, *reader, *model);
-  check(expanded.has_value(),
-        "expansion failed" + (expanded ? "" : ": " + expanded.error()));
+  check(expanded.has_value(), defdir.filename().string() +
+                                  ": expansion failed" +
+                                  (expanded ? "" : ": " + expanded.error()));
   if (expanded) {
-    compare_recipes(sbm::recipe_for(*model), *expanded, "expanded vs C++");
-    std::printf("  %zu blocks, recipe identical to the C++ path\n",
-                expanded->blocks.size());
+    // A file without output.weight ties the head to the token embedding; the
+    // C++ recipe cannot express that (it always names an untied head), so only
+    // the head fields are exempt from the equality check.
+    const bool file_ties_head = reader->tensor("output.weight") == nullptr;
+    const std::string label = defdir.filename().string();
+    const int before = g_failures;
+    compare_recipes(sbm::recipe_for(*model), *expanded,
+                    label + ": expanded vs C++", !file_ties_head);
+    if (g_failures == before)
+      std::printf("  %s: %zu blocks, recipe matches the C++ path%s\n",
+                  label.c_str(), expanded->blocks.size(),
+                  file_ties_head ? " (head tied only in the definition)" : "");
   }
 
   // The same definition through the loader's opt-in seam: SONICBOOM_MODEL_DEF
   // selects the directory, the loader installs the expanded recipe, and every
   // consumer of the model then sees it.
-  const std::string sel = dir.string();
+  const std::string sel = defdir.string();
   ::setenv("SONICBOOM_MODEL_DEF", sel.c_str(), 1);
   auto applied = sbm::maybe_apply_llm_def(*reader, *model);
   check(applied.has_value(),
-        "the loader's model-definition seam failed" +
+        defdir.filename().string() + ": the loader's model-definition seam "
+                                      "failed" +
             (applied ? "" : ": " + applied.error()));
   check(model->recipe_override != nullptr,
-        "SONICBOOM_MODEL_DEF did not install a recipe override");
+        defdir.filename().string() +
+            ": SONICBOOM_MODEL_DEF did not install a recipe override");
   if (model->recipe_override && expanded)
     compare_recipes(sbm::recipe_for(*model), *expanded,
-                    "loader override vs expanded");
+                    defdir.filename().string() + ": loader override vs "
+                                                  "expanded");
   ::unsetenv("SONICBOOM_MODEL_DEF");
+  return true;
 }
 
 } // namespace
@@ -290,14 +314,16 @@ int main() {
     return 1;
   }
 
-  test_model(src);
+  bool ran = test_model_against("SONICBOOM_QWEN36_GGUF",
+                                src / "models_def/qwen3.6-35b-a3b");
+  ran |= test_model_against("SONICBOOM_QWEN05_GGUF",
+                            src / "models_def/qwen2.5-0.5b-instruct");
   if (g_failures != 0) {
     std::fprintf(stderr, "test_llm_def FAILED: %d check(s)\n", g_failures);
     return 1;
   }
 
-  const char* gguf = std::getenv("SONICBOOM_QWEN36_GGUF");
-  if (!gguf || !*gguf) {
+  if (!ran) {
     std::printf("test_llm_def SKIP (no model configured)\n");
     return 77;
   }

@@ -61,22 +61,39 @@
 
 ;;; --- adjoints ----------------------------------------------------------------------
 ;;
-;;; (adjoint op emit multi shape ins out g attrs) -> list of input gradients
-;;; (#f for inputs that carry none), in the forward op's input order. MULTI
-;;; records a node with several results and returns their symbolic values; its
-;;; result types are declared here because the op table describes single-result
-;;; ops only.
+;;; (adjoint op emit multi shape ins out g attrs needs?) -> list of input
+;;; gradients (#f for inputs that carry none), in the forward op's input order.
+;;; MULTI records a node with several results and returns their symbolic
+;;; values; its result types are declared here because the op table describes
+;;; single-result ops only. NEEDS? says whether a named value continues
+;;; backwards, so an adjoint can skip a result no one consumes: a fused
+;;; backward writes every result it declares, and the device graph allocates
+;;; each one, so a frozen operand's gradient would cost its full size.
 
-(define (adjoint op emit multi shape ins out g attrs)
+(define (adjoint op emit multi shape ins out g attrs needs?)
   (define (generic)
     (let ((rule (op-gradient op)))
       (unless rule (error "backward!: no adjoint rule for op" op))
       (rule emit shape ins out g attrs dtype-of)))
   (case op
     ((matmul)
-     (let ((a (car ins)) (b (cadr ins)))
-       (multi 'matmul_bwd (list a b g) '()
-              (list (sym-type a) (sym-type b)))))
+     (let* ((a (car ins)) (b (cadr ins))
+            (da? (needs? (sym-name a)))
+            (db? (needs? (sym-name b))))
+       (cond
+        ((and da? db?)
+         (multi 'matmul_bwd (list a b g) '()
+                (list (sym-type a) (sym-type b))))
+        ;; One operand is frozen: its gradient would only fill a buffer no one
+        ;; reads, so compute the other half as a plain product.
+        (da? (list (emit 'matmul
+                         (list g (emit 'permute (list b) '((dims (ints 1 0)))))
+                         '())
+                   #f))
+        (db? (list #f (emit 'matmul
+                             (list (emit 'permute (list a) '((dims (ints 1 0)))) g)
+                             '())))
+        (else (list #f #f)))))
     ((softmax)
      ;; The backward needs the forward softmax output, not the logits.
      (list (emit 'softmax_bwd (list out g) attrs)))
@@ -96,14 +113,17 @@
             (list (sym-type (car ins)) (sym-type (cadr ins)))))
     ((index_select)
      ;; A row gather is an embedding: the table's gradient is embedding_bwd's
-     ;; result (the ids carry no gradient).
+     ;; result (the ids carry no gradient). A frozen table has none, and the
+     ;; scatter would only build a vocab-sized buffer no one reads.
      (if (= 0 (attr-ref attrs 'axis 0))
-         (let* ((table (car ins))
-                (ids (cadr ins))
-                (vocab (car (sym-shape table))))
-           (list (emit 'embedding_bwd (list ids g)
-                       `((vocab (int ,vocab))))
-                 #f))
+         (let ((table (car ins)))
+           (if (needs? (sym-name table))
+               (let ((ids (cadr ins))
+                     (vocab (car (sym-shape table))))
+                 (list (emit 'embedding_bwd (list ids g)
+                             `((vocab (int ,vocab))))
+                       #f))
+               (list #f #f)))
          (generic)))
     (else (generic))))
 
@@ -185,7 +205,7 @@ grad slot when it is replayed."
                       (multi (lambda (op args attrs out-types)
                                (apply-op-multi op args attrs out-types)))
                       (locals (adjoint (gnode-op g) emit multi shape-of ins out
-                                       (car entry) (gnode-attrs g))))
+                                       (car entry) (gnode-attrs g) needs-grad?)))
                  (for-each
                   (lambda (in local i)
                     (when (and local (needs-grad? (sym-name in)))

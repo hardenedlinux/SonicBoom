@@ -13,7 +13,7 @@
   #:use-module (sonicboom trace tensor)
   #:use-module (sonicboom trace symbolic)
   #:export (softmax log-softmax layer-norm rms-norm cross-entropy embedding
-            linear causal-mask))
+            linear lora-linear causal-mask))
 
 (define (last-axis x) (- (length (shape-of x)) 1))
 
@@ -156,6 +156,37 @@ Example:
 PyTorch: torch.nn.functional.linear"
   (add (matmul x w) b))
 
+(define (lora-linear x w a b scale)
+  "The low-rank adaptation of the linear map X @ W^T + B (B absent).
+
+W is the frozen base weight [out, in] in nn.Linear's stored layout; A [in,
+rank] and B [rank, out] are the adapter factors. When the caller passes W as a
+plain ctensor (not a leaf) and A and B as leaves, the traced training graph
+differentiates only the adapter and leaves the base frozen.
+Args:
+  x: the input tensor [n, in].
+  w: the frozen base weight [out, in].
+  a: the down factor [in, rank].
+  b: the up factor [rank, out].
+  scale: a host number, usually alpha / rank.
+Returns: a tensor [n, out].
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace layers))
+  (ctensor->nested (lora-linear (list->ctensor '((1.0 1.0)))
+                                (list->ctensor '((1.0 1.0)))
+                                (list->ctensor '((0.5) (0.5)))
+                                (list->ctensor '((1.0)))
+                                1.0))
+  => ((3.0))
+PyTorch: none
+Note: peft.tuners.lora.LoraLayer.forward is the nearest form; it scales the
+update by lora_alpha / r. SCALE is
+passed in explicitly here so the traced graph has no hidden constant. The base
+product is written W @ X^T transposed, so no weight-sized transpose is
+materialised."
+  (add (transpose (matmul w (transpose x)))
+       (mul (matmul (matmul x a) b) scale)))
+
 (define (causal-mask n)
   "A constant lower-triangular boolean mask.
 
@@ -175,4 +206,4 @@ boolean."
                 (append-map (lambda (i) (map (lambda (j) (<= j i)) (iota n))) (iota n))))
 
 (for-each trace-pure (list softmax log-softmax layer-norm rms-norm cross-entropy
-                           embedding linear))
+                           embedding linear lora-linear))

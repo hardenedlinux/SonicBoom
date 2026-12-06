@@ -182,8 +182,9 @@ const BlockForm* find_block(const LlmDef& def, const std::string& kind) {
 // the emitter reads.
 const char* const kGdnKeys[] = {"norm",  "qkv",  "gate",    "beta",       "alpha",
                                 "out",   "conv", "dt",      "decay",      "state-norm"};
-const char* const kAttentionKeys[] = {"norm", "q", "k", "v", "out", "q-norm",
-                                      "k-norm"};
+const char* const kAttentionKeys[] = {"norm", "q",   "k",   "v",      "out",
+                                      "q-bias", "k-bias", "v-bias",
+                                      "q-norm", "k-norm"};
 const char* const kDenseKeys[] = {"norm", "gate", "up", "down"};
 const char* const kMoeKeys[] = {"norm",  "router", "gate", "up", "down",
                                 "shared-gate", "shared-up", "shared-down",
@@ -1076,6 +1077,26 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
           !quant_projection(ctx, at_form->slots.at("out"),
                             WeightSlot::AttnOutput, l, q_width, d, &a.out))
         return std::unexpected(ctx.err);
+      // A model with attention biases names them per projection; each is an
+      // f32 vector as wide as its projection's output.
+      if (at_form->slots.count("q-bias")) {
+        if (!check_f32(ctx, at_form->slots.at("q-bias"), WeightSlot::AttnQBias,
+                       l, output_gate ? 2 * q_width : q_width))
+          return std::unexpected(ctx.err);
+        a.q.bias = WeightSlot::AttnQBias;
+      }
+      if (at_form->slots.count("k-bias")) {
+        if (!check_f32(ctx, at_form->slots.at("k-bias"), WeightSlot::AttnKBias,
+                       l, kv_width))
+          return std::unexpected(ctx.err);
+        a.k.bias = WeightSlot::AttnKBias;
+      }
+      if (at_form->slots.count("v-bias")) {
+        if (!check_f32(ctx, at_form->slots.at("v-bias"), WeightSlot::AttnVBias,
+                       l, kv_width))
+          return std::unexpected(ctx.err);
+        a.v.bias = WeightSlot::AttnVBias;
+      }
       a.qk_norm = qk_norm;
       a.v_norm = v_norm;
       a.output_gate = output_gate;

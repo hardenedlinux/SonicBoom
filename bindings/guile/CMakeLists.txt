@@ -230,6 +230,18 @@ if(GUILE_EXECUTABLE)
             -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-compile.scm)
 
+  # guile-trace-grad checks every gradient rule against central finite
+  # differences in double precision, including the Transformer ops and the
+  # LoRA adapter, and that the XOR training loop converges from one traced
+  # graph. It is pure Scheme: no shared library, no device.
+  add_test(
+    NAME guile-trace-grad
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/trace/test-trace-grad.scm)
+
   # guile-trace-lower lowers a traced forward graph onto the S-Expr v0.1
   # vocabulary and executes it through libsonicboom.so (`run-s-expr`); same
   # shared-library dependency as guile-nn.
@@ -498,7 +510,8 @@ if(GUILE_EXECUTABLE)
       guile-model guile-checkpoint guile-explain guile-param
       guile-executable guile-executable-parameters guile-executable-lifetime
       guile-model-binding guile-model-concurrency guile-executable-cache
-      guile-compile guile-trace-lower guile-train-tiny test_adamw_lr_input
+      guile-compile guile-trace-grad guile-trace-lower guile-train-tiny
+      test_adamw_lr_input
       guile-nn-trace guile-serve-http guile-serve-units guile-cpp-e2e)
     if(TEST ${_quick_test})
       set_tests_properties(${_quick_test} PROPERTIES LABELS quick)

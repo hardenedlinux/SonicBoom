@@ -178,6 +178,22 @@
   (test-equal "load-model keeps the path" f32-path (weights-path store))
   (test-assert "an explicit wrong format is an error"
                (guard-error (lambda () (load-model f32-path #:format 'gguf))))
+  (test-equal "weight-tensor copies an f32 entry"
+    w-values (ctensor->list (weight-tensor store "w")))
+  (test-equal "weight-tensor keeps the stored shape"
+    '(3 2) (ctensor-shape (weight-tensor store "w")))
+  (test-assert "weight-tensor names a missing entry"
+             (guard-error (lambda () (weight-tensor store "absent"))))
+  (free-weights! store))
+
+(let ((store (load-model f16-path #:convert-to-f32? #t)))
+  (test-equal "weight-tensor converts an f16 entry with convert-to-f32?"
+    w-values (ctensor->list (weight-tensor store "w")))
+  (free-weights! store))
+
+(let ((store (load-model f16-path)))
+  (test-assert "weight-tensor refuses an unconverted f16 entry"
+               (guard-error (lambda () (weight-tensor store "w"))))
   (free-weights! store))
 
 ;;; --- 2. a compiled forward ---------------------------------------------------

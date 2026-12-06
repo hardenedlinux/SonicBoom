@@ -1,0 +1,59 @@
+; Qwen2.5-0.5B-Instruct (general.architecture = qwen2) as a model definition.
+;
+; The document form and every key below are specified in
+; docs/model-definitions.md, "LLM model definitions". The definition describes
+; the same per-layer structure the C++ recipe describes; the loader expands it
+; into that recipe and the emitter writes the same Boom IR program. The
+; tokenizer and chat template stay outside the graph (GGUF tokenizer metadata,
+; model README), not here.
+;
+; Qwen2.5 ties the lm head to the token embedding in the checkpoint, but the
+; GGUF conversion materializes the tied matrix as its own `output.weight`
+; (Q8_0), so this file's head is untied like the architecture's recipe. The
+; projections carry bias terms on Q/K/V (the output projection has none); the
+; biases are f32 vectors as wide as their projection's output.
+
+(llm-model
+  :version "1"
+  :name "qwen2.5-0.5b-instruct"
+
+  :config
+  ((width                (meta "qwen2.embedding_length"))
+   (vocab                (tensor-dim "token_embd.weight" 1))
+   (context-length       (meta "qwen2.context_length"))
+   (block-count          (meta "qwen2.block_count"))
+   (heads-q              (meta "qwen2.attention.head_count"))
+   (heads-kv             (meta "qwen2.attention.head_count_kv"))
+   ; key_length is written when the HF config carries an explicit head_dim;
+   ; Qwen2.5-0.5B leaves it to embedding_length / head_count (896 / 14 = 64).
+   (head-dim             (meta "qwen2.attention.key_length" 64))
+   ; The file writes no rope.dimension_count, and the Qwen2 recipe leaves the
+   ; field 0, which means the whole head rotates.
+   (rotary-dims          0)
+   (tied-head            #f)
+   (activation           silu)
+   ; 1/sqrt(head_dim), computed in float like the architecture's recipe does.
+   (score-scale          (inv-sqrt head-dim))
+   (feed-forward-length  (meta "qwen2.feed_forward_length")))
+
+  ; Every block is a full-attention block (interval 1 makes no layer
+  ; recurrent; Qwen2.5-0.5B has no sliding-window layers).
+  :schedule
+  ((interval 1))
+
+  :blocks
+  ((attention
+    :norm   attn-norm
+    :q      attn-q
+    :k      attn-k
+    :v      attn-v
+    :out    attn-output
+    :q-bias attn-q-bias
+    :k-bias attn-k-bias
+    :v-bias attn-v-bias)
+   (ffn-dense
+    :norm ffn-norm
+    :gate ffn-gate
+    :up   ffn-up
+    :down ffn-down)
+   (head :weight output)))

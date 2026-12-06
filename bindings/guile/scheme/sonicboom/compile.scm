@@ -52,7 +52,8 @@
   #:use-module (sonicboom trace graph)
   #:use-module (sonicboom trace symbolic)
   #:use-module (sonicboom trace device)
-  #:export (load-model weights? weights-path free-weights! reap-weights!
+  #:export (load-model weights? weights-path weight-tensor free-weights!
+            reap-weights!
             compile-forward compiled-forward?
             compiled-forward-memory-stats compiled-forward-backend
             free-compiled-forward! reap-compiled-forwards!
@@ -823,6 +824,51 @@ byte-count difference."
                       '())))
       (list (pointer->string (slot-ref dtype-slot)) shape
             (bytevector-u64-native-ref bytes-bv 0)))))
+
+(define (weight-tensor model name)
+  "One stored weight as a float32 ctensor over the store's host bytes.
+
+The bytes are the store's float32 form — the file's own bytes for an f32 entry,
+the converted bytes otherwise — so a store opened with #:convert-to-f32?
+supplies f16, bf16 and f64 entries. The ctensor views the store's host memory
+in place, without a copy, so the store must stay open while the ctensor is
+used; copy its data for an independent one. It is how a training graph
+receives a frozen base weight without the weight becoming a trained leaf.
+Args:
+  model: a weight store from load-model.
+  name: the stored tensor name.
+Returns: a float32 ctensor of the stored shape.
+Example:
+  (use-modules (sonicboom compile))
+  ;; With a store opened from a file that holds \"w\" as float32 [2]:
+  ;;   (ctensor->list (weight-tensor store \"w\")) => (1.0 2.0)
+PyTorch: none
+Note: safetensors.safe_open(...).get_tensor(...) is the nearest concept; a
+quantized GGUF entry has no float32 form and is reported by name and type, so
+open the store with #:convert-to-f32? for f16/bf16/f64."
+  (unless (weights? model)
+    (error "weight-tensor: not a weight store" model))
+  (let* ((entry (weight-entry-info model name))
+         (stored-type (car entry))
+         (shape (cadr entry))
+         (want (* (dtype-size 'float32) (shape-numel shape))))
+    (unless (or (string-ci=? stored-type "f32")
+                (weights-convert? model))
+      (error "weight-tensor: weight" name "is stored as" stored-type
+             "; open the model with #:convert-to-f32? #t to convert it"))
+    (let* ((data-slot (make-slot))
+           (bytes-bv (make-bytevector 8 0))
+           (err (make-slot)))
+      (sb-check! ((proc 'boom_weights_data_f32) (weights-ptr model)
+                  (string->pointer name) (slot-ptr data-slot)
+                  (bytevector->pointer bytes-bv) (slot-ptr err))
+                 err "weight-tensor")
+      (let ((got (bytevector-u64-native-ref bytes-bv 0)))
+        (unless (= got want)
+          (error "weight-tensor: weight" name "holds" got
+                 "float32 bytes in the store but its shape needs" want))
+        (bytevector->ctensor 'float32 shape
+                             (pointer->bytevector (slot-ref data-slot) got))))))
 
 (define (compile-cpu-exe text model params)
   "Compile TEXT for the CPU interpreter and bind MODEL's bytes as PARAMS'

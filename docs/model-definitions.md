@@ -506,7 +506,7 @@ weight the block reads; the logical name is resolved through `weights.map`.
 
 | form | key → weight slot |
 | --- | --- |
-| `attention` | `:norm`→AttnNorm, `:q`→AttnQ, `:k`→AttnK, `:v`→AttnV, `:out`→AttnOutput, `:q-norm`→AttnQNorm, `:k-norm`→AttnKNorm |
+| `attention` | `:norm`→AttnNorm, `:q`→AttnQ, `:k`→AttnK, `:v`→AttnV, `:out`→AttnOutput, `:q-bias`→AttnQBias, `:k-bias`→AttnKBias, `:v-bias`→AttnVBias, `:q-norm`→AttnQNorm, `:k-norm`→AttnKNorm |
 | `gdn` | `:norm`→AttnNorm, `:qkv`→GdnQkv, `:gate`→GdnGate, `:beta`→GdnBeta, `:alpha`→GdnAlpha, `:out`→GdnOut, `:conv`→GdnConv, `:dt`→GdnDt, `:decay`→GdnA, `:state-norm`→GdnNorm |
 | `ffn-dense` | `:norm`→FfnNorm, `:gate`→FfnGate, `:up`→FfnUp, `:down`→FfnDown |
 | `ffn-moe` | `:norm`→FfnNorm, `:router`→ExpertRouter, `:gate`/`:up`/`:down`→ExpertGate/Up/Down, `:shared-gate`/`:shared-up`/`:shared-down`→SharedGate/Up/Down, `:shared-gate-in`→SharedGateIn |
@@ -514,7 +514,9 @@ weight the block reads; the logical name is resolved through `weights.map`.
 
 The `gdn` block's `:norm` is the block's pre-mixer norm; `:conv`, `:dt`,
 `:decay` and `:state-norm` are the scan's f32 side inputs. A `qk-norm` config
-needs `:q-norm` and `:k-norm`; `shared-expert-ff > 0` needs the four shared
+needs `:q-norm` and `:k-norm`; a model with attention biases names
+`:q-bias`, `:k-bias` and `:v-bias`, each an f32 vector as wide as its
+projection's output; `shared-expert-ff > 0` needs the four shared
 keys. In a mixture of experts the router and the routed experts are one weight
 per block and one view per expert (the loader splits stacked tensors), so the
 form names them once.
@@ -558,6 +560,8 @@ the load with the definition's line and the disagreement. The reference model
 is `models_def/qwen3.6-35b-a3b/`, whose expansion is checked field for field
 against the C++ recipe and whose plans, token streams, pool sizes, speculative
 and prefix-reuse paths are checked identical to the C++ path.
+`models_def/qwen2.5-0.5b-instruct/` covers a dense Qwen2 with bias on the Q/K/V
+projections and the lm head tied to the token embedding.
 
 ### Conformance corpus
 
@@ -566,7 +570,8 @@ documents checked by `test_llm_def` through `llm_def_check`: the top-level form,
 the header, every config name and value form, the schedule forms, the block
 kinds and keys, and the required-form rules — all without a model file. A full
 expansion (metadata lookups, weight resolution, geometry) runs against a loaded
-model, which the test does when `SONICBOOM_QWEN36_GGUF` is configured.
+model, which the test does when `SONICBOOM_QWEN36_GGUF` or
+`SONICBOOM_QWEN05_GGUF` is configured.
 
 ## Errors
 
