@@ -1,0 +1,43 @@
+# Qwen3.6-35B-A3B: GGUF tensor name -> definition weight name.
+# One mapping per line, state_dict_name<TAB>logical_name. `{i}` is the block
+# index, substituted for every trunk block; a name a block form does not use is
+# never looked up, so a layer kind's tensors may be listed together.
+#
+# The tokenizer, chat template and generation defaults are GGUF metadata, not
+# graph weights; they are not listed here.
+
+# The output head (the embedding is read by the engine itself, not a block).
+output.weight	output
+
+# Trunk norms (shared by both layer kinds in this architecture).
+blk.{i}.attn_norm.weight	attn-norm
+blk.{i}.post_attention_norm.weight	ffn-norm
+
+# Full-attention blocks.
+blk.{i}.attn_q.weight	attn-q
+blk.{i}.attn_k.weight	attn-k
+blk.{i}.attn_v.weight	attn-v
+blk.{i}.attn_output.weight	attn-output
+blk.{i}.attn_q_norm.weight	attn-q-norm
+blk.{i}.attn_k_norm.weight	attn-k-norm
+
+# Gated DeltaNet blocks.
+blk.{i}.attn_qkv.weight	gdn-qkv
+blk.{i}.attn_gate.weight	gdn-gate
+blk.{i}.ssm_beta.weight	gdn-beta
+blk.{i}.ssm_alpha.weight	gdn-alpha
+blk.{i}.ssm_out.weight	gdn-out
+blk.{i}.ssm_conv1d.weight	gdn-conv
+blk.{i}.ssm_dt.bias	gdn-dt
+blk.{i}.ssm_a	gdn-a
+blk.{i}.ssm_norm.weight	gdn-norm
+
+# Mixture of experts (every block).
+blk.{i}.ffn_gate_inp.weight	expert-router
+blk.{i}.ffn_gate_exps.weight	expert-gate
+blk.{i}.ffn_up_exps.weight	expert-up
+blk.{i}.ffn_down_exps.weight	expert-down
+blk.{i}.ffn_gate_shexp.weight	shared-gate
+blk.{i}.ffn_up_shexp.weight	shared-up
+blk.{i}.ffn_down_shexp.weight	shared-down
+blk.{i}.ffn_gate_inp_shexp.weight	shared-gate-in
