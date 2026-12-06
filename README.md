@@ -100,6 +100,26 @@ another machine with the same GPU. Batched execution is not covered yet.
 
 Details: [docs/reproducibility.md](docs/reproducibility.md).
 
+## What's new in v0.1.1
+
+- **Numerics that depend on the model, not the clock.** Every autotuner
+  record is now classified neutral (the candidates write identical bytes) or
+  affecting (the choice changes arithmetic). Affecting picks come from a
+  table shipped for the GPU architecture, never from a timed race; only an
+  explicit offline run can retime them. Speculative decoding on and off now
+  produce bit-identical token streams under a cold, warm or read-only tune
+  cache and under a deliberately jittered tuner, on all three test models.
+- **The whole model in VRAM when it fits.** The expert pool sizes itself from
+  the free device memory after the non-expert weights and the KV cache; on a
+  card that holds every expert plus a 5% margin it becomes a preloaded,
+  non-streaming pool. The result is identical to streaming, and the choice is
+  logged.
+- **LoRA fine-tuning on the traced training pipeline.** A 0.5B decoder
+  fine-tunes on the 8 GB card with the base frozen; the adapter exports as a
+  peft-compatible `safetensors` file next to the model definition.
+- **Equal pools with speculation on or off.** The verify runtime's memory is
+  reserved before the pool is sized, so the two arms run with the same pool.
+
 ## What's new in v0.1.0
 
 - **Routed-expert models on one card.** Qwen3.6-35B-A3B runs on the 8 GB
