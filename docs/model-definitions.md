@@ -12,8 +12,11 @@ the independent reference reader `tools/def_parser.py`.
 A traced Scheme function is the Guile path to a graph; it is not a file format.
 A `.def` file is the same graph written as data: any language can produce or
 read it without linking SonicBoom, Guile or Python, and its canonical text has
-one byte sequence, so a SHA-256 identifies the model. The LLM side may adopt
-`.def` later; the first real user is a TTS flow model.
+one byte sequence, so a SHA-256 identifies the model. The first real user is a
+TTS flow model. A **second form** of the same idea describes a decoder: the
+`llm-model` document in "LLM model definitions" below replaces the C++ model
+*emitter*, not the runtime, and expands into the same recipe the architecture
+code builds.
 
 `.def` is deliberately **not Scheme**. It is a strict subset of S-expression
 syntax that cannot express a program: no quote or quasiquote, no unquote, no
@@ -416,6 +419,154 @@ window envelope — one owner per output sample, no atomics. The vocoder is
 usually run on the mel the Flow `.def` produces; feeding that mel through
 `hift.def` reproduces the reference waveform within the waveform tolerance
 (SNR ≥ 35 dB against PyTorch CUDA).
+
+## LLM model definitions
+
+A decoder `.def` replaces the model **emitter**, not the runtime. Today a C++
+emitter builds the Boom IR program (decode, verify and prefill phases) from the
+GGUF config; with a definition the loader expands it into the same **recipe**
+(`model/recipe.h`) and the same emitter writes the same program. KV cache,
+prefix reuse, chunked/layer-major prefill, speculative verify, capture, the
+expert pool and every CLO pass are runtime and run unchanged on the result.
+
+A decoder document is a separate, closed form — it is not the forward-graph
+`model-def` above and shares only the S-expression lexical layer:
+
+```text
+(llm-model
+  :version "1"
+  :name "<string>"
+  :config ((<name> <value>) ...)
+  :schedule ((<name> <value>) ...)
+  :blocks ((<kind> :<key> <weight-name> ...) ...))
+```
+
+`;` starts a line comment, as in every `.def`. Unknown header keys, config
+names, schedule names, block kinds and block keys are rejected; each name may
+appear once.
+
+### Config block
+
+The config block is the architecture's numbers, read from GGUF metadata. A
+value is a literal integer, float or boolean, or one of:
+
+| form | meaning |
+| --- | --- |
+| `(meta "key")` | the metadata value; an absent key is an error |
+| `(meta "key" <literal>)` | the metadata value, or the default when absent |
+| `(tensor-dim "name" <axis>)` | a GGUF tensor's dimension, GGUF order (axis 0 is fastest-moving) |
+| `(inv-sqrt <config-name>)` | `1/sqrt(x)` computed in float32, for an attention temperature |
+
+A config name declared later may not be referenced earlier. Float values are
+rounded through float32, matching the C++ config fields; a recipe value that
+the C++ side computes in float (the attention temperature) is computed the same
+way, so the emitter's attributes are bit-identical.
+
+| name (kind) | meaning |
+| --- | --- |
+| `width`, `vocab`, `context-length`, `block-count` (int, required) | residual width, vocabulary, context, trunk blocks |
+| `scale-embedding`, `per-layer-input`, `final-logit-softcap`, `tied-head` | Gemma-style embedding scale, per-layer input width, logit softcap, tied head |
+| `shared-kv-layers` (int, 0) | trailing blocks that read another block's KV cache |
+| `heads-q`, `heads-kv`, `head-dim`, `window` (int, 0) | attention geometry; `window` 0 is full causal attention |
+| `rotary-dims` (int, 0) | rotated values per head; 0 is the whole head |
+| `qk-norm`, `v-norm`, `output-gate` (bool, false) | per-head Q/K norm, unit-weight V norm, gated attention output |
+| `post-mixer-norm`, `post-ffn-norm` (bool, false) | a norm between a sub-layer and its residual |
+| `score-scale` (float, 1.0) | multiplies the attention scores; the recipe multiplies it by the model's YaRN magnitude term |
+| `activation` (`silu` \| `gelu-fp16`, silu) | the feed-forward gate |
+| `feed-forward-length` (int, 0) | the dense feed-forward width |
+| `gdn-heads-k`, `gdn-heads-v`, `gdn-head-dim`, `gdn-conv-kernel` (int, 0) | gated DeltaNet geometry |
+| `experts`, `experts-used`, `expert-ff`, `shared-expert-ff` (int, 0) | mixture of experts; no shared expert when `shared-expert-ff` is 0 |
+| `expert-weight-scale` (float, 1.0) | multiplies the router's weights |
+
+The block geometry follows from these numbers exactly as the architecture
+recipes derive it: attention `q.out` is `heads-q*head-dim`, doubled when
+`output-gate` is set, `k`/`v` are `heads-kv*head-dim` wide, the output
+projection is `heads-q*head-dim` wide; gated DeltaNet has `heads-k*head-dim`
+keys, `heads-v*head-dim` values, a `2*keys+values` QKV projection, `heads-v`
+beta and alpha rows; a dense feed-forward is `width → feed-forward-length →
+width`; experts are `width → expert-ff → width`.
+
+### Layer-type schedule
+
+`(interval n)` (the architecture's full-attention interval) and/or
+`(recurrent-layers <flags>)`, where `<flags>` is `(meta "key")` — a GGUF
+boolean or integer array — or a literal list of `#t`/`#f`. Every block is a
+**recurrent** (gated DeltaNet) block unless it is a full-attention block. An
+explicit array wins, and entries past `block-count` are ignored: a file whose
+array covers its multi-token-prediction blocks still describes only the trunk.
+Without an array, block `i` (1-based) is recurrent when `i % n != 0`; with
+neither, every block attends.
+
+### Block forms
+
+Exactly one feed-forward form (`ffn-dense` or `ffn-moe`) and one `head` are
+required. The `gdn` form is required when the schedule has recurrent blocks,
+the `attention` form when it has attending blocks. Each key names a logical
+weight the block reads; the logical name is resolved through `weights.map`.
+
+| form | key → weight slot |
+| --- | --- |
+| `attention` | `:norm`→AttnNorm, `:q`→AttnQ, `:k`→AttnK, `:v`→AttnV, `:out`→AttnOutput, `:q-norm`→AttnQNorm, `:k-norm`→AttnKNorm |
+| `gdn` | `:norm`→AttnNorm, `:qkv`→GdnQkv, `:gate`→GdnGate, `:beta`→GdnBeta, `:alpha`→GdnAlpha, `:out`→GdnOut, `:conv`→GdnConv, `:dt`→GdnDt, `:decay`→GdnA, `:state-norm`→GdnNorm |
+| `ffn-dense` | `:norm`→FfnNorm, `:gate`→FfnGate, `:up`→FfnUp, `:down`→FfnDown |
+| `ffn-moe` | `:norm`→FfnNorm, `:router`→ExpertRouter, `:gate`/`:up`/`:down`→ExpertGate/Up/Down, `:shared-gate`/`:shared-up`/`:shared-down`→SharedGate/Up/Down, `:shared-gate-in`→SharedGateIn |
+| `head` | `:weight`→Output, or TokenEmbd when `tied-head` is set |
+
+The `gdn` block's `:norm` is the block's pre-mixer norm; `:conv`, `:dt`,
+`:decay` and `:state-norm` are the scan's f32 side inputs. A `qk-norm` config
+needs `:q-norm` and `:k-norm`; `shared-expert-ff > 0` needs the four shared
+keys. In a mixture of experts the router and the routed experts are one weight
+per block and one view per expert (the loader splits stacked tensors), so the
+form names them once.
+
+### The output head and what stays outside
+
+`head` names the lm-head weight: the untied `Output` projection, or the token
+embedding when the model ties them (`tied-head`). In the tied case `:weight`'s
+name is documentation only: the expander binds the head to the token embedding
+and does not resolve the slot's tensor. The logits pass through the softcap
+when `final-logit-softcap > 0`.
+
+The tokenizer, chat template and generation defaults do **not** enter the
+graph: they stay in the GGUF tokenizer metadata and the model's README, keyed
+by the same model name. A definition starts at token ids and ends at logits.
+
+### `weights.map` for a decoder
+
+The syntax is the one above; `{i}` in a state-dict name is the block index.
+Every logical name a block form uses must resolve (unchanged when unmapped) to
+an existing GGUF tensor for every block that selects that form, and the tensor's
+shape must match the geometry the config implies — quantized dims in GGUF order
+or an f32 element count. A mismatch names the layer, the logical name, the
+resolved tensor and both shapes.
+
+### Loading
+
+`models_def/<model>/model.def` is the conventional location, with its
+`weights.map` beside it. The C++ path stays the default; a definition is opt-in:
+
+```text
+SONICBOOM_MODEL_DEF=<file.def>     a definition file
+SONICBOOM_MODEL_DEF=<directory>    model.def inside it
+SONICBOOM_MODEL_DEF=auto           models_def/<normalized general.name>/model.def,
+                                   searching the working directory upward
+```
+
+The loader expands the document after the model's config and weights are
+loaded, and stores the result as the model's recipe. An expansion failure fails
+the load with the definition's line and the disagreement. The reference model
+is `models_def/qwen3.6-35b-a3b/`, whose expansion is checked field for field
+against the C++ recipe and whose plans, token streams, pool sizes, speculative
+and prefix-reuse paths are checked identical to the C++ path.
+
+### Conformance corpus
+
+`tests/data/def-conformance/llm/valid/` and `.../invalid/` hold decoder
+documents checked by `test_llm_def` through `llm_def_check`: the top-level form,
+the header, every config name and value form, the schedule forms, the block
+kinds and keys, and the required-form rules — all without a model file. A full
+expansion (metadata lookups, weight resolution, geometry) runs against a loaded
+model, which the test does when `SONICBOOM_QWEN36_GGUF` is configured.
 
 ## Errors
 
