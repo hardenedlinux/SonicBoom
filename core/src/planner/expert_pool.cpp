@@ -418,6 +418,8 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   const uint64_t slot_bytes =
       pool->stride_[kGate] + pool->stride_[kUp] + pool->stride_[kDown];
   uint64_t pool_bytes = 0;
+  uint64_t free_mem = 0;
+  uint64_t non_expert = 0;
   const char* mb_env = std::getenv("SONICBOOM_EXPERT_POOL_MB");
   if (mb_env && *mb_env) {
     char* end = nullptr;
@@ -427,19 +429,73 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
                                          "is not a byte count in MiB: ") +
                              mb_env);
     pool_bytes = uint64_t(mb) * (1024ull * 1024ull);
+    (void)device::free_bytes(&free_mem);  // for the decision log only
   } else {
-    uint64_t free_mem = 0;
     if (!device::free_bytes(&free_mem))
       return std::unexpected(
           std::string("expert pool: cannot read the free device memory"));
     const uint64_t reserved = 1024ull * 1024ull * 1024ull;
-    const uint64_t taken = non_expert_bytes(weights);
-    pool_bytes = free_mem > reserved + taken ? free_mem - reserved - taken : 0;
+    non_expert = non_expert_bytes(weights);
+    pool_bytes =
+        free_mem > reserved + non_expert ? free_mem - reserved - non_expert : 0;
     // The default must cover every expert one block can select at once: when
     // the free memory beyond the margin does not reach that floor, the floor
     // comes out of the margin. What one block needs is not a preference.
     pool_bytes = std::max(pool_bytes, slot_bytes * max_experts);
+    // The spec verify runtime is built lazily for a routed-expert model (the
+    // recipe cannot be warmed at load) and takes its device memory after the
+    // pool is sized. Left unreserved, a spec-off process provisioned a larger
+    // pool than a spec-auto one -- the two arms then ran different caches
+    // (the r27 codeedit cell: 1856 slots against 1792). Reserve one 64-slot
+    // block for it up front, whether or not spec runs, so both arms size the
+    // default pool from the same figure. An explicit SONICBOOM_EXPERT_POOL_MB
+    // names the size and takes no reserve.
+    constexpr uint64_t kVerifyReserveSlots = 64;
+    const uint64_t verify_reserve = slot_bytes * kVerifyReserveSlots;
+    if (pool_bytes > verify_reserve) pool_bytes -= verify_reserve;
+    // The reserve comes out of the margin first; on a card too small for that,
+    // the floor still wins (the reserve is a best-effort, the floor is not).
+    pool_bytes = std::max(pool_bytes, slot_bytes * max_experts);
   }
+
+  // Whole-model residency: when the budget the card can spare beyond the
+  // non-expert weights and the 1024 MB margin holds every expert of every
+  // block plus 5%, the pool takes all of them at creation and never streams.
+  // The free figure is read live, so a KV set or verify runtime already
+  // allocated is excluded; one allocated later makes make_room() trim the
+  // pool (a cache decision). SONICBOOM_EXPERTS_RESIDENT=1 forces the resident
+  // decision (the allocation itself then has to fit) and =0 forces streaming;
+  // both exist so the two arms can be compared on one machine.
+  const uint64_t expert_bytes = slot_bytes * pool->total_keys_;
+  const char* res_env = std::getenv("SONICBOOM_EXPERTS_RESIDENT");
+  int resident_req = -1;
+  if (res_env && *res_env) {
+    if (std::strcmp(res_env, "1") == 0 || std::strcmp(res_env, "on") == 0 ||
+        std::strcmp(res_env, "yes") == 0)
+      resident_req = 1;
+    else if (std::strcmp(res_env, "0") == 0 ||
+             std::strcmp(res_env, "off") == 0 ||
+             std::strcmp(res_env, "no") == 0)
+      resident_req = 0;
+    else
+      return std::unexpected(
+          std::string("expert pool: SONICBOOM_EXPERTS_RESIDENT is not 0 or 1: ") +
+          res_env);
+  }
+  const uint64_t resident_margin = expert_bytes / 20;  // 5%
+  const bool resident_fits = pool_bytes >= expert_bytes + resident_margin;
+  pool->resident_ = resident_req == 1 || (resident_req < 0 && resident_fits);
+  if (pool->resident_) pool_bytes = std::max(pool_bytes, expert_bytes);
+  std::fprintf(stderr,
+               "expert pool: %s experts=%llu MiB keys=%llu budget=%llu MiB "
+               "free=%llu MiB non_expert=%llu MiB margin=%llu MiB\n",
+               pool->resident_ ? "resident" : "streaming",
+               static_cast<unsigned long long>(expert_bytes >> 20),
+               static_cast<unsigned long long>(pool->total_keys_),
+               static_cast<unsigned long long>(pool_bytes >> 20),
+               static_cast<unsigned long long>(free_mem >> 20),
+               static_cast<unsigned long long>(non_expert >> 20),
+               static_cast<unsigned long long>(resident_margin >> 20));
 
   pool->max_slots_ = pool_bytes / slot_bytes;
   if (pool->max_slots_ < max_experts) {
@@ -466,14 +522,20 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   const bool grow_on =
       !grow_env || !*grow_env ||
       (std::strcmp(grow_env, "0") != 0 && std::strcmp(grow_env, "off") != 0);
-  pool->growable_ = grow_on && !(mb_env && *mb_env);
+  pool->growable_ = !pool->resident_ && grow_on && !(mb_env && *mb_env);
   const uint64_t block = 64;
   const uint64_t start = std::max<uint64_t>(max_experts, block);
-  pool->n_slots_ = pool->growable_
-                       ? std::min(pool->max_slots_, (start + block - 1) / block * block)
-                       : pool->max_slots_;
+  pool->n_slots_ =
+      pool->resident_
+          ? pool->total_keys_
+          : (pool->growable_
+                 ? std::min(pool->max_slots_, (start + block - 1) / block * block)
+                 : pool->max_slots_);
   // What make_room() may not go below: a whole block, or the experts one block
-  // may select at once, whichever is larger; never more than the budget.
+  // may select at once, whichever is larger; never more than the budget. A
+  // resident pool keeps the same floor: when a later KV set genuinely cannot
+  // be allocated, the pool yields whole blocks and the key that lost its slot
+  // streams again (the arithmetic is unchanged; see make_room()).
   pool->floor_slots_ =
       std::min(pool->max_slots_, (start + block - 1) / block * block);
 
@@ -487,8 +549,12 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   pool->max_experts_ = max_experts;
   const uint64_t pin_cap =
       pool->n_slots_ > max_experts ? pool->n_slots_ - max_experts : 0;
-  pool->pin_slots_ = std::min<uint64_t>(
-      uint64_t(double(pool->n_slots_) * pool->pin_frac_), pin_cap);
+  // A resident pool needs no pinned region: nothing is ever evicted.
+  pool->pin_slots_ =
+      pool->resident_
+          ? 0
+          : std::min<uint64_t>(uint64_t(double(pool->n_slots_) * pool->pin_frac_),
+                               pin_cap);
   pool->pinned_.assign(pool->n_slots_, 0);
 
   pool->owner_.assign(pool->n_slots_, -1);
@@ -506,13 +572,16 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
                            std::to_string(pool_bytes) + " bytes on the device");
 
   // The arrays start zeroed once; select() then only has to keep the tail of a
-  // slot zero, where a smaller matrix follows a larger one.
-  for (uint32_t role = 0; role < 3; ++role) {
-    if (!device::memset_device(pool->handles_[role], 0,
-                               pool->n_slots_ * pool->stride_[role]))
-      return std::unexpected(
-          std::string("expert pool: cannot zero the pool arrays"));
-  }
+  // slot zero, where a smaller matrix follows a larger one. A resident pool is
+  // filled slot by slot (tails included) by preload_all(), so it skips the
+  // whole-array pass.
+  if (!pool->resident_)
+    for (uint32_t role = 0; role < 3; ++role) {
+      if (!device::memset_device(pool->handles_[role], 0,
+                                 pool->n_slots_ * pool->stride_[role]))
+        return std::unexpected(
+            std::string("expert pool: cannot zero the pool arrays"));
+    }
 
   // The pinned staging pipeline. A failed creation is not fatal: select()
   // falls back to the synchronous pageable copy.
@@ -540,7 +609,7 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   // The prefetch pipeline (SONICBOOM_MOE_PREFETCH). Sized to hold one block's
   // predicted set in a single half; its copies run ahead of the selection node
   // that consumes them.
-  if (prefetch_on()) {
+  if (prefetch_on() && !pool->resident_) {
     uint64_t pf_bytes = 64ull << 20;
     if (const char* kb_env = std::getenv("SONICBOOM_MOE_PREFETCH_STAGE_KB");
         kb_env && *kb_env) {
@@ -566,7 +635,58 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
                  static_cast<unsigned long long>(slot_bytes),
                  static_cast<unsigned long long>(pool_bytes >> 20));
   pool->register_host_experts();
+  // A resident pool is complete before it is handed out: every block that
+  // selects its experts finds them in their own slot, so select() issues no
+  // copies and the streaming machinery never runs.
+  if (pool->resident_) {
+    if (auto loaded = pool->preload_all(); !loaded)
+      return std::unexpected(loaded.error());
+  }
   return pool;
+}
+
+std::expected<void, std::string> ExpertPool::preload_all() {
+  const bool staged = staging_ != nullptr;
+  if (staged && !device::staging_begin(staging_))
+    return std::unexpected(
+        std::string("expert pool: cannot start the resident preload"));
+  auto put = [this](const void* host, uint64_t handle, uint64_t bytes) {
+    if (staging_) return device::staging_upload(staging_, host, handle, bytes);
+    return device::upload(host, handle, bytes);
+  };
+  static const std::byte zeros[kSlotAlignment] = {};
+  for (uint32_t layer = 0; layer < blocks_.size(); ++layer) {
+    const BlockInfo& info = blocks_[layer];
+    for (uint32_t e = 0; e < info.experts; ++e) {
+      const size_t key = size_t(info.key_base) + e;
+      const quant::QuantizedTensor* role_tensors[3] = {
+          gate_of_[key], up_of_[key], down_of_[key]};
+      for (uint32_t role = 0; role < 3; ++role) {
+        const quant::QuantizedTensor& t = *role_tensors[role];
+        const uint64_t bytes = t.byte_size();
+        const uint64_t base = handles_[role] + uint64_t(key) * stride_[role];
+        if (!put(t.data().data(), base, bytes))
+          return std::unexpected(
+              std::string("expert pool: cannot copy an expert into the "
+                          "resident pool"));
+        const uint64_t tail = stride_[role] - bytes;
+        if (tail > 0 && !put(zeros, base + bytes, tail))
+          return std::unexpected(
+              std::string("expert pool: cannot zero a slot's read-ahead tail"));
+      }
+      owner_[key] = int64_t(key);
+      slot_of_[key] = int32_t(key);
+    }
+  }
+  if (staged) {
+    if (!device::staging_commit(staging_))
+      return std::unexpected(
+          std::string("expert pool: cannot commit the resident preload"));
+    if (!device::synchronize())
+      return std::unexpected(
+          std::string("expert pool: the resident preload did not complete"));
+  }
+  return {};
 }
 
 void ExpertPool::register_host_experts() {
@@ -1533,6 +1653,10 @@ std::expected<void, std::string> ExpertPool::resize_arrays(uint64_t target) {
   }
   auto commit = [this, target]() {
     n_slots_ = target;
+    // A trim (make_room) can take a resident pool below one slot per key;
+    // from then on a key without a slot streams again. The arithmetic is
+    // unchanged -- the pool is a cache -- but it is no longer complete.
+    if (target < total_keys_) resident_ = false;
     owner_.resize(size_t(target));
     stamp_.resize(size_t(target));
     pinned_.resize(size_t(target));

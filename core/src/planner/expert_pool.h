@@ -32,8 +32,11 @@
 // device memory at creation minus the model's non-expert weights minus
 // 1024 MB, raised to one block's worth of experts when that figure is
 // smaller: the default always covers every expert one block can select at
-// once, taking the floor out of the margin if needed. A setting below that
-// floor is an error that names the missing bytes.
+// once, taking the floor out of the margin if needed. The default also
+// reserves one 64-slot block for the lazily built spec verify runtime, which
+// would otherwise take its memory after the pool was sized and leave a
+// spec-off process with a larger pool than a spec-auto one. A setting below
+// that floor is an error that names the missing bytes.
 //
 // Before a node's kernel runs, select() reads its selected expert ids (the
 // caller has already read them from the device), copies each absent expert's
@@ -114,6 +117,11 @@ class ExpertPool {
 
   uint64_t slots() const noexcept { return n_slots_; }
   uint64_t slot_bytes(uint32_t role) const noexcept { return stride_[role]; }
+  // Whole-model residency: every routed expert of every block has its own
+  // slot, filled once at creation. When it fits, the pool never streams --
+  // unless a KV set later needs the memory and make_room() trims it, after
+  // which the trimmed keys stream again (a cache decision, never a result).
+  bool resident() const noexcept { return resident_; }
 
   // The three device arrays (slot s of role r starts at data(r) + s *
   // slot_bytes(r)).
@@ -351,6 +359,12 @@ class ExpertPool {
   // routing history sizes the pool the same way.
   uint64_t max_slots_ = 0;
   bool growable_ = false;
+  // True when the pool holds every expert of every block at once; n_slots_ is
+  // then total_keys_, slot i holds key i, and select() finds every key resident.
+  bool resident_ = false;
+  // Fill every slot from its key's host matrices (resident pools only). The
+  // copies run on the staging pipeline and are completed before it returns.
+  std::expected<void, std::string> preload_all();
   // The smallest slot count the pool may be made to hold: a whole block, or
   // every expert one block may select at once, whichever is larger.
   uint64_t floor_slots_ = 0;
