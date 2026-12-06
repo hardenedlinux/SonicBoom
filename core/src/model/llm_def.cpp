@@ -1200,7 +1200,7 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
 
     block.post_ffn_norm = post_ffn_norm;
     block.per_layer_gate = recipe.per_layer_input.has_value();
-    recipe.blocks.push_back(std::move(block));
+    recipe.blocks.push_back(block);
   }
 
   // The output head. A tied head is the token embedding, whose tensor the
@@ -1239,7 +1239,7 @@ std::string read_file(const fs::path& path, std::string* err) {
   return ss.str();
 }
 
-std::string normalize_name(std::string s) {
+std::string normalize_name(const std::string& s) {
   std::string out;
   bool dash = false;
   for (char ch : s) {

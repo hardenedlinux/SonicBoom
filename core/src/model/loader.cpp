@@ -1326,14 +1326,14 @@ static std::expected<Gemma4Model, std::string> load_gemma4_arch(
 
 std::expected<Gemma4Model, std::string> load_gemma4(const gguf::Reader& r) {
   auto m = load_gemma4_arch(r);
-  if (!m) return std::move(m);
+  if (!m) return m;
   // Opt-in model definition (model/llm_def.h): when SONICBOOM_MODEL_DEF names
   // one, its recipe replaces the architecture-derived recipe the emitter walks.
   // Everything else about the loaded model, and every runtime feature built
   // over the recipe, is unchanged. Unset, nothing here runs.
   if (auto ok = maybe_apply_llm_def(r, *m); !ok)
     return std::unexpected(std::move(ok.error()));
-  return std::move(m);
+  return m;
 }
 
 } // namespace sonicboom::model
