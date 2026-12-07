@@ -4,6 +4,25 @@ All notable changes to SonicBoom are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] — unreleased
+
+### Fixed
+
+- **Out-of-bounds `cp.async` in the decode-attention kernel.** When the decode
+  context held fewer slots than the kernel's key tile (`n_slots < KT`),
+  `boom_fdec_kernel` wrapped its slot index past the end of the shared-memory
+  key stage and issued `cp.async` for a tile outside it. The wrap now lands
+  inside the stage being written. Found by `compute-sanitizer --tool memcheck`
+  on the default path; `test_generate` and the new targeted kernel test report
+  0 errors.
+- **Sibling decode shapes could take different GEMM kernels.** A shape whose
+  own record was absent asked the cached family map before the shipped
+  family-group table, so a warm cache could answer with a different kernel than
+  a cold one, and the choice could differ from the per-architecture table.
+  Fixed numerics now resolves the decode family from the shipped table first
+  and only then reads cached records, so every shape in a family group takes
+  the same kernel.
+
 ## [0.1.1] — unreleased
 
 ### Known issues fixed
