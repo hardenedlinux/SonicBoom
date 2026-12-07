@@ -56,6 +56,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -4298,6 +4299,14 @@ int decode_family_override() {
 std::mutex g_decode_family_mutex;
 std::map<std::string, bool> g_decode_family;  // key -> mmq
 std::string g_decode_family_build_id;
+// Single-shape keys a sibling group warmed in THIS model load. A group's
+// family is not always the member's single-shape table answer (the shipped
+// q5_K|512x2560 single-shape record is gemv while its Q/K/V group is mmq), so
+// the per-shape pass must not overwrite a member with its own key's record.
+// The set is filled by warm_decode_family_group and consumed (cleared) by
+// warm_decode_family, so an earlier model's groups in the same process cannot
+// leak into this load.
+std::set<std::string> g_decode_family_group_members;
 
 std::string decode_family_key(QuantType qt, int rows, int cols) {
   return std::string("decode-family|") + verify_wp_type_name(qt) + "|" +
@@ -4520,6 +4529,36 @@ double decode_family_mmq_ms(const VerifyWpShape& s, MmqUpType type,
   return us;
 }
 
+// Canonical-only resolution for fixed numerics: the shipped table's answer for
+// (key, arch), else the fixed fallback (the mmq family). Never reads the
+// in-memory map, never times, never stores.
+bool decode_family_from_canonical(const std::string& key, bool* mmq) {
+  std::map<std::string, int> rec;
+  if (::sonicboom::tune::canonical_record("decode-family", key, rec)) {
+    const auto fi = rec.find("family");
+    if (fi != rec.end() && (fi->second == 0 || fi->second == 1)) {
+      *mmq = fi->second == 1;
+      return true;
+    }
+  }
+  *mmq = true;
+  return true;
+}
+
+// Fixed numerics: a sibling group warmed earlier in this model load owns its
+// members' family. Returns that family (false when the key is not one of this
+// load's group members or has no entry).
+bool decode_family_from_group_member(const std::string& key, bool* mmq) {
+  std::lock_guard<std::mutex> lk(g_decode_family_mutex);
+  if (g_decode_family_group_members.find(key) ==
+      g_decode_family_group_members.end())
+    return false;
+  const auto it = g_decode_family.find(key);
+  if (it == g_decode_family.end()) return false;
+  *mmq = it->second;
+  return true;
+}
+
 bool decode_family_cached(const VerifyWpShape& s, int build_key, bool* mmq) {
   const std::string key = decode_family_key(s.qt, s.rows, s.cols);
   if (::sonicboom::tune::canonical()) {
@@ -4527,21 +4566,12 @@ bool decode_family_cached(const VerifyWpShape& s, int build_key, bool* mmq) {
     *mmq = true;
     return true;
   }
-  if (::sonicboom::tune::numerics_fixed()) {
-    // Fixed numerics: the shipped table's answer for (shape, arch); the fixed
-    // fallback (the mmq family) when it has none. Never timed, never stored.
-    std::map<std::string, int> rec;
-    if (::sonicboom::tune::canonical_record("decode-family", key, rec)) {
-      const auto fi = rec.find("family");
-      if (fi != rec.end() && (fi->second == 0 || fi->second == 1)) {
-        *mmq = fi->second == 1;
-        return true;
-      }
-    }
-    *mmq = true;
-    return true;
-  }
   {
+    // The in-memory map is checked first: a sibling group's warm-up writes
+    // every member's group family here so the members merge into one launch,
+    // and that group family can differ from the member's single-shape record.
+    // A fixed-numerics map value is always canonical-derived (fixed numerics
+    // never times or stores), so this is still timing- and cache-independent.
     std::lock_guard<std::mutex> lk(g_decode_family_mutex);
     const auto it = g_decode_family.find(key);
     if (it != g_decode_family.end()) {
@@ -4549,6 +4579,8 @@ bool decode_family_cached(const VerifyWpShape& s, int build_key, bool* mmq) {
       return true;
     }
   }
+  if (::sonicboom::tune::numerics_fixed())
+    return decode_family_from_canonical(key, mmq);
   if (!tune::enabled() || build_key == 0) return false;
   const auto rec = tune::lookup("decode-family", key, build_key,
                                 __builtin_FUNCTION());
@@ -4704,21 +4736,9 @@ bool decode_family_group_cached(const std::string& key, int build_key,
     *mmq = true;
     return true;
   }
-  if (::sonicboom::tune::numerics_fixed()) {
-    // Fixed numerics: the shipped table's answer for (group shape, arch), else
-    // the one fixed fallback (the mmq family). Never timed, never stored.
-    std::map<std::string, int> rec;
-    if (::sonicboom::tune::canonical_record("decode-family", key, rec)) {
-      const auto fi = rec.find("family");
-      if (fi != rec.end() && (fi->second == 0 || fi->second == 1)) {
-        *mmq = fi->second == 1;
-        return true;
-      }
-    }
-    *mmq = true;
-    return true;
-  }
   {
+    // A group warmed earlier in this load is authoritative; under fixed
+    // numerics its value came from the canonical table (never from timing).
     std::lock_guard<std::mutex> lk(g_decode_family_mutex);
     const auto it = g_decode_family_group.find(key);
     if (it != g_decode_family_group.end()) {
@@ -4726,6 +4746,8 @@ bool decode_family_group_cached(const std::string& key, int build_key,
       return true;
     }
   }
+  if (::sonicboom::tune::numerics_fixed())
+    return decode_family_from_canonical(key, mmq);
   if (!tune::enabled() || build_key == 0) return false;
   const auto rec = tune::lookup("decode-family", key, build_key,
                                 __builtin_FUNCTION());
@@ -4821,9 +4843,19 @@ void warm_decode_family(const QuantizedTensor* const* weights, size_t count,
     return int64_t(a.rows) * a.cols > int64_t(b.rows) * b.cols;
   });
 
+  const bool fixed = ::sonicboom::tune::numerics_fixed();
   for (const auto& s : shapes) {
     bool mmq = false;
-    if (!decode_family_cached(s, build_key, &mmq)) {
+    if (fixed) {
+      // Resolve from the shipped table, not from a value an earlier model in
+      // this process may have left in the map. The one exception is a member
+      // this load's sibling-group pass just warmed: that group family is the
+      // canonical answer for the group, and the member's single-shape record
+      // can state the opposite family (splitting the group).
+      const std::string key = decode_family_key(s.qt, s.rows, s.cols);
+      if (!decode_family_from_group_member(key, &mmq))
+        (void)decode_family_from_canonical(key, &mmq);
+    } else if (!decode_family_cached(s, build_key, &mmq)) {
       // Both families are timed at the decode row count and at the widest
       // verify row count; the sum of the two is the family's cost. Every
       // shape resolves here: the choice is a property of the plan, and a
@@ -4868,6 +4900,10 @@ void warm_decode_family(const QuantizedTensor* const* weights, size_t count,
     std::lock_guard<std::mutex> lk(g_decode_family_mutex);
     g_decode_family[decode_family_key(s.qt, s.rows, s.cols)] = mmq;
   }
+  // This load's group membership has been consumed; a later model load starts
+  // its own group pass before its own per-shape pass.
+  std::lock_guard<std::mutex> lk(g_decode_family_mutex);
+  g_decode_family_group_members.clear();
 }
 
 void warm_decode_family_group(const QuantizedTensor* const* weights, int count,
@@ -4900,7 +4936,12 @@ void warm_decode_family_group(const QuantizedTensor* const* weights, int count,
   const int build_key =
       (build_id && *build_id) ? decode_family_build_hash(build_id) : 0;
   bool mmq = false;
-  if (!decode_family_group_cached(key, build_key, &mmq)) {
+  if (::sonicboom::tune::numerics_fixed()) {
+    // Fixed numerics: the shipped group record (the fixed mmq fallback when it
+    // has none), never a value an earlier model in this process left in the
+    // map. Never timed, never stored.
+    (void)decode_family_from_canonical(key, &mmq);
+  } else if (!decode_family_group_cached(key, build_key, &mmq)) {
     tune::trace_event("measure", "decode-family", key,
                       std::to_string(build_key), __builtin_FUNCTION());
     DecodeFamilyGroupBuffers b{};
@@ -4933,9 +4974,12 @@ void warm_decode_family_group(const QuantizedTensor* const* weights, int count,
   }
   std::lock_guard<std::mutex> lk(g_decode_family_mutex);
   g_decode_family_group[key] = mmq;
-  for (int i = 0; i < count; ++i)
-    g_decode_family[decode_family_key(w[i]->type(), int(w[i]->dims()[1]),
-                                      cols)] = mmq;
+  for (int i = 0; i < count; ++i) {
+    const std::string member_key = decode_family_key(
+        w[i]->type(), int(w[i]->dims()[1]), cols);
+    g_decode_family[member_key] = mmq;
+    g_decode_family_group_members.insert(member_key);
+  }
 }
 
 // MMQ int8 tensor-core batched matmul (C.2). Dequantizes the weight tile into
