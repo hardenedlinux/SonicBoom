@@ -255,7 +255,13 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
   constexpr int COPIES = KT * DCH;
   auto stage = [&](int ti, int buf) {
     const uint64_t base = cb + uint64_t(ti) * KT;
-    const uint64_t s0 = base % n_slots;
+    // n_slots may be smaller than KT (e.g. n_ctx = 4 or 7 with KT = 16): the
+    // single-subtract wrap below assumes a slot ring at least one tile long,
+    // and the tile's key indices must then wrap per-key instead. Also force a
+    // null in-bounds source address when !in so cp.async never receives a
+    // pointer past the end of k_cache/v_cache.
+    const bool slots_span_tile = n_slots >= uint64_t(KT);
+    const uint64_t s0 = slots_span_tile ? (base % n_slots) : 0;
     __half* kd = kbuf + size_t(buf) * (KT * NPAD);
     __half* vd = vbuf + size_t(buf) * (KT * NPAD);
     for (int i = tid; i < COPIES; i += W * 32) {
@@ -263,11 +269,15 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
       const int dd = (i - key * DCH) * 8;
       const uint64_t j = base + uint64_t(key);
       const bool in = (j >= jlo) && (j < jhi);
-      uint64_t slot = s0 + uint64_t(key);
-      if (slot >= n_slots) slot -= n_slots;
-      const size_t row =
-          (size_t(slot) * size_t(n_heads_kv) + size_t(kv_head)) * size_t(D) +
-          size_t(dd);
+      size_t row = 0;
+      if (in) {
+        uint64_t slot =
+            slots_span_tile ? (s0 + uint64_t(key)) : (j % n_slots);
+        if (slots_span_tile && slot >= n_slots) slot -= n_slots;
+        row = (size_t(slot) * size_t(n_heads_kv) + size_t(kv_head)) *
+                  size_t(D) +
+              size_t(dd);
+      }
       fdec_cp_async_16(kd + size_t(key) * NPAD + dd, k_cache + row, in);
       fdec_cp_async_16(vd + size_t(key) * NPAD + dd, v_cache + row, in);
     }
