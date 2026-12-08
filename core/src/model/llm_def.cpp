@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -1285,6 +1286,28 @@ const char* def_dir_alias(std::string_view arch) {
   return nullptr;
 }
 
+// Search roots for the automatic definition lookup: the working directory,
+// the directory holding this shared library, and the running executable's
+// directory. The library and executable roots make the automatic selection
+// independent of where a process was started: a harness in build/ or an
+// installed CLI still finds the checkout's models_def without an environment
+// variable.
+std::vector<fs::path> def_search_roots() {
+  std::vector<fs::path> roots;
+  std::error_code ec;
+  roots.push_back(fs::current_path(ec));
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<void*>(&def_search_roots), &info) != 0 &&
+      info.dli_fname)
+    roots.push_back(fs::path(info.dli_fname).parent_path());
+#ifdef __linux__
+  // /proc/self/exe names the binary even through a PATH lookup or a symlink.
+  if (auto exe = fs::read_symlink("/proc/self/exe", ec); !ec)
+    roots.push_back(exe.parent_path());
+#endif
+  return roots;
+}
+
 std::expected<fs::path, std::string> resolve_def_path(const gguf::Reader& r,
                                                       std::string_view value) {
   if (value == "auto") {
@@ -1302,18 +1325,21 @@ std::expected<fs::path, std::string> resolve_def_path(const gguf::Reader& r,
     if (model.empty()) model = arch_name;
     std::vector<std::string> names{model};
     if (const char* alias = def_dir_alias(arch_name)) names.emplace_back(alias);
-    fs::path dir = fs::current_path();
-    for (int up = 0; up < 4; ++up) {
-      for (const std::string& n : names) {
-        fs::path candidate = dir / "models_def" / n / "model.def";
-        if (fs::is_regular_file(candidate)) return candidate;
+    for (const fs::path& root : def_search_roots()) {
+      fs::path dir = root;
+      for (int up = 0; up < 4; ++up) {
+        for (const std::string& n : names) {
+          fs::path candidate = dir / "models_def" / n / "model.def";
+          if (fs::is_regular_file(candidate)) return candidate;
+        }
+        if (!dir.has_parent_path() || dir.parent_path() == dir) break;
+        dir = dir.parent_path();
       }
-      if (!dir.has_parent_path() || dir.parent_path() == dir) break;
-      dir = dir.parent_path();
     }
     return std::unexpected("SONICBOOM_MODEL_DEF=auto: no models_def/" + model +
-                           "/model.def found from " +
-                           fs::current_path().string());
+                           "/model.def found from the working, library or "
+                           "executable directory (cwd " +
+                           fs::current_path().string() + ")");
   }
   fs::path p{std::string(value)};
   std::error_code ec;
