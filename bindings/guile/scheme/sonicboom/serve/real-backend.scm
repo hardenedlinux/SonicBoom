@@ -333,10 +333,12 @@ Note: the libsonicboom shared library must be loadable by the process."
   (make-backend
    #:name "libsonicboom"
    #:load-model load-real-model
-   ;; The model is reference counted inside the library, so the weights go only
-   ;; when its last session is gone: the residency manager frees the sessions
-   ;; first.
-   #:unload-model (lambda (model) (inference:free-model! (real-model-handle model)))
+   ;; Strict unload: the residency manager frees the pooled sessions first, and
+   ;; unload-model! then refuses if any session is still live instead of
+   ;; reporting success while the weights stay resident. On return the model's
+   ;; host buffer, pins and device memory are back with the OS/driver, so a
+   ;; switch to another model starts from the pre-load floor.
+   #:unload-model (lambda (model) (inference:unload-model! (real-model-handle model)))
    #:model-info real-model-info
    #:tokenize (lambda (model text)
                 (inference:tokenize (real-model-handle model) text))

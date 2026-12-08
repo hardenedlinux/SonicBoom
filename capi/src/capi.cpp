@@ -178,6 +178,11 @@ struct boom_llm_bundle {
 
 struct boom_llm_model {
   std::shared_ptr<boom_llm_bundle> bundle;
+  // Handle lifetime guard, the model-level counterpart of the session's. Every
+  // call that reads the model takes a ModelRef; model_free removes the handle
+  // from the live set and waits for these to drain before deleting it. The
+  // bundle is untouched: a session holding it keeps the weights alive.
+  uint32_t refs = 0;
 };
 
 struct boom_llm_session {
@@ -243,6 +248,37 @@ namespace {
 
 using sonicboom::capi_private::guard;
 using sonicboom::capi_private::set_error;
+
+// Live-model registry for the handle lifetime guard (see boom_llm_model). The
+// mutex orders "is this handle still live" against model_free's removal, so a
+// model call is only ever taken on a handle that free has not started tearing
+// down. It protects the handle, not the weights: sessions hold the bundle.
+std::mutex g_models_mu;
+std::condition_variable g_models_cv;
+std::unordered_set<boom_llm_model *> g_models;
+
+class ModelRef {
+ public:
+  explicit ModelRef(const boom_llm_model *h) {
+    if (!h) return;
+    std::lock_guard<std::mutex> lk(g_models_mu);
+    auto it = g_models.find(const_cast<boom_llm_model *>(h));
+    if (it == g_models.end()) return;
+    ++(*it)->refs;
+    h_ = *it;
+  }
+  ~ModelRef() {
+    if (!h_) return;
+    std::lock_guard<std::mutex> lk(g_models_mu);
+    if (--h_->refs == 0) g_models_cv.notify_all();
+  }
+  ModelRef(const ModelRef &) = delete;
+  ModelRef &operator=(const ModelRef &) = delete;
+  explicit operator bool() const { return h_ != nullptr; }
+
+ private:
+  boom_llm_model *h_ = nullptr;
+};
 
 // Live-session registry for the handle lifetime guard (see boom_llm_session). The
 // mutex orders "is this handle still live" against session_free's removal, so a
@@ -316,6 +352,13 @@ boom_status fail_arg(boom_error **err_out) {
 // the session is gone, so it is reported as such instead of as a bad argument.
 boom_status fail_freed(boom_error **err_out) {
   set_error(err_out, BOOM_ERRKIND_INTERNAL, "session is freed");
+  return BOOM_ERR_INTERNAL;
+}
+
+// A non-null model handle that ModelRef did not accept: it was freed (or
+// unloaded) already. Reported instead of touching the freed wrapper.
+boom_status fail_freed_model(boom_error **err_out) {
+  set_error(err_out, BOOM_ERRKIND_INTERNAL, "model is freed");
   return BOOM_ERR_INTERNAL;
 }
 
@@ -2423,6 +2466,10 @@ boom_status boom_llm_model_load(const char *gguf_path, boom_llm_model **model_ou
           return BOOM_ERR_INTERNAL;
         }
         h->bundle = std::move(bundle);
+        {
+          std::lock_guard<std::mutex> lk(g_models_mu);
+          g_models.insert(h);
+        }
         *model_out = h;
         return BOOM_OK;
       },
@@ -2441,7 +2488,61 @@ boom_status boom_llm_model_load_ex(const char *gguf_path, uint32_t flags,
   return boom_llm_model_load(gguf_path, model_out, err_out);
 }
 
-void boom_llm_model_free(boom_llm_model *model) { delete model; }
+void boom_llm_model_free(boom_llm_model *model) {
+  if (!model) return;
+  {
+    // Removing the handle first makes every later ModelRef refuse it; then
+    // wait out the in-flight calls that still hold a reference. A session is
+    // unaffected: it owns a reference to the bundle, not to this wrapper.
+    std::unique_lock<std::mutex> lk(g_models_mu);
+    auto it = g_models.find(model);
+    if (it == g_models.end()) return;  // already freed
+    g_models.erase(it);
+    g_models_cv.wait(lk, [&] { return model->refs == 0; });
+  }
+  delete model;
+}
+
+boom_status boom_llm_model_unload(boom_llm_model *model, boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!model) return BOOM_OK;  // idempotent: nothing to unload
+        {
+          std::unique_lock<std::mutex> lk(g_models_mu);
+          auto it = g_models.find(model);
+          if (it == g_models.end()) return BOOM_OK;  // already unloaded
+          // No new model call can start after the removal. Waiting for the
+          // in-flight ones also waits out a session_new that has not yet
+          // published its session, so the live-session check below is exact.
+          g_models.erase(it);
+          g_models_cv.wait(lk, [&] { return model->refs == 0; });
+        }
+        // A session keeps the bundle (and every weight) alive. Unloading with
+        // one would report success while the memory stayed resident, so the
+        // handle goes back into the live set and the caller frees it first.
+        size_t live_sessions = 0;
+        {
+          std::lock_guard<std::mutex> lk(g_sessions_mu);
+          for (const boom_llm_session *s : g_sessions)
+            if (s->bundle.get() == model->bundle.get()) ++live_sessions;
+        }
+        if (live_sessions != 0) {
+          {
+            std::lock_guard<std::mutex> lk(g_models_mu);
+            g_models.insert(model);
+          }
+          set_error(err_out, BOOM_ERRKIND_RUNTIME,
+                    "cannot unload the model: it still has a live session");
+          return BOOM_ERR_RUNTIME;
+        }
+        // Last reference: the bundle's destructor releases the device owner
+        // inline, so when delete returns the host buffer, the pins and the
+        // device blocks are back with the OS/driver.
+        delete model;
+        return BOOM_OK;
+      },
+      err_out);
+}
 
 void boom_device_trim(void) { model::device_trim(); }
 
@@ -2451,6 +2552,8 @@ boom_status boom_llm_model_embedding(const boom_llm_model *model,
   return guard(
       [&]() -> boom_status {
         if (!model || !width_out) return fail_arg(err_out);
+        ModelRef ref(model);
+        if (!ref) return fail_freed_model(err_out);
         *width_out = model->bundle->model.config.embedding_length;
         return BOOM_OK;
       },
@@ -2463,6 +2566,8 @@ boom_status boom_llm_model_arch(const boom_llm_model *model, char *out, size_t c
       [&]() -> boom_status {
         if (!model || !len_out)
           return fail_arg(err_out);
+        ModelRef ref(model);
+        if (!ref) return fail_freed_model(err_out);
         const gguf::Value *v = model->bundle->reader.find("general.architecture");
         const std::string s =
             (v && v->type == gguf::ValueType::String) ? v->s : std::string();
@@ -2510,6 +2615,8 @@ boom_status boom_llm_model_eos(const boom_llm_model *model, boom_token *out, siz
       [&]() -> boom_status {
         if (!model || !n_out)
           return fail_arg(err_out);
+        ModelRef ref(model);
+        if (!ref) return fail_freed_model(err_out);
 
         const std::vector<int32_t> eos = model_eos_ids(*model->bundle);
 
@@ -2638,6 +2745,8 @@ boom_status boom_llm_model_info(const boom_llm_model *model, char *out, size_t c
   return guard(
       [&]() -> boom_status {
         if (model == nullptr) return fail_arg(err_out);
+        ModelRef ref(model);
+        if (!ref) return fail_freed_model(err_out);
         return sonicboom::capi_private::copy_json_document(
             llm_model_info_json(*model->bundle), out, cap, len_out, err_out,
             "boom_llm_model_info");
@@ -2652,6 +2761,8 @@ boom_status boom_llm_tokenize_ex(const boom_llm_model *model, const char *text, 
       [&]() -> boom_status {
         if (!model || !text || !n_out)
           return fail_arg(err_out);
+        ModelRef ref(model);
+        if (!ref) return fail_freed_model(err_out);
 
         const std::vector<int32_t> toks = vocab::tokenize(
             model->bundle->vocab, std::string_view(text, len),
@@ -2683,6 +2794,8 @@ boom_status boom_llm_detokenize(const boom_llm_model *model, const boom_token *t
       [&]() -> boom_status {
         if (!model || !len_out)
           return fail_arg(err_out);
+        ModelRef ref(model);
+        if (!ref) return fail_freed_model(err_out);
         if (n > 0 && !tokens)
           return fail_arg(err_out);
 
@@ -2706,6 +2819,8 @@ boom_status boom_llm_token_piece(const boom_llm_model *model, boom_token token,
   return guard(
       [&]() -> boom_status {
         if (!model || !len_out) return fail_arg(err_out);
+        ModelRef ref(model);
+        if (!ref) return fail_freed_model(err_out);
         const std::string s = vocab::token_piece(model->bundle->vocab, token);
         *len_out = s.size();
         if (cap <= s.size()) return BOOM_ERR_BINDING;
@@ -2721,6 +2836,8 @@ boom_status boom_llm_vocab_flags(const boom_llm_model *model, int *flags_out,
   return guard(
       [&]() -> boom_status {
         if (!model || !flags_out) return fail_arg(err_out);
+        ModelRef ref(model);
+        if (!ref) return fail_freed_model(err_out);
         const vocab::Vocab &v = model->bundle->vocab;
         int flags = 0;
         if (v.clean_spaces) flags |= BOOM_VOCAB_CLEAN_SPACES;
@@ -2738,6 +2855,11 @@ boom_status boom_llm_session_new(boom_llm_model *model, uint64_t n_ctx,
         if (!model || !session_out)
           return fail_arg(err_out);
         *session_out = nullptr;
+        // Held until this function returns, so a concurrent model_free waits
+        // for this session to be published in g_sessions before deleting the
+        // handle; boom_llm_model_unload's live-session check then sees it.
+        ModelRef ref(model);
+        if (!ref) return fail_freed_model(err_out);
         // Reckless verification through the prefill kernels is not the strict
         // profile's decode reference; refuse the combination at the boundary
         // rather than run a path that breaks the promise.

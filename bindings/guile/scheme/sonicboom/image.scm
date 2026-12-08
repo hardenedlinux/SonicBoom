@@ -60,6 +60,9 @@ Note: Diffusion-model inference is not part of PyTorch's core library."
 (define (free-image-model! model)
   "Release an image-model handle.
 
+Idempotent: NULL and an already-released handle are no-ops. A generation in
+flight holds the model, so the pipeline is destroyed after it returns. Unlike
+the LLM surface there is no session to free first.
 Args:
   model: an image-model handle from load-image-model.
 Returns: unspecified.
@@ -160,13 +163,21 @@ loading one)."
     bv))
 
 ;; The C progress callback returns non-zero to cancel; the Scheme procedure
-;; returns #f to cancel. Keep the returned pointer referenced for the duration
-;; of the call — (procedure->pointer) does not keep the closure alive by itself.
-(define (make-progress-callback progress)
+;; returns #f to cancel. An exception must not unwind through the C decoder's
+;; frame, so it is caught here, remembered in FAIL! and turned into a cancel;
+;; generate-images re-throws it after boom_image_generate returns. Keep the
+;; returned pointer referenced for the duration of the call —
+;; (procedure->pointer) does not keep the closure alive by itself.
+(define (make-progress-callback progress fail!)
   (and progress
        (procedure->pointer int
          (lambda (user image step total)
-           (if (eq? #f (progress image step total)) 1 0))
+           (catch #t
+             (lambda ()
+               (if (eq? #f (progress image step total)) 1 0))
+             (lambda (key . args)
+               (fail! (cons key args))
+               1)))
          (list '* uint32 uint32 uint32))))
 
 (define* (generate-images model
@@ -204,7 +215,9 @@ PyTorch: none"
          (negative-ptr (and negative (string->pointer negative)))
          (req (make-image-request-bv prompt-ptr negative-ptr width height steps
                                      guidance seed batch))
-         (cb (make-progress-callback progress))
+         (failure #f)
+         (cb (make-progress-callback progress
+                                     (lambda (f) (set! failure f))))
          (bytes-slot (make-bytevector 8 0))
          (err-slot (make-slot)))
     ;; Two-call sizing: the byte count depends only on the request.
@@ -220,7 +233,9 @@ PyTorch: none"
                 (if cb cb %null-pointer) %null-pointer
                 (bytevector->pointer rgb) n
                 (bytevector->pointer bytes-slot) (slot-ptr err-slot))))
-      (sb-check! st err-slot "generate-images")
+      (if failure
+          (apply throw failure)
+          (sb-check! st err-slot "generate-images"))
       (let* ((stride (* width height 3))
              (images
               (let loop ((i (- batch 1)) (acc '()))

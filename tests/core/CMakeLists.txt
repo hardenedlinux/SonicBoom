@@ -291,6 +291,22 @@ if(SONICBOOM_USE_CUDA)
     SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 endif()
 
+# The per-task cycle a local assistant (Khala) runs: load, session, prefill,
+# decode, free-session, unload — twice — with VmRSS/VmLck/free-VRAM back at the
+# pre-load floor after each unload. Also pins strict unload refusal with a live
+# session, idempotent unload/free, the stale-handle error, and a cancelled
+# decode followed by a new cycle. Skips (77) without a CUDA device or a model.
+if(SONICBOOM_USE_CUDA)
+  add_executable(test_capi_unload_lifecycle test_capi_unload_lifecycle.c)
+  target_link_libraries(test_capi_unload_lifecycle PRIVATE sonicboom m
+                                                          CUDA::cudart)
+  target_compile_definitions(test_capi_unload_lifecycle PRIVATE
+    SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+  boom_add_cpp_test(test_capi_unload_lifecycle)
+  set_tests_properties(test_capi_unload_lifecycle PROPERTIES
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+endif()
+
 # The published inference guarantees (determinism, prefix reuse, KV-capacity
 # independence, speculative-decoding identity) on Qwen2.5-7B and Gemma 4 E4B,
 # greedy, with the decode chunk pinned. Skips (77) without a CUDA device or the

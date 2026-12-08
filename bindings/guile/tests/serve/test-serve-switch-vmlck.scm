@@ -148,6 +148,12 @@
           ("messages" . #((("role" . "user") ("content" . "Hello"))))
           ("max_tokens" . 4))))
 
+;; The server's error object carries the ABI's message (a failed unload names
+;; its reason); print it with the test's own diagnostics.
+(define (report-failure label status body)
+  (unless (= 200 status)
+    (format (current-error-port) "  ~a failed: ~s~%" label body)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; The switches
 
@@ -175,6 +181,7 @@
                    `(("prompt" . "a red fox") ("size" . "64x64")
                      ("steps" . 2) ("response_format" . "b64_json")))
         ((status . body)
+         (report-failure "first image request" status body)
          (test-equal "image request: 200" 200 status)
          (test-assert "image request: one image"
            (= 1 (vector-length (jref body "data"))))))
@@ -197,6 +204,7 @@
                    `(("prompt" . "a blue fox") ("size" . "64x64")
                      ("steps" . 2) ("response_format" . "b64_json")))
         ((status . body)
+         (report-failure "second image request" status body)
          (test-equal "second image request: 200" 200 status)
          (test-assert "second image request: one image"
            (= 1 (vector-length (jref body "data"))))))

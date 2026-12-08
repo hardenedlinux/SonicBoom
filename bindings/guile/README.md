@@ -328,6 +328,7 @@ the model's own metadata supplies the turn-marker ids and the end-of-turn
 tokens — so a Gemma 4 and a Qwen2 GGUF both run through this same interface.
 
 - `load-model path`, `free-model! model` — load a GGUF
+- `unload-model! model` — release the model and return its memory (GGUF buffer, host pins, device weights) before returning, for a caller that loads and unloads per task. It refuses while a session is live (`&sonicboom-error`, kind `runtime`): free the sessions first, then unload. `free-model!` is the garbage-collected path — it drops the handle, and the weights go when the last session is freed
 - `model-arch model` — the GGUF's `general.architecture` (`"gemma4"`, `"qwen2"`, …): the string the loader and planner dispatch on
 - `model-eos model` — the model's end-of-turn token ids from its metadata (`tokenizer.ggml.eos_token_id`, plus the `tokenizer.ggml.eos_token_ids` array when a model lists more than one). Stop on these, not on a hard-coded token.
 - `make-session model n-ctx`, `free-session! session` — a session holds a token history and a context window
@@ -361,7 +362,7 @@ other keywords are unused: the greedy path is a plain argmax, so `#:min-p`,
 (generate-stream model session (tokenize model "Hello") 16
                  (lambda (token chunk) (display chunk) (force-output)))
 (free-session! session)
-(free-model! model)
+(unload-model! model)   ; or (free-model! model) if a finalizer will manage it
 ```
 
 ## The HTTP server (`(sonicboom serve ...)`)

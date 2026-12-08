@@ -31,6 +31,7 @@ The prefix `boom_llm_` keeps these functions apart from the S-Expr graph API
 | `(sonicboom serve backend)` | C ABI | notes |
 |---|---|---|
 | `load-model` | `boom_llm_model_load`, `boom_llm_model_free` | GGUF path + config struct |
+| `unload-model` | `boom_llm_model_unload` | synchronous; refuses while a session is live |
 | `model-info` | `boom_llm_model_get_info` | id, family, context length, vocabulary size, EOS ids |
 | `tokenize` | `boom_llm_tokenize` | special tokens parsed as whole tokens |
 | `detokenize` | `boom_llm_detokenize` | UTF-8 bytes; may end inside a character |
@@ -122,6 +123,13 @@ typedef struct boom_llm_stats {
 boom_status boom_llm_model_load(const char *gguf_path, const boom_llm_model_config *config,
                             boom_llm_model **model_out, boom_error **err_out);
 void boom_llm_model_free(boom_llm_model *model);
+/* Strict unload: release the model's GGUF buffer, host pins, device weights and
+ * pool blocks synchronously, and when it was the last live model also the
+ * process caches, then free the handle. Refuses (BOOM_ERR_RUNTIME, handle
+ * unchanged) while a session sharing the model is live. NULL and an
+ * already-unloaded handle return BOOM_OK; a later call through the dead handle
+ * fails with BOOM_ERR_INTERNAL. */
+boom_status boom_llm_model_unload(boom_llm_model *model, boom_error **err_out);
 /* Return the device buffers kept for reuse (a released session's free list) to
  * the driver. Live weights and KV caches are untouched. */
 void boom_device_trim(void);
@@ -249,18 +257,34 @@ boom_status boom_llm_residual_capture(const boom_llm_model *model,
 ## 4. Ownership and threading
 
 - Every `*_new` / `*_load` / `*_fork` returns a handle the caller owns and
-  releases with the matching `*_free`; `*_free(NULL)` is a no-op.
+  releases with the matching `*_free`; `*_free(NULL)` is a no-op, and freeing
+  the same handle twice is a no-op too (the live-handle set makes `*_free`
+  idempotent, LLM and image models alike).
 - **Sessions and samplers keep their model alive.** The model is reference
   counted inside the library: `boom_llm_model_free` drops the caller's reference,
   and the weights go when the last session is freed too. Garbage-collected
   bindings (Guile guardians / finalizers) do not free in a guaranteed order, so
   the ABI must not require "sessions before the model".
+- **`boom_llm_model_unload` is the synchronous variant.** It drops the caller's
+  reference and returns only after the model's memory is back with the OS and
+  the driver, so a caller that unloads one model and loads another (a local
+  assistant switching tasks) starts from the pre-load floor. It refuses while
+  any session sharing the model is live — `BOOM_ERR_RUNTIME`, handle still
+  valid — rather than reporting success while the weights stay resident; free
+  the sessions first and call it again. A call through a handle that has been
+  unloaded fails with `BOOM_ERR_INTERNAL` ("model is freed") instead of touching
+  freed memory. Concurrent calls on one model are not supported (the service is
+  serialized).
 - **Device memory follows the model.** When a model's last reference goes, its
   device buffers — weights, the session's KV cache, and the pool's retained
   free-list blocks — return to the driver, so a different model can take the
   VRAM. `boom_device_trim` returns a still-loaded model's retained blocks on
-  demand without touching anything live. Only the CUDA context and the kernel
-  images loaded on first use stay resident for the process.
+  demand without touching anything live. Only the CUDA primary context, the
+  kernel images loaded on first use and the runtime's process-lifetime tables
+  stay resident: after an unload the process holds roughly 0.7 GiB above its
+  pre-load floor, independent of model size (measured with the 25.3 GB
+  Qwen3.6-35B-A3B Q5_K: VmRSS returns to the floor and VmLck to 0, and the
+  next load cycle finds the same free VRAM).
 - Strings and arrays in `boom_llm_model_info` belong to the model and stay valid
   until it is destroyed. Input buffers are borrowed for the duration of the
   call; outputs go to caller buffers.
@@ -276,8 +300,12 @@ boom_status boom_llm_residual_capture(const boom_llm_model *model,
 functions through `(system foreign)` (`bindings/guile/scheme/sonicboom/ffi.scm`
 plus the `(sonicboom inference)` wrappers):
 
-- handles become pointers wrapped with finalizers (safe thanks to §4's
-  reference counting);
+- handles are plain foreign pointers, released explicitly (`free-model!`,
+  `free-session!`); the ABI's reference counting keeps a session valid after
+  its model handle has been freed. `free-model!` is the garbage-collected path,
+  while `unload-model!` calls `boom_llm_model_unload` when a caller wants the
+  memory back before returning (and to learn that a session is still live: the
+  refusal is a `&sonicboom-error` of kind `runtime`);
 - `tokenize` / `detokenize` use the two-call sizing;
 - `detokenize` returns bytes; the binding decodes UTF-8 with replacement, and
   the engine already holds back a trailing U+FFFD until the next token;

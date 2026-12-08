@@ -820,7 +820,33 @@ boom_status boom_llm_model_load(const char *gguf_path, boom_llm_model **model_ou
 boom_status boom_llm_model_load_ex(const char *gguf_path, uint32_t flags,
                                boom_llm_model **model_out, boom_error **err_out);
 
+/* Release a model handle. Idempotent: a NULL handle and a handle already
+ * released are no-ops. A session holds its own reference to the model, so its
+ * weights stay until the last session is freed. A call through a released
+ * handle fails with BOOM_ERR_INTERNAL ("model is freed") instead of touching
+ * freed memory.
+ *
+ * This is the path for a garbage-collected binding, which cannot order its
+ * finalizers against sessions. A caller that owns the lifecycle (a server
+ * switching models per task) wants boom_llm_model_unload below, whose
+ * completion is observable. */
 void boom_llm_model_free(boom_llm_model *model);
+
+/* Unload a model handle, returning its memory to the OS/driver synchronously.
+ *
+ * On BOOM_OK, before the call returns: the handle is released, its GGUF buffer
+ * and host pins are gone, and its device weights, session runtimes and pool
+ * blocks are back with the driver (when this was the last loaded model, the
+ * process-lifetime caches go too). This is boom_llm_model_free plus the
+ * guarantee a per-task lifecycle needs.
+ *
+ * A live session keeps the model alive, so unloading a model that still has
+ * one would report success while the memory stayed resident. That case is
+ * refused with BOOM_ERR_RUNTIME and the handle stays valid: free the sessions
+ * first. NULL and an already-unloaded handle both answer BOOM_OK, so an exit
+ * path can call it unconditionally. After BOOM_OK the handle is dead; another
+ * call through it fails with BOOM_ERR_INTERNAL ("model is freed"). */
+boom_status boom_llm_model_unload(boom_llm_model *model, boom_error **err_out);
 
 /* Return every device buffer the runtime is holding for reuse to the driver.
  *
@@ -1131,6 +1157,12 @@ typedef int (*boom_image_progress_cb)(void *user, uint32_t image_index,
 /* Load the MOSS-Image pipeline and its text encoder from `dir`. */
 boom_status boom_image_model_load(const char *dir, boom_image_model **out,
                               boom_error **err_out);
+
+/* Release an image-model handle. Idempotent: NULL and an already-released
+ * handle are no-ops. A generation in flight holds the model, so the pipeline
+ * is destroyed only after it returns; a call through a released handle fails
+ * with BOOM_ERR_INTERNAL ("image model is freed") instead of touching freed
+ * memory. Unlike the LLM surface there is no session to free first. */
 void boom_image_model_free(boom_image_model *model);
 
 /* The architecture name ("moss-image"), two-call sizing like the other string

@@ -11,10 +11,13 @@
 ;;;
 ;;;   Guile → (sonicboom inference) → (sonicboom ffi) → libsonicboom.so
 ;;;
-;;; Handles are foreign pointers. Freeing is explicit (free-model!/free-session!)
-;;; so a test owns its lifetime deterministically; the session holds a C++
-;;; shared_ptr to the model so a freed model handle does not dangle a live
-;;; session. Three entry points:
+;;; Handles are foreign pointers. Freeing is explicit (unload-model! /
+;;; free-session!) so a caller owns the lifetime deterministically; the session
+;;; holds a C++ shared_ptr to the model so a freed model handle does not dangle
+;;; a live session. free-model! is the garbage-collected path (it drops the
+;;; handle and lets the last session release the weights); unload-model! is the
+;;; lifecycle path: it refuses while a session is live and, on return, all of
+;;; the model's memory is back with the OS/driver. Three entry points:
 ;;;   - generate         string -> string   (tokenize + decode + detokenize)
 ;;;   - generate-tokens  token-ids -> token-ids  (the raw token-ID loop)
 ;;;   - generate-stream  tokens -> tokens, calling a procedure per token with
@@ -27,8 +30,8 @@
   #:use-module (rnrs bytevectors)
   #:use-module (ice-9 optargs)
   #:use-module (json)
-  #:export (load-model free-model! model-arch model-eos model-info
-            model-embedding
+  #:export (load-model free-model! unload-model!
+            model-arch model-eos model-info model-embedding
             make-session free-session! device-trim!
             set-grammar! set-json-schema! clear-grammar! constraint-state
             session-last-seed
@@ -205,15 +208,38 @@ loader."
     (slot-ref model-slot)))
 
 (define (free-model! model)
-  "Release a model handle.
+  "Release a model handle (the garbage-collected path).
 
 A session keeps the model it was created from alive, so freeing the handle
-does not invalidate a live session.
+does not invalidate a live session; the weights go when the last session is
+freed. This call is idempotent (NULL and an already-freed handle are no-ops).
+A caller that owns a load/unload lifecycle should use unload-model! instead,
+which reports when the memory is actually back.
 Args:
   model: a model handle from load-model.
 Returns: unspecified.
 PyTorch: none"
   ((proc 'boom_llm_model_free) model))
+
+(define (unload-model! model)
+  "Unload a model and return its memory before returning.
+
+Frees the handle like free-model! and, when it returns, everything the model
+owned is released: its GGUF buffer, its host pins, and its device weights,
+session runtimes and pool blocks. A session keeps the model alive and makes
+this call fail with a &sonicboom-error of kind 'runtime; free the session
+first, then unload. NULL and an already-unloaded handle return normally, so an
+exit path can call this unconditionally. After it returns, another call
+through the same handle fails with a &sonicboom-error of kind 'internal
+(\"model is freed\").
+Args:
+  model: a model handle from load-model.
+Returns: unspecified.
+PyTorch: none"
+  (let ((err-slot (make-slot)))
+    (sb-check! ((proc 'boom_llm_model_unload) model (slot-ptr err-slot))
+               err-slot "unload-model!")
+    (if #f #f)))
 
 ;; The model's architecture, as its GGUF declares it in general.architecture
 ;; ("gemma4", "qwen2", ...). Who formats the prompt reads this from the model

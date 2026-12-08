@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -41,7 +42,9 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using sonicboom::capi_private::guard;
@@ -67,7 +70,49 @@ struct boom_image_model {
   std::filesystem::path root;
   std::unique_ptr<moss::MossPipeline> pipeline;
   sonicboom::vocab::Vocab vocab;
+  // Handle lifetime guard, the image counterpart of boom_llm_model's. A
+  // generation takes a reference; free removes the handle from the live set
+  // and waits for the references before destroying the pipeline.
+  uint32_t refs = 0;
 };
+
+namespace {
+
+std::mutex g_image_models_mu;
+std::condition_variable g_image_models_cv;
+std::unordered_set<boom_image_model *> g_image_models;
+
+class ImageModelRef {
+ public:
+  explicit ImageModelRef(const boom_image_model *h) {
+    if (!h) return;
+    std::lock_guard<std::mutex> lk(g_image_models_mu);
+    auto it = g_image_models.find(const_cast<boom_image_model *>(h));
+    if (it == g_image_models.end()) return;
+    ++(*it)->refs;
+    h_ = *it;
+  }
+  ~ImageModelRef() {
+    if (!h_) return;
+    std::lock_guard<std::mutex> lk(g_image_models_mu);
+    if (--h_->refs == 0) g_image_models_cv.notify_all();
+  }
+  ImageModelRef(const ImageModelRef &) = delete;
+  ImageModelRef &operator=(const ImageModelRef &) = delete;
+  explicit operator bool() const { return h_ != nullptr; }
+
+ private:
+  boom_image_model *h_ = nullptr;
+};
+
+// A non-null handle that ImageModelRef did not accept: it was freed already.
+boom_status fail_freed_image(boom_error **err_out) {
+  sonicboom::capi_private::set_error(
+      err_out, BOOM_ERRKIND_INTERNAL, "image model is freed");
+  return BOOM_ERR_INTERNAL;
+}
+
+}  // namespace
 
 // --- PNG writer ------------------------------------------------------------
 
@@ -194,13 +239,28 @@ boom_status boom_image_model_load(const char *dir, boom_image_model **out,
         }
         model->pipeline = std::move(*pipeline);
         model->vocab = std::move(*vocab);
-        *out = model.release();
+        boom_image_model *h = model.release();
+        {
+          std::lock_guard<std::mutex> lk(g_image_models_mu);
+          g_image_models.insert(h);
+        }
+        *out = h;
         return BOOM_OK;
       },
       err_out);
 }
 
-void boom_image_model_free(boom_image_model *model) { delete model; }
+void boom_image_model_free(boom_image_model *model) {
+  if (!model) return;
+  {
+    std::unique_lock<std::mutex> lk(g_image_models_mu);
+    auto it = g_image_models.find(model);
+    if (it == g_image_models.end()) return;  // already freed
+    g_image_models.erase(it);
+    g_image_models_cv.wait(lk, [&] { return model->refs == 0; });
+  }
+  delete model;
+}
 
 boom_status boom_image_model_arch(const boom_image_model *model, char *out,
                               size_t cap, size_t *len_out,
@@ -208,6 +268,8 @@ boom_status boom_image_model_arch(const boom_image_model *model, char *out,
   return guard(
       [&]() -> boom_status {
         if (model == nullptr || len_out == nullptr) return BOOM_ERR_INTERNAL;
+        ImageModelRef ref(model);
+        if (!ref) return fail_freed_image(err_out);
         static constexpr char kArch[] = "moss-image";
         // Same convention as boom_llm_model_arch: the length excludes the NUL,
         // and cap must leave room for it.
@@ -355,6 +417,8 @@ boom_status boom_image_model_info(const boom_image_model *model, char *out,
   return guard(
       [&]() -> boom_status {
         if (model == nullptr || len_out == nullptr) return BOOM_ERR_INTERNAL;
+        ImageModelRef ref(model);
+        if (!ref) return fail_freed_image(err_out);
         auto json = image_model_info_json(*model);
         if (!json) {
           set_error(err_out, BOOM_ERRKIND_WEIGHT, json.error().c_str());
@@ -376,6 +440,10 @@ boom_status boom_image_generate(boom_image_model *model, const boom_image_reques
       [&]() -> boom_status {
         if (model == nullptr || req == nullptr || bytes_out == nullptr)
           return BOOM_ERR_INTERNAL;
+        // Held for the whole generation, so a concurrent free waits instead of
+        // destroying the pipeline under the progress callback.
+        ImageModelRef ref(model);
+        if (!ref) return fail_freed_image(err_out);
         // A generation may lazily load resident weight tiles; they belong to
         // this image model, so its free returns them.
         sonicboom::model::DeviceOwnerScope owner_scope(model->owner.owner);
