@@ -134,9 +134,15 @@
       (cons (list (cons "role" "system") (cons "content" qwen2-default-system))
             messages)))
 
+;; The Qwen3.5 family (dense qwen35 and MoE qwen35moe) shares one chat format;
+;; the server has no reasoning channel, so both open the assistant turn with
+;; the empty think block exactly as the template does with thinking off.
+(define (qwen35-arch? arch)
+  (or (string=? arch "qwen35moe") (string=? arch "qwen35")))
+
 (define (real-render-chat model messages tools tool-choice)
   (let* ((arch (real-model-arch model))
-         (messages (cond ((string=? arch "qwen35moe")
+         (messages (cond ((qwen35-arch? arch)
                           (trim-message-contents messages))
                          ((string=? arch "qwen2")
                           (add-qwen2-default-system messages))
@@ -145,7 +151,7 @@
                                                  messages
                                                  #:tools tools
                                                  #:tool-choice tool-choice)))
-    (if (string=? arch "qwen35moe")
+    (if (qwen35-arch? arch)
         (append segments (list (cons 'special qwen35moe-thinking-off-block)))
         segments)))
 
