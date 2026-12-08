@@ -283,14 +283,15 @@ __global__ void layer_combine_kernel(const float* __restrict__ proj,
 
 __global__ void rope_neox_kernel(float* __restrict__ x, int half, int n, uint64_t pos,
                                  float freq_scale, float log_base,
-                                 const float* __restrict__ freq_factors) {
+                                 const float* __restrict__ freq_factors,
+                                 float mscale) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= half) return;
   float theta = freq_scale * float(pos) *
                 expf(-2.0f * float(i) / float(n) * log_base);
   if (freq_factors) theta /= freq_factors[i];
-  const float c = cosf(theta);
-  const float s = sinf(theta);
+  const float c = cosf(theta) * mscale;
+  const float s = sinf(theta) * mscale;
   const float x0 = x[i];
   const float x1 = x[i + half];
   x[i] = x0 * c - x1 * s;
@@ -305,7 +306,7 @@ __global__ void rope_neox_heads_kernel(float* __restrict__ x, int head_dim, int 
                                        uint64_t pos, float freq_scale,
                                        float log_base,
                                        const float* __restrict__ freq_factors,
-                                       int rot_dims) {
+                                       int rot_dims, float mscale) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const int dims = rot_dims ? rot_dims : head_dim;
@@ -315,8 +316,8 @@ __global__ void rope_neox_heads_kernel(float* __restrict__ x, int head_dim, int 
   float theta = freq_scale * float(pos) *
                 expf(-2.0f * float(off) / float(dims) * log_base);
   if (freq_factors) theta /= freq_factors[off];
-  const float c = cosf(theta);
-  const float s = sinf(theta);
+  const float c = cosf(theta) * mscale;
+  const float s = sinf(theta) * mscale;
   const float x0 = x[i];
   const float x1 = x[i + half];
   x[i] = x0 * c - x1 * s;
@@ -331,7 +332,7 @@ __global__ void rope_neox_heads_pos_kernel(float* __restrict__ x, int head_dim,
                                            const uint64_t* __restrict__ pos,
                                            float freq_scale, float log_base,
                                            const float* __restrict__ freq_factors,
-                                           int rot_dims) {
+                                           int rot_dims, float mscale) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const int dims = rot_dims ? rot_dims : head_dim;
@@ -341,8 +342,8 @@ __global__ void rope_neox_heads_pos_kernel(float* __restrict__ x, int head_dim,
   float theta = freq_scale * float(*pos) *
                 expf(-2.0f * float(off) / float(dims) * log_base);
   if (freq_factors) theta /= freq_factors[off];
-  const float c = cosf(theta);
-  const float s = sinf(theta);
+  const float c = cosf(theta) * mscale;
+  const float s = sinf(theta) * mscale;
   const float x0 = x[i];
   const float x1 = x[i + half];
   x[i] = x0 * c - x1 * s;
@@ -2438,7 +2439,7 @@ __global__ void rope_neox_heads_batched_kernel(float* __restrict__ x, int n,
                                                uint64_t start_pos, float freq_scale,
                                                float log_base,
                                                const float* __restrict__ freq_factors,
-                                               int rot_dims) {
+                                               int rot_dims, float mscale) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const int dims = rot_dims ? rot_dims : head_dim;
@@ -2449,8 +2450,8 @@ __global__ void rope_neox_heads_batched_kernel(float* __restrict__ x, int n,
   float theta = freq_scale * float(pos) *
                 expf(-2.0f * float(off) / float(dims) * log_base);
   if (freq_factors) theta /= freq_factors[off];
-  const float c = cosf(theta);
-  const float s = sinf(theta);
+  const float c = cosf(theta) * mscale;
+  const float s = sinf(theta) * mscale;
   const float x0 = x[i];
   const float x1 = x[i + half];
   x[i] = x0 * c - x1 * s;
@@ -2463,7 +2464,7 @@ __global__ void rope_neox_heads_batched_kernel(float* __restrict__ x, int n,
 __global__ void rope_neox_heads_batched_pos_kernel(
     float* __restrict__ x, int n, int head_dim, int heads_per_pos,
     const uint64_t* __restrict__ start_pos, float freq_scale, float log_base,
-    const float* __restrict__ freq_factors, int rot_dims) {
+    const float* __restrict__ freq_factors, int rot_dims, float mscale) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const int dims = rot_dims ? rot_dims : head_dim;
@@ -2474,8 +2475,8 @@ __global__ void rope_neox_heads_batched_pos_kernel(
   float theta = freq_scale * float(pos) *
                 expf(-2.0f * float(off) / float(dims) * log_base);
   if (freq_factors) theta /= freq_factors[off];
-  const float c = cosf(theta);
-  const float s = sinf(theta);
+  const float c = cosf(theta) * mscale;
+  const float s = sinf(theta) * mscale;
   const float x0 = x[i];
   const float x1 = x[i + half];
   x[i] = x0 * c - x1 * s;
@@ -2990,7 +2991,7 @@ bool cast_fp16(std::span<float> v) {
 }
 
 bool rope_neox(std::span<float> x, uint64_t pos, float theta_base, float freq_scale,
-               std::span<const float> freq_factors) {
+               std::span<const float> freq_factors, float mscale) {
   if (!available()) return false;
   const size_t n = x.size();
   if (n == 0 || (n & 1) != 0) return false;
@@ -3013,7 +3014,7 @@ bool rope_neox(std::span<float> x, uint64_t pos, float theta_base, float freq_sc
   const float log_base = std::log(theta_base);  // matches CPU's float(std::log(base))
   BOOM_NOTE_LAUNCH(rope_neox_kernel, grid_for(int(half)), 256, 0, cur_stream());
   rope_neox_kernel<<<grid_for(int(half)), 256, 0, cur_stream()>>>(static_cast<float*>(d_x), int(half),
-                                                 int(n), pos, freq_scale, log_base, d_ff);
+                                                 int(n), pos, freq_scale, log_base, d_ff, mscale);
   if (cudaGetLastError() != cudaSuccess) return false;
   return cudaMemcpy(x.data(), d_x, n * sizeof(float), cudaMemcpyDeviceToHost) ==
          cudaSuccess;
@@ -3021,7 +3022,8 @@ bool rope_neox(std::span<float> x, uint64_t pos, float theta_base, float freq_sc
 
 bool rope_neox_heads(std::span<float> x, uint64_t head_dim, uint64_t pos,
                      float theta_base, float freq_scale,
-                     std::span<const float> freq_factors, uint64_t rot_dims) {
+                     std::span<const float> freq_factors, uint64_t rot_dims,
+                     float mscale) {
   if (!available()) return false;
   const size_t n = x.size();
   if (head_dim == 0 || (head_dim & 1) != 0 || n == 0 || (n % head_dim) != 0)
@@ -3048,7 +3050,7 @@ bool rope_neox_heads(std::span<float> x, uint64_t head_dim, uint64_t pos,
   BOOM_NOTE_LAUNCH(rope_neox_heads_kernel, grid_for(int(n)), 256, 0, cur_stream());
   rope_neox_heads_kernel<<<grid_for(int(n)), 256, 0, cur_stream()>>>(
       static_cast<float*>(d_x), int(head_dim), int(n), pos, freq_scale, log_base,
-      d_ff, int(dims));
+      d_ff, int(dims), mscale);
   if (cudaGetLastError() != cudaSuccess) return false;
   return cudaMemcpy(x.data(), d_x, n * sizeof(float), cudaMemcpyDeviceToHost) ==
          cudaSuccess;
@@ -3375,7 +3377,7 @@ bool cast_bf16_dev(float* v, int n) {
 bool rope_neox_heads_dev(float* x, int head_dim, int heads, uint64_t pos,
                          float base, float freq_scale,
                          std::span<const float> freq_factors,
-                         uint64_t rot_dims) {
+                         uint64_t rot_dims, float mscale) {
   if (!available()) return false;
   if (head_dim <= 0 || heads <= 0 || !x) return false;
   const int n = head_dim * heads;
@@ -3390,14 +3392,14 @@ bool rope_neox_heads_dev(float* x, int head_dim, int heads, uint64_t pos,
   }
   const float log_base = std::log(base);
   BOOM_NOTE_LAUNCH(rope_neox_heads_kernel, grid_for(n), 256, 0, cur_stream());
-  rope_neox_heads_kernel<<<grid_for(n), 256, 0, cur_stream()>>>(x, head_dim, n, pos, freq_scale, log_base, d_ff, dims);
+  rope_neox_heads_kernel<<<grid_for(n), 256, 0, cur_stream()>>>(x, head_dim, n, pos, freq_scale, log_base, d_ff, dims, mscale);
   return cudaGetLastError() == cudaSuccess;
 }
 
 bool rope_neox_heads_dev_pos(float* x, int head_dim, int heads,
                              const uint64_t* pos, float base, float freq_scale,
                              std::span<const float> freq_factors,
-                             uint64_t rot_dims) {
+                             uint64_t rot_dims, float mscale) {
   if (!available()) return false;
   if (head_dim <= 0 || heads <= 0 || !x || !pos) return false;
   const int n = head_dim * heads;
@@ -3413,7 +3415,7 @@ bool rope_neox_heads_dev_pos(float* x, int head_dim, int heads,
   const float log_base = std::log(base);
   BOOM_NOTE_LAUNCH(rope_neox_heads_pos_kernel, grid_for(n), 256, 0, cur_stream());
   rope_neox_heads_pos_kernel<<<grid_for(n), 256, 0, cur_stream()>>>(
-      x, head_dim, n, pos, freq_scale, log_base, d_ff, dims);
+      x, head_dim, n, pos, freq_scale, log_base, d_ff, dims, mscale);
   return cudaGetLastError() == cudaSuccess;
 }
 
@@ -7340,7 +7342,7 @@ bool rope_neox_heads_batched_dev(float* x, int head_dim, int heads_per_pos,
                                  int n_pos, uint64_t start_pos, float base,
                                  float freq_scale,
                                  std::span<const float> freq_factors,
-                                 uint64_t rot_dims) {
+                                 uint64_t rot_dims, float mscale) {
   if (!available()) return false;
   if (head_dim <= 0 || heads_per_pos <= 0 || n_pos <= 0 || !x) return false;
   const int n = head_dim * heads_per_pos * n_pos;
@@ -7357,7 +7359,8 @@ bool rope_neox_heads_batched_dev(float* x, int head_dim, int heads_per_pos,
   const float log_base = std::log(base);
   BOOM_NOTE_LAUNCH(rope_neox_heads_batched_kernel, grid_for(n), 256, 0, cur_stream());
   rope_neox_heads_batched_kernel<<<grid_for(n), 256, 0, cur_stream()>>>(
-      x, n, head_dim, heads_per_pos, start_pos, freq_scale, log_base, d_ff, dims);
+      x, n, head_dim, heads_per_pos, start_pos, freq_scale, log_base, d_ff, dims,
+      mscale);
   return cudaGetLastError() == cudaSuccess;
 }
 
@@ -7365,7 +7368,7 @@ bool rope_neox_heads_batched_dev_pos(float* x, int head_dim, int heads_per_pos,
                                      int n_pos, const uint64_t* start_pos,
                                      float base, float freq_scale,
                                      std::span<const float> freq_factors,
-                                     uint64_t rot_dims) {
+                                     uint64_t rot_dims, float mscale) {
   if (!available()) return false;
   if (head_dim <= 0 || heads_per_pos <= 0 || n_pos <= 0 || !x || !start_pos)
     return false;
@@ -7384,7 +7387,7 @@ bool rope_neox_heads_batched_dev_pos(float* x, int head_dim, int heads_per_pos,
   BOOM_NOTE_LAUNCH(rope_neox_heads_batched_pos_kernel, grid_for(n), 256, 0, cur_stream());
   rope_neox_heads_batched_pos_kernel<<<grid_for(n), 256, 0, cur_stream()>>>(
       x, n, head_dim, heads_per_pos, start_pos, freq_scale, log_base, d_ff,
-      dims);
+      dims, mscale);
   return cudaGetLastError() == cudaSuccess;
 }
 

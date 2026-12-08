@@ -370,14 +370,16 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
         for (uint64_t c = 0; c < n; ++c) {
           if (!nn::rope_neox_heads(o.subspan(c * dim, dim), lc.head_dim, pos + c,
                                    lc.rope_base, 1.0f, ff,
-                                   uint64_t(rot_dims))) {
+                                   uint64_t(rot_dims),
+                                   model_.weights.rope_mscale)) {
             ok = false;
             break;
           }
         }
       } else {
         ok = nn::rope_neox_heads(o, lc.head_dim, pos, lc.rope_base, 1.0f, ff,
-                                 uint64_t(rot_dims));
+                                 uint64_t(rot_dims),
+                                 model_.weights.rope_mscale);
       }
       break;
     }

@@ -95,7 +95,7 @@ bool cast_bf16_dev(float* v, int n);
 bool rope_neox_heads_dev(float* x, int head_dim, int heads, uint64_t pos,
                          float base, float freq_scale,
                          std::span<const float> freq_factors,
-                         uint64_t rot_dims = 0);
+                         uint64_t rot_dims = 0, float mscale = 1.0f);
 
 // Device-position variant of rope_neox_heads_dev: `pos` is a DEVICE uint64_t
 // read in-kernel, so the whole decode step is capturable into a CUDA Graph (the
@@ -103,7 +103,7 @@ bool rope_neox_heads_dev(float* x, int head_dim, int heads, uint64_t pos,
 bool rope_neox_heads_dev_pos(float* x, int head_dim, int heads,
                              const uint64_t* pos, float base, float freq_scale,
                              std::span<const float> freq_factors,
-                             uint64_t rot_dims = 0);
+                             uint64_t rot_dims = 0, float mscale = 1.0f);
 
 // Dense (non-K-quant) matvec, device in/out: y[j] = sum_i W[j*cols + i] * x[i].
 // W is row-major with `cols` contiguous (GGUF order); rows = y length. W is a
@@ -482,7 +482,7 @@ bool rope_neox_heads_batched_dev(float* x, int head_dim, int heads_per_pos,
                                  int n_pos, uint64_t start_pos, float base,
                                  float freq_scale,
                                  std::span<const float> freq_factors,
-                                 uint64_t rot_dims = 0);
+                                 uint64_t rot_dims = 0, float mscale = 1.0f);
 
 // Device-position variant of rope_neox_heads_batched_dev: `start_pos` is a DEVICE
 // uint64_t read in-kernel (CUDA Graphs for chunked prefill).
@@ -490,7 +490,7 @@ bool rope_neox_heads_batched_dev_pos(float* x, int head_dim, int heads_per_pos,
                                      int n_pos, const uint64_t* start_pos,
                                      float base, float freq_scale,
                                      std::span<const float> freq_factors,
-                                     uint64_t rot_dims = 0);
+                                     uint64_t rot_dims = 0, float mscale = 1.0f);
 
 // Dense batched matvec (position-major): y[c*rows+r] = sum_i W[r*cols+i] *
 // x[c*cols+i]. x is [ncols, cols], y is [ncols, rows] (dim innermost); W

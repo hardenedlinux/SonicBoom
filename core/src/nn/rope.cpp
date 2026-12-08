@@ -24,7 +24,8 @@
 namespace sonicboom::nn {
 
 bool rope_neox(std::span<float> x, uint64_t pos, float theta_base,
-               float freq_scale, std::span<const float> freq_factors) {
+               float freq_scale, std::span<const float> freq_factors,
+               float mscale) {
   const size_t n = x.size();
   if (n == 0 || (n & 1) != 0) return false;
 
@@ -44,8 +45,10 @@ bool rope_neox(std::span<float> x, uint64_t pos, float theta_base,
     // drives it to ~0, disabling the rotation for that pair.
     if (!freq_factors.empty()) theta /= freq_factors[i];
 
-    const float c = std::cos(theta);
-    const float s = std::sin(theta);
+    // YaRN magnitude: llama.cpp scales cos and sin (not the angle), so both
+    // components of a rotated pair are multiplied by m.
+    const float c = std::cos(theta) * mscale;
+    const float s = std::sin(theta) * mscale;
 
     const float x0 = x[i];
     const float x1 = x[i + half];
@@ -57,7 +60,8 @@ bool rope_neox(std::span<float> x, uint64_t pos, float theta_base,
 
 bool rope_neox_heads(std::span<float> x, uint64_t head_dim, uint64_t pos,
                      float theta_base, float freq_scale,
-                     std::span<const float> freq_factors, uint64_t rot_dims) {
+                     std::span<const float> freq_factors, uint64_t rot_dims,
+                     float mscale) {
   if (head_dim == 0 || (head_dim & 1) != 0 || x.size() == 0 ||
       x.size() % head_dim != 0)
     return false;
@@ -75,7 +79,7 @@ bool rope_neox_heads(std::span<float> x, uint64_t head_dim, uint64_t pos,
   ThreadPool::instance().parallel_for(0, heads, [&](uint64_t b, uint64_t e) {
     for (uint64_t h = b; h < e; ++h)
       if (!rope_neox(x.subspan(h * head_dim, dims), pos, theta_base,
-                     freq_scale, freq_factors))
+                     freq_scale, freq_factors, mscale))
         ok = false;
   });
   return ok;

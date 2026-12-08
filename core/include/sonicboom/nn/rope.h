@@ -45,9 +45,16 @@ namespace sonicboom::nn {
 //
 // Returns false (writing nothing) when x.size() is 0 or odd, or freq_factors is
 // non-empty and shorter than x.size()/2.
+//
+// `mscale` is YaRN's magnitude scale: cos and sin of every rotated pair are
+// multiplied by it (llama.cpp `rope_yarn`, `attn_factor` included), leaving the
+// angle untouched. With full rope the caller can instead fold m^2 into the
+// attention scores; with partial rope the unrotated tail is not scaled, so the
+// per-pair factor is the only exact form.
 bool rope_neox(std::span<float> x, uint64_t pos, float theta_base,
                float freq_scale = 1.0f,
-               std::span<const float> freq_factors = {});
+               std::span<const float> freq_factors = {},
+               float mscale = 1.0f);
 
 // Same NEOX rotation over a concatenated multi-head buffer: `x` is `heads`
 // heads of `head_dim` floats laid back-to-back, and each head is rotated in
@@ -69,9 +76,12 @@ bool rope_neox(std::span<float> x, uint64_t pos, float theta_base,
 // not a multiple of head_dim, rot_dims is odd or larger than head_dim, or
 // freq_factors is non-empty and shorter than rot_dims/2 (head_dim/2 with
 // rot_dims == 0).
+//
+// `mscale` (see rope_neox) multiplies cos/sin of the rotated pairs only; the
+// copy-through tail keeps its magnitude, which is what partial-rope YaRN needs.
 bool rope_neox_heads(std::span<float> x, uint64_t head_dim, uint64_t pos,
                      float theta_base, float freq_scale,
                      std::span<const float> freq_factors,
-                     uint64_t rot_dims = 0);
+                     uint64_t rot_dims = 0, float mscale = 1.0f);
 
 } // namespace sonicboom::nn

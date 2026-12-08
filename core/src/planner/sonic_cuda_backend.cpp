@@ -1387,12 +1387,12 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         ok = nn::cuda::rope_neox_heads_batched_dev_pos(
             out, int(lc.head_dim), out_n / int(nb) / int(lc.head_dim), int(nb),
             reinterpret_cast<const uint64_t*>(pos_slot()), lc.rope_base, 1.0f, ff,
-            uint64_t(rot_dims));
+            uint64_t(rot_dims), model_->weights.rope_mscale);
       } else {
         ok = nn::cuda::rope_neox_heads_dev_pos(
             out, int(lc.head_dim), out_n / int(lc.head_dim),
             reinterpret_cast<const uint64_t*>(pos_slot()), lc.rope_base, 1.0f, ff,
-            uint64_t(rot_dims));
+            uint64_t(rot_dims), model_->weights.rope_mscale);
       }
       break;
     }
@@ -2390,11 +2390,13 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
                      ? nn::cuda::rope_neox_heads_dev_pos(
                            out, dim, heads,
                            reinterpret_cast<const uint64_t*>(pos_slot()),
-                           lc.rope_base, 1.0f, ff, uint64_t(rot_dims))
+                           lc.rope_base, 1.0f, ff, uint64_t(rot_dims),
+                           model_->weights.rope_mscale)
                      : nn::cuda::rope_neox_heads_batched_dev_pos(
                            out, dim, hpp, int(nb),
                            reinterpret_cast<const uint64_t*>(pos_slot()),
-                           lc.rope_base, 1.0f, ff, uint64_t(rot_dims));
+                           lc.rope_base, 1.0f, ff, uint64_t(rot_dims),
+                           model_->weights.rope_mscale);
           }
           if (ok && cast_i != 0) ok = nn::cuda::cast_fp16_dev(out, out_n);
           // A cache-writing chain appends here too, so the fallback leaves the

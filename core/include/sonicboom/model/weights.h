@@ -206,6 +206,14 @@ struct Gemma4Weights {
   // attention temperature avoids a per-pair magnitude argument in every rope
   // kernel. 1.0 = no magnitude scaling (linear scaling, or no scaling at all).
   float rope_attn_scale = 1.0f;
+  // YaRN magnitude scaling for PARTIAL rope, applied per-pair inside the rope
+  // kernels instead of on the scores. With `rope.dimension_count < head_dim`
+  // only the leading pairs are rotated, so llama.cpp's m multiplies cos/sin of
+  // those pairs while the unrotated tail is untouched — a score scale cannot
+  // reproduce that, and this multiplier is passed to the rope op as-is. 1.0
+  // whenever the scaling is folded into `rope_attn_scale` (full rope) or no
+  // magnitude scaling applies.
+  float rope_mscale = 1.0f;
 
   // The lm head. Empty when the model ties its output to the token embedding
   // (Gemma 4), in which case the emitter falls back to token_embd.

@@ -61,7 +61,8 @@ bool cast_fp16(std::span<float> v);
 // In-place GPT-NeoX rotary embedding (mirrors nn::rope_neox), freq_factors
 // optional (proportional RoPE; empty => 1.0 per pair).
 bool rope_neox(std::span<float> x, uint64_t pos, float theta_base,
-               float freq_scale, std::span<const float> freq_factors);
+               float freq_scale, std::span<const float> freq_factors,
+               float mscale = 1.0f);
 
 // Same rotation over a concatenated multi-head buffer: `x` is n_q (or n_kv)
 // heads of `head_dim` floats laid back-to-back, and head `g = i / head_dim`
@@ -77,7 +78,7 @@ bool rope_neox(std::span<float> x, uint64_t pos, float theta_base,
 bool rope_neox_heads(std::span<float> x, uint64_t head_dim, uint64_t pos,
                      float theta_base, float freq_scale,
                      std::span<const float> freq_factors,
-                     uint64_t rot_dims = 0);
+                     uint64_t rot_dims = 0, float mscale = 1.0f);
 
 // Dense (non-K-quant) matvec, for the per-layer gate weights: the f32
 // inp_gate/proj matrices and the bf16 per_layer_model_proj. W is row-major in
