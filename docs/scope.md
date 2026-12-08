@@ -1,6 +1,6 @@
 # Scope
 
-SonicBoom v0.1.1 is a working runtime, not a drop-in replacement for
+SonicBoom v0.1.2 is a working runtime, not a drop-in replacement for
 llama.cpp. It adds routed-expert and hybrid recurrent models (Qwen3.6-35B-A3B,
 with experts streamed from pinned host memory on an 8 GB card, or resident
 when the card holds them), a reproducible serving API, a generated

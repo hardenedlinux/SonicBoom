@@ -108,8 +108,10 @@ a different major is a warning, not an error (see `CMakeLists.txt`).
 
 The research route keeps PyTorch's eager style without Python's limits. It is
 built on two Scheme features that Python lacks: hygienic macros and delimited
-continuations. It currently ships as a pure-Guile research prototype in
-[`bindings/guile/scheme/sonicboom/trace`](../bindings/guile/scheme/sonicboom/trace).
+continuations. The tracer lives in
+[`bindings/guile/scheme/sonicboom/trace`](../bindings/guile/scheme/sonicboom/trace),
+and the graphs it records compile through the C ABI onto the same planner and
+backends as the production route; the binding never links the core directly.
 
 - **Data-dependent control flow without graph breaks.** A code walker written
   entirely in `syntax-rules` rewrites `if`, `cond`, `case`, `and`, `or`, `do`
@@ -123,17 +125,20 @@ continuations. It currently ships as a pure-Guile research prototype in
   generator cannot be resumed twice.
 - **A whole training step is one graph.** Reverse-mode autodiff appends the
   backward pass to the traced forward pass, so the forward pass, loss,
-  gradients and optimizer update compile together. The prototype already
-  traces and trains a small Transformer.
+  gradients and optimizer update compile together and replay as one graph. A
+  LoRA fine-tune of a 0.5B decoder runs this way on an 8 GB card (see
+  [Training and fine-tuning](training.md)).
 - **PyTorch-compatible at the op level.** Every emitted node carries its Core
   ATen name, so graphs map directly onto native-torch's kernels.
 - **Portable by construction.** It uses only R7RS `syntax-rules` and delimited
   continuations, with no Guile compiler internals, so other Scheme
   implementations can adopt it.
 
-Next step: connect the tracer to the core, so that traced graphs are compiled
-once through the C ABI and run on the same planner and backends as the
-production route.
+`(sonicboom compile)` is the bridge to the core. `compile-forward` compiles
+one traced forward graph against a weight store, for the CPU interpreter or
+the device graph, and `export-model-def` writes the same graph as canonical
+`.def` text that any SonicBoom binding can load (see
+[Model definitions](model-definitions.md)).
 
 ## How much of this is ggml?
 

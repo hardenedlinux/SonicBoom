@@ -54,6 +54,7 @@ output free of `.go` cache notes. The CTest target is `ctest -R guile`.
 | `(sonicboom model)` | a trainable model: layer structure + one native tensor per parameter |
 | `(sonicboom train)` | the native autograd tape: forward ops, backward, SGD |
 | `(sonicboom executable)` | compile an S-Expr graph once, run it many times |
+| `(sonicboom compile)` | a weight store, compiled forward graphs against it, and `.def` export |
 | `(sonicboom ffi)` | the C ABI entry points themselves; the other modules build on it |
 | `(sonicboom inference)` | a GGUF LLM: load, session, prefill, generate, stream |
 | `(sonicboom trace symbolic)` | the tracer's operator vocabulary |
@@ -65,6 +66,8 @@ output free of `.go` cache notes. The CTest target is `ctest -R guile`.
 | `(sonicboom trace layers)` | traced layer builders (linear, rms-norm, softmax, ...) |
 | `(sonicboom trace autodiff)` | `grad`, `value-and-grad` for the tracer |
 | `(sonicboom trace optim)` | `sgd-update`, `adam-init`, `adam-update` for the tracer |
+| `(sonicboom trace fused)` | fused training ops: softmax, rms-norm, cross-entropy, AdamW, clip-grad-norm |
+| `(sonicboom trace device)` | `device-executor`: replay a traced graph as one compiled device segment |
 | `(sonicboom serve ...)` | an OpenAI-compatible HTTP server on GNU Artanis (see below) |
 
 ## (sonicboom tensor)
@@ -236,6 +239,38 @@ does on every call when `executable-cache-enabled` is `#f`.
 Runs of one executable are serialized (it owns a single set of buffers);
 different executables run in parallel.
 
+## (sonicboom compile)
+
+A **weight store** maps one safetensors or GGUF file once and supplies its
+named tensors to compiled forwards, so several graphs share one upload. A
+**compiled forward** is a traced procedure compiled against that store, for
+the CPU interpreter or the device graph. The full guide is
+`docs/model-definitions.md`; the training side, which uses the same store for
+frozen base weights, is `docs/training.md`.
+
+- `load-model path #:format 'auto #:convert-to-f32? #f`, `weights?`, `weights-path`, `free-weights!`, `reap-weights!` — open a store; `auto` reads GGUF by its magic and safetensors otherwise, and f16/bf16/f64 entries are converted on the host only with `#:convert-to-f32? #t`
+- `weight-tensor model name` — one stored weight as a float32 ctensor **over the store's host bytes**, without a copy; the store must stay open while the ctensor is used. It is how a training graph receives a frozen base weight without the weight becoming a trained leaf
+- `compile-forward model inputs proc #:backend 'auto #:capture #t` — call `proc` once on symbolic tensors: one per `inputs` entry, then the `(w NAME DTYPE SHAPE)` weight accessor. `'device` requires a CUDA build, `'cpu` is the interpreter, `'auto` picks device when the loaded library has CUDA; `#:capture` captures the device launch sequence as a CUDA graph per compiled shape (default on). The result takes one ctensor per input and returns the output, or the list of outputs in return order
+- `compiled-forward?`, `compiled-forward-backend`, `compiled-forward-memory-stats` — the compiled object, its backend, and the device memory it holds (activation slots, bound weights, scratch, sum)
+- `free-compiled-forward!`, `reap-compiled-forwards!` — lifetime, with the same guardian discipline as executables
+- `export-model-def inputs proc #:name "forward"` — trace the same way and return canonical `.def` text: the graph with its weights named, not embedded, loadable by any binding through `boom_model_def_expand`
+
+```scheme
+(use-modules (sonicboom compile) (sonicboom trace symbolic))
+
+(define store (load-model "flow.safetensors"))
+(define fwd (compile-forward store
+                             '((x float32 (2 64)))
+                             (lambda (x w)
+                               (relu (matmul x (w "blocks.0.attn.to_q.weight"
+                                                 'float32 '(64 64)))))
+                             #:backend 'auto))
+(fwd (make-ctensor 'float32 '(2 64) (make-list 128 0.5)))
+```
+
+Runs of one compiled forward are serialized; different compiled forwards may
+run concurrently.
+
 ## (sonicboom ffi)
 
 The C ABI entry points and their plumbing. Modules above use this; a caller
@@ -286,7 +321,9 @@ Documented endpoints:
 - `define-traced (name arg ...) body ...` — define a traced procedure; see `tests/trace/test-trace-forms.scm`
 - `interpret-sexpr doc inputs`, `interpret-sexpr-text text inputs` — the pure-Guile reference interpreter; `inputs` is an alist `(name . ctensor)`
 - `sgd-update`, `adam-init`, `adam-update`, `grad`, `value-and-grad` — optimizer and autodiff steps usable inside a traced body
-- `(sonicboom trace layers)`: `linear`, `softmax`, `log-softmax`, `layer-norm`, `rms-norm`, `cross-entropy`, `embedding`, `causal-mask`
+- `backward!`, `zero-grad!` — reverse-mode autodiff over a traced recording; `backward!` appends each op's adjoint to the same graph, and skips a frozen (non-leaf) operand's gradient
+- `(sonicboom trace fused)`: `fused-softmax`, `fused-rms-norm`, `fused-cross-entropy`, `fused-clip-grad-norm`, `adamw-step!` — fused training ops; with the device executor, forward, backward and the optimizer update replay as one graph (see `docs/training.md`)
+- `(sonicboom trace layers)`: `linear`, `lora-linear`, `softmax`, `log-softmax`, `layer-norm`, `rms-norm`, `cross-entropy`, `embedding`, `causal-mask`
 
 ## (sonicboom trace lower) — traced graphs on the runtime
 
@@ -473,9 +510,11 @@ These are current facts, not policy; several are recorded as NEEDS-CORE work.
 | `tests/test-train.scm` | the native autograd tape and XOR training |
 | `tests/test-executable.scm` | compile-once, reuse, lifetime, the cache |
 | `tests/test-executable-lifetime.scm` | free racing every executable entry point; blocking, freed-state and double-release guarantees |
+| `tests/test-compile.scm` | the weight store, compiled forwards, and `.def` export |
 | `tests/test-trace-lower.scm` | lowering coverage, and the runtime matching the reference interpreter |
 | `tests/trace/test-trace-forms.scm` | the tracer's forms and graph breaks |
 | `tests/trace/test-trace-optim.scm` | DCE, constant folding and static-branch guarantees; results, cache and gradients unchanged |
+| `tests/trace/test-trace-grad.scm` | every gradient rule against central finite differences, the LoRA adapter, and traced XOR convergence |
 | `tests/test-inference.scm` | the LLM C ABI: golden decode, round-trips, prefix reuse, streaming, opt-in control-token parsing |
 | `tests/test-e2e-export.scm` + `tests/run-e2e.sh` | train → export → an independent C++ loader |
 | `tests/serve/*` | the HTTP server, over HTTP/SSE/WebSocket and as units |

@@ -100,6 +100,17 @@ another machine with the same GPU. Batched execution is not covered yet.
 
 Details: [docs/reproducibility.md](docs/reproducibility.md).
 
+## What's new in v0.1.2
+
+- **Decode attention fixed under short contexts.** When the decode context
+  held fewer slots than one key tile, the generated decode-attention kernel
+  wrapped its shared-memory key index past the end of the stage and issued an
+  out-of-bounds `cp.async`. The wrap now lands inside the stage;
+  `compute-sanitizer --tool memcheck` reports zero errors on the default path.
+- **Decode shapes in one family take one kernel.** Numerics now resolves the
+  decode family from the shipped per-architecture table before any cached
+  record, so a warm and a cold cache make the same choice.
+
 ## What's new in v0.1.1
 
 - **Numerics that depend on the model, not the clock.** Every autotuner
