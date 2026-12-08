@@ -75,6 +75,12 @@ Traits traits_of(const Gemma4Config& cfg) {
       t.tied_head = false;
       t.score_scale = 1.0f / std::sqrt(float(cfg.head_dim_global));
       break;
+    case ModelArch::Qwen35:
+      // Qwen3.5 executes through its model definition
+      // (models_def/qwen3.5-9b/model.def), which supplies the whole recipe;
+      // there is deliberately no C++ recipe. The loader applies that
+      // definition on load, so recipe_for() never reaches this case.
+      break;
   }
   return t;
 }

@@ -213,11 +213,13 @@ read_u64_or_arr(const gguf::Reader& r, std::string_view key) {
 //   lo = max(0, floor(corr(beta_fast)))   hi = min(n_rot-1, ceil(corr(beta_slow)))
 //   ramp(i) = 1 - clamp((i - lo)/max(0.001, hi - lo), 0, 1)
 // YaRN also has a magnitude term: llama.cpp multiplies cos and sin by
-// m = (1 + 0.1*ln factor) (times `attn_factor`), i.e. q and k each by m and the
-// scores by m^2. It is not a frequency, so it does not belong in ff; it is
-// returned in `rope_attn_scale`, which the emitter folds into the attention
-// temperature (see the weights field). That is exact only with full rope, which
-// is the only YaRN configuration accepted here.
+// m = mscale(factor, 1) (or mscale(factor, 1)/mscale(factor, log_mul) when the
+// file sets `yarn_log_multiplier`), times `attn_factor`, where
+// mscale(s, x) = 0.1*x*ln(s) + 1 for s > 1 and 1 otherwise. So q and k are each
+// multiplied by m and the scores by m^2. It is not a frequency, so it does not
+// belong in ff; it is returned in `rope_attn_scale`, which the emitter folds
+// into the attention temperature (see the weights field). That is exact only
+// with full rope, which is the only YaRN configuration accepted here.
 //
 // A precomputed `rope_freqs.weight` table, when present, is multiplied in: the
 // kernels divide by ff, and two chained divisors compose by multiplication.
@@ -244,9 +246,13 @@ std::optional<std::string> apply_rope_scaling(const gguf::Reader& r,
   // net mscale, see below); anything else in the file is frequency scaling.
   const double attn_factor =
       read_f64(r, key(".rope.scaling.attn_factor")).value_or(1.0);
-  if (const auto lm = read_f64(r, key(".rope.scaling.yarn_log_multiplier"));
-      lm && std::abs(*lm - 1.0) > 1e-6)
-    return "unsupported yarn_log_multiplier (magnitude scaling)";
+  // `yarn_log_multiplier` is YaRN's `mscale_all_dim` (the DeepSeek line). When
+  // present, llama.cpp divides the mscale it applies by
+  // mscale(factor, log_mul); absent (0), it uses mscale(factor, 1) directly.
+  // Only DeepSeek-V2 swaps the numerator for mscale_all_dim itself; this
+  // reader has no such architecture.
+  const double yarn_log_mul =
+      read_f64(r, key(".rope.scaling.yarn_log_multiplier")).value_or(0.0);
 
   const bool yarn = (*type == "yarn");
   const double fs = 1.0 / *factor;
@@ -293,21 +299,25 @@ std::optional<std::string> apply_rope_scaling(const gguf::Reader& r,
   w.rope_freqs_table = std::move(table);
   w.rope_freqs = w.rope_freqs_table;
 
-  // YaRN's magnitude scale. llama.cpp computes m = (factor>1 ? 1 + 0.1*ln
-  // factor : 1) and applies it to cos and sin (the `attn_factor` key scales it
-  // once more), so q and k are each multiplied by m and the attention scores by
-  // m^2. Folding m^2 into the emitted attention temperature is exact only when
-  // EVERY rope pair is rotated: with partial rope the unrotated tail is also
-  // m-scaled by that formulation, which a score scale cannot reproduce. Refuse
-  // that combination instead of computing a different model.
+  // YaRN's magnitude scale. llama.cpp applies m to cos and sin (the
+  // `attn_factor` key scales it once more), so q and k are each multiplied by
+  // m and the attention scores by m^2. With FULL rope every component of q/k
+  // is rotated, so folding m^2 into the attention temperature is exact. With
+  // PARTIAL rope only the leading pairs are rotated: the unrotated tail keeps
+  // its magnitude, so the same m has to be applied per-pair in the rope
+  // kernels (weights.rope_mscale) and the scores stay unscaled.
   if (yarn) {
-    if (n_rot != head_dim)
-      return "YaRN scaling with partial rope (rope.dimension_count " +
-             std::to_string(n_rot) + " of " + std::to_string(head_dim) +
-             ") is not supported";
-    const double m =
-        (*factor <= 1.0 ? 1.0 : 1.0 + 0.1 * std::log(*factor)) * attn_factor;
-    w.rope_attn_scale = float(m * m);
+    const auto mscale = [](double scale, double m) {
+      return scale <= 1.0 ? 1.0 : 0.1 * m * std::log(scale) + 1.0;
+    };
+    double m = mscale(*factor, 1.0);
+    if (yarn_log_mul != 0.0)
+      m /= mscale(*factor, yarn_log_mul);
+    m *= attn_factor;
+    if (n_rot == head_dim)
+      w.rope_attn_scale = float(m * m);
+    else
+      w.rope_mscale = float(m);
   }
   return std::nullopt;
 }
@@ -902,12 +912,142 @@ std::expected<Gemma4Config, std::string> load_qwen35moe_config(
   return c;
 }
 
+// Qwen3.5 (qwen35): the dense sibling of Qwen3.6-MoE. Every
+// `full_attention_interval`-th block is full attention and the others are
+// gated DeltaNet, exactly as in qwen35moe; every block carries a dense SwiGLU
+// feed-forward instead of an expert mixture, so the expert keys do not exist
+// and feed_forward_length is the block's own width. The remaining hparam
+// readers (per-layer arrays, recurrent flags, MTP subtraction, vocab from the
+// embedding) are the qwen35moe ones with the architecture prefix changed.
+std::expected<Gemma4Config, std::string> load_qwen35_config(
+    const gguf::Reader& r) {
+  Gemma4Config c;
+  c.arch = ModelArch::Qwen35;
+
+  const auto block_count = read_u64(r, "qwen35.block_count");
+  const auto context_len = read_u64(r, "qwen35.context_length");
+  const auto embd_len = read_u64(r, "qwen35.embedding_length");
+  const auto ff_res = read_u64_or_arr(r, "qwen35.feed_forward_length");
+  const auto head_count = read_u64(r, "qwen35.attention.head_count");
+  const auto head_count_kv = read_u64(r, "qwen35.attention.head_count_kv");
+  const auto key_len = read_u64(r, "qwen35.attention.key_length");
+  const auto value_len = read_u64(r, "qwen35.attention.value_length");
+  const auto rms_eps = read_f64(r, "qwen35.attention.layer_norm_rms_epsilon");
+  const auto freq_base = read_f64(r, "qwen35.rope.freq_base");
+  const auto rope_dims = read_u64(r, "qwen35.rope.dimension_count");
+  const auto rope_sections = read_u64_array(r, "qwen35.rope.dimension_sections");
+  const auto interval = read_u64(r, "qwen35.full_attention_interval");
+  const auto recurrent =
+      read_flag_array(r, "qwen35.attention.recurrent_layers");
+  const auto ssm_conv = read_u64(r, "qwen35.ssm.conv_kernel");
+  const auto ssm_inner = read_u64(r, "qwen35.ssm.inner_size");
+  const auto ssm_state = read_u64(r, "qwen35.ssm.state_size");
+  const auto ssm_dt = read_u64(r, "qwen35.ssm.time_step_rank");
+  const auto ssm_group = read_u64(r, "qwen35.ssm.group_count");
+  const auto nextn = read_u64(r, "qwen35.nextn_predict_layers");
+
+  auto invalid = [](const char* what) {
+    return std::unexpected(std::string("missing/invalid metadata: ") + what);
+  };
+  if (!ff_res)
+    return std::unexpected(std::string("invalid metadata: ") + ff_res.error());
+  const std::optional<uint64_t> ff_len = *ff_res;
+  if (!block_count || *block_count == 0) return invalid("qwen35.block_count");
+  if (!context_len || *context_len == 0) return invalid("qwen35.context_length");
+  if (!embd_len || *embd_len == 0) return invalid("qwen35.embedding_length");
+  // The dense feed-forward width is one value; a non-uniform per-layer array
+  // is refused by read_u64_or_arr.
+  if (!ff_len || *ff_len == 0)
+    return invalid("qwen35.feed_forward_length (dense FFN needs one value)");
+  if (!head_count || *head_count == 0)
+    return invalid("qwen35.attention.head_count");
+  if (!head_count_kv || *head_count_kv == 0)
+    return invalid("qwen35.attention.head_count_kv");
+  if (!key_len || *key_len == 0) return invalid("qwen35.attention.key_length");
+  if (value_len && *value_len != *key_len)
+    return invalid("qwen35.attention.value_length (must equal key_length)");
+  if (!rms_eps || *rms_eps < 0.0)
+    return invalid("qwen35.attention.layer_norm_rms_epsilon");
+  if (!freq_base || *freq_base <= 0.0) return invalid("qwen35.rope.freq_base");
+  if (!ssm_conv || *ssm_conv == 0) return invalid("qwen35.ssm.conv_kernel");
+  if (!ssm_inner || *ssm_inner == 0) return invalid("qwen35.ssm.inner_size");
+  if (!ssm_state || *ssm_state == 0) return invalid("qwen35.ssm.state_size");
+  if (!ssm_dt || *ssm_dt == 0) return invalid("qwen35.ssm.time_step_rank");
+  if (!ssm_group || *ssm_group == 0) return invalid("qwen35.ssm.group_count");
+
+  c.block_count = uint32_t(*block_count);
+  c.context_length = *context_len;
+  c.embedding_length = uint32_t(*embd_len);
+  c.feed_forward_length = uint32_t(*ff_len);
+  c.head_count = uint32_t(*head_count);
+  c.head_count_kv = uint32_t(*head_count_kv);
+  c.head_dim_global = uint32_t(*key_len);
+  c.head_dim_swa = 0;         // no sliding-window attention
+  c.per_layer_input = 0;
+  c.sliding_window = 0;
+  c.rms_epsilon = float(*rms_eps);
+  c.final_logit_softcapping = 0.0f;
+  c.rope_base = float(*freq_base);
+  c.rope_base_swa = 0.0f;
+  c.shared_kv_layers = 0;
+  c.sliding_window_pattern.clear();
+  c.full_attention_interval = interval ? uint32_t(*interval) : 4;
+  if (c.full_attention_interval == 0)
+    return invalid("qwen35.full_attention_interval");
+  c.ssm_conv_kernel = uint32_t(*ssm_conv);
+  c.ssm_inner_size = uint32_t(*ssm_inner);
+  c.ssm_state_size = uint32_t(*ssm_state);
+  c.ssm_time_step_rank = uint32_t(*ssm_dt);
+  c.ssm_group_count = uint32_t(*ssm_group);
+  c.n_layer_nextn = nextn ? uint32_t(*nextn) : 0;
+  // The trailing MTP blocks, when declared, are not part of the trunk and are
+  // not loaded.
+  if (c.n_layer_nextn >= c.block_count)
+    return invalid("qwen35.nextn_predict_layers (covers the whole trunk)");
+  c.block_count -= c.n_layer_nextn;
+  c.rope_dimension_count = rope_dims ? uint32_t(*rope_dims) : 0;
+  if (c.rope_dimension_count > c.head_dim_global)
+    return invalid("qwen35.rope.dimension_count (exceeds head_dim)");
+  if (rope_sections) {
+    c.rope_dimension_sections.reserve(rope_sections->size());
+    for (uint64_t v : *rope_sections)
+      c.rope_dimension_sections.push_back(uint32_t(v));
+  }
+
+  // Layer kinds: the explicit per-layer array wins; without it, every layer
+  // whose 1-based index is not a multiple of the interval is recurrent.
+  if (recurrent) {
+    if (recurrent->size() < c.block_count)
+      return invalid("qwen35.attention.recurrent_layers (too short)");
+    c.recurrent_layers.assign(recurrent->begin(),
+                              recurrent->begin() + c.block_count);
+  } else {
+    c.recurrent_layers.resize(c.block_count);
+    for (uint32_t i = 0; i < c.block_count; ++i)
+      c.recurrent_layers[i] = (i + 1) % c.full_attention_interval != 0;
+  }
+
+  // token_embd.shape[1] defines vocab_size (shared with the weight binder).
+  {
+    const gguf::TensorInfo* t = r.tensor("token_embd.weight");
+    if (!t || t->dims.size() != 2 || t->dims[0] != c.embedding_length ||
+        t->dims[1] == 0) {
+      return std::unexpected(std::string("token_embd.weight absent or malformed"));
+    }
+    c.vocab_size = t->dims[1];
+  }
+
+  if (!c.valid()) return std::unexpected(std::string("inconsistent config"));
+  return c;
+}
+
 std::expected<ModelArch, std::string> detect_arch(const gguf::Reader& r) {
   const auto a = read_string(r, "general.architecture");
   if (!a) return std::unexpected(std::string("missing general.architecture"));
   if (*a == "gemma4") return ModelArch::Gemma4;
   if (*a == "qwen2") return ModelArch::Qwen2;
   if (*a == "qwen35moe") return ModelArch::Qwen35Moe;
+  if (*a == "qwen35") return ModelArch::Qwen35;
   return std::unexpected("unknown architecture: " + std::string(*a));
 }
 
@@ -918,6 +1058,7 @@ std::expected<Gemma4Config, std::string> load_config(const gguf::Reader& r) {
     case ModelArch::Gemma4: return load_gemma4_config(r);
     case ModelArch::Qwen2:  return load_qwen2_config(r);
     case ModelArch::Qwen35Moe: return load_qwen35moe_config(r);
+    case ModelArch::Qwen35: return load_qwen35_config(r);
   }
   return std::unexpected(std::string("unknown architecture"));
 }
@@ -1183,6 +1324,148 @@ std::expected<Gemma4Model, std::string> load_qwen35moe(const gguf::Reader& r) {
   return m;
 }
 
+// Qwen3.5 weight binding. The trunk, the full-attention layers (Q/K/V/output,
+// Q/K per-head norms, the doubled Q projection that gates the attention
+// output) and the recurrent gated-DeltaNet layers bind exactly as in
+// Qwen3.6-MoE. A block's feed-forward is one dense SwiGLU instead of the
+// router and experts, so ffn_gate/up/down bind into the ordinary dense slots;
+// the pre-FFN norm is post_attention_norm, as in qwen35moe. Long-context RoPE
+// scaling (qwen35.rope.scaling.*) applies to the full-attention layers.
+std::expected<Gemma4Model, std::string> load_qwen35(const gguf::Reader& r) {
+  Gemma4Model m;
+
+  auto cfg = load_qwen35_config(r);
+  if (!cfg) return std::unexpected(std::move(cfg.error()));
+  m.config = std::move(*cfg);
+
+  Gemma4Config& c = m.config;
+  Gemma4Weights& w = m.weights;
+  const uint32_t d = c.embedding_length;
+  const uint32_t ff = c.feed_forward_length;
+  const uint64_t vocab = c.vocab_size;
+
+  std::string errs;
+  std::map<uint32_t,uint64_t> converted;
+  if (auto q = bind_quant(r, "token_embd.weight", {}, {d, vocab}, errs,
+                          m.owned_quant_buffers, converted))
+    w.token_embd = *q;
+  // The output projection is optional; without it the head is tied to the
+  // token embedding (the definition names that with tied-head).
+  if (r.tensor("output.weight") != nullptr)
+    if (auto q = bind_quant(r, "output.weight", {}, {d, vocab}, errs,
+                            m.owned_quant_buffers, converted))
+      w.output = *q;
+  if (auto s = bind_f32(r, "output_norm.weight", d, errs))
+    w.output_norm = *s;
+
+  // Gated DeltaNet geometry (validated for the recurrent layers).
+  const uint64_t key_dim = uint64_t(c.ssm_state_size) * c.ssm_group_count;
+  const uint64_t value_dim = uint64_t(c.ssm_state_size) * c.ssm_time_step_rank;
+  const uint64_t conv_dim = key_dim * 2 + value_dim;
+  if (c.ssm_time_step_rank % c.ssm_group_count != 0)
+    errs += "gated delta net: ssm_time_step_rank (" +
+            std::to_string(c.ssm_time_step_rank) +
+            ") is not a multiple of ssm_group_count (" +
+            std::to_string(c.ssm_group_count) + ")\n";
+  if (value_dim != uint64_t(c.ssm_inner_size))
+    errs += "gated delta net: ssm_state_size * ssm_time_step_rank (" +
+            std::to_string(value_dim) + ") does not equal ssm_inner_size (" +
+            std::to_string(c.ssm_inner_size) + ")\n";
+  if (c.ssm_state_size % 32 != 0)
+    errs += "gated delta net: ssm_state_size (" +
+            std::to_string(c.ssm_state_size) + ") is not a multiple of 32\n";
+
+  w.blocks.clear();
+  w.blocks.reserve(c.block_count);
+  for (uint32_t l = 0; l < c.block_count; ++l) {
+    const LayerConfig lc = c.layer_config(l);
+    const uint64_t head_width = uint64_t(lc.n_heads_q) * lc.head_dim;
+    const uint64_t q_width = 2 * head_width;
+    const uint64_t kv_width = uint64_t(lc.n_heads_kv) * lc.head_dim;
+
+    const std::string p = "blk." + std::to_string(l) + ".";
+    BlockWeights bw;
+    if (auto s = bind_f32(r, p + "attn_norm.weight", d, errs)) bw.attn_norm = *s;
+    // The block's pre-FFN norm is post_attention_norm in this architecture.
+    if (auto s = bind_f32(r, p + "post_attention_norm.weight", d, errs))
+      bw.ffn_norm = *s;
+
+    const bool recurrent = l < c.recurrent_layers.size() &&
+                           c.recurrent_layers[l];
+    if (recurrent) {
+      bind_quant_or_f32(r, p + "attn_qkv.weight",
+                        {d, key_dim * 2 + value_dim}, bw.gdn_qkv,
+                        bw.gdn_qkv_f32, errs, m.owned_quant_buffers, converted);
+      bind_quant_or_f32(r, p + "attn_gate.weight", {d, value_dim},
+                        bw.gdn_gate, bw.gdn_gate_f32, errs,
+                        m.owned_quant_buffers, converted);
+      bind_quant_or_f32(r, p + "ssm_beta.weight", {d, c.ssm_time_step_rank},
+                        bw.gdn_beta, bw.gdn_beta_f32, errs,
+                        m.owned_quant_buffers, converted);
+      bind_quant_or_f32(r, p + "ssm_alpha.weight", {d, c.ssm_time_step_rank},
+                        bw.gdn_alpha, bw.gdn_alpha_f32, errs,
+                        m.owned_quant_buffers, converted);
+      bind_quant_or_f32(r, p + "ssm_out.weight", {value_dim, d}, bw.gdn_out,
+                        bw.gdn_out_f32, errs, m.owned_quant_buffers, converted);
+      if (auto s = bind_f32_2d(r, p + "ssm_conv1d.weight",
+                               {c.ssm_conv_kernel, conv_dim}, errs))
+        bw.gdn_conv = *s;
+      if (auto s = bind_f32(r, p + "ssm_dt.bias", c.ssm_time_step_rank, errs))
+        bw.gdn_dt = *s;
+      if (auto s = bind_f32(r, p + "ssm_a", c.ssm_time_step_rank, errs))
+        bw.gdn_a = *s;
+      if (auto s = bind_f32(r, p + "ssm_norm.weight", c.ssm_state_size, errs))
+        bw.gdn_norm = *s;
+    } else {
+      if (auto q = bind_quant(r, p + "attn_q.weight", {}, {d, q_width}, errs,
+                              m.owned_quant_buffers, converted))
+        bw.attn_q = *q;
+      if (auto q = bind_quant(r, p + "attn_k.weight", {}, {d, kv_width}, errs,
+                              m.owned_quant_buffers, converted))
+        bw.attn_k = *q;
+      if (auto q = bind_quant(r, p + "attn_v.weight", {}, {d, kv_width}, errs,
+                              m.owned_quant_buffers, converted))
+        bw.attn_v = *q;
+      if (auto q = bind_quant(r, p + "attn_output.weight", {},
+                              {head_width, d}, errs, m.owned_quant_buffers,
+                              converted))
+        bw.attn_output = *q;
+      if (auto s = bind_f32(r, p + "attn_q_norm.weight", lc.head_dim, errs))
+        bw.attn_q_norm = *s;
+      if (auto s = bind_f32(r, p + "attn_k_norm.weight", lc.head_dim, errs))
+        bw.attn_k_norm = *s;
+    }
+
+    // Dense SwiGLU feed-forward, shared by both layer kinds.
+    if (auto q = bind_quant(r, p + "ffn_gate.weight", {}, {d, ff}, errs,
+                            m.owned_quant_buffers, converted))
+      bw.ffn_gate = *q;
+    if (auto q = bind_quant(r, p + "ffn_up.weight", {}, {d, ff}, errs,
+                            m.owned_quant_buffers, converted))
+      bw.ffn_up = *q;
+    if (auto q = bind_quant(r, p + "ffn_down.weight", {}, {ff, d}, errs,
+                            m.owned_quant_buffers, converted))
+      bw.ffn_down = *q;
+
+    w.blocks.push_back(bw);
+  }
+
+  if (!errs.empty()) return std::unexpected(std::move(errs));
+
+  // Generic long-context RoPE scaling (qwen35.rope.scaling.*). Every
+  // full-attention layer is global, which is the condition the rope call sites
+  // require for the frequency table to be applied.
+  if (auto err = apply_rope_scaling(r, "qwen35", c.head_dim_global, c.rope_base,
+                                    c.context_length, w))
+    return std::unexpected(std::move(*err));
+
+  m.plan.clear();
+  m.plan.reserve(c.block_count);
+  for (uint32_t l = 0; l < c.block_count; ++l) m.plan.push_back(c.layer_config(l));
+
+  return m;
+}
+
 static std::expected<Gemma4Model, std::string> load_gemma4_arch(
     const gguf::Reader& r) {
   Gemma4Model m;
@@ -1199,6 +1482,7 @@ static std::expected<Gemma4Model, std::string> load_gemma4_arch(
     return load_qwen2(r);
   }
   if (*arch == ModelArch::Qwen35Moe) return load_qwen35moe(r);
+  if (*arch == ModelArch::Qwen35) return load_qwen35(r);
 
   auto cfg = load_gemma4_config(r);
   if (!cfg) return std::unexpected(std::move(cfg.error()));

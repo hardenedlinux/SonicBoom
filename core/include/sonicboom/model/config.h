@@ -36,7 +36,7 @@ enum class AttentionKind : uint8_t { SlidingWindow, Global };
 // from the standard decoder block (SwiGLU SiLU, no Q/K norm, no post-norms,
 // attention scale 1/sqrt(head_dim)). Both are carried by the same config/weight
 // containers; the plan emitter branches on this value.
-enum class ModelArch : uint8_t { Gemma4, Qwen2, Qwen35Moe };
+enum class ModelArch : uint8_t { Gemma4, Qwen2, Qwen35Moe, Qwen35 };
 
 // The per-layer configuration that differs between the two attention kinds.
 // n_heads_q / n_heads_kv are constant (8 / 2); head_dim and rope_base flip

@@ -7890,7 +7890,11 @@ struct RecorderScope {
 };
 
 const char* arch_name(ModelArch a) {
-  return a == ModelArch::Gemma4 ? "gemma4" : "qwen2";
+  // The plan records' architecture label. Qwen3.5 gets its own name; the
+  // Qwen3.6-MoE label stays "qwen2" so existing recorded plans keep it.
+  return a == ModelArch::Gemma4  ? "gemma4"
+         : a == ModelArch::Qwen35 ? "qwen35"
+                                  : "qwen2";
 }
 
 // The device a record was taken on, for the record's `device` line. Part of the

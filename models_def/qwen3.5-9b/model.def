@@ -1,0 +1,74 @@
+; Qwen3.5-9B (general.architecture = qwen35) as a model definition.
+;
+; The document form and every key below are specified in
+; docs/model-definitions.md, "LLM model definitions". The definition describes
+; the same per-layer structure the C++ recipe describes; the loader expands it
+; into that recipe and the emitter writes the same Boom IR program. The
+; tokenizer and chat template stay outside the graph (GGUF tokenizer metadata,
+; model README), not here.
+;
+; Qwen3.5-9B is a dense hybrid: every fourth block is full attention, the rest
+; are gated DeltaNet, and every block ends in a dense SwiGLU feed-forward. The
+; loader selects this definition automatically for `qwen35` files (both
+; `SONICBOOM_MODEL_DEF=auto` and the unset default).
+
+(llm-model
+  :version "1"
+  :name "qwen3.5-9b"
+
+  :config
+  ((width                (meta "qwen35.embedding_length"))
+   (vocab                (tensor-dim "token_embd.weight" 1))
+   (context-length       (meta "qwen35.context_length"))
+   ; Trunk blocks only. Qwythos 9B carries no nextn_predict_layers, so all 32
+   ; blocks execute; the loader subtracts a multi-token-prediction tail when a
+   ; file has one (see the qwen3.6-35b-a3b definition).
+   (block-count          32)
+   (heads-q              (meta "qwen35.attention.head_count"))
+   (heads-kv             (meta "qwen35.attention.head_count_kv"))
+   (head-dim             (meta "qwen35.attention.key_length"))
+   ; Partial RoPE: only the leading 64 of the 256 head values rotate.
+   (rotary-dims          (meta "qwen35.rope.dimension_count"))
+   (qk-norm              #t)
+   (output-gate          #t)
+   (activation           silu)
+   ; 1/sqrt(head_dim), computed in float like the architecture's recipe does.
+   (score-scale          (inv-sqrt head-dim))
+   (feed-forward-length  (meta "qwen35.feed_forward_length"))
+   ; Gated DeltaNet geometry (ssm.* metadata).
+   (gdn-heads-k          (meta "qwen35.ssm.group_count"))
+   (gdn-heads-v          (meta "qwen35.ssm.time_step_rank"))
+   (gdn-head-dim         (meta "qwen35.ssm.state_size"))
+   (gdn-conv-kernel      (meta "qwen35.ssm.conv_kernel")))
+
+  ; Every fourth block attends; the others are gated DeltaNet. The file has no
+  ; explicit recurrent_layers array, so the interval derives the schedule.
+  :schedule
+  ((interval (meta "qwen35.full_attention_interval")))
+
+  :blocks
+  ((gdn
+    :norm       attn-norm
+    :qkv        gdn-qkv
+    :gate       gdn-gate
+    :beta       gdn-beta
+    :alpha      gdn-alpha
+    :out        gdn-out
+    :conv       gdn-conv
+    :dt         gdn-dt
+    :decay      gdn-a
+    :state-norm gdn-norm)
+   (attention
+    :norm       attn-norm
+    :q          attn-q
+    :k          attn-k
+    :v          attn-v
+    :out        attn-output
+    :q-norm     attn-q-norm
+    :k-norm     attn-k-norm)
+   (ffn-dense
+    :norm ffn-norm
+    :gate ffn-gate
+    :up   ffn-up
+    :down ffn-down)
+   (head :weight output)))

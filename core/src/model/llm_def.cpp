@@ -1277,6 +1277,14 @@ std::string normalize_name(const std::string& s) {
   return out;
 }
 
+// The definition directory to try when general.name does not name one.
+// qwen35's single definition (the dense sibling of qwen35moe) lives under
+// models_def/qwen3.5-9b, a name the file's general.name need not carry.
+const char* def_dir_alias(std::string_view arch) {
+  if (arch == "qwen35") return "qwen3.5-9b";
+  return nullptr;
+}
+
 std::expected<fs::path, std::string> resolve_def_path(const gguf::Reader& r,
                                                       std::string_view value) {
   if (value == "auto") {
@@ -1285,15 +1293,21 @@ std::expected<fs::path, std::string> resolve_def_path(const gguf::Reader& r,
     std::string model;
     if (name && name->type == gguf::ValueType::String)
       model = normalize_name(name->s);
-    if (model.empty() && arch && arch->type == gguf::ValueType::String)
-      model = normalize_name(arch->s);
-    if (model.empty())
+    std::string arch_name;
+    if (arch && arch->type == gguf::ValueType::String)
+      arch_name = normalize_name(arch->s);
+    if (model.empty() && arch_name.empty())
       return std::unexpected(
           "SONICBOOM_MODEL_DEF=auto: the file has no general.name");
+    if (model.empty()) model = arch_name;
+    std::vector<std::string> names{model};
+    if (const char* alias = def_dir_alias(arch_name)) names.emplace_back(alias);
     fs::path dir = fs::current_path();
     for (int up = 0; up < 4; ++up) {
-      fs::path candidate = dir / "models_def" / model / "model.def";
-      if (fs::is_regular_file(candidate)) return candidate;
+      for (const std::string& n : names) {
+        fs::path candidate = dir / "models_def" / n / "model.def";
+        if (fs::is_regular_file(candidate)) return candidate;
+      }
       if (!dir.has_parent_path() || dir.parent_path() == dir) break;
       dir = dir.parent_path();
     }
@@ -1331,8 +1345,17 @@ expand_llm_def(std::string_view def_text, std::string_view weights_map_text,
 
 std::expected<void, std::string> maybe_apply_llm_def(const gguf::Reader& r,
                                                     Gemma4Model& m) {
-  const char* value = std::getenv("SONICBOOM_MODEL_DEF");
-  if (!value || !*value) return {};
+  // Qwen3.5 has no C++ recipe: its definition is the only description of the
+  // block, so an unset variable means "the architecture's default definition"
+  // (resolved by name, then by architecture alias). Every other architecture
+  // keeps the opt-in behavior.
+  std::string_view value;
+  if (const char* env = std::getenv("SONICBOOM_MODEL_DEF"); env && *env)
+    value = env;
+  else if (m.config.arch == ModelArch::Qwen35)
+    value = "auto";
+  else
+    return {};
   auto path = resolve_def_path(r, value);
   if (!path) return std::unexpected(path.error());
 
