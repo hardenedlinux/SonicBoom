@@ -803,7 +803,7 @@ The run is deterministic: no sampling and a fixed row order.
                    (if (memv tok stop-ids-global)
                        (gen g seq out #t)
                        (gen (+ g 1)
-                            (append (take seq last)
+                            (append (take seq (+ last 1))
                                     (list tok)
                                     (drop seq (+ last 1)))
                             (cons tok out) #f)))))))
@@ -921,6 +921,14 @@ The run is deterministic: no sampling and a fixed row order.
                 (inf:free-model! tok)
                 (exit 0)))))))))
 
+;; The session decoder returns every produced token; the caller decides where
+;; the reply ends, so cut the stream at the first EOS id and report the stop.
+(define (cut-at-stop ids stops)
+  (let loop ((ids ids) (kept '()))
+    (cond ((null? ids) (values (reverse kept) #f))
+          ((memv (car ids) stops) (values (reverse kept) #t))
+          (else (loop (cdr ids) (cons (car ids) kept))))))
+
 ;; A GGUF model is evaluated with the runtime's own session decoder.
 (define (run-gguf tok rows max-new)
   (let ((session (inf:make-session tok 16384))
@@ -931,13 +939,15 @@ The run is deterministic: no sampling and a fixed row order.
        (let* ((t1 (get-internal-real-time))
               (segments (prompt-segments (assoc-ref row "messages")))
               (prompt (inf:tokenize-segments tok segments))
-              (text (inf:generate tok session prompt max-new
-                              #:temperature 0.0))
-              (ms (ms-since t1))
-              (rec (row-record row (length prompt) '() #f text ms)))
-         (set! recs (cons rec recs))
-         (format #t "[~a] prompt ~a ~,1f ms ~a~%"
-                 (length recs) (length prompt) ms
-                 (if (assq-ref rec 'valid) "valid" "INVALID"))))
+              (raw (inf:generate-tokens session prompt max-new
+                                        #:temperature 0.0)))
+         (let-values (((gen stopped) (cut-at-stop raw stop-ids-global)))
+           (let* ((text (inf:detokenize tok gen))
+                  (ms (ms-since t1))
+                  (rec (row-record row (length prompt) gen stopped text ms)))
+             (set! recs (cons rec recs))
+             (format #t "[~a] prompt ~a ~,1f ms ~a~%"
+                     (length recs) (length prompt) ms
+                     (if (assq-ref rec 'valid) "valid" "INVALID"))))))
      rows)
     (reverse recs)))
