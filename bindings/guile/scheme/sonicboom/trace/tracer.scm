@@ -91,12 +91,17 @@
   (outputs cseg-outputs)
   (text    cseg-text))
 
-;; One cached trace: the guard values it was traced under and its tree.
+;; One cached trace: the guard values it was traced under, its tree and the
+;; leaves (name -> trace-time leaf) registered by that trace. A traced function
+;; caches one tree per argument signature, so each tree needs its own leaf
+;; registry: replaying a tree has to write values back with the symbolic names
+;; that tree was compiled with, not those of the most recent trace.
 (define-record-type <entry>
-  (make-entry guard-values root)
+  (make-entry guard-values root leaves)
   entry?
   (guard-values entry-guard-values)            ; alist name -> snapshot
-  (root         entry-root set-entry-root!))
+  (root         entry-root set-entry-root!)
+  (leaves       entry-leaves set-entry-leaves!))
 
 ;; Per traced function.
 (define-record-type <tstate>
@@ -564,7 +569,12 @@ replaced by the fresh trace and the caller restarts from the root)."
   (stat! st 'traces)
   (stat! st 'retraces)
   (reset-env! st args)
-  (let* ((fresh (fresh-trace st args))
+  (let* ((ctx (tstate-ctx st))
+         ;; The fresh trace registers its own leaves; the cached tree being
+         ;; extended keeps its registry unless the fresh trace replaces it.
+         (saved (entry-leaves entry))
+         (fresh (fresh-trace st args))
+         (fresh-leaves (trace-context-leaves ctx))
          (walk (append path (list node)))
          (renames (make-table))
          (graft
@@ -581,6 +591,7 @@ replaced by the fresh trace and the caller restarts from the root)."
                               (rename-tree renames next)
                               (loop (cdr olds) next)))))))))
     (cond (graft
+           (set-trace-context-leaves! ctx saved)
            (set-tnode-children! node (append (tnode-children node)
                                              (list (cons v graft))))
            (analyze! st (entry-root entry) "trace")
@@ -591,13 +602,27 @@ replaced by the fresh trace and the caller restarts from the root)."
            (trace-warn (string-append
                   "sonicboom-trace: warning: retrace did not reproduce the "
                   "cached prefix (unguarded state?); replacing the cached tree"))
+           ;; The replacement tree was compiled with the fresh trace's leaves.
            (set-entry-root! entry fresh)
+           (set-entry-leaves! entry fresh-leaves)
+           (set-trace-context-leaves! ctx fresh-leaves)
            (analyze! st fresh "trace")
            #f))))
 
 (define (replay st entry args)
   "Run the entry's tree on the call's arguments. Returns (values result
-extended?)."
+extended?). The entry's own leaf registry is installed for the duration, so
+segments extended on a cache miss and the leaf writeback use this tree's
+symbolic names even when another shape's tree was traced more recently."
+  (let* ((ctx (tstate-ctx st))
+         (saved (trace-context-leaves ctx)))
+    (set-trace-context-leaves! ctx (entry-leaves entry))
+    (call-with-values (lambda () (replay-1 st entry args))
+      (lambda results
+        (set-trace-context-leaves! ctx saved)
+        (apply values results)))))
+
+(define (replay-1 st entry args)
   (let restart ((extended? #f))
     (reset-env! st args)
     (let loop ((node (entry-root entry)) (path '()) (extended? extended?))
@@ -677,27 +702,29 @@ extended?)."
         (let ((root (fresh-trace st args)))
           (set! entry (make-entry (map (lambda (g) (cons (car g) (snapshot (cdr g))))
                                        gvals)
-                                  root))
+                                  root
+                                  (trace-context-leaves ctx)))
           (table-set! (tstate-trees st) sig (append entries (list entry)))
           (analyze! st root "trace")))
       (call-with-values (lambda () (replay st entry args))
         (lambda (result extended?)
           (unless (or fresh? extended?) (stat! st 'cache-hits))
-          (sync-leaf-state! st args)
+          (sync-leaf-state! st entry args)
           result)))))
 
-(define (sync-leaf-state! st args)
+(define (sync-leaf-state! st entry args)
   "Copy each caller leaf's concrete state out of the environment the executed
 graph left behind. The trace-time leaf holds the symbolic adjoint backward!
 recorded and, when the body updated it (an optimizer step), the symbolic new
 value; compile-segment made both graph outputs, so replay bound them here. A
 gradient is written to the caller's .grad; an updated value replaces the
-caller's .value, unless the trace-time value is still the leaf's own input."
-  (let ((ctx (tstate-ctx st))
+caller's .value, unless the trace-time value is still the leaf's own input.
+ENTRY is the cached tree that ran, whose registry names its own trace leaves."
+  (let ((leaves (entry-leaves entry))
         (env (tstate-env st)))
     (for-each
      (lambda (p)
-       (let ((trace-leaf (assoc-ref (trace-context-leaves ctx) (car p))))
+       (let ((trace-leaf (assoc-ref leaves (car p))))
          (when trace-leaf
            (let ((v (leaf-value trace-leaf))
                  (g (leaf-grad trace-leaf)))
