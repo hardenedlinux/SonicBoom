@@ -41,15 +41,26 @@
             save-safetensors! write-merged! write-adapter!
             adapter-export-entries max-abs-diff))
 
+;; The number of base tensors one transformer layer uses.
+;; A layer is two norms, the q/k/v biases and the seven projection weights.
 (define per-layer-base 12)
+
+;; The number of adapter leaves one transformer layer uses.
+;; A layer has an A/B pair for each of the seven projections.
 (define per-layer-adapter 14)
 
-;; Offsets of the seven projection weights within a layer's 12 base entries,
-;; in the adapter's order (q k v o gate up down).
+;; Offsets of the seven projection weights within a layer's 12 base entries.
+;; The order matches the adapter's: q, k, v, o, gate, up, down.
 (define projection-weight-offsets '(1 3 5 7 9 10 11))
 
 (define (adapter-specs c r)
-  "A list of (rows cols) shapes, two per projection per layer."
+  "Return the adapter shapes as (rows cols) pairs, two per projection per layer.
+
+Args:
+  c: a model configuration.
+  r: the LoRA rank.
+Returns: a list of (rows cols) shapes in layer order.
+PyTorch: none"
   (append-map
    (lambda (_)
      (let ((h (mcfg-hidden c)) (o (mcfg-q-width c))
@@ -76,10 +87,24 @@
                      (iota (shape-numel shape)))))
 
 (define (zero-tensor shape)
+  "Return a zero-filled float32 ctensor of SHAPE.
+
+Args:
+  shape: a list of dimensions.
+Returns: a float32 ctensor.
+PyTorch: torch.zeros"
   (make-ctensor 'float32 shape (make-list (shape-numel shape) 0)))
 
-;; A is random and small, B is zero, so the adapter is the identity at step 0.
 (define (make-adapters c r)
+  "Return a deterministically initialised adapter list.
+
+A is random and small, B is zero, so the adapter is the identity at step 0.
+
+Args:
+  c: a model configuration.
+  r: the LoRA rank.
+Returns: a list of float32 ctensors in adapter-specs order.
+PyTorch: none"
   (let ((rnd (make-lcg 777)) (specs (adapter-specs c r)))
     (let loop ((specs specs) (acc '()))
       (if (null? specs)
@@ -90,13 +115,38 @@
                         (zero-tensor shape))))
             (loop (cdr specs) (cons t acc)))))))
 
-(define (make-moments ts) (map (lambda (t) (zero-tensor (ctensor-shape t))) ts))
+(define (make-moments ts)
+  "Return zero moments with the same shapes as TS.
 
-(define (make-step) (make-ctensor 'int32 '() '(1)))
+Args:
+  ts: a list of float32 ctensors.
+Returns: a list of zero-filled float32 ctensors.
+PyTorch: none"
+  (map (lambda (t) (zero-tensor (ctensor-shape t))) ts))
 
-(define (step-ref leaf) (inexact->exact (ctensor-item (leaf-value leaf))))
+(define (make-step)
+  "Return the step counter leaf, initialised to 1.
+
+Returns: an int32 scalar ctensor leaf.
+PyTorch: none"
+  (make-ctensor 'int32 '() '(1)))
+
+(define (step-ref leaf)
+  "Return the integer value held by the step LEAF.
+
+Args:
+  leaf: the step counter leaf.
+Returns: an exact integer.
+PyTorch: none"
+  (inexact->exact (ctensor-item (leaf-value leaf))))
 
 (define (fresh-leaves ts)
+  "Return leaf copies of the ctensors TS with their data copied.
+
+Args:
+  ts: a list of float32 ctensors.
+Returns: a list of leaves ready for set-leaf-value!.
+PyTorch: none"
   (map (lambda (t)
          (make-leaf (bytevector->ctensor 'float32 (ctensor-shape t)
                                          (bytevector-copy (ctensor-data t)))))
@@ -105,12 +155,27 @@
 ;;; --- model pieces -----------------------------------------------------------
 
 (define (make-causal t)
+  "Return the additive causal attention mask for a sequence of length T.
+
+Zero keeps a position and -1e9 masks a future one.
+
+Args:
+  t: the sequence length.
+Returns: a (t t) float32 ctensor.
+PyTorch: none"
   (make-ctensor 'float32 (list t t)
                 (append-map (lambda (i)
                               (map (lambda (j) (if (<= j i) 0.0 -1e9)) (iota t)))
                             (iota t))))
 
 (define (make-block c t)
+  "Return the LoRA-adapted transformer block for T token positions.
+
+Args:
+  c: a model configuration.
+  t: the number of token positions in the sequence.
+Returns: a procedure (base ad scale causal i x) returning the block output.
+PyTorch: none"
   (define hd (mcfg-hd c))
   (define (rms x w) (fused-rms-norm x w #:eps (mcfg-eps c)))
   (define (heads n x) (permute (reshape x (list t n hd)) (list 1 0 2)))
@@ -155,6 +220,14 @@
       x2)))
 
 (define (make-masked-forward c t)
+  "Return the forward pass that ends in the assistant-only masked loss.
+
+Args:
+  c: a model configuration.
+  t: the number of token positions in the sequence.
+Returns: a procedure (base ad scale causal x-ids row-ids row-labels)
+  returning the masked cross-entropy loss.
+PyTorch: none"
   (let ((block (make-block c t)))
     (lambda (base ad scale causal x-ids row-ids row-labels)
       (let* ((emb (list-ref base 0))
@@ -166,9 +239,17 @@
                                    (transpose emb) row-ids row-labels)
               (loop (+ i 1) (block base ad scale causal i x))))))))
 
-;; One micro-batch: checkpointed forward, assistant-only head, and the
-;; gradient of the micro-batch scaled by its labelled-token count.
 (define (make-checkpointed-micro-step c t)
+  "Return one micro-batch step with per-block activation checkpointing.
+
+The forward keeps only the block boundaries; the backward recomputes each
+block, accumulates the gradient scaled by WEIGHT, and returns the loss.
+
+Args:
+  c: a model configuration.
+  t: the number of token positions in the sequence.
+Returns: a procedure (base ad acc scale causal x-ids row-ids row-labels weight).
+PyTorch: none"
   (let ((block (make-block c t)))
     (lambda (base ad acc scale causal x-ids row-ids row-labels weight)
       (let* ((n (mcfg-layers c))
@@ -195,6 +276,13 @@
         loss))))
 
 (define (make-monolithic-micro-step c t)
+  "Return one micro-batch step with a single traced forward and backward.
+
+Args:
+  c: a model configuration.
+  t: the number of token positions in the sequence.
+Returns: a procedure (base ad acc scale causal x-ids row-ids row-labels weight).
+PyTorch: none"
   (let ((forward (make-masked-forward c t)))
     (lambda (base ad acc scale causal x-ids row-ids row-labels weight)
       (let ((loss (forward base ad scale causal x-ids row-ids row-labels)))
@@ -202,10 +290,20 @@
         (gradient-accumulate! ad acc #:scale weight)
         loss))))
 
-;; The optimizer update over a whole macro-batch.  The step leaf increments
-;; inside the graph and the accumulators return to zero.
 (define* (make-optimizer-step #:key (beta1 0.9) (beta2 0.999) (eps 1e-8)
                               (weight-decay 0.01) (max-norm 1.0))
+  "Return the AdamW update over a whole macro-batch.
+
+The step leaf increments inside the graph and the accumulators return to zero.
+
+Args:
+  #:beta1: the first-moment decay, default 0.9.
+  #:beta2: the second-moment decay, default 0.999.
+  #:eps: the denominator epsilon, default 1e-8.
+  #:weight-decay: the decoupled decay, default 0.01.
+  #:max-norm: the gradient clipping norm, default 1.0.
+Returns: a procedure (ad acc ms vs s inv lr) returning the updated adapters.
+PyTorch: torch.optim.AdamW"
   (lambda (ad acc ms vs s inv lr)
     (car (apply-accumulated-grads! ad acc ms vs s inv
                                    #:lr lr
@@ -215,6 +313,14 @@
                                    #:max-norm max-norm))))
 
 (define (make-validation-step c t)
+  "Return the forward-only pass used to measure the validation loss.
+
+Args:
+  c: a model configuration.
+  t: the number of token positions in the sequence.
+Returns: a procedure (base ad scale causal x-ids row-ids row-labels)
+  returning the masked cross-entropy loss.
+PyTorch: torch.nn.functional.cross_entropy"
   (let ((forward (make-masked-forward c t)))
     (lambda (base ad scale causal x-ids row-ids row-labels)
       (forward base ad scale causal x-ids row-ids row-labels))))
@@ -222,16 +328,31 @@
 ;;; --- sample views -----------------------------------------------------------
 
 (define (sample-ctensors t row-cap s)
+  "Return the token ids and labelled row views of sample S as int32 ctensors.
+
+Args:
+  t: the sequence length.
+  row-cap: the maximum number of labelled positions.
+  s: a sample vector (tokens, x-ids, row-ids, row-labels).
+Returns: a list of three int32 ctensors.
+PyTorch: torch.tensor"
   (list (make-ctensor 'int32 (list t) (vector-ref s 1))
         (make-ctensor 'int32 (list row-cap) (vector-ref s 2))
         (make-ctensor 'int32 (list row-cap) (vector-ref s 3))))
 
 ;;; --- checkpoints ------------------------------------------------------------
 
-;; The checkpoint file ("SBCKPT1\n", u64 count, then per entry a u32 name
-;; length, the name, a dtype byte, a u32 rank, u64 dimensions, a u64 byte
-;; count and the float32 data) is read here only as far as the dimensions.
 (define (read-checkpoint-shapes path)
+  "Return the (name . dimensions) entries of the checkpoint at PATH.
+
+The checkpoint file (\"SBCKPT1\\n\", u64 count, then per entry a u32 name
+length, the name, a dtype byte, a u32 rank, u64 dimensions, a u64 byte
+count and the float32 data) is read here only as far as the dimensions.
+
+Args:
+  path: the checkpoint path.
+Returns: a list of (name . dimensions) pairs.
+PyTorch: none"
   (call-with-input-file path
     (lambda (port)
       (define (read-u32)
@@ -259,6 +380,15 @@
                 (loop (+ i 1) (cons (cons name dims) acc)))))))))
 
 (define (checkpoint-entries ad ms vs s)
+  "Return the checkpoint entries for adapters AD, moments MS/VS and step S.
+
+Args:
+  ad: the adapter leaves.
+  ms: the first-moment leaves.
+  vs: the second-moment leaves.
+  s: the step counter leaf.
+Returns: a list of (name . ctensor) pairs.
+PyTorch: none"
   (append (map (lambda (p n) (cons (string-append "a" (number->string n))
                                    (leaf-value p)))
                ad (iota (length ad)))
@@ -272,6 +402,16 @@
                                            (list (exact->inexact (step-ref s))))))))
 
 (define (load-checkpoint! path ad ms vs s)
+  "Load the checkpoint at PATH into the adapter, moment and step leaves.
+
+Args:
+  path: the checkpoint path.
+  ad: the adapter leaves.
+  ms: the first-moment leaves.
+  vs: the second-moment leaves.
+  s: the step counter leaf.
+Returns: unspecified; the leaves hold the saved values.
+PyTorch: none"
   (let* ((templates
           (append (map (lambda (p n) (cons (string-append "a" (number->string n))
                                            (leaf-value p)))
@@ -312,7 +452,13 @@
     bv))
 
 (define (save-safetensors! path entries)
-  "Write ENTRIES (name shape bytes) to PATH, all F32, header padded to 8."
+  "Write ENTRIES (name shape bytes) to PATH, all F32, header padded to 8.
+
+Args:
+  path: the destination file.
+  entries: a list of (name shape bytes) F32 entries.
+Returns: unspecified; the file is written.
+PyTorch: none"
   (ensure-dir! (parent-dir path))
   (let* ((json
           (string-append
@@ -339,7 +485,16 @@
     (close-port port)))
 
 (define (adapter-export-entries c r ad)
-  "PEFT-named adapter tensors: model.layers.I.{self_attn|mlp}.P.lora_{A,B}.weight."
+  "Return the adapter tensors under their PEFT names.
+
+The names are model.layers.I.{self_attn|mlp}.P.lora_{A,B}.weight.
+
+Args:
+  c: a model configuration.
+  r: the LoRA rank.
+  ad: the adapter leaves.
+Returns: a list of (name shape bytes) F32 entries.
+PyTorch: none"
   (let ((projs '(("q_proj" . "self_attn") ("k_proj" . "self_attn")
                  ("v_proj" . "self_attn") ("o_proj" . "self_attn")
                  ("gate_proj" . "mlp") ("up_proj" . "mlp")
@@ -367,6 +522,16 @@
      (iota (mcfg-layers c)))))
 
 (define (write-adapter! c ad rank alpha dir)
+  "Write the PEFT adapter files for AD into DIR.
+
+Args:
+  c: a model configuration.
+  ad: the adapter leaves.
+  rank: the LoRA rank.
+  alpha: the LoRA alpha.
+  dir: the destination directory.
+Returns: unspecified; the adapter and its config are written.
+PyTorch: none"
   (ensure-dir! dir)
   (let ((path (string-append dir "/adapter_model.safetensors")))
     (save-safetensors! path (adapter-export-entries c rank ad))
@@ -383,6 +548,14 @@
 (define merge-scale 1.0)
 
 (define (merge-one w a b)
+  "Merge one projection: W + merge-scale * (B A)^T.
+
+Args:
+  w: the base weight ctensor.
+  a: the A adapter factor.
+  b: the B adapter factor.
+Returns: the merged float32 ctensor.
+PyTorch: none"
   (unless merge-op
     (set! merge-op
           (trace-function
@@ -392,7 +565,15 @@
   (merge-op w a b))
 
 (define (merged-base-tensors c base ad scale)
-  "Return the merged model as (name ctensor) in base-name order."
+  "Return the merged model as (name ctensor) in base-name order.
+
+Args:
+  c: a model configuration.
+  base: the base ctensors.
+  ad: the adapter leaves.
+  scale: the LoRA scale (alpha / r).
+Returns: a list of (name ctensor) pairs.
+PyTorch: none"
   (let* ((n (mcfg-layers c))
          (emb (list-ref base 0))
          (tail (list-ref base (+ 1 (* per-layer-base n))))
@@ -419,6 +600,13 @@
       (list (list "model.norm.weight" tail))))))
 
 (define (max-abs-diff a b)
+  "Return the largest absolute element difference between A and B.
+
+Args:
+  a: a float32 ctensor.
+  b: a float32 ctensor of the same shape.
+Returns: a real.
+PyTorch: none"
   (let ((ba (ctensor-data a)) (bb (ctensor-data b)) (n (ctensor-numel a)))
     (unless (= n (ctensor-numel b))
       (error "logits check: shapes differ" (ctensor-shape a) (ctensor-shape b)))
@@ -492,6 +680,16 @@
               (loop (+ i 1) (block base ad scale causal i x))))))))
 
 (define (check-merged-logits c base ad scale merged-base)
+  "Check that the merged weights reproduce the LoRA forward logits.
+
+Args:
+  c: a model configuration.
+  base: the base ctensors.
+  ad: the adapter leaves.
+  scale: the LoRA scale (alpha / r).
+  merged-base: the merged weight ctensors.
+Returns: the largest absolute logit difference.
+PyTorch: none"
   (let* ((t 32)
          (causal (make-causal t))
          (ids (make-ctensor 'int32 (list t)
@@ -599,6 +797,20 @@ source GGUF.
 " (mcfg-layers c) rank alpha)))
 
 (define (write-merged! c base ad dir rank alpha)
+  "Write the merged model and its metadata into DIR.
+
+The directory gets model.safetensors, merged.safetensors, config.json, the
+source tokenizer files, a README and a tokenizer source note.
+
+Args:
+  c: a model configuration.
+  base: the base ctensors.
+  ad: the adapter leaves.
+  dir: the destination directory.
+  rank: the LoRA rank.
+  alpha: the LoRA alpha.
+Returns: unspecified; the directory is written and the logits checked.
+PyTorch: none"
   (let ((tensors (merged-base-tensors c base ad (/ alpha rank))))
     (ensure-dir! dir)
     (let* ((entries (map (lambda (e)
