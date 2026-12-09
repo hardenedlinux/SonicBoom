@@ -1277,6 +1277,19 @@ boom_status boom_model_def_canonicalize(const char *def_text, size_t def_len,
                                     char *out, size_t cap, size_t *len_out,
                                     boom_error **err_out);
 
+/* --- Model quantization (safetensors -> GGUF) -----------------------------
+ *
+ * Quantize a float32/f16/bf16 safetensors checkpoint into a GGUF file. The
+ * template GGUF supplies the metadata, tensor names, dimensions and alignment;
+ * `quant_type` is q8_0, q4_0, q4_k_m or q5_k_m. The conversion is
+ * deterministic and CPU-only; no CUDA, native-torch or Guile type crosses this
+ * boundary and the output is a complete, loadable GGUF v3 file. */
+boom_status boom_gguf_quantize(const char *safetensors_path,
+                               const char *template_gguf,
+                               const char *quant_type,
+                               const char *out_gguf,
+                               boom_error **err_out);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

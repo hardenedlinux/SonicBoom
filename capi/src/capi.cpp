@@ -25,6 +25,7 @@
 #include <sonicboom/capi.h>
 
 #include <sonicboom/autograd.h>
+#include <sonicboom/gguf/quantize.h>
 #include <sonicboom/gguf/reader.h>
 #include <sonicboom/model/config.h>
 #include <sonicboom/model/loader.h>
@@ -4103,6 +4104,34 @@ boom_status boom_model_def_canonicalize(const char *def_text, size_t def_len,
         if (!s.empty())
           std::memcpy(out, s.data(), s.size());
         out[s.size()] = '\0';
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+// --- Model quantization (safetensors -> GGUF) -------------------------------
+
+boom_status boom_gguf_quantize(const char *safetensors_path,
+                               const char *template_gguf,
+                               const char *quant_type,
+                               const char *out_gguf,
+                               boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!safetensors_path || !template_gguf || !quant_type || !out_gguf)
+          return fail_arg(err_out);
+        auto res = gguf::quantize_model(safetensors_path, template_gguf,
+                                        quant_type, out_gguf);
+        if (!res) {
+          set_error(err_out,
+                    res.error().category == gguf::ErrorCategory::Io
+                        ? BOOM_ERRKIND_WEIGHT
+                        : BOOM_ERRKIND_BINDING,
+                    res.error().message.c_str());
+          return res.error().category == gguf::ErrorCategory::Io
+                     ? BOOM_ERR_WEIGHT
+                     : BOOM_ERR_BINDING;
+        }
         return BOOM_OK;
       },
       err_out);

@@ -230,6 +230,10 @@ PyTorch: none"
                (boom_model_def_canonicalize
                 . ,(foreign-proc "boom_model_def_canonicalize" int
                                  (list '* size_t '* size_t '* '*)))
+               ;; safetensors -> quantized GGUF (see capi.h)
+               (boom_gguf_quantize
+                . ,(foreign-proc "boom_gguf_quantize" int
+                                 (list '* '* '* '* '*)))
                (boom_input_info . ,(foreign-proc "boom_input_info" int
                                                (list '* '* '* '* '*)))
                (boom_output_info . ,(foreign-proc "boom_output_info" int

@@ -75,18 +75,22 @@ core/src/quant/vec_dot_qK_q8K.h
       - dot_q6_K_block           ← ggml/src/ggml-quants.c (ggml_vec_dot_q6_K_q8_K_generic)
 
 core/src/quant/legacy_quants_q5_0_q8_0.h
-    32-element legacy block formats Q5_0 / Q8_0 (CPU). Ported from:
-      - block_q5_0 / block_q8_0  ← ggml/src/ggml-common.h
+    32-element legacy block formats Q4_0 / Q5_0 / Q8_0 (CPU). Ported from:
+      - block_q4_0 / block_q5_0 / block_q8_0
+                                 ← ggml/src/ggml-common.h
       - dequantize_row_q5_0 / dequantize_row_q8_0
                                  ← ggml/src/ggml-quants.c
-      - quantize_row_q8_0_ref    ← ggml/src/ggml-quants.c
+      - quantize_row_q4_0_ref / quantize_row_q5_0_ref / quantize_row_q8_0_ref
+                                 ← ggml/src/ggml-quants.c
       - ggml_vec_dot_q5_0_q8_0_generic / _q8_0_q8_0_generic
                                  ← ggml/src/ggml-cpu/quants.c
 
 core/src/quant/quantize_q5_k.cpp
-    Q5_K reference quantizer. Ported from:
-      - quantize_row_q5_K_ref    ← ggml/src/ggml-quants.c
-      - make_qkx2_quants         ← ggml/src/ggml-quants.c
+    Q4_K / Q5_K / Q6_K reference quantizers. Ported from:
+      - quantize_row_q4_K_ref / quantize_row_q5_K_ref / quantize_row_q6_K_ref
+                                 ← ggml/src/ggml-quants.c
+      - make_qkx2_quants, make_qx_quants
+                                 ← ggml/src/ggml-quants.c
       - nearest_int, get_scale_min_k4, binary16 conversions
                                 ← ggml/src/ggml-quants.c / ggml-common.h
 

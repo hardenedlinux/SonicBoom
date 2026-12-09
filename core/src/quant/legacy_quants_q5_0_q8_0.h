@@ -76,8 +76,15 @@ namespace sonicboom::quant::ggml_derived {
 
 // --- block layouts (ggml-common.h) -----------------------------------------
 
+constexpr int QK4_0 = 32;
 constexpr int QK5_0 = 32;
 constexpr int QK8_0 = 32;
+
+struct block_q4_0 {           // 18 bytes
+  uint16_t d;                 // fp16 delta
+  uint8_t qs[QK4_0 / 2];      // nibbles
+};
+static_assert(sizeof(block_q4_0) == 2 + QK4_0 / 2, "q4_0 block size");
 
 struct block_q5_0 {           // 22 bytes
   uint16_t d;                 // fp16 delta
@@ -170,6 +177,67 @@ inline void quantize_q8_0(const float* x, uint64_t n, block_q8_0* out) {
     for (int j = 0; j < QK8_0; ++j) {
       out[i].qs[j] = int8_t(std::lround(x[i * QK8_0 + j] * id));
     }
+  }
+}
+
+// Q4_0 / Q5_0 (ggml-quants.c quantize_row_q4_0_ref / quantize_row_q5_0_ref):
+// per block, d = max/-8 (resp. max/-16), and q = min(cap, trunc(x/d + 8.5))
+// (resp. + 16.5), where `max` is the signed value of largest magnitude.
+inline void quantize_q4_0(const float* x, uint64_t n, block_q4_0* out) {
+  const uint64_t nb = n / QK4_0;
+  for (uint64_t i = 0; i < nb; ++i) {
+    float amax = 0.0f;
+    float max = 0.0f;
+    for (int j = 0; j < QK4_0; ++j) {
+      const float v = x[i * QK4_0 + j];
+      if (amax < std::fabs(v)) {
+        amax = std::fabs(v);
+        max = v;
+      }
+    }
+    const float d = max / -8.0f;
+    const float id = d ? 1.0f / d : 0.0f;
+    out[i].d = float_to_half(d);
+    for (int j = 0; j < QK4_0 / 2; ++j) {
+      const float x0 = x[i * QK4_0 + 0 + j] * id;
+      const float x1 = x[i * QK4_0 + QK4_0 / 2 + j] * id;
+      int xi0 = int(x0 + 8.5f);
+      if (xi0 > 15) xi0 = 15;
+      int xi1 = int(x1 + 8.5f);
+      if (xi1 > 15) xi1 = 15;
+      out[i].qs[j] = uint8_t(xi0 | (xi1 << 4));
+    }
+  }
+}
+
+inline void quantize_q5_0(const float* x, uint64_t n, block_q5_0* out) {
+  const uint64_t nb = n / QK5_0;
+  for (uint64_t i = 0; i < nb; ++i) {
+    float amax = 0.0f;
+    float max = 0.0f;
+    for (int j = 0; j < QK5_0; ++j) {
+      const float v = x[i * QK5_0 + j];
+      if (amax < std::fabs(v)) {
+        amax = std::fabs(v);
+        max = v;
+      }
+    }
+    const float d = max / -16.0f;
+    const float id = d ? 1.0f / d : 0.0f;
+    out[i].d = float_to_half(d);
+    uint32_t qh = 0;
+    for (int j = 0; j < QK5_0 / 2; ++j) {
+      const float x0 = x[i * QK5_0 + 0 + j] * id;
+      const float x1 = x[i * QK5_0 + QK5_0 / 2 + j] * id;
+      int xi0 = int(x0 + 16.5f);
+      if (xi0 > 31) xi0 = 31;
+      int xi1 = int(x1 + 16.5f);
+      if (xi1 > 31) xi1 = 31;
+      out[i].qs[j] = uint8_t((xi0 & 0x0F) | ((xi1 & 0x0F) << 4));
+      qh |= uint32_t((xi0 & 0x10) >> 4) << j;
+      qh |= uint32_t((xi1 & 0x10) >> 4) << (j + QK5_0 / 2);
+    }
+    std::memcpy(out[i].qh, &qh, sizeof(qh));
   }
 }
 
