@@ -254,6 +254,13 @@ PyTorch: none"
                (boom_executable_set_capture
                 . ,(foreign-proc "boom_executable_set_capture" int
                                  (list '* int '*)))
+               ;; training arithmetic profile: 0 strict, 1 tf32
+               (boom_compile_device_prec
+                . ,(foreign-proc "boom_compile_device_prec" int
+                                 (list '* int int '* '*)))
+               (boom_executable_pin_input
+                . ,(foreign-proc "boom_executable_pin_input" int
+                                 (list '* size_t '*)))
                (boom_executable_memory_stats
                 . ,(foreign-proc "boom_executable_memory_stats" int
                                  (list '* '* '*)))

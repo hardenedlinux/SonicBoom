@@ -248,6 +248,27 @@ boom_status boom_compile_device(const boom_document *doc, boom_executable **exe_
 boom_status boom_compile_device_ex(const boom_document *doc, int inference,
                               boom_executable **exe_out, boom_error **err_out);
 
+/* Compile a training graph under an explicit arithmetic profile. `precision`
+ * 0 is the strict reference (identical to boom_compile_device); 1 is the
+ * opt-in fast profile: eligible GEMMs run on the TF32 tensor-core kernel (with
+ * a single-use transpose operand folded into the trans flag) and the matmul
+ * VJP takes the tiled kernels. The profile is for throughput, not for a
+ * golden; it has no effect on an inference graph. Any other value fails with
+ * BOOM_ERR_INTERNAL. */
+boom_status boom_compile_device_prec(const boom_document *doc, int inference,
+                                     int precision, boom_executable **exe_out,
+                                     boom_error **err_out);
+
+/* Pin input INDEX of a training executable: its bytes are uploaded by the
+ * first successful run and the device copy is then held for the executable's
+ * lifetime. The caller promises the value never changes (the LoRA base
+ * weights). Later runs may pass a null data pointer for that input (the size
+ * check still applies). Pinning must happen before the first run. A resident
+ * input (one the graph updates in place) cannot be pinned. Out-of-range or
+ * late pins fail with BOOM_ERR_INTERNAL. */
+boom_status boom_executable_pin_input(boom_executable *exe, size_t index,
+                                      boom_error **err_out);
+
 /* --- Weight store (inference) ---------------------------------------------- */
 
 /* File format of a weight store. AUTO detects GGUF from its magic and reads

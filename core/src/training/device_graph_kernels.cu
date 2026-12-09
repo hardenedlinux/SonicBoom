@@ -413,18 +413,36 @@ __global__ void ce_row_kernel(const float* __restrict__ logits,
 
   if (threadIdx.x == 0) {
     const std::int32_t t = targets[r];
-    row_loss[r] = static_cast<float>(m + log(sum) - static_cast<double>(x[t]));
+    // A negative target is the ignore_index (-100) convention: the row has no
+    // label, contributes no loss, and is left out of the mean's denominator.
+    row_loss[r] = t < 0 ? 0.0f
+                        : static_cast<float>(m + log(sum) -
+                                             static_cast<double>(x[t]));
   }
 }
 
+// The mean over the labelled rows. row_loss already holds 0 for an ignored
+// row, so the sum is unchanged; the denominator is the valid count (at least
+// one, so an all-ignored batch yields 0 rather than a division by zero).
+// With every row labelled the denominator is `rows` and the result is
+// bit-identical to the unweighted mean.
 __global__ void ce_mean_kernel(const float* __restrict__ row_loss,
+                               const int32_t* __restrict__ targets,
                                float* __restrict__ loss, std::int64_t rows) {
   __shared__ double sh[kThreads];
+  __shared__ double sh_count[kThreads];
   double s = 0.0;
-  for (std::int64_t r = threadIdx.x; r < rows; r += blockDim.x)
+  double count = 0.0;
+  for (std::int64_t r = threadIdx.x; r < rows; r += blockDim.x) {
     s += static_cast<double>(row_loss[r]);
+    count += targets[r] >= 0 ? 1.0 : 0.0;
+  }
   const double total = block_reduce(s, sh, AddOp{});
-  if (threadIdx.x == 0) loss[0] = static_cast<float>(total / rows);
+  const double valid = block_reduce(count, sh_count, AddOp{});
+  if (threadIdx.x == 0) {
+    const double denom = valid > 0.0 ? valid : 1.0;
+    loss[0] = static_cast<float>(total / denom);
+  }
 }
 
 template <bool kMul>
@@ -1274,8 +1292,9 @@ bool graph_cross_entropy(DevBuf loss, DevBuf logits, DevBuf targets,
   ce_row_kernel<<<static_cast<unsigned>(rows), kThreads, 0, cur_stream()>>>(
       ptr<const float>(logits), ptr<const int32_t>(targets), ptr<float>(scratch),
       cols);
-  ce_mean_kernel<<<1, kThreads, 0, cur_stream()>>>(ptr<const float>(scratch),
-                                                   ptr<float>(loss), rows);
+  ce_mean_kernel<<<1, kThreads, 0, cur_stream()>>>(
+      ptr<const float>(scratch), ptr<const int32_t>(targets), ptr<float>(loss),
+      rows);
   return ok();
 }
 

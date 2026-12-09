@@ -683,8 +683,10 @@ boom_status boom_compile(const boom_document *doc, const char *base_dir,
 
 namespace {
 
-boom_status compile_device_mode(const boom_document *doc, bool inference,
-                                boom_executable **exe_out, boom_error **err_out) {
+boom_status compile_device_mode(
+    const boom_document *doc, bool inference,
+    sonicboom::device::DeviceGraph::Precision precision,
+    boom_executable **exe_out, boom_error **err_out) {
   return guard(
       [&]() -> boom_status {
         if (!doc || !exe_out)
@@ -693,7 +695,8 @@ boom_status compile_device_mode(const boom_document *doc, bool inference,
 
         auto graph = sonicboom::device::DeviceGraph::compile(
             doc->doc, inference ? sonicboom::device::DeviceGraph::Mode::Inference
-                                : sonicboom::device::DeviceGraph::Mode::Training);
+                                : sonicboom::device::DeviceGraph::Mode::Training,
+            precision);
         if (!graph) {
           set_error(err_out, BOOM_ERRKIND_COMPILE, graph.error().c_str());
           return BOOM_ERR_COMPILE;
@@ -711,13 +714,30 @@ boom_status compile_device_mode(const boom_document *doc, bool inference,
 
 boom_status boom_compile_device(const boom_document *doc, boom_executable **exe_out,
                             boom_error **err_out) {
-  return compile_device_mode(doc, /*inference=*/false, exe_out, err_out);
+  return compile_device_mode(
+      doc, /*inference=*/false,
+      sonicboom::device::DeviceGraph::Precision::Strict, exe_out, err_out);
 }
 
 boom_status boom_compile_device_ex(const boom_document *doc, int inference,
                                    boom_executable **exe_out,
                                    boom_error **err_out) {
-  return compile_device_mode(doc, inference != 0, exe_out, err_out);
+  return compile_device_mode(
+      doc, inference != 0, sonicboom::device::DeviceGraph::Precision::Strict,
+      exe_out, err_out);
+}
+
+boom_status boom_compile_device_prec(const boom_document *doc, int inference,
+                                     int precision,
+                                     boom_executable **exe_out,
+                                     boom_error **err_out) {
+  if (precision != 0 && precision != 1)
+    return guard([&]() { return fail_arg(err_out); }, err_out);
+  return compile_device_mode(
+      doc, inference != 0,
+      precision == 1 ? sonicboom::device::DeviceGraph::Precision::Tf32
+                     : sonicboom::device::DeviceGraph::Precision::Strict,
+      exe_out, err_out);
 }
 
 // --- Weight store (inference) -----------------------------------------------
@@ -857,6 +877,28 @@ boom_status boom_executable_set_capture(boom_executable *exe, int on,
           return BOOM_ERR_UNSUPPORTED;
         }
         exe->device->set_capture(on != 0);
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_executable_pin_input(boom_executable *exe, size_t index,
+                                      boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!exe)
+          return fail_arg(err_out);
+        if (!exe->is_device()) {
+          set_error(err_out, BOOM_ERRKIND_RUNTIME,
+                    "a CPU executable (boom_compile) has no device buffers to "
+                    "pin");
+          return BOOM_ERR_UNSUPPORTED;
+        }
+        std::string msg;
+        if (!exe->device->pin_input(index, &msg)) {
+          set_error(err_out, BOOM_ERRKIND_INTERNAL, msg.c_str());
+          return BOOM_ERR_INTERNAL;
+        }
         return BOOM_OK;
       },
       err_out);

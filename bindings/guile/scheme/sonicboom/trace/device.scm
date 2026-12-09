@@ -145,14 +145,17 @@ Note: a CPU-only build returns #f."
 ;; releases the handle first, so a duplicate compile dropped during insertion
 ;; and the guardian's later reap cannot double-free.
 (define-record-type <device-segment>
-  (%make-device-segment exe inputs outputs resident state text lock freed)
+  (%make-device-segment exe inputs outputs resident pinned state text precision
+                        lock freed)
   device-segment?
   (exe device-segment-exe)
   (inputs device-segment-inputs)
   (outputs device-segment-outputs)
   (resident device-segment-resident)
+  (pinned device-segment-pinned)
   (state device-segment-state)
   (text device-segment-text)
+  (precision device-segment-precision)
   (lock device-segment-lock)
   (freed device-segment-freed? set-device-segment-freed!))
 
@@ -206,7 +209,13 @@ PyTorch: none"
     (unlock-mutex %segments-lock)
     n))
 
-(define (compile-device text)
+(define (precision-code precision)
+  (case precision
+    ((strict) 0)
+    ((tf32) 1)
+    (else (error "sonicboom-device: unknown precision" precision))))
+
+(define* (compile-device text #:key (precision 'strict) pinned)
   (let ((doc-slot (make-slot))
         (exe-slot (make-slot))
         (err-slot (make-slot)))
@@ -214,7 +223,8 @@ PyTorch: none"
                (slot-ptr doc-slot) (slot-ptr err-slot))))
       (unless (sb-status-ok? st)
         (fail "sonicboom-device: parse failed" err-slot)))
-    (let ((st ((proc 'boom_compile_device) (slot-ref doc-slot) (slot-ptr exe-slot)
+    (let ((st ((proc 'boom_compile_device_prec) (slot-ref doc-slot) 0
+               (precision-code precision) (slot-ptr exe-slot)
                (slot-ptr err-slot))))
       ((proc 'boom_document_free) (slot-ref doc-slot))
       (unless (sb-status-ok? st)
@@ -234,38 +244,57 @@ PyTorch: none"
               (error "sonicboom-device: the device graph does not name its inputs"))
             (unless (every (lambda (d) (car d)) outputs)
               (error "sonicboom-device: the device graph does not name its outputs"))
+            ;; Frozen operands: the caller's PRED names the inputs whose
+            ;; value never changes. Pin one before the first run so the device
+            ;; uploads it once instead of every step.
+            (let ((pinned
+                   (map (lambda (i desc res)
+                          (if (and pinned (not res)
+                                   (pinned (car desc)))
+                              (begin
+                                (let ((st ((proc 'boom_executable_pin_input)
+                                           exe i (slot-ptr err-slot))))
+                                  (unless (sb-status-ok? st)
+                                    (fail "sonicboom-device: pin failed"
+                                          err-slot)))
+                                #t)
+                              #f))
+                        (iota n-in) inputs resident)))
             (let ((seg (%make-device-segment
-                        exe inputs outputs resident (list #f '()) text
-                        (make-mutex) #f)))
+                        exe inputs outputs resident pinned (list #f '()) text
+                        precision (make-mutex) #f)))
               (%segment-guardian seg)
-              seg)))
+              seg))))
         (lambda (key . args)
           ;; No segment record owns the handle yet, so release it directly.
           ((proc 'boom_executable_free) exe)
           (apply throw key args))))))
 
-(define (cache-lookup text)
+(define (cache-key precision text) (cons precision text))
+
+(define (cache-lookup key)
   (lock-mutex %segments-lock)
-  (let ((hit (assoc-ref %segments text)))
+  (let ((hit (assoc-ref %segments key)))
     (unlock-mutex %segments-lock)
     hit))
 
-(define (cache-remove! text)
-  "Remove TEXT's cache entry and return it. The segment remains owned by any
+(define (cache-remove! key)
+  "Remove KEY's cache entry and return it. The segment remains owned by any
 caller that still holds it; nothing is released here."
   (lock-mutex %segments-lock)
-  (let ((old (assoc-ref %segments text)))
-    (set! %segments (filter (lambda (p) (not (equal? (car p) text))) %segments))
+  (let ((old (assoc-ref %segments key)))
+    (set! %segments (filter (lambda (p) (not (equal? (car p) key))) %segments))
     (unlock-mutex %segments-lock)
     old))
 
-(define (segment-for text)
-  (let ((hit (cache-lookup text)))
+(define* (segment-for text #:key (precision 'strict) pinned)
+  (let* ((key (cache-key precision text))
+         (hit (cache-lookup key)))
     (if (and hit (not (device-segment-freed? hit)))
         hit
-        (let ((fresh (compile-device text)))
+        (let ((fresh (compile-device text #:precision precision #:pinned pinned)))
           (lock-mutex %segments-lock)
-          (let ((race (assoc-ref %segments text)))
+          (let ((race (assoc-ref %segments key)))
             (if (and race (not (device-segment-freed? race)))
                 ;; Another thread won the race; drop ours and use the winner.
                 (begin (unlock-mutex %segments-lock)
@@ -273,18 +302,19 @@ caller that still holds it; nothing is released here."
                        (reap-device-segments!)
                        race)
                 (begin
-                  ;; Insert FRESH and drop every entry for TEXT, including a
+                  ;; Insert FRESH and drop every entry for KEY, including a
                   ;; released RACE the lookup refused, so the alist holds one
-                  ;; live entry per text.
+                  ;; live entry per key.
                   (set! %segments
-                        (acons text fresh
-                               (filter (lambda (p) (not (equal? (car p) text)))
+                        (acons key fresh
+                               (filter (lambda (p) (not (equal? (car p) key)))
                                        %segments)))
                   (unlock-mutex %segments-lock)
                   fresh)))))))
 
-(define (reset-segment! text)
-  "Replace the cached executable for TEXT with a freshly compiled one.
+(define (reset-segment! text precision)
+  "Replace the cached executable for TEXT at PRECISION with a freshly compiled
+one.
 
 The C ABI keeps the resident inputs in their device buffers and ignores their
 bytes once a run has uploaded them, so a cached executable cannot be pointed at
@@ -294,9 +324,9 @@ its first run uploads the whole leaf state (see run-device-executable).
 The replaced segment is only evicted, never freed: a caller that looked it up
 before this call keeps a valid handle. Its native executable is released by the
 guardian once the last holder drops it."
-  (cache-remove! text)
+  (cache-remove! (cache-key precision text))
   (reap-device-segments!)
-  (segment-for text))
+  (segment-for text #:precision precision))
 
 ;;; --- ctensor <-> little-endian bytes ----------------------------------------
 
@@ -335,16 +365,19 @@ guardian once the last holder drops it."
 
 ;;; --- execute ----------------------------------------------------------------
 
-(define (encode-inputs inputs ins-alist)
-  "One entry per input: its encoded bytes."
-  (map (lambda (desc)
-         (let ((t (assoc-ref ins-alist (car desc))))
-           (unless t
-             (error "sonicboom-device: no value for input" (car desc)))
-           (match desc
-             ((name dtype shape _)
-              (encode-ctensor t dtype shape)))))
-       inputs))
+(define (encode-inputs inputs ins-alist pinned uploaded?)
+  "One entry per input: its encoded bytes, or #f for a pinned input the device
+already holds (the first upload happened on an earlier run)."
+  (map (lambda (desc pin)
+         (if (and uploaded? pin)
+             #f
+             (let ((t (assoc-ref ins-alist (car desc))))
+               (unless t
+                 (error "sonicboom-device: no value for input" (car desc)))
+               (match desc
+                 ((name dtype shape _)
+                  (encode-ctensor t dtype shape))))))
+       inputs pinned))
 
 (define (resident-synced? state resident encoded)
   "True when the device holds the resident inputs' current ENCODED bytes."
@@ -433,22 +466,31 @@ parallel."
               (error "sonicboom-device: segment has already been released"))
             (let* ((inputs (device-segment-inputs segment))
                    (resident (device-segment-resident segment))
+                   (pinned (device-segment-pinned segment))
                    (state (device-segment-state segment))
-                   (encoded (encode-inputs inputs ins-alist))
+                   (encoded (encode-inputs inputs ins-alist pinned (car state)))
                    (synced? (resident-synced? state resident encoded)))
               (if (and (car state) (not synced?))
                   'stale
                   (run-executable segment encoded synced?)))))))
     (if (eq? outcome 'stale)
-        (run-device-executable (reset-segment! (device-segment-text segment))
-                               ins-alist)
+        (run-device-executable
+         (reset-segment! (device-segment-text segment)
+                         (device-segment-precision segment))
+         ins-alist)
         outcome)))
 
-(define (device-executor)
+(define* (device-executor #:key (precision 'strict) pinned)
   "An executor (text inputs) -> outputs for `trace-function` #:executor.
 
 Each distinct segment text is compiled once and cached, so later calls of a
 traced function reuse the same compiled graph.
+
+PRECISION is 'strict (the default reference arithmetic) or 'tf32 (the opt-in
+fast training profile: TF32 tensor-core GEMMs and tiled VJP kernels). PINNED is
+an optional predicate over input names; an input it accepts is a frozen
+operand whose device copy is uploaded once and held (the LoRA base weights),
+so the caller may pass the same tensor every step without a per-step copy.
 
 Returns: a procedure taking an S-Expr text and an alist (name . ctensor) and
 returning an alist (output-name . ctensor).
@@ -458,4 +500,6 @@ Example:
   => #t
 PyTorch: none"
   (lambda (text ins-alist)
-    (run-device-executable (segment-for text) ins-alist)))
+    (run-device-executable
+     (segment-for text #:precision precision #:pinned pinned)
+     ins-alist)))

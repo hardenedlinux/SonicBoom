@@ -89,13 +89,25 @@ class DeviceGraph {
 public:
   enum class Mode { Training, Inference };
 
+  // Arithmetic profile of a training graph. Strict is the reference: every
+  // contraction accumulates in double or plain FP32 FMA in a fixed order, the
+  // behaviour the training tests and goldens pin. Tf32 is the opt-in fast
+  // profile: an eligible GEMM (row-major A, transposed B, K a multiple of
+  // four) runs on the TF32 tensor-core kernel, a transpose operand of a GEMM
+  // is folded into its transB/transA flag, and the matmul VJP routes through
+  // the tiled kernels. It is for training throughput, not for a golden.
+  // Inference ignores it: that mode has its own fidelity switch
+  // (SONICBOOM_FIDELITY).
+  enum class Precision { Strict, Tf32 };
+
   // Lower, pass, and plan DOC. Fails with a diagnostic when the lowering or a
   // pass rejects the graph, when the device cannot be used, or (inference)
   // when a weight parameter is not one a store can supply. An inference
   // graph compiles with its weights unbound; `bind_weight` supplies each one
   // before the first run.
   static std::expected<std::unique_ptr<DeviceGraph>, std::string>
-  compile(const sx::Document& doc, Mode mode = Mode::Training);
+  compile(const sx::Document& doc, Mode mode = Mode::Training,
+          Precision precision = Precision::Strict);
 
   ~DeviceGraph();
   DeviceGraph(DeviceGraph&&) noexcept;
@@ -138,6 +150,17 @@ public:
   // and a step does not have to upload it again. Always false in inference
   // mode.
   bool input_is_resident(std::size_t index) const noexcept;
+
+  // Pin input INDEX: its bytes are uploaded by the first successful run only
+  // and the device copy is then held for the executable's lifetime. It is the
+  // frozen-weight contract — the caller promises the value never changes — and
+  // saves the per-step host copy and PCIe upload of a large constant operand.
+  // The host pointer may be null on later runs once the pin is uploaded (the
+  // input-size check still applies). Returns false with a diagnostic on an
+  // out-of-range index, a resident input (the graph writes it), or a pinned
+  // input whose declared size changed since the pin.
+  bool pin_input(std::size_t index, std::string* error);
+  bool input_is_pinned(std::size_t index) const noexcept;
 
   // Run one step with the resident state left on the device. The graph's
   // resident inputs are uploaded by the first successful run (this call or a

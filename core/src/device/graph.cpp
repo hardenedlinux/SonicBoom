@@ -306,6 +306,70 @@ void fuse_flash_attention(Graph& g) {
   }
 }
 
+// Rewrite `gemm(A, permute(B), transB=0)` into `gemm(A, B, transB=1)`, and the
+// transA mirror, when the permute is a rank-2 transpose consumed only by that
+// operand. The value is unchanged — the contraction runs over the same
+// elements in the same order — but the materialised transpose disappears and
+// the GEMM becomes the NT shape the TF32 tensor-core kernel accelerates. Only
+// the training fast profile reaches here; strict graphs are the golden and
+// keep their node set.
+void set_int_attr(GraphNodeDesc& node, std::string_view name,
+                  std::int64_t value) {
+  for (sx::Attribute& a : node.attributes) {
+    if (a.name == name) {
+      a.value = value;
+      return;
+    }
+  }
+  node.attributes.push_back(sx::Attribute{std::string(name), value});
+}
+
+void fold_gemm_transposes(Graph& g) {
+  std::vector<std::size_t> uses(g.tensors.size(), 0);
+  std::vector<std::size_t> producer(g.tensors.size(), 0);
+  for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+    for (TensorId in : g.nodes[i].inputs) ++uses[in.value];
+    for (TensorId out : g.nodes[i].outputs) producer[out.value] = i;
+  }
+  std::vector<bool> is_output(g.tensors.size(), false);
+  for (TensorId id : g.outputs) is_output[id.value] = true;
+
+  std::vector<char> drop(g.nodes.size(), 0);
+  for (GraphNodeDesc& n : g.nodes) {
+    if (n.op != OpKind::Gemm || n.inputs.size() < 2) continue;
+    const char flags[2] = {int_attr(n, "transA", 0) != 0 ? 1 : 0,
+                           int_attr(n, "transB", 0) != 0 ? 1 : 0};
+    const char* names[2] = {"transA", "transB"};
+    for (int w = 0; w < 2; ++w) {
+      if (flags[w]) continue;
+      const TensorId t = n.inputs[static_cast<std::size_t>(w)];
+      if (is_output[t.value] || uses[t.value] != 1) continue;
+      const std::size_t p = producer[t.value];
+      const GraphNodeDesc& perm = g.nodes[p];
+      if (perm.op != OpKind::Permute || perm.inputs.size() != 1 ||
+          perm.outputs.size() != 1 || perm.outputs[0] != t) continue;
+      if (ints_attr(perm, "dims") !=
+          std::vector<std::int64_t>{1, 0}) continue;
+      if (g.tensors[t.value].shape.size() != 2 ||
+          g.tensors[perm.inputs[0].value].shape.size() != 2)
+        continue;
+      if (g.tensors[perm.inputs[0].value].dtype != sx::DType::Float32 ||
+          g.tensors[t.value].dtype != sx::DType::Float32)
+        continue;
+      n.inputs[static_cast<std::size_t>(w)] = perm.inputs[0];
+      set_int_attr(n, names[w], 1);
+      drop[p] = 1;
+    }
+  }
+  if (std::none_of(drop.begin(), drop.end(), [](char c) { return c != 0; }))
+    return;
+  std::vector<GraphNodeDesc> kept;
+  kept.reserve(g.nodes.size());
+  for (std::size_t i = 0; i < g.nodes.size(); ++i)
+    if (!drop[i]) kept.push_back(std::move(g.nodes[i]));
+  g.nodes = std::move(kept);
+}
+
 // --- constants --------------------------------------------------------------
 
 // Host bytes of an inline parameter, in the tensor's own element layout.
@@ -413,7 +477,15 @@ struct DeviceGraph::Impl {
   // own device buffers (the optimizer update), so their host bytes are needed
   // once. `state_uploaded` says a run has already filled them.
   std::vector<bool> resident_input;
+  // Pinned inputs: frozen operands (the LoRA base weights) uploaded on the
+  // first successful run and then never again. `state_uploaded` gates that,
+  // exactly as it does for a resident input.
+  std::vector<bool> pinned_input;
   bool state_uploaded = false;
+
+  // The training arithmetic profile; inference reads SONICBOOM_FIDELITY
+  // instead.
+  Precision precision = Precision::Strict;
 
   // Scratch for the cross-entropy reduction, sized at compile; a kernel that
   // allocated here would make the step uncapturable.
@@ -538,8 +610,9 @@ struct NodeContext {
   const std::vector<std::uint64_t>& buffers;
   std::uint64_t ce_scratch = 0;
   bool inference = false;
-  // Inference only: the default fidelity profile lets the contraction ops
-  // use TF32 tensor cores; strict keeps them on plain FP32.
+  // The contraction ops may use the TF32 tensor-core kernels. Inference: the
+  // default fidelity profile (SONICBOOM_FIDELITY=strict turns it off).
+  // Training: only under the opt-in Precision::Tf32 profile.
   bool tf32 = false;
 };
 
@@ -596,9 +669,19 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       const auto a = shape(n.inputs[0]);
       const auto b = shape(n.inputs[1]);
       if (a.size() != 2 || b.size() != 2) return fail("expects rank-2 operands");
-      if (!detail::graph_matmul(buf(n.outputs[0]), buf(n.inputs[0]),
-                                buf(n.inputs[1]), a[0], a[1], b[1]))
-        return fail("kernel launch failed");
+      // The fast profile takes the same contraction as an NN GEMM; it is the
+      // TF32/tiled kernel when eligible and the f32 tiled kernel otherwise.
+      // Strict keeps the reference kernel (double accumulation, one thread per
+      // output).
+      const bool ok =
+          s.tf32 && !s.inference
+              ? detail::graph_gemm(buf(n.outputs[0]), buf(n.inputs[0]),
+                                   buf(n.inputs[1]), 0, a[0], a[1], b[1],
+                                   /*trans_a=*/false, /*trans_b=*/false, 1.0f,
+                                   1.0f, false, true)
+              : detail::graph_matmul(buf(n.outputs[0]), buf(n.inputs[0]),
+                                     buf(n.inputs[1]), a[0], a[1], b[1]);
+      if (!ok) return fail("kernel launch failed");
       return true;
     }
     case OpKind::Bmm: {
@@ -609,9 +692,10 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
         return fail("expects rank-3 operands");
       // A Forward-mode graph gets the tiled f32 kernel: the training kernel
       // (double accumulation, one thread per output) is far too slow for an
-      // inference estimator, and would dominate a Flow decode.
+      // inference estimator, and would dominate a Flow decode. The training
+      // fast profile takes the same tiled kernel; strict keeps the reference.
       const bool ok =
-          s.inference
+          (s.inference || s.tf32)
               ? detail::graph_bmm_f32(buf(n.outputs[0]), buf(n.inputs[0]),
                                       buf(n.inputs[1]), a[0], a[1], a[2], b[2],
                                       false)
@@ -858,10 +942,24 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       const auto b = shape(n.inputs[1]);
       if (a.size() != 2 || b.size() != 2)
         return fail("expects rank-2 operands");
-      if (!detail::matmul_bwd_dev(buf(n.outputs[0]), buf(n.outputs[1]),
-                                  buf(n.inputs[0]), buf(n.inputs[1]),
-                                  buf(n.inputs[2]), a[0], a[1], b[1]))
-        return fail("kernel launch failed");
+      // Fast profiles take the VJP as two GEMMs: dA = dY @ B^T is the NT shape
+      // the TF32 kernel accelerates; dB = A^T @ dY is TN, which runs on the
+      // tiled f32 kernel. Strict keeps the reference double-accumulation
+      // kernels.
+      const bool ok =
+          s.tf32 && !s.inference
+              ? (detail::graph_gemm(buf(n.outputs[0]), buf(n.inputs[2]),
+                                    buf(n.inputs[1]), 0, a[0], b[1], a[1],
+                                    /*trans_a=*/false, /*trans_b=*/true, 1.0f,
+                                    1.0f, false, true) &&
+                 detail::graph_gemm(buf(n.outputs[1]), buf(n.inputs[0]),
+                                    buf(n.inputs[2]), 0, a[1], a[0], b[1],
+                                    /*trans_a=*/true, /*trans_b=*/false, 1.0f,
+                                    1.0f, false, true))
+              : detail::matmul_bwd_dev(buf(n.outputs[0]), buf(n.outputs[1]),
+                                       buf(n.inputs[0]), buf(n.inputs[1]),
+                                       buf(n.inputs[2]), a[0], a[1], b[1]);
+      if (!ok) return fail("kernel launch failed");
       return true;
     }
     case OpKind::SoftmaxBwd: {
@@ -1939,23 +2037,26 @@ private:
 // The per-execution switches a node launch reads. Two of them change which
 // kernel or which operand the step uses, so a graph captured under one
 // configuration must not be replayed under another.
-std::string launch_config_key() {
+std::string launch_config_key(bool training_tf32) {
   const char* aten = std::getenv("SONICBOOM_TRAIN_ATEN");
   std::string key = aten ? aten : "";
   key += '|';
   key += adamw_lr_attr_mode() ? '1' : '0';
   key += '|';
   key += tf32_fidelity() ? '1' : '0';
+  key += '|';
+  key += training_tf32 ? '1' : '0';
   return key;
 }
 
 bool execute_nodes(const Graph& graph,
                    const std::vector<std::uint64_t>& buffers,
                    std::uint64_t ce_scratch, bool capture_enabled,
-                   bool inference, bool* capture_failed, void** graph_exec,
-                   std::string* captured_key, std::string* error) {
+                   bool inference, bool training_tf32, bool* capture_failed,
+                   void** graph_exec, std::string* captured_key,
+                   std::string* error) {
   const NodeContext ctx{graph, buffers, ce_scratch, inference,
-                        inference && tf32_fidelity()};
+                        inference ? tf32_fidelity() : training_tf32};
   auto launch_all = [&]() {
     for (const GraphNodeDesc& n : graph.nodes) {
       std::string why;
@@ -1967,7 +2068,7 @@ bool execute_nodes(const Graph& graph,
     return true;
   };
 
-  const std::string key = launch_config_key();
+  const std::string key = launch_config_key(training_tf32);
   if (*graph_exec != nullptr) {
     if (*captured_key == key) return detail::dev_graph_launch(*graph_exec);
     // Re-record under the new configuration; the old launches are not valid.
@@ -2002,7 +2103,8 @@ bool execute_nodes(const Graph& graph,
 // --- compile ----------------------------------------------------------------
 
 std::expected<std::unique_ptr<DeviceGraph>, std::string>
-DeviceGraph::compile(const sx::Document& doc, Mode mode) {
+DeviceGraph::compile(const sx::Document& doc, Mode mode,
+                     Precision precision) {
   const bool inference = mode == Mode::Inference;
   // Lower and pass first, on every build: a graph the IR rejects must be
   // rejected for that reason, not for the device's.
@@ -2030,11 +2132,16 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode) {
   auto out = std::unique_ptr<DeviceGraph>(new DeviceGraph());
   Impl& s = *out->impl_;
   s.mode = mode;
+  s.precision = inference ? Precision::Strict : precision;
   s.graph = std::move(*lowered);
 
   // The Forward phase's semantic-neutral passes leave the attention span as
   // five nodes; fuse it so the T x T score tensor is never produced.
   if (inference) fuse_flash_attention(s.graph);
+  // Training's fast profile folds a single-use transpose operand into the
+  // GEMM's trans flag, which also makes its shape the TF32-eligible NT form.
+  if (!inference && precision == Precision::Tf32)
+    fold_gemm_transposes(s.graph);
 
   const Graph& g = s.graph;
 
@@ -2372,7 +2479,9 @@ bool DeviceGraph::run(const std::byte* const* input_data,
                  std::to_string(want);
       return false;
     }
-    if (input_data[i] == nullptr && want != 0) {
+    const bool pinned =
+        i < s.pinned_input.size() && s.pinned_input[i] && s.state_uploaded;
+    if (!pinned && input_data[i] == nullptr && want != 0) {
       if (error)
         *error = "input " + std::to_string(i) + " ('" +
                  s.input_info[i].name + "') is null";
@@ -2382,6 +2491,9 @@ bool DeviceGraph::run(const std::byte* const* input_data,
 
   StreamGuard guard(s.stream);
   for (std::size_t i = 0; i < s.input_ids.size(); ++i) {
+    // A pinned input's device copy was made by the first run and is held.
+    if (i < s.pinned_input.size() && s.pinned_input[i] && s.state_uploaded)
+      continue;
     if (!detail::dev_upload(s.buffers[s.input_ids[i].value], input_data[i],
                             s.input_info[i].num_bytes)) {
       if (error) *error = "cannot upload input " + std::to_string(i);
@@ -2390,7 +2502,8 @@ bool DeviceGraph::run(const std::byte* const* input_data,
   }
 
   if (!execute_nodes(s.graph, s.buffers, s.ce_scratch, s.capture_enabled,
-                     s.mode == Mode::Inference, &s.capture_failed,
+                     s.mode == Mode::Inference,
+                     s.precision == Precision::Tf32, &s.capture_failed,
                      &s.graph_exec, &s.captured_key, error))
     return false;
 
@@ -2424,6 +2537,39 @@ bool DeviceGraph::run(const std::byte* const* input_data,
 
 bool DeviceGraph::input_is_resident(std::size_t index) const noexcept {
   return index < impl_->resident_input.size() && impl_->resident_input[index];
+}
+
+bool DeviceGraph::pin_input(std::size_t index, std::string* error) {
+  Impl& s = *impl_;
+  if (index >= s.input_ids.size()) {
+    if (error)
+      *error = "pin_input: input index " + std::to_string(index) +
+               " is out of range";
+    return false;
+  }
+  if (input_is_resident(index)) {
+    if (error)
+      *error = "pin_input: input " + std::to_string(index) + " ('" +
+               s.input_info[index].name +
+               "') is resident (the graph writes its next value); it cannot "
+               "be pinned";
+    return false;
+  }
+  if (s.state_uploaded) {
+    if (error)
+      *error = "pin_input: pin input " + std::to_string(index) + " ('" +
+               s.input_info[index].name +
+               "') before the first run, while the device copy is still the "
+               "caller's to define";
+    return false;
+  }
+  s.pinned_input.resize(s.input_ids.size(), false);
+  s.pinned_input[index] = true;
+  return true;
+}
+
+bool DeviceGraph::input_is_pinned(std::size_t index) const noexcept {
+  return index < impl_->pinned_input.size() && impl_->pinned_input[index];
 }
 
 bool DeviceGraph::run_resident(
@@ -2476,9 +2622,11 @@ bool DeviceGraph::run_resident(
                  std::to_string(want);
       return false;
     }
-    const bool held = i < s.resident_input.size() && s.resident_input[i] &&
-                      s.state_uploaded;
-    if (!held && input_data[i] == nullptr && want != 0) {
+    const bool held =
+        i < s.resident_input.size() && s.resident_input[i] && s.state_uploaded;
+    const bool pinned =
+        i < s.pinned_input.size() && s.pinned_input[i] && s.state_uploaded;
+    if (!held && !pinned && input_data[i] == nullptr && want != 0) {
       if (error)
         *error = "input " + std::to_string(i) + " ('" +
                  s.input_info[i].name + "') is null and not resident";
@@ -2491,6 +2639,8 @@ bool DeviceGraph::run_resident(
     if (i < s.resident_input.size() && s.resident_input[i] &&
         s.state_uploaded)
       continue;  // the previous step's update is already on the device
+    if (i < s.pinned_input.size() && s.pinned_input[i] && s.state_uploaded)
+      continue;  // a frozen operand: its one upload already happened
     if (!detail::dev_upload(s.buffers[s.input_ids[i].value], input_data[i],
                             s.input_info[i].num_bytes)) {
       if (error) *error = "cannot upload input " + std::to_string(i);
@@ -2499,7 +2649,8 @@ bool DeviceGraph::run_resident(
   }
 
   if (!execute_nodes(s.graph, s.buffers, s.ce_scratch, s.capture_enabled,
-                     s.mode == Mode::Inference, &s.capture_failed,
+                     s.mode == Mode::Inference,
+                     s.precision == Precision::Tf32, &s.capture_failed,
                      &s.graph_exec, &s.captured_key, error))
     return false;
 
