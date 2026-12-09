@@ -289,6 +289,37 @@ if(GUILE_EXECUTABLE)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/trace/test-adamw-lr-input.scm)
   set_tests_properties(test_adamw_lr_input PROPERTIES RESOURCE_LOCK gpu_vram)
 
+  # guile-grad-accum checks token-weighted gradient accumulation: a masked
+  # macro-batch trained whole and as two gathered micro-batches reaches the
+  # same parameters, on the GPU and in the interpreter.
+  add_test(
+    NAME guile-grad-accum
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/trace/test-grad-accum.scm)
+  set_tests_properties(guile-grad-accum PROPERTIES
+    LABELS quick
+    RESOURCE_LOCK gpu_vram)
+
+  # guile-tf32-precision runs one matmul training step under the default,
+  # 'strict and 'tf32 executors: the default must stay bit-identical to strict,
+  # tf32 must stay close but not identical, and the two precisions compile
+  # separate device segments.
+  add_test(
+    NAME guile-tf32-precision
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/trace/test-tf32-precision.scm)
+  set_tests_properties(guile-tf32-precision PROPERTIES
+    LABELS quick
+    RESOURCE_LOCK gpu_vram)
+
   # guile-nn-trace runs a `sequential` model through both
   # routes — the emitted-text forward pass and the traced/lowered one — and
   # checks that they agree; same shared-library dependency as guile-nn.
