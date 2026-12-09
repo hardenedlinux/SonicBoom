@@ -35,7 +35,7 @@
   #:use-module (sonicboom trace ops)
   #:use-module (sonicboom trace graph)
   #:use-module (sonicboom trace tracer)
-  #:export (backward! zero-grad! leaf-grads))
+  #:export (backward! backward-seeded! zero-grad! leaf-grads))
 
 (define (sym-of ctx name)
   (let ((t (table-ref (trace-context-types ctx) name)))
@@ -150,93 +150,147 @@ Example:
 PyTorch: torch.autograd.backward
 Note: Gradients are recorded into the traced graph and land in each leaf's
 grad slot when it is replayed."
-  (let ((rec (current-tracer)))
+  (let* ((rec (current-tracer))
+         (loss (and rec (unwrap-leaf loss))))
     (unless rec
       (error "backward!: needs tracing (call it inside a traced function)"))
-    (let* ((loss (unwrap-leaf loss))
-           (ctx (recorder-context rec))
-           (nodes (reverse (recorder-nodes rec)))
-           (leaves (trace-context-leaves ctx)))
-      (unless (sym? loss)
-        (error "backward!: loss must be a symbolic tensor"))
-      (unless (= 1 (shape-numel (sym-shape loss)))
-        (error "backward!: loss must have one element" (sym-shape loss)))
-      (let* ((leaf-names (filter-map (lambda (p)
-                                       (let ((v (leaf-value (cdr p))))
-                                         (and (sym? v) (sym-name v))))
-                                     leaves))
-             ;; forward reachability from the leaves: nothing else needs an adjoint
-             (fwd (let ((h (make-table)))
-                    (for-each (lambda (n) (table-set! h n #t)) leaf-names)
-                    (for-each (lambda (g)
-                                (when (any (lambda (i) (table-ref h i #f))
-                                           (gnode-inputs g))
-                                  (for-each (lambda (o) (table-set! h o #t))
-                                            (gnode-output-names g))))
-                              nodes)
-                    h))
-             (grads (make-table)))
-        (define (needs-grad? name) (table-ref fwd name #f))
-        (define (accumulate! name g masks)
-          (let ((old (table-ref grads name #f)))
-            (table-set! grads name
-                        (if old
-                            (cons (emit 'add (list (car old) g) '())
-                                  (filter (lambda (m) (member m (cdr old))) masks))
-                            (cons g masks)))))
-        (when (needs-grad? (sym-name loss))
-          (accumulate! (sym-name loss)
-                       (as-value rec
-                                 (make-ctensor (sym-dtype loss) (sym-shape loss) '(1))
-                                 #f)
-                       '()))
-        ;; reverse walk
-        (for-each
-         (lambda (g)
-           (let* ((out-name (car (gnode-output-names g)))
-                  (entry (table-ref grads out-name #f)))
-             (when entry
-               (let* ((ins (map (lambda (n) (sym-of ctx n)) (gnode-inputs g)))
-                      (out (sym-of ctx out-name))
-                      (elementwise? (op-elementwise? (gnode-op g)))
-                      (masks (if elementwise?
-                                 (cdr entry)
-                                 (filter scalar-mask? (cdr entry))))
-                      (multi (lambda (op args attrs out-types)
-                               (apply-op-multi op args attrs out-types)))
-                      (locals (adjoint (gnode-op g) emit multi shape-of ins out
-                                       (car entry) (gnode-attrs g) needs-grad?)))
-                 (for-each
-                  (lambda (in local i)
-                    (when (and local (needs-grad? (sym-name in)))
-                      (let* ((masked (apply-masks local masks))
-                             (reduced (if elementwise?
-                                          (sum-to-shape emit shape-of masked
-                                                        (sym-shape in))
-                                          masked))
-                             (own (if (and (eq? (gnode-op g) 'where) (> i 0))
-                                      (list (cons (car ins) (= i 1)))
-                                      '()))
-                             (carry (if (and elementwise?
-                                             (equal? (sym-shape in) (sym-shape out)))
-                                        (append masks own)
-                                        (filter scalar-mask? (append masks own)))))
-                        (accumulate! (sym-name in) reduced carry))))
-                  ins locals (iota (length ins)))))))
-         (reverse nodes))
-        ;; write the gradients into the leaves
-        (map (lambda (p)
-               (let* ((v (leaf-value (cdr p)))
-                      (entry (and (sym? v) (table-ref grads (sym-name v) #f)))
-                      (g (if entry (car entry)
-                             (as-value rec (zeros-like v) #f)))
-                      (old (leaf-grad (cdr p)))
-                      (g (if (and (sym? old) (not (eq? entry #f)))
-                             (emit 'add (list old g) '())
-                             g)))
-                 (set-leaf-grad! (cdr p) g)
-                 g))
-             leaves)))))
+    (unless (sym? loss)
+      (error "backward!: loss must be a symbolic tensor"))
+    (unless (= 1 (shape-numel (sym-shape loss)))
+      (error "backward!: loss must have one element" (sym-shape loss)))
+    (let ((seed (as-value rec
+                          (make-ctensor (sym-dtype loss) (sym-shape loss) '(1))
+                          #f)))
+      (%backward-walk! rec loss seed #f))))
+
+(define (backward-seeded! output seed)
+  "Vector-Jacobian product of OUTPUT against SEED on the tape being traced.
+
+Like `backward!`, but the adjoint of OUTPUT is SEED (a tensor of OUTPUT's
+shape) instead of a scalar loss's unit gradient. The reverse walk accumulates
+SEED's contribution through OUTPUT's recorded nodes into each leaf's .grad
+slot. This is the primitive activation checkpointing needs: a recomputed
+block can be differentiated against the upstream gradient it produced in the
+forward pass, with no scalar reduction to broadcast back.
+
+The SEED leaf itself receives no gradient (it is the direction, not a
+parameter).
+
+Args:
+  output: a symbolic tensor recorded in this trace.
+  seed: a symbolic tensor of OUTPUT's shape.
+Returns: the list of leaf gradients, in the order the leaves were bound.
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace symbolic)
+               (sonicboom trace macro) (sonicboom trace backward))
+  (define-traced (f x dy) (let ((y (mul x x)))
+                            (backward-seeded! y dy) y))
+  (let ((x (make-leaf (list->ctensor '(1.0 2.0))))
+        (dy (make-leaf (list->ctensor '(1.0 1.0)))))
+    (f x dy)
+    (ctensor->list (leaf-grad x)))
+  => (2.0 4.0)
+PyTorch: torch.autograd.grad(outputs=output, grad_outputs=seed)
+Note: The walk covers the nodes recorded before this call, so a recomputed
+forward must precede it in the same traced function."
+  (let* ((rec (current-tracer))
+         (output (and rec (unwrap-leaf output)))
+         (seed (and rec (unwrap-leaf seed))))
+    (unless rec
+      (error "backward-seeded!: needs tracing (call it inside a traced function)"))
+    (unless (sym? output)
+      (error "backward-seeded!: output must be a symbolic tensor"))
+    (unless (sym? seed)
+      (error "backward-seeded!: seed must be a symbolic tensor"))
+    (unless (equal? (sym-shape output) (sym-shape seed))
+      (error "backward-seeded!: seed shape does not match the output"
+             (sym-shape output) (sym-shape seed)))
+    (%backward-walk! rec output seed (sym-name seed))))
+
+(define (%backward-walk! rec loss seed seed-name)
+  "Walk REC's recorded nodes backwards from LOSS seeded with SEED (a symbolic
+tensor of LOSS's shape), accumulating leaf gradients. SEED-NAME, when given,
+is the leaf whose gradient is left untouched."
+  (let* ((ctx (recorder-context rec))
+         (nodes (reverse (recorder-nodes rec)))
+         (leaves (trace-context-leaves ctx)))
+    (let* ((leaf-names (filter-map (lambda (p)
+                                     (let ((v (leaf-value (cdr p))))
+                                       (and (sym? v) (sym-name v))))
+                                   leaves))
+           ;; forward reachability from the leaves: nothing else needs an adjoint
+           (fwd (let ((h (make-table)))
+                  (for-each (lambda (n) (table-set! h n #t)) leaf-names)
+                  (for-each (lambda (g)
+                              (when (any (lambda (i) (table-ref h i #f))
+                                         (gnode-inputs g))
+                                (for-each (lambda (o) (table-set! h o #t))
+                                          (gnode-output-names g))))
+                            nodes)
+                  h))
+           (grads (make-table)))
+      (define (needs-grad? name) (table-ref fwd name #f))
+      (define (accumulate! name g masks)
+        (let ((old (table-ref grads name #f)))
+          (table-set! grads name
+                      (if old
+                          (cons (emit 'add (list (car old) g) '())
+                                (filter (lambda (m) (member m (cdr old))) masks))
+                          (cons g masks)))))
+      (when (needs-grad? (sym-name loss))
+        (accumulate! (sym-name loss) seed '()))
+      ;; reverse walk
+      (for-each
+       (lambda (g)
+         (let* ((out-name (car (gnode-output-names g)))
+                (entry (table-ref grads out-name #f)))
+           (when entry
+             (let* ((ins (map (lambda (n) (sym-of ctx n)) (gnode-inputs g)))
+                    (out (sym-of ctx out-name))
+                    (elementwise? (op-elementwise? (gnode-op g)))
+                    (masks (if elementwise?
+                               (cdr entry)
+                               (filter scalar-mask? (cdr entry))))
+                    (multi (lambda (op args attrs out-types)
+                             (apply-op-multi op args attrs out-types)))
+                    (locals (adjoint (gnode-op g) emit multi shape-of ins out
+                                     (car entry) (gnode-attrs g) needs-grad?)))
+               (for-each
+                (lambda (in local i)
+                  (when (and local (needs-grad? (sym-name in)))
+                    (let* ((masked (apply-masks local masks))
+                           (reduced (if elementwise?
+                                        (sum-to-shape emit shape-of masked
+                                                      (sym-shape in))
+                                        masked))
+                           (own (if (and (eq? (gnode-op g) 'where) (> i 0))
+                                    (list (cons (car ins) (= i 1)))
+                                    '()))
+                           (carry (if (and elementwise?
+                                           (equal? (sym-shape in) (sym-shape out)))
+                                      (append masks own)
+                                      (filter scalar-mask? (append masks own)))))
+                      (accumulate! (sym-name in) reduced carry))))
+                ins locals (iota (length ins)))))))
+       (reverse nodes))
+      ;; write the gradients into the leaves
+      (map (lambda (p)
+             (let* ((v (leaf-value (cdr p)))
+                    (name (and (sym? v) (sym-name v)))
+                    (entry (and name (table-ref grads name #f)))
+                    (g (if entry (car entry)
+                           (as-value rec (zeros-like v) #f)))
+                    (old (leaf-grad (cdr p)))
+                    (g (if (and (sym? old) (not (eq? entry #f)))
+                           (emit 'add (list old g) '())
+                           g)))
+               ;; The seed is the direction of the VJP, not a parameter.
+               (unless (and seed-name name (equal? seed-name name))
+                 (set-leaf-grad! (cdr p) g))
+               (if (and seed-name name (equal? seed-name name))
+                   (leaf-grad (cdr p))
+                   g)))
+           leaves))))
 
 (define* (zero-grad! leaves)
   "Clear the .grad slot of a leaf or of every leaf in a list.

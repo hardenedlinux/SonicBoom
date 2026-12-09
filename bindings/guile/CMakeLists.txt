@@ -320,6 +320,22 @@ if(GUILE_EXECUTABLE)
     LABELS quick
     RESOURCE_LOCK gpu_vram)
 
+  # guile-checkpoint trains a toy model two ways: one monolithic forward +
+  # backward, and per-block forward traces plus per-block seeded-VJP traces
+  # (`backward-seeded!`). The parameter gradients must be bit-identical on
+  # the GPU and in the interpreter.
+  add_test(
+    NAME guile-checkpoint
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/trace/test-checkpoint.scm)
+  set_tests_properties(guile-checkpoint PROPERTIES
+    LABELS quick
+    RESOURCE_LOCK gpu_vram)
+
   # guile-nn-trace runs a `sequential` model through both
   # routes — the emitted-text forward pass and the traced/lowered one — and
   # checks that they agree; same shared-library dependency as guile-nn.
