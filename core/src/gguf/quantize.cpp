@@ -173,6 +173,7 @@ struct Entry {
   TensorSpec spec;
   std::span<const std::byte> src;
   st::DType dtype = st::DType::F32;
+  uint64_t elem_size = 0;  // source bytes per element
   uint64_t width = 0;   // elements per row (= dims[0])
   uint64_t rows = 0;
 };
@@ -212,7 +213,7 @@ const float* row_to_floats(const std::byte* p, st::DType dtype, uint64_t width,
 
 std::vector<std::byte> quantize_tensor(const Entry& e) {
   std::vector<std::byte> out(e.spec.byte_size);
-  const uint64_t src_elem = st::dtype_size(e.dtype).value();
+  const uint64_t src_elem = e.elem_size;
   const uint64_t src_row_bytes = e.width * src_elem;
   const uint64_t dst_row_bytes = e.spec.byte_size / e.rows;
 
@@ -251,6 +252,10 @@ std::vector<std::byte> quantize_tensor(const Entry& e) {
           break;
         case kQ6_K:
           q = quant::quantize_f32_to_q6_k(f, e.width);
+          break;
+        default:
+          // The kF32 branch above handles float storage; pick_type only
+          // selects the quantized types listed here.
           break;
       }
       std::memcpy(dst_row, q.data(), q.size());
@@ -327,11 +332,18 @@ std::expected<Entry, Error> make_entry(const st::Reader& src,
                                  "tensor '" + t.name + "': data out of range",
                                  std::nullopt});
 
+  const auto elem_size = st::dtype_size(info->dtype);
+  if (!elem_size)  // the float storage dtypes above all have a byte size
+    return std::unexpected(Error{ErrorCategory::Format,
+                                 "tensor '" + t.name + "': no element size",
+                                 std::nullopt});
+
   const uint64_t width = t.dims[0];
   Entry e;
   e.spec = TensorSpec{t.name, t.dims, *type, *bytes};
   e.src = *data;
   e.dtype = info->dtype;
+  e.elem_size = *elem_size;
   e.width = width;
   e.rows = n_elements / width;
   return e;
