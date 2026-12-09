@@ -337,8 +337,8 @@ void fold_gemm_transposes(Graph& g) {
   std::vector<char> drop(g.nodes.size(), 0);
   for (GraphNodeDesc& n : g.nodes) {
     if (n.op != OpKind::Gemm || n.inputs.size() < 2) continue;
-    const char flags[2] = {int_attr(n, "transA", 0) != 0 ? 1 : 0,
-                           int_attr(n, "transB", 0) != 0 ? 1 : 0};
+    const bool flags[2] = {int_attr(n, "transA", 0) != 0,
+                           int_attr(n, "transB", 0) != 0};
     const char* names[2] = {"transA", "transB"};
     for (int w = 0; w < 2; ++w) {
       if (flags[w]) continue;
@@ -2104,7 +2104,7 @@ bool execute_nodes(const Graph& graph,
 
 std::expected<std::unique_ptr<DeviceGraph>, std::string>
 DeviceGraph::compile(const sx::Document& doc, Mode mode,
-                     Precision precision) {
+                     [[maybe_unused]] Precision precision) {
   const bool inference = mode == Mode::Inference;
   // Lower and pass first, on every build: a graph the IR rejects must be
   // rejected for that reason, not for the device's.
