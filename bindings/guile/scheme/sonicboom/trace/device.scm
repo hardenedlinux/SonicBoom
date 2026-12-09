@@ -35,7 +35,7 @@
   #:use-module (sonicboom ffi)
   #:use-module (sonicboom trace tensor)
   #:export (device-available? device-executor run-device-executable
-            compiled-device-segments))
+            compiled-device-segments evict-device-cache!))
 
 ;;; --- dtype mapping ----------------------------------------------------------
 
@@ -207,6 +207,29 @@ PyTorch: none"
   (let ((n (length %segments)))
     (unlock-mutex %segments-lock)
     n))
+
+(define (evict-device-cache!)
+  "Release every cached compiled device graph and empty the cache.
+
+A traced function whose graph was evicted recompiles it on its next call, so
+callers keep working; this is how a long run bounds device memory when one
+phase's graphs (training) cannot fit beside another phase's (an epoch-end
+validation pass). Do not call while a run is in flight.
+
+Returns: the number of graphs released.
+Example:
+  (use-modules (sonicboom trace device))
+  (integer? (evict-device-cache!))
+  => #t
+PyTorch: none
+Note: each compiled graph pins its own copy of the base weights, so freeing
+graphs that will not be used again is worth several hundred MiB each."
+  (lock-mutex %segments-lock)
+  (let ((segs %segments))
+    (set! %segments '())
+    (unlock-mutex %segments-lock)
+    (for-each (lambda (p) (release-device-segment! (cdr p))) segs)
+    (length segs)))
 
 (define (precision-code precision)
   (case precision

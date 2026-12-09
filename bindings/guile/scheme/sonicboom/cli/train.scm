@@ -268,16 +268,25 @@ Options:
                       (format #t "saved epoch-~a checkpoint to ~a~%"
                               (+ e 1) path))
                     (when have-val?
-                      (let* ((r (val-loss c base ad executor (/ alpha rank) t row-cap
-                                          val-samples))
-                             (vl (/ (car r) (cadr r))))
-                        (format #t "epoch ~a val loss ~,6f over ~a labelled tokens~%"
-                                (+ e 1) vl (cadr r))
-                        (when (< vl best)
-                          (set! best vl)
-                          (save-params! best-path (checkpoint-entries ad ms vs s))
-                          (format #t "saved best checkpoint (val ~,6f) to ~a~%"
-                                  vl best-path))))))
+                      ;; The training graphs stay cached with their own pinned
+                      ;; base weights; the validation forward graph does not
+                      ;; fit in device memory beside them. Drop the cached
+                      ;; graphs around the pass (traced functions recompile on
+                      ;; next use), so the two peaks stay sequential.
+                      (dynamic-wind
+                        evict-device-cache!
+                        (lambda ()
+                          (let* ((r (val-loss c base ad executor (/ alpha rank) t row-cap
+                                              val-samples))
+                                 (vl (/ (car r) (cadr r))))
+                            (format #t "epoch ~a val loss ~,6f over ~a labelled tokens~%"
+                                    (+ e 1) vl (cadr r))
+                            (when (< vl best)
+                              (set! best vl)
+                              (save-params! best-path (checkpoint-entries ad ms vs s))
+                              (format #t "saved best checkpoint (val ~,6f) to ~a~%"
+                                      vl best-path))))
+                        evict-device-cache!))))
                 (loop-e (+ e 1) tokens))
                ((> (+ offset i 1) limit)
                 (format #t "stopped after ~a macro-steps~%" limit)
@@ -390,6 +399,10 @@ Options:
                              #:checkpoint? checkpoint?
                              #:precision (string->symbol precision-name)))
               (lambda (tokens t0)
+                ;; Export compiles its own logits-check graphs, which pin
+                ;; their own base weights; the training graphs must be gone
+                ;; first or the two do not fit in device memory together.
+                (evict-device-cache!)
                 (ensure-dir! (parent-dir save-path))
                 (save-params! save-path (checkpoint-entries ad ms vs s))
                 (format #t "saved step-~a checkpoint to ~a~%"
