@@ -39,7 +39,7 @@ Example:
   (use-modules (sonicboom trace finetune))
   (valid-token-count (make-ctensor 'int32 '(4) '(1 -100 2 -100)))
   => 2
-PyTorch: (labels != -100).sum()
+PyTorch: none
 Note: counts on the host; the value is normally then used to build the
 accumulation scale or the inverse token count."
   (unless (ctensor? labels)
@@ -59,7 +59,7 @@ Example:
   (map ctensor->list
        (make-accumulators (list (list->ctensor '(1.0 2.0)))))
   => ((0.0 0.0))
-PyTorch: torch.zeros_like on each parameter's .grad
+PyTorch: none
 Note: the accumulators are plain ctensors; the caller wraps each one in a leaf
 so a traced step can update it."
   (map (lambda (p)
@@ -89,7 +89,7 @@ Example:
     (gradient-accumulate! (list p) (list a) #:scale 2)
     (ctensor->list (leaf-value a)))
   => (1.0 0.5)
-PyTorch: loss.backward() with .grad accumulated across backward passes
+PyTorch: torch.autograd.backward
 Note: PyTorch sums raw gradients into .grad; the token weighting is applied
 here so that micro-batches of different lengths average correctly."
   (unless (= (length params) (length accums))
@@ -125,8 +125,8 @@ Example:
                         (list->ctensor '((1.0 0.0) (0.0 1.0)))
                         (make-ctensor 'int32 '(2) '(0 1))
                         (make-ctensor 'int32 '(2) '(0 -100))))
-  => 0.31326165795326233
-PyTorch: F.cross_entropy(hidden[ids] @ Wt, labels[ids], ignore_index=-100)
+  => 0.3132616877555847
+PyTorch: torch.nn.functional.cross_entropy
 Note: the gather's adjoint scatters the row gradients back into HIDDEN, so the
 truncated projection still yields the full hidden-state gradient."
   (let* ((sel (index-select hidden 0 row-ids))
@@ -170,7 +170,7 @@ Example:
          (apply-accumulated-grads! (list p) (list a) (list z) (list z) t inv
                                    #:lr 0.1 #:weight-decay 0.0)))
   => ((0.5 0.5))
-PyTorch: clip_grad_norm_ then optimizer.step(), with .grad.zero_() afterwards
+PyTorch: torch.nn.utils.clip_grad_norm_
 Note: the step counter is an input, so the graph is compiled once; the call
 increments it in place like the parameter and moment leaves."
   (let* ((scaled (map (lambda (a) (mul (leaf-value a) inv)) accums))

@@ -219,7 +219,7 @@ Example:
     (f x dy)
     (ctensor->list (leaf-grad x)))
   => (2.0 4.0)
-PyTorch: torch.autograd.grad(outputs=output, grad_outputs=seed)
+PyTorch: torch.autograd.grad
 Note: The walk covers the nodes recorded before this call, so a recomputed
 forward must precede it in the same traced function."
   (let* ((rec (current-tracer))
