@@ -27,6 +27,9 @@ export LC_ALL=C LANG=C
 # CUDA is not bundled. The .deb Depends on the NVIDIA apt CUDA 13.0 runtime
 # packages that provide libsonicboom.so's NEEDED SONAMEs; the tarball documents
 # how to install the same packages from NVIDIA's apt repository.
+# libsonicboom.so's RUNPATH names NVIDIA's standard install locations
+# (/usr/local/cuda-13.0/...) as well as $ORIGIN, so the apt runtime is found
+# without registering it in /etc/ld.so.conf.d.
 #
 # Usage:
 #   tools/package.sh --version 0.1.0 --out DIR [--archs "sm86 sm89 sm120 all"]
@@ -207,15 +210,18 @@ from NVIDIA's Ubuntu 24.04 apt repository (or the \`cuda_13.0\` runfile):
     sudo apt-get install cuda-cudart-13-0 libcublas-13-0 libcusolver-13-0 \\
                          libcusparse-13-0 libcufft-13-0
 
-NVIDIA's packages install the runtime under \`/usr/local/cuda-13.0\` but do not
-register it with the dynamic loader. Make it visible once per machine:
+NVIDIA's packages install the runtime under \`/usr/local/cuda-13.0\` without
+registering it with the dynamic loader. \`libsonicboom.so\` searches those
+standard directories itself (its RUNPATH names
+\`/usr/local/cuda-13.0/targets/x86_64-linux/lib\` and
+\`/usr/local/cuda-13.0/lib64\`), so a runtime installed there is used with no
+extra step. For a runtime installed elsewhere, make it visible once per
+machine:
 
-    echo /usr/local/cuda-13.0/targets/x86_64-linux/lib | sudo tee /etc/ld.so.conf.d/zz-cuda-13.0.conf
+    echo <cuda lib dir> | sudo tee /etc/ld.so.conf.d/zz-cuda-13.0.conf
     sudo ldconfig
 
-or export \`LD_LIBRARY_PATH=/usr/local/cuda-13.0/targets/x86_64-linux/lib\`
-when running SonicBoom. A runfile installation that already added its
-\`cuda.conf\` to \`/etc/ld.so.conf.d/\` needs no extra step.
+or export \`LD_LIBRARY_PATH=<cuda lib dir>\` when running SonicBoom.
 
 A recent NVIDIA driver providing \`libcuda.so.1\` is required as well. Guile
 3.0.9 or newer is needed only for the Scheme binding (\`guile-3.0\`).
@@ -427,7 +433,7 @@ for variant in $ARCHS; do
       -DCUDAToolkit_ROOT="$CUDA" \
       -DCMAKE_SKIP_BUILD_RPATH=OFF \
       -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-      -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+      -DCMAKE_INSTALL_RPATH='$ORIGIN:/usr/local/cuda-13.0/targets/x86_64-linux/lib:/usr/local/cuda-13.0/lib64' \
       -DBUILD_TESTING=OFF \
       -DMLIR_DIR="$MLIR_DIR" \
       -DLLVM_DIR="$LLVM_DIR"
