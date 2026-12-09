@@ -207,7 +207,6 @@ std::expected<void, Error> write_file(
     return std::unexpected(Error{ErrorCategory::Io,
                                  "write error: " + path.string(), std::nullopt});
 
-  uint64_t written = data_start;
   for (size_t i = 0; i < tensors.size(); ++i) {
     auto produced = produce(i);
     if (!produced)
@@ -225,7 +224,7 @@ std::expected<void, Error> write_file(
     if (!write_bytes(produced->data(), produced->size()))
       return std::unexpected(Error{ErrorCategory::Io,
                                    "write error: " + path.string(), std::nullopt});
-    written = offsets[i] + tensors[i].byte_size;
+    const uint64_t written = offsets[i] + tensors[i].byte_size;
     const uint64_t padded = align_up(written, alignment);
     if (padded > written && !write_zeros(padded - written))
       return std::unexpected(Error{ErrorCategory::Io,
