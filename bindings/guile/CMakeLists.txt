@@ -613,6 +613,17 @@ if(GUILE_EXECUTABLE)
     ENVIRONMENT_MODIFICATION
       "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
 
+  # boom-multiarch-layout stages the .deb layout — bin/boom beside
+  # lib/x86_64-linux-gnu/libsonicboom.so with a bare lib/ that exists too —
+  # and checks the wrapper puts the directory that holds the library on the
+  # child's LD_LIBRARY_PATH.
+  add_test(
+    NAME boom-multiarch-layout
+    COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-boom-layout.sh
+            ${BOOM_CLI} $<TARGET_FILE:sonicboom>
+            ${CMAKE_CURRENT_SOURCE_DIR}/scheme)
+  set_tests_properties(boom-multiarch-layout PROPERTIES LABELS quick)
+
   install(PROGRAMS ${BOOM_CLI} DESTINATION ${CMAKE_INSTALL_BINDIR})
   install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/scheme/sonicboom
           DESTINATION ${CMAKE_INSTALL_DATADIR}/guile/site/3.0

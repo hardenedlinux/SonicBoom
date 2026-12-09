@@ -41,6 +41,19 @@ find_dir() {
     return 1
 }
 
+# The library must be found by name, not by directory: the .deb installs it
+# under usr/lib/x86_64-linux-gnu while usr/lib also exists, so accepting the
+# first existing directory would put the wrong path on LD_LIBRARY_PATH.
+find_lib_dir() {
+    for d in "$@"; do
+        if [ -f "$d/libsonicboom.so" ]; then
+            (cd -P "$d" && pwd)
+            return 0
+        fi
+    done
+    return 1
+}
+
 scheme_dir=$(find_dir \
     "$prefix/share/guile/site/3.0" \
     "$prefix/share/sonicboom/scheme" \
@@ -53,7 +66,7 @@ scheme_dir=$(find_dir \
     exit 1
 }
 
-lib_dir=$(find_dir \
+lib_dir=$(find_lib_dir \
     "$prefix/lib" \
     "$prefix/lib64" \
     "$prefix/lib/x86_64-linux-gnu" \
