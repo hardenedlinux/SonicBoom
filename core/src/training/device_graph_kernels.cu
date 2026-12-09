@@ -67,7 +67,9 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 
 namespace sonicboom::training::detail {
@@ -1024,7 +1026,17 @@ bool ok() { return cudaGetLastError() == cudaSuccess; }
 DevBuf dev_alloc(std::uint64_t bytes) {
   void* p = nullptr;
   if (bytes == 0) bytes = 1;
-  if (cudaMalloc(&p, bytes) != cudaSuccess) return 0;
+  const cudaError_t e = cudaMalloc(&p, bytes);
+  if (e != cudaSuccess) {
+    std::size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    std::fprintf(stderr,
+                 "dev_alloc: %llu bytes failed: %s (free %zu of %zu)\n",
+                 static_cast<unsigned long long>(bytes),
+                 cudaGetErrorString(e), free_b, total_b);
+    cudaGetLastError();
+    return 0;
+  }
   return reinterpret_cast<DevBuf>(p);
 }
 
