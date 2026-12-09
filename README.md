@@ -201,6 +201,20 @@ LD_LIBRARY_PATH=build/core guile -L bindings/guile/scheme
 The same calls are available from C (`boom_llm_*` in
 [`capi.h`](capi/include/sonicboom/capi.h)).
 
+### Use the command line
+
+`boom`, built at `build/bin/boom` and installed to `bin/boom`, needs no
+environment variables and no Python. It runs the full pipeline — prepare
+ChatML JSONL, LoRA fine-tune, merge, quantize to GGUF, evaluate — and then
+chats with or serves the result:
+
+```sh
+build/bin/boom chat --model models/qwen2.5-7b-instruct-1m-q4_k_m.gguf
+build/bin/boom serve --model models/qwen2.5-7b-instruct-1m-q4_k_m.gguf --port 8000
+```
+
+Every subcommand is documented in [docs/cli.md](docs/cli.md).
+
 ### Serve an OpenAI-compatible API
 
 The server is a GNU Artanis app; its dependencies are listed in

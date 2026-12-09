@@ -16,7 +16,8 @@
      ("index" "Home"))
     ("Getting started"
      ("getting-started" "Getting started")
-     ("build" "Building SonicBoom"))
+     ("build" "Building SonicBoom")
+     ("cli" "The boom command line"))
     ("Guides"
      ("reproducibility" "Reproducibility")
      ("serve-openai" "The OpenAI-compatible server")

@@ -1,0 +1,188 @@
+# The `boom` command line
+
+`boom` is SonicBoom's native command line. It runs on the Guile binding and
+the stable C ABI and needs no Python at any step: the same executable prepares
+data, fine-tunes, exports, quantizes, evaluates, chats and serves. It works on
+any standard ChatML JSONL dataset and any model in the safetensors or GGUF
+formats the runtime reads; nothing about a particular dataset or model is
+built in.
+
+The launcher resolves the Scheme modules and `libsonicboom.so` from its own
+location — `<prefix>/share/guile/site/3.0` and `<prefix>/lib` when installed,
+the source and build trees when run from a checkout — so it needs no
+`GUILE_LOAD_PATH` and no `LD_LIBRARY_PATH`.
+
+```
+boom COMMAND [OPTIONS]
+```
+
+Run `boom --help` for the command list, `boom help COMMAND` or
+`boom COMMAND --help` for a command's options.
+
+| Command   | What it does |
+|-----------|--------------|
+| `chat`    | interactive chat with a GGUF model |
+| `serve`   | OpenAI-compatible HTTP server |
+| `prep`    | tokenize ChatML JSONL into training shards |
+| `train`   | LoRA fine-tune, then export merged weights or an adapter |
+| `export`  | merge a checkpoint into base weights or write an adapter |
+| `eval`    | deterministic greedy evaluation over ChatML JSONL |
+| `quant`   | quantize safetensors into a GGUF file |
+| `tune`    | forward arguments to `sb-tune` |
+| `version` | print the version and the library's build fingerprint |
+
+## End to end, with no Python
+
+```
+boom prep  --data train.jsonl --val val.jsonl --tokenizer base.gguf --out shards
+boom train --model model.safetensors --shards shards --epochs 3 \
+           --export-merged merged --export-adapter adapter
+boom quant --in merged --template base.gguf --type q4_k_m --out model-q4_k_m.gguf
+boom chat  --model model-q4_k_m.gguf
+```
+
+`prep` also writes the shard manifest; `train` reads it and runs the epochs.
+The merged export is a directory `quant` accepts directly, and the quantized
+GGUF is what `chat`, `serve` and `eval` load.
+
+## `boom prep`
+
+Tokenizes ChatML JSONL rows — each row an object with a `messages` array of
+`role`/`content` objects — into deterministic, length-bucketed binary shards
+for `boom train`. System and user turns and padding are masked with -100; only
+the assistant reply and the end-of-sequence token are labels. A row longer than
+the largest bucket is left out whole and reported, never truncated.
+
+| Option | Meaning |
+|--------|---------|
+| `--data FILE` | training JSONL (required) |
+| `--val FILE` | validation JSONL, sharded as the `val` split |
+| `--tokenizer GGUF` | model whose tokenizer is used (required) |
+| `--out DIR` | shard directory (required) |
+| `--buckets LIST` | comma-separated ascending lengths (default `160,256,384,576`) |
+| `--emit-lm-ids FILE` | write the assistant target token ids and EOS ids as JSON |
+
+Shard contents depend only on the input rows, the tokenizer and the bucket
+list; the same inputs produce the same bytes.
+
+## `boom train`
+
+LoRA fine-tunes a Qwen2/Llama-layout safetensors model on shards from
+`boom prep`. The base weights are frozen; q/k/v/o and gate/up/down receive a
+low-rank adapter, and the embedding and tied output head are untouched. The
+trainer is native: the step graph is compiled once and replayed, with
+per-block activation checkpointing keeping the 0.5B case inside an 8 GB card.
+
+| Option | Meaning |
+|--------|---------|
+| `--model PATH` | base `model.safetensors` or its directory (required) |
+| `--shards DIR` | shard directory from `boom prep` (required) |
+| `--def FILE` | model definition (`.def`) for architectures that need one |
+| `--gguf FILE` | GGUF for hyper-parameters (default: a sibling `*.gguf`, then `config.json`) |
+| `--lora r=16,alpha=32` | adapter rank and alpha |
+| `--precision P` | `tf32` (default) or `strict` float32 |
+| `--checkpoint` / `--no-checkpoint` | per-block activation checkpointing (default on) |
+| `--epochs N` | epochs to plan (default 3) |
+| `--steps N` | stop after N macro-steps in total |
+| `--grad-accum K` | micro-batches per macro-batch (default 8) |
+| `--lr X` / `--min-lr X` | peak and final cosine learning rates |
+| `--warmup F` | linear warmup fraction of the plan |
+| `--weight-decay X` / `--grad-clip X` | AdamW decay and gradient max-norm |
+| `--seed N` | data-order seed (default 20261209) |
+| `--save PATH` | final checkpoint |
+| `--save-every-epoch DIR` | `DIR/epoch-N.ckpt` per epoch, `DIR/best.ckpt` at the lowest validation loss |
+| `--save-every-steps N` | atomically write `<save dir>/latest.ckpt` every N steps |
+| `--resume PATH` | continue from a checkpoint |
+| `--export-merged DIR` | write merged weights after checking logits |
+| `--export-adapter DIR` | write a PEFT adapter |
+
+A run stopped and resumed from its checkpoint continues byte-identically: the
+checkpoint carries the optimizer state and the data-order position, and the
+result of resuming is the same file an uninterrupted run produces.
+
+## `boom export`
+
+Merges a `boom train` checkpoint into the base weights, writes a PEFT adapter,
+or both. At least one of `--merged` and `--adapter` is required.
+
+| Option | Meaning |
+|--------|---------|
+| `--model PATH` | base `model.safetensors` or its directory (required) |
+| `--ckpt FILE` | checkpoint from `boom train` (required) |
+| `--merged DIR` | write `merged.safetensors`, `model.safetensors` and the description, after a logits check |
+| `--adapter DIR` | write `adapter_model.safetensors` and `adapter_config.json` |
+| `--lora r=N,alpha=M` | rank/alpha (default: the checkpoint's rank, alpha = 2·rank) |
+
+## `boom quant`
+
+Quantizes a float32 safetensors model into a complete GGUF v3 file. `--in` is
+a merged model directory (`model.safetensors` or `merged.safetensors`) or a
+safetensors file; `--template` is a base GGUF of the same architecture, whose
+metadata and tensor names the output follows. Every template tensor must map
+to a checkpoint tensor — an unknown name is an error, not a guess.
+
+| Option | Meaning |
+|--------|---------|
+| `--in PATH` | safetensors file or merged model directory (required) |
+| `--template FILE` | base GGUF whose metadata and naming the output follows (required) |
+| `--type TYPE` | `q8_0`, `q4_0`, `q4_k_m` or `q5_k_m` (required) |
+| `--out FILE` | output GGUF (required) |
+
+The `q4_k_m` and `q5_k_m` mixed recipes keep the sensitive tensors at higher
+precision: `q4_k_m` stores the majority of 2-D tensors as Q4_K and
+attention-V, FFN-down, the token embedding and the output head as Q6_K;
+`q5_k_m` stores Q5_K and keeps the embedding and head at Q8_0. Rows that are
+not a multiple of 256 fall back to the 32-element formats (Q8_0 or Q5_0) in
+the same way llama.cpp does, so widths like a 0.5B model's 896-element hidden
+size produce a loadable file. 1-D tensors are copied as F32.
+
+The output is deterministic: the same checkpoint, template and type produce
+the same bytes, tensor to tensor, run to run.
+
+## `boom eval`
+
+Answers every validation row greedily — there is no sampling and the row
+order is fixed — and writes a JSONL of replies and parsed verdicts plus an
+accuracy report.
+
+| Option | Meaning |
+|--------|---------|
+| `--model PATH` | merged directory, safetensors file or GGUF (required) |
+| `--val FILE` | validation JSONL (required) |
+| `--out FILE` | predictions JSONL (required) |
+| `--max-tokens N` | generated tokens per row (default 32) |
+| `--tokenizer FILE` | GGUF supplying the tokenizer (default: a sibling `*.gguf`) |
+| `--limit N` | evaluate only the first N rows |
+| `--ckpt FILE` / `--base PATH` | spot-check base + adapter against the merged model |
+| `--compare FILE` | tally token agreement with another predictions file |
+| `--def FILE` / `--gguf FILE` | architecture and configuration overrides |
+
+## `boom chat` and `boom serve`
+
+`chat` is an interactive session against a GGUF file; the conversation is
+re-rendered with the model family's chat template each turn, and `/exit` or
+`/quit` ends it. `serve` runs the OpenAI-compatible HTTP server on a GGUF
+file; its endpoints and request format are described in
+[serve-openai.md](serve-openai.md).
+
+| Option | `chat` | `serve` |
+|--------|--------|---------|
+| `--model FILE` | GGUF (required) | GGUF (required) |
+| `--n-ctx N` | default 2048 | default 16384 |
+| `--temp X` / `--seed N` | sampling | — |
+| `--max-tokens N` | per reply, default 512 | — |
+| `--system TEXT` | system message | — |
+| `--host ADDR` / `--port N` | — | default 127.0.0.1:8000 |
+| `--model-id ID` | — | name clients ask for |
+| `--backend NAME` | — | `real` (default) or `mock` |
+
+## `boom tune` and `boom version`
+
+`boom tune ARG...` runs `sb-tune` (found on `PATH`, normally beside `boom`)
+with its arguments unchanged; `sb-tune --help` lists the autotuning options.
+
+`boom version` prints the command line's version, the build fingerprint of the
+loaded `libsonicboom.so` (commit, release type, LLVM, CUDA architectures and
+toolkit) and the platform. The fingerprint identifies the library actually in
+use, which is what matters when a prefix, a build tree and a package are all
+present on one machine.
