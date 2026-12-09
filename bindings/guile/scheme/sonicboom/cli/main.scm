@@ -93,8 +93,17 @@ platform.
         ((module-ref iface 'help)))))
 
 (define (dispatch name args)
-  (let ((iface (resolve-interface (list 'sonicboom 'cli (string->symbol name)))))
-    ((module-ref iface 'run) args)))
+  ;; resolve-module loads the subcommand's module; #:ensure #f makes an
+  ;; unknown name return #f instead of signalling, so an error raised *inside*
+  ;; a subcommand is not mistaken for an unknown command.
+  (let ((mod (resolve-module (list 'sonicboom 'cli (string->symbol name))
+                             #:ensure #f)))
+    (if mod
+        ((module-ref mod 'run) args)
+        (begin
+          (format (current-error-port) "boom: unknown command: ~a~%" name)
+          (format (current-error-port) "Run `boom --help' for the command list.~%")
+          (exit 1)))))
 
 (define (main argv)
   (cond
@@ -108,13 +117,6 @@ platform.
              (member (cadr argv) '("-h" "--help")))
         (version-help)
         (print-version)))
-   (else
-    (let ((name (car argv)))
-      (catch 'misc-error
-        (lambda () (dispatch name (cdr argv)))
-        (lambda (key . args)
-          (format (current-error-port) "boom: unknown command: ~a~%" name)
-          (format (current-error-port) "Run `boom --help' for the command list.~%")
-          (exit 1)))))))
+   (else (dispatch (car argv) (cdr argv)))))
 
 (main (cdr (command-line)))
