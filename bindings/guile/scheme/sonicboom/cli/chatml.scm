@@ -27,16 +27,27 @@
             write-shard read-shard write-manifest read-manifest
             message-role message-content))
 
+;; The little-endian magic that opens a shard file, the ASCII bytes "SBDS".
 (define shard-magic #x53424453)           ; "SBDS"
+;; The shard format version written by write-shard and checked by read-shard.
 (define shard-version 1)
 
 (define (shard-file-name split bucket)
+  "Return the shard file name for SPLIT and BUCKET.
+
+The name is SPLIT-BUCKET.sbds, placed by the caller in the shards directory.
+Args:
+  split: the split symbol or name, normally train or val.
+  bucket: the bucketed sequence length.
+Returns: the file name as a string.
+PyTorch: none"
   (format #f "~a-~a.sbds" split bucket))
 
 (define (write-shard path bucket count cap pad-id samples)
   "Write SAMPLES, a list of (row-id ids labels), to PATH.
 IDS and LABELS are bucket long; the record size is a function of the bucket,
-so a truncated write is detectable on read."
+so a truncated write is detectable on read.
+PyTorch: none"
   (ensure-dir! (parent-dir path))
   (let* ((record (+ 4 (* 2 4 bucket)))       ; row-id + ids[] + labels[]
          (port (open-file path "wb")))
@@ -72,7 +83,8 @@ so a truncated write is detectable on read."
     bv))
 
 (define (read-shard path)
-  "Read PATH and return (values bucket cap pad-id samples)."
+  "Read PATH and return (values bucket cap pad-id samples).
+PyTorch: none"
   (call-with-input-file path
     (lambda (port)
       (define (get-u32)
@@ -98,6 +110,15 @@ so a truncated write is detectable on read."
                 (loop (+ i 1) (cons (list row ids labels) acc)))))))))
 
 (define (write-manifest path entries)
+  "Write the manifest ENTRIES to PATH as one line per shard.
+
+Each entry is (SPLIT BUCKET COUNT CAP FILE) and becomes a space-separated
+line that read-manifest parses back.
+Args:
+  path: the manifest file.
+  entries: the shard entries.
+Returns: unspecified.
+PyTorch: none"
   (ensure-dir! (parent-dir path))
   (call-with-output-file path
     (lambda (port)
@@ -108,7 +129,8 @@ so a truncated write is detectable on read."
        entries))))
 
 (define (read-manifest path)
-  "Read PATH into entries (SPLIT BUCKET COUNT CAP FILE); SPLIT is a symbol."
+  "Read PATH into entries (SPLIT BUCKET COUNT CAP FILE); SPLIT is a symbol.
+PyTorch: none"
   (map (lambda (line)
          (let ((parts (string-split line #\space)))
            (unless (= (length parts) 5)
@@ -121,5 +143,19 @@ so a truncated write is detectable on read."
        (filter (lambda (l) (not (string-null? l)))
                (read-file-lines path))))
 
-(define (message-role m) (assoc-ref m "role"))
-(define (message-content m) (assoc-ref m "content"))
+(define (message-role m)
+  "Return the role of message M, or #f when it has none.
+
+Args:
+  m: a parsed ChatML message alist.
+Returns: the role string, normally system, user or assistant.
+PyTorch: none"
+  (assoc-ref m "role"))
+(define (message-content m)
+  "Return the content of message M, or #f when it has none.
+
+Args:
+  m: a parsed ChatML message alist.
+Returns: the content string.
+PyTorch: none"
+  (assoc-ref m "content"))

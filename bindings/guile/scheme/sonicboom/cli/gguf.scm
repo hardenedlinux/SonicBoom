@@ -100,7 +100,8 @@
     (else (die "unknown GGUF metadata value type ~a" type))))
 
 (define (read-gguf-metadata path)
-  "Read PATH's GGUF metadata block and return it as an alist of string keys."
+  "Read PATH's GGUF metadata block and return it as an alist of string keys.
+PyTorch: none"
   (call-with-input-file path
     (lambda (port)
       (let ((magic (read-bytes port 4)))
@@ -120,9 +121,24 @@
                 (loop (+ i 1) (cons (cons key value) acc)))))))))
 
 (define (gguf-ref metadata key default)
+  "Return the value of KEY in the GGUF METADATA alist, or DEFAULT.
+
+Args:
+  metadata: the alist returned by read-gguf-metadata.
+  key: the dotted metadata key, such as general.architecture.
+  default: the value returned when the key is absent.
+Returns: the stored value or DEFAULT.
+PyTorch: none"
   (let ((p (assoc key metadata)))
     (if p (cdr p) default)))
 
 (define (gguf-arch metadata)
+  "Return the general.architecture value of the GGUF METADATA.
+
+An absent architecture exits with an error, since it names the model family.
+Args:
+  metadata: the alist returned by read-gguf-metadata.
+Returns: the architecture string, such as qwen2.
+PyTorch: none"
   (or (gguf-ref metadata "general.architecture" #f)
       (die "GGUF metadata has no general.architecture")))

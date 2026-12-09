@@ -24,15 +24,25 @@
 
 ;;; --- errors -----------------------------------------------------------------
 
+;; The name of the command being run, used in error and warning prefixes.
 (define current-command "boom")
 
 (define (die fmt . args)
-  "Print FMT and ARGS as `boom: COMMAND: ...` and exit with status 1."
+  "Print FMT and ARGS as `boom: COMMAND: ...` and exit with status 1.
+PyTorch: none"
   (format (current-error-port) "boom: ~a: ~a~%"
           current-command (apply format #f fmt args))
   (exit 1))
 
 (define (warn fmt . args)
+  "Print a warning prefixed with the command name and return.
+
+The message is formatted with ice-9 format and written to stderr.
+Args:
+  fmt: the format string.
+  args: the format arguments.
+Returns: unspecified.
+PyTorch: none"
   (format (current-error-port) "boom: ~a: warning: ~a~%"
           current-command (apply format #f fmt args)))
 
@@ -54,6 +64,15 @@
         spec))
 
 (define (parse-options argv spec)
+  "Parse ARGV against SPEC and return the options and the positionals.
+
+SPEC is a list of (NAME ACCEPTS-VALUE? ALIAS...) entries. --help and -h are
+accepted by every command and arrive as the option `help'.
+Args:
+  argv: the command-line arguments, without the program name.
+  spec: the option specification.
+Returns: two values, an alist of (NAME . VALUE) and the positional arguments.
+PyTorch: none"
   (let loop ((args argv) (opts '()) (pos '()) (stop? #f))
     (if (null? args)
         (values (reverse opts) (reverse pos))
@@ -102,14 +121,40 @@
             (loop rest opts (cons arg pos) #f)))))))
 
 (define (opt-value opts name)
+  "Return the value stored for NAME in OPTS, or #f when absent.
+
+A flag's value is #t; an option with a value stores its argument string.
+Args:
+  opts: the option alist returned by parse-options.
+  name: the option name without the leading dashes.
+Returns: the stored value, or #f.
+PyTorch: none"
   (let ((p (assoc name opts)))
     (and p (cdr p))))
 
 (define (opt-string opts name default)
+  "Return the string value of NAME, or DEFAULT when absent.
+
+A flag value (#t) is not a string and yields DEFAULT too.
+Args:
+  opts: the option alist.
+  name: the option name without the leading dashes.
+  default: the value returned when the option is absent.
+Returns: the string value or DEFAULT.
+PyTorch: none"
   (let ((v (opt-value opts name)))
     (if (string? v) v default)))
 
 (define (opt-number opts name default)
+  "Return the numeric value of NAME, parsing its argument string.
+
+An absent option yields DEFAULT and a malformed value exits with an error.
+Args:
+  opts: the option alist.
+  name: the option name without the leading dashes.
+  default: the value returned when the option is absent.
+Returns: the number or DEFAULT.
+PyTorch: none"
   (let ((v (opt-value opts name)))
     (cond ((not v) default)
           ((number? v) v)
@@ -117,6 +162,16 @@
                     (die "option --~a: not a number: ~a" name v))))))
 
 (define (opt-integer opts name default)
+  "Return the non-negative integer value of NAME.
+
+An absent option yields DEFAULT unchanged, so a #f default marks an optional
+count; any other value must parse as an exact non-negative integer.
+Args:
+  opts: the option alist.
+  name: the option name without the leading dashes.
+  default: the value returned when the option is absent.
+Returns: the integer, DEFAULT, or #f for an absent optional count.
+PyTorch: none"
   (let ((n (opt-number opts name default)))
     (if (eq? n #f)
         #f
@@ -126,32 +181,78 @@
           n))))
 
 (define (require-option opts name what)
+  "Return the value of NAME or exit with a missing-option error.
+
+WHAT names the option in the error message.
+Args:
+  opts: the option alist.
+  name: the required option name.
+  what: a short description used in the error.
+Returns: the option's string value.
+PyTorch: none"
   (or (opt-string opts name #f)
       (die "missing required option --~a~@[ (~a)~]" name what)))
 
 ;;; --- files ------------------------------------------------------------------
 
 (define (parent-dir path)
+  "Return the textual parent of PATH.
+
+The result is a path string, not a resolved directory; a path without a slash
+has parent \".\".
+Args:
+  path: the path whose parent is wanted.
+Returns: the parent directory as a string.
+PyTorch: none"
   (let loop ((i (- (string-length path) 1)))
     (cond ((< i 0) ".")
           ((char=? (string-ref path i) #\/) (substring path 0 i))
           (else (loop (- i 1))))))
 
 (define (path-basename path)
+  "Return the final component of PATH.
+
+A path with no slash is returned unchanged.
+Args:
+  path: the path to inspect.
+Returns: the last component as a string.
+PyTorch: none"
   (let ((slash (string-rindex path #\/)))
     (if slash (substring path (+ slash 1) (string-length path)) path)))
 
 (define (path-dirname path)
+  "Return PATH without its final component.
+
+A path with no slash yields \".\" and a leading-slash path yields \"/\".
+Args:
+  path: the path to inspect.
+Returns: the directory part as a string.
+PyTorch: none"
   (let ((slash (string-rindex path #\/)))
     (cond ((not slash) ".")
           ((= slash 0) "/")
           (else (substring path 0 slash)))))
 
 (define (ends-with? s suffix)
+  "Return #t when S ends with SUFFIX.
+
+The comparison is exact on characters.
+Args:
+  s: the string to test.
+  suffix: the suffix to look for.
+Returns: a boolean.
+PyTorch: none"
   (let ((n (string-length s)) (m (string-length suffix)))
     (and (>= n m) (string=? (substring s (- n m) n) suffix))))
 
 (define (ensure-dir! d)
+  "Create directory D and any missing parents.
+
+An existing directory is left alone; concurrent creation is tolerated.
+Args:
+  d: the directory path to create.
+Returns: unspecified.
+PyTorch: none"
   (unless (or (string=? d "") (string=? d ".") (file-exists? d))
     (ensure-dir! (parent-dir d))
     (catch 'system-error
@@ -160,6 +261,14 @@
         (unless (file-exists? d) (apply throw key args))))))
 
 (define (read-text-file path)
+  "Return the whole contents of PATH as one string.
+
+The port is read to exhaustion, where get-string-all returns the empty string
+rather than an end-of-file object.
+Args:
+  path: the file to read.
+Returns: its contents as a string.
+PyTorch: none"
   (call-with-input-file path
     (lambda (port)
       ;; get-string-all returns the rest of the port in one string and the
@@ -171,6 +280,13 @@
               (loop (cons chunk chunks))))))))
 
 (define (read-file-lines path)
+  "Return the lines of PATH as a list without line terminators.
+
+An empty file yields the empty list.
+Args:
+  path: the file to read.
+Returns: a list of strings.
+PyTorch: none"
   (call-with-input-file path
     (lambda (port)
       (let loop ((lines '()))
@@ -180,6 +296,14 @@
               (loop (cons line lines))))))))
 
 (define (write-text-file path text)
+  "Write TEXT to PATH, creating parent directories as needed.
+
+An existing file is overwritten.
+Args:
+  path: the destination file.
+  text: the contents to write.
+Returns: unspecified.
+PyTorch: none"
   (ensure-dir! (parent-dir path))
   (call-with-output-file path
     (lambda (port) (display text port))))
@@ -190,6 +314,14 @@
 ;;; #t/#f/'null.
 
 (define (json-parse-string s)
+  "Parse the JSON text S with the local reader.
+
+Objects become alists in source order, arrays become lists, true/false/null
+become #t/#f/the symbol null, and malformed input exits with an error.
+Args:
+  s: the JSON text.
+Returns: the parsed value.
+PyTorch: none"
   (define len (string-length s))
   (define pos 0)
   (define (peek) (and (< pos len) (string-ref s pos)))
@@ -312,7 +444,8 @@
     v))
 
 (define (json-escape s)
-  "Return S as a JSON string literal, quotes included."
+  "Return S as a JSON string literal, quotes included.
+PyTorch: none"
   (let ((out (open-output-string)))
     (write-char #\" out)
     (string-for-each
@@ -334,7 +467,8 @@
     (get-output-string out)))
 
 (define (json-number x)
-  "Format X as a JSON number; non-finite values become null."
+  "Format X as a JSON number; non-finite values become null.
+PyTorch: none"
   (if (and (real? x) (finite? x))
       (if (integer? x)
           (number->string (inexact->exact x))
@@ -344,7 +478,22 @@
 ;;; --- misc -------------------------------------------------------------------
 
 (define (seconds t0)
+  "Return the seconds elapsed since the internal-time T0.
+
+The result is an inexact number of seconds.
+Args:
+  t0: an internal real-time value from get-internal-real-time.
+Returns: the elapsed time in seconds.
+PyTorch: none"
   (/ (- (get-internal-real-time) t0) internal-time-units-per-second))
 
 (define (format-float x digits)
+  "Format X with DIGITS digits after the decimal point.
+
+The result uses ordinary decimal notation for the value's range.
+Args:
+  x: the real number to format.
+  digits: the number of fraction digits.
+Returns: the formatted string.
+PyTorch: none"
   (format #f (string-append "~," (number->string digits) "f") x))
