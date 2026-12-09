@@ -426,8 +426,11 @@ boom_status boom_run_multi(boom_executable *exe, const void *const *input_data,
  * optimizer state the optimizer updates in their device buffers across steps
  * (see boom_input_is_resident). The first successful run — boom_run_multi or
  * boom_run_resident — uploads them; afterwards `input_data[i]` for a resident
- * input may be NULL and its bytes are ignored. Every other input is uploaded on
- * every call, and `input_lens[i]` is still validated for all of them.
+ * input may be NULL, meaning "keep the device copy". A non-NULL pointer is
+ * uploaded like any other input and overwrites that device copy, so a caller
+ * that restores or rebuilds its state can hand it to the same executable.
+ * Every other input is uploaded on every call, and `input_lens[i]` is still
+ * validated for all of them.
  *
  * Only the outputs named by `output_indices[0..num_outputs)` are copied back,
  * in that order: a step that keeps its state on the device downloads the loss,

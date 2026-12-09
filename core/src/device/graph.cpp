@@ -2637,8 +2637,11 @@ bool DeviceGraph::run_resident(
   StreamGuard guard(s.stream);
   for (std::size_t i = 0; i < s.input_ids.size(); ++i) {
     if (i < s.resident_input.size() && s.resident_input[i] &&
-        s.state_uploaded)
+        s.state_uploaded && input_data[i] == nullptr)
       continue;  // the previous step's update is already on the device
+    // A caller that supplies a resident input's bytes overwrites the device
+    // copy: its values are the truth, and uploading them is the only way the
+    // device learns a mode change (a restored checkpoint, a rebuilt leaf).
     if (i < s.pinned_input.size() && s.pinned_input[i] && s.state_uploaded)
       continue;  // a frozen operand: its one upload already happened
     if (!detail::dev_upload(s.buffers[s.input_ids[i].value], input_data[i],

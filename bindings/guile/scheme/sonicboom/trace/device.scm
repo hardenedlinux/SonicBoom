@@ -18,13 +18,12 @@
 ;;; against.
 ;;;
 ;;; Ownership: a cached segment owns its native boom_executable. A caller that
-;;; looks one up receives a borrowed Scheme reference to the segment. Evicting
-;;; a segment (a different head state needs a fresh graph) only removes it from
-;;; the cache; the native executable stays alive for as long as any caller still
-;;; holds the segment, and is released by a guardian once the last reference is
-;;; gone. Runs of one segment are serialized by a per-segment mutex, because the
-;;; device graph owns one set of device buffers; different segments still run in
-;;; parallel.
+;;; looks one up receives a borrowed Scheme reference to the segment. A lost
+;;; compile race drops the duplicate; either way the native executable stays
+;;; alive for as long as any caller still holds the segment, and is released by
+;;; a guardian once the last reference is gone. Runs of one segment are
+;;; serialized by a per-segment mutex, because the device graph owns one set of
+;;; device buffers; different segments still run in parallel.
 
 (define-module (sonicboom trace device)
   #:use-module (srfi srfi-1)
@@ -278,15 +277,6 @@ PyTorch: none"
     (unlock-mutex %segments-lock)
     hit))
 
-(define (cache-remove! key)
-  "Remove KEY's cache entry and return it. The segment remains owned by any
-caller that still holds it; nothing is released here."
-  (lock-mutex %segments-lock)
-  (let ((old (assoc-ref %segments key)))
-    (set! %segments (filter (lambda (p) (not (equal? (car p) key))) %segments))
-    (unlock-mutex %segments-lock)
-    old))
-
 (define* (segment-for text #:key (precision 'strict) pinned)
   (let* ((key (cache-key precision text))
          (hit (cache-lookup key)))
@@ -311,22 +301,6 @@ caller that still holds it; nothing is released here."
                                        %segments)))
                   (unlock-mutex %segments-lock)
                   fresh)))))))
-
-(define (reset-segment! text precision)
-  "Replace the cached executable for TEXT at PRECISION with a freshly compiled
-one.
-
-The C ABI keeps the resident inputs in their device buffers and ignores their
-bytes once a run has uploaded them, so a cached executable cannot be pointed at
-a different head state. A fresh executable starts with nothing uploaded, and
-its first run uploads the whole leaf state (see run-device-executable).
-
-The replaced segment is only evicted, never freed: a caller that looked it up
-before this call keeps a valid handle. Its native executable is released by the
-guardian once the last holder drops it."
-  (cache-remove! (cache-key precision text))
-  (reap-device-segments!)
-  (segment-for text #:precision precision))
 
 ;;; --- ctensor <-> little-endian bytes ----------------------------------------
 
@@ -428,8 +402,10 @@ SEGMENT's run lock (see run-device-executable)."
                             (match desc
                               ((name dtype shape _) (cons name bv))))
                           outputs out-bvs)))
-      ;; What the device holds now: an updated resident input comes back as an
-      ;; output under its own name; anything else is still what was uploaded.
+      ;; What the device holds now. A value the graph rewrites under a new name
+      ;; is read back through that output and the caller's leaf picks it up;
+      ;; the input's own bytes are kept as the snapshot, so the next call
+      ;; uploads the caller's updated bytes (the input is not synced).
       (set-car! (cdr state)
                 (map (lambda (desc res bv)
                        (and res (or (assoc-ref out-alist (car desc)) bv)))
@@ -445,9 +421,9 @@ SEGMENT's run lock (see run-device-executable)."
   "Run one compiled segment with INPUTS and return its outputs.
 
 The first call uploads the whole leaf state. After it, an input the graph
-updates in place is kept on the device and comes back as an output; every other
-input is uploaded on every call. A call on a different head state rebuilds the
-executable.
+updates in place is kept on the device when the caller still holds exactly what
+the device holds; every other input is uploaded on every call, and a resident
+input whose caller-side bytes moved is uploaded again.
 
 Args:
   segment: a compiled segment.
@@ -458,27 +434,21 @@ Note: runs of one segment are serialized; different segments may run in
 parallel."
   (unless (device-segment? segment)
     (error "sonicboom-device: bad segment record"))
-  (let ((outcome
-         (call-with-segment-lock
-          segment
-          (lambda ()
-            (when (device-segment-freed? segment)
-              (error "sonicboom-device: segment has already been released"))
-            (let* ((inputs (device-segment-inputs segment))
-                   (resident (device-segment-resident segment))
-                   (pinned (device-segment-pinned segment))
-                   (state (device-segment-state segment))
-                   (encoded (encode-inputs inputs ins-alist pinned (car state)))
-                   (synced? (resident-synced? state resident encoded)))
-              (if (and (car state) (not synced?))
-                  'stale
-                  (run-executable segment encoded synced?)))))))
-    (if (eq? outcome 'stale)
-        (run-device-executable
-         (reset-segment! (device-segment-text segment)
-                         (device-segment-precision segment))
-         ins-alist)
-        outcome)))
+  (call-with-segment-lock
+   segment
+   (lambda ()
+     (when (device-segment-freed? segment)
+       (error "sonicboom-device: segment has already been released"))
+     (let* ((inputs (device-segment-inputs segment))
+            (resident (device-segment-resident segment))
+            (pinned (device-segment-pinned segment))
+            (state (device-segment-state segment))
+            (encoded (encode-inputs inputs ins-alist pinned (car state)))
+            (synced? (resident-synced? state resident encoded)))
+       ;; A resident input whose caller-side bytes moved (the optimizer update
+       ;; came back and the leaf now holds it) is uploaded again, so the device
+       ;; state always follows the caller's.
+       (run-executable segment encoded synced?)))))
 
 (define* (device-executor #:key (precision 'strict) pinned)
   "An executor (text inputs) -> outputs for `trace-function` #:executor.
