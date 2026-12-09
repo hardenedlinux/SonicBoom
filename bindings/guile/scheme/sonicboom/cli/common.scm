@@ -13,6 +13,7 @@
   #:use-module (srfi srfi-13)
   #:use-module (ice-9 format)
   #:use-module (ice-9 rdelim)
+  #:use-module (ice-9 textual-ports)
   #:export (current-command
             parse-options opt-value opt-string opt-number opt-integer
             require-option die warn
@@ -117,9 +118,12 @@
 
 (define (opt-integer opts name default)
   (let ((n (opt-number opts name default)))
-    (unless (and (integer? n) (exact? n) (>= n 0))
-      (die "option --~a: expected a non-negative integer" name))
-    n))
+    (if (eq? n #f)
+        #f
+        (begin
+          (unless (and (integer? n) (exact? n) (>= n 0))
+            (die "option --~a: expected a non-negative integer" name))
+          n))))
 
 (define (require-option opts name what)
   (or (opt-string opts name #f)
@@ -158,9 +162,11 @@
 (define (read-text-file path)
   (call-with-input-file path
     (lambda (port)
+      ;; get-string-all returns the rest of the port in one string and the
+      ;; empty string (not EOF) once the port is exhausted.
       (let loop ((chunks '()))
         (let ((chunk (get-string-all port)))
-          (if (eof-object? chunk)
+          (if (or (eof-object? chunk) (string-null? chunk))
               (apply string-append (reverse chunks))
               (loop (cons chunk chunks))))))))
 
