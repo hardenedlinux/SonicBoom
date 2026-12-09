@@ -10,6 +10,10 @@ project(SonicBoom
   DESCRIPTION "Native tensor runtime"
   LANGUAGES C CXX)
 
+# Prefix layout for `cmake --install': bin/boom, lib/libsonicboom.so and the
+# Guile modules under share/guile/site/3.0.
+include(GNUInstallDirs)
+
 # Performance is measured against llama.cpp on the same hardware, so a default
 # configure must produce an optimized binary: an unset build type becomes
 # Release (-O3 -DNDEBUG for the host; CMAKE_CUDA_FLAGS_RELEASE likewise for

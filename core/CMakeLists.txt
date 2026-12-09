@@ -387,3 +387,7 @@ target_include_directories(sonicboom PRIVATE ${MLIR_INCLUDE_DIRS})
 # behind Layer 2, and no MLIR type reaches a public header.
 add_subdirectory(compiler)
 target_link_libraries(sonicboom PRIVATE sonicboom_compiler)
+
+# The published artifact of `cmake --install': the shared library the Guile
+# binding, the C API consumers and `boom' load.
+install(TARGETS sonicboom LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})

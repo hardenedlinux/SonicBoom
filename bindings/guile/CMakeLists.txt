@@ -575,6 +575,37 @@ if(GUILE_EXECUTABLE)
       ENVIRONMENT "SONICBOOM_DOCS_EXAMPLE_TIMEOUT=120")
   endif()
 
+  # `boom' — the command line. The build tree gets build/bin/boom, which
+  # resolves the Scheme modules and libsonicboom.so from its own location; the
+  # install prefix gets bin/boom plus the modules under share/guile/site/3.0.
+  set(BOOM_CLI ${CMAKE_CURRENT_SOURCE_DIR}/bin/boom)
+  set(BOOM_BUILD_BIN ${CMAKE_BINARY_DIR}/bin/boom)
+  add_custom_command(
+    OUTPUT ${BOOM_BUILD_BIN}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/bin
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${BOOM_CLI} ${BOOM_BUILD_BIN}
+    COMMAND chmod +x ${BOOM_BUILD_BIN}
+    DEPENDS ${BOOM_CLI}
+    COMMENT "Placing boom in the build tree")
+  add_custom_target(boom-cli ALL DEPENDS ${BOOM_BUILD_BIN})
+
+  # boom-cli-smoke runs the build-tree command line the way a user does, with
+  # no LD_LIBRARY_PATH and no GUILE_LOAD_PATH in the environment: the wrapper
+  # resolves both from its own location.
+  add_test(
+    NAME boom-cli-smoke
+    COMMAND ${BOOM_BUILD_BIN} version)
+  set_tests_properties(boom-cli-smoke PROPERTIES
+    LABELS quick
+    PASS_REGULAR_EXPRESSION "SonicBoom 0\\.1\\.2"
+    ENVIRONMENT_MODIFICATION
+      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+
+  install(PROGRAMS ${BOOM_CLI} DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/scheme/sonicboom
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/guile/site/3.0
+          FILES_MATCHING PATTERN "*.scm")
+
   # docs-site: generate the static documentation site. The generator reads the
   # Scheme sources in place and writes into <build>/site/sonicboom/.
   add_custom_target(docs-site

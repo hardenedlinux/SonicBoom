@@ -1,0 +1,120 @@
+;;; SonicBoom command line — entry point.
+;;;
+;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;; Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+;;;
+;;; `boom SUBCOMMAND [OPTIONS]', in the style of GNU Artanis's `art'.  Each
+;;; subcommand is a module (sonicboom cli NAME) exporting `run' (the argument
+;;; list, without the subcommand) and `help' (a thunk printing its usage).
+;;; Modules are resolved on demand, so `boom version' does not load a
+;;; tokenizer or open the library's model machinery.
+
+(define-module (sonicboom cli main)
+  #:use-module (srfi srfi-13)
+  #:use-module (ice-9 format)
+  #:use-module (sonicboom cli common))
+
+;; Kept equal to the CMake project VERSION; `boom version' also prints the
+;; library's build fingerprint, which is what identifies a build.
+(define %version "0.1.2")
+
+(define %commands
+  '(("chat"    "interactive chat with a GGUF model")
+    ("serve"   "run the OpenAI-compatible API server")
+    ("prep"    "tokenize ChatML JSONL into training shards")
+    ("train"   "LoRA fine-tune, export merged weights or an adapter")
+    ("export"  "merge a checkpoint into base weights or write an adapter")
+    ("eval"    "batch greedy evaluation over ChatML JSONL")
+    ("quant"   "quantize safetensors to a GGUF file")
+    ("tune"    "forward arguments to sb-tune")
+    ("version" "print version and build fingerprint")))
+
+(define (print-help)
+  (display "\
+Usage: boom COMMAND [OPTIONS]
+
+SonicBoom native runtime command line.
+
+Commands:
+")
+  (for-each (lambda (c)
+              (format #t "  ~a~12t~a~%" (car c) (cadr c)))
+            %commands)
+  (display "  help      show help for a command
+
+Run `boom help COMMAND' for a command's options.
+"))
+
+(define (build-info)
+  (catch #t
+    (lambda ()
+      (let ((ffi (resolve-interface '(sonicboom ffi))))
+        ((module-ref ffi 'build-info))))
+    (lambda (key . args) #f)))
+
+(define (print-version)
+  (format #t "SonicBoom ~a~%" %version)
+  (let ((info (build-info)))
+    (if (not (and (list? info) (pair? info)))
+        (format #t "build   (libsonicboom.so did not report build info)~%")
+        (let* ((ref (lambda (k) (assoc-ref info k)))
+               (llvm (ref 'llvm))
+               (cuda (ref 'cuda))
+               (commit (ref 'git_commit))
+               (tag (ref 'git_tag)))
+          (format #t "build   ~a~@[ (~a)~]  ~a  LLVM ~a~%"
+                  (if (and (string? commit) (not (string-null? commit)))
+                      commit "unknown")
+                  (and (string? tag) (not (string-null? tag)) tag)
+                  (or (ref 'build_type) "unknown")
+                  (or (and llvm (assoc-ref llvm 'version)) "unknown"))
+          (if (and cuda (assoc-ref cuda 'enabled))
+              (format #t "cuda    ~a (toolkit ~a)~%"
+                      (string-join (map (lambda (a) (format #f "~a" a))
+                                        (or (assoc-ref cuda 'archs) '()))
+                                   ",")
+                      (or (assoc-ref cuda 'toolkit) "unknown"))
+              (format #t "cuda    disabled~%"))
+          (format #t "platform ~a~%" (or (ref 'platform) "unknown"))))))
+
+(define (version-help)
+  (display "\
+Usage: boom version
+
+Print the SonicBoom version, the build fingerprint of the loaded
+libsonicboom.so (commit, release, LLVM and the CUDA configuration) and the
+platform.
+"))
+
+(define (module-help name)
+  (if (string=? name "version")
+      (version-help)
+      (let ((iface (resolve-interface (list 'sonicboom 'cli (string->symbol name)))))
+        ((module-ref iface 'help)))))
+
+(define (dispatch name args)
+  (let ((iface (resolve-interface (list 'sonicboom 'cli (string->symbol name)))))
+    ((module-ref iface 'run) args)))
+
+(define (main argv)
+  (cond
+   ((null? argv) (print-help))
+   ((member (car argv) '("-h" "--help" "help"))
+    (if (and (string=? (car argv) "help") (pair? (cdr argv)))
+        (module-help (cadr argv))
+        (print-help)))
+   ((member (car argv) '("version" "--version" "-V"))
+    (if (and (pair? (cdr argv))
+             (member (cadr argv) '("-h" "--help")))
+        (version-help)
+        (print-version)))
+   (else
+    (let ((name (car argv)))
+      (catch 'misc-error
+        (lambda () (dispatch name (cdr argv)))
+        (lambda (key . args)
+          (format (current-error-port) "boom: unknown command: ~a~%" name)
+          (format (current-error-port) "Run `boom --help' for the command list.~%")
+          (exit 1)))))))
+
+(main (cdr (command-line)))

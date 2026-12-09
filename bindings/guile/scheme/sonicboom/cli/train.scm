@@ -1,0 +1,404 @@
+;;; SonicBoom command line — `boom train`.
+;;;
+;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;; Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+;;;
+;;; Deterministic LoRA fine-tuning over the shards `boom prep' writes:
+;;;
+;;;   - one token-weighted macro-batch per optimizer update: micro-batch
+;;;     gradients are accumulated in proportion to their labelled-token counts
+;;;     and the update uses the macro-batch's mean gradient;
+;;;   - an assistant-only LM head (labelled rows are gathered before the
+;;;     vocabulary projection);
+;;;   - per-block activation checkpointing by default (`--checkpoint'), or the
+;;;     monolithic backward (`--no-checkpoint');
+;;;   - deterministic data order, initialisation and arithmetic, so two runs of
+;;;     the same command write byte-identical checkpoints and a resumed run
+;;;     continues byte-identically (adapter, AdamW moments, step, epoch and
+;;;     dataset position are all recovered from the step counter).
+
+(define-module (sonicboom cli train)
+  #:use-module (srfi srfi-1)
+  #:use-module (srfi srfi-13)
+  #:use-module (ice-9 format)
+  #:use-module (sonicboom cli common)
+  #:use-module (sonicboom cli model)
+  #:use-module (sonicboom cli chatml)
+  #:use-module (sonicboom cli trainlib)
+  #:use-module (sonicboom checkpoint)
+  #:use-module (sonicboom trace tensor)
+  #:use-module (sonicboom trace tracer)
+  #:use-module (sonicboom trace finetune)
+  #:use-module (sonicboom trace device)
+  #:use-module (sonicboom compile)
+  #:export (run help))
+
+(define (help)
+  (display "\
+Usage: boom train --model PATH --shards DIR [options]
+
+LoRA fine-tune a Qwen2/Llama-layout safetensors model on ChatML shards from
+`boom prep'.  The base weights are frozen; q/k/v/o and gate/up/down get a
+low-rank adapter, and the embedding and tied output head are untouched.
+
+Options:
+  --model PATH         base model.safetensors or its directory (required)
+  --shards DIR         shard directory from `boom prep' (required)
+  --def FILE           optional model definition (.def) for the architecture
+  --gguf FILE          GGUF used for hyper-parameters (default: a sibling
+                       *.gguf, then config.json)
+  --lora r=16,alpha=32 adapter rank and alpha (defaults shown)
+  --precision P        tf32 (default) or strict float32
+  --checkpoint         per-block activation checkpointing (default)
+  --no-checkpoint      monolithic backward instead
+  --epochs N           epochs to plan (default 3)
+  --steps N            stop after N macro-steps in total
+  --grad-accum K       micro-batches per macro-batch (default 8)
+  --lr X               peak learning rate (default 2e-4)
+  --min-lr X           final cosine learning rate (default 1e-5)
+  --warmup F           linear warmup fraction of the plan (default 0.05)
+  --weight-decay X     AdamW weight decay (default 0.01)
+  --grad-clip X        gradient max-norm (default 1.0)
+  --seed N             data-order seed (default 20261209)
+  --save PATH          final checkpoint (default ./boom-final.ckpt)
+  --save-every-epoch D  DIR/epoch-N.ckpt at every completed epoch and
+                       DIR/best.ckpt at the lowest validation loss
+  --save-every-steps N  atomically write <save dir>/latest.ckpt every N steps
+  --resume PATH        continue from a checkpoint
+  --export-merged DIR  write DIR/merged.safetensors, DIR/model.safetensors
+                       and the model description, after checking logits
+  --export-adapter DIR write a PEFT adapter (adapter_model.safetensors)
+  -h, --help           show this help
+")
+  (newline))
+
+(define %spec
+  '(("model" #t) ("shards" #t) ("def" #t) ("gguf" #t) ("lora" #t)
+    ("precision" #t) ("checkpoint" #f) ("no-checkpoint" #f)
+    ("epochs" #t) ("steps" #t) ("max-steps" #t) ("grad-accum" #t)
+    ("lr" #t) ("min-lr" #t) ("warmup" #t) ("weight-decay" #t)
+    ("grad-clip" #t) ("seed" #t) ("save" #t) ("save-every-epoch" #t)
+    ("save-every-steps" #t) ("resume" #t) ("export-merged" #t)
+    ("export-adapter" #t)))
+
+(define (parse-lora text)
+  (let loop ((parts (string-split text #\,)) (r 16) (alpha 32))
+    (if (null? parts)
+        (list r alpha)
+        (let* ((part (car parts))
+               (eq (string-index part #\=)))
+          (unless eq (die "--lora: expected r=N,alpha=M, got ~a" part))
+          (let ((key (substring part 0 eq))
+                (val (string->number (substring part (+ eq 1)
+                                                (string-length part)))))
+            (unless (and (integer? val) (> val 0))
+              (die "--lora: ~a is not a positive integer" part))
+            (cond ((string=? key "r") (loop (cdr parts) val alpha))
+                  ((string=? key "alpha") (loop (cdr parts) r val))
+                  (else (die "--lora: unknown key ~a" key))))))))
+
+(define (read-split-samples shards split t row-cap)
+  (let ((manifest (read-manifest (string-append shards "/manifest.txt"))))
+    (append-map
+     (lambda (entry)
+       (let* ((b (cadr entry))
+              (file (list-ref entry 4))
+              (path (string-append shards "/" file)))
+         (call-with-values
+             (lambda () (read-shard path))
+           (lambda (bucket cap pad-id samples)
+             (unless (= bucket b)
+               (die "shard ~a disagrees with the manifest" path))
+             (format #t "loaded ~a: bucket ~a, ~a samples, cap ~a~%"
+                     file bucket (length samples) cap)
+             (map (lambda (s)
+                    (prepare-training-sample t row-cap pad-id
+                                             bucket (cadr s) (caddr s) (car s)))
+                  samples)))))
+     (filter (lambda (e) (eq? split (car e))) manifest))))
+
+;; A sample: #(row-id padded-ids row-ids row-labels n bucket).  padded-ids is
+;; T long; row-ids/row-labels are ROW-CAP long, the tail of row-labels -100.
+(define (prepare-training-sample t row-cap pad-id bucket ids labels row)
+  (let* ((n (count (lambda (l) (>= l 0)) labels))
+         (padded-ids (append ids (make-list (- t bucket) pad-id)))
+         (pos+lab (filter (lambda (p) (>= (cdr p) 0))
+                          (map cons (iota bucket) labels))))
+    (unless (<= n row-cap)
+      (die "a sample has more labelled tokens than the row cap: ~a > ~a"
+           n row-cap))
+    (vector row
+            padded-ids
+            (append (map car pos+lab) (make-list (- row-cap n) 0))
+            (append (map cdr pos+lab) (make-list (- row-cap n) -100))
+            n bucket)))
+
+(define (shuffled-samples samples seed)
+  (let* ((v (list->vector samples))
+         (n (vector-length v))
+         (rnd (make-lcg-int seed)))
+    (do ((i (- n 1) (- i 1))) ((<= i 0))
+      (let ((j (rnd (+ i 1))))
+        (let ((tmp (vector-ref v i)))
+          (vector-set! v i (vector-ref v j))
+          (vector-set! v j tmp))))
+    v))
+
+(define (make-lcg-int seed)
+  (lambda (n)
+    (set! seed (modulo (+ (* seed 1103515245) 12345) 2147483648))
+    (modulo seed n)))
+
+(define (schedule-lr k total peak-lr min-lr warmup-fraction)
+  (let ((warm (max 1 (round (* warmup-fraction total)))))
+    (cond ((<= k warm) (* peak-lr (/ k warm)))
+          ((<= total warm) peak-lr)
+          (else
+           (let ((p (/ (- k warm) (- total warm))))
+             (+ min-lr (* (- peak-lr min-lr)
+                          0.5 (+ 1.0 (cos (* 3.141592653589793 p))))))))))
+
+(define (atomic-save! path entries)
+  (let ((tmp (format #f "~a.tmp.~a" path (getpid))))
+    (save-params! tmp entries)
+    (if (file-exists? path) (delete-file path))
+    (rename-file tmp path)))
+
+;; Returns (values total-labelled-tokens wall-start).
+(define* (run-train c opts base ad ms vs s
+                    #:key t row-cap shards-dir epochs grad-accum
+                    rank alpha
+                    peak-lr min-lr warmup-fraction max-steps
+                    save-path save-every-epoch save-every-steps
+                    checkpoint? precision)
+  (unless (device-available?)
+    (die "libsonicboom.so was built without CUDA; training needs the device"))
+  (define executor (device-executor
+                    #:precision precision
+                    #:pinned (lambda (name) (string-prefix? "arg0." name))))
+  (define micro
+    (trace-function (if checkpoint?
+                        (make-checkpointed-micro-step c t)
+                        (make-monolithic-micro-step c t))
+                    #:executor executor))
+  (define optimizer
+    (trace-function (make-optimizer-step #:beta1 0.9 #:beta2 0.999
+                                         #:eps 1e-8
+                                         #:weight-decay (opt-number opts "weight-decay" 0.01)
+                                         #:max-norm (opt-number opts "grad-clip" 1.0))
+                    #:executor executor))
+  (define causal (make-causal t))
+  (define samples (read-split-samples shards-dir 'train t row-cap))
+  (define plan (map (lambda (e) (shuffled-samples samples (+ (opt-integer opts "seed" 20261209) e)))
+                    (iota epochs)))
+  (define steps-per-epoch
+    (map (lambda (v) (ceiling (/ (vector-length v) grad-accum))) plan))
+  (define total (fold + 0 steps-per-epoch))
+  (define done (- (step-ref s) 1))
+  (define limit (min total (or max-steps total)))
+  (define acc-leaves (fresh-leaves (make-accumulators (map leaf-value ad))))
+  (define offsets
+    (let loop ((ss steps-per-epoch) (acc 0) (out '()))
+      (if (null? ss)
+          (reverse out)
+          (loop (cdr ss) (+ acc (car ss)) (cons acc out)))))
+  (define epoch-dir (or save-every-epoch (parent-dir save-path)))
+  (define best-path (string-append epoch-dir "/best.ckpt"))
+  (define val-samples (read-split-samples shards-dir 'val t row-cap))
+  (define have-val? (pair? val-samples))
+  (define best +inf.0)
+  (ensure-dir! epoch-dir)
+
+  (define (run-macro! k e batch)
+    (let* ((N (fold + 0 (map sample-n batch)))
+           (inv (make-ctensor 'float32 '() (list (/ 1.0 N))))
+           (lr-value (schedule-lr k total peak-lr min-lr warmup-fraction))
+           (lr (make-ctensor 'float32 '() (list lr-value)))
+           (ts (get-internal-real-time)))
+      (let ((loss-sum
+             (fold (lambda (smp sofar)
+                     (let* ((cts (sample-ctensors t row-cap smp))
+                            (weight (make-ctensor 'float32 '()
+                                                  (list (exact->inexact
+                                                         (sample-n smp))))))
+                       (+ sofar
+                          (* (ctensor-item
+                              (apply micro
+                                     (append (list base ad acc-leaves
+                                                   (/ alpha rank) causal)
+                                             cts (list weight))))
+                             (sample-n smp)))))
+                   0.0 batch)))
+        (optimizer ad acc-leaves ms vs s inv lr)
+        (let ((step-ms (/ (* 1000 (- (get-internal-real-time) ts))
+                          internal-time-units-per-second)))
+          (format #t "macro ~a/~a  epoch ~a  loss ~,6f  lr ~,3e  ~,1f ms~%"
+                  k total (+ e 1) (/ loss-sum N) lr-value step-ms))
+        (when (and save-every-steps (> save-every-steps 0)
+                   (zero? (modulo k save-every-steps)))
+          (atomic-save! (string-append (parent-dir save-path) "/latest.ckpt")
+                        (checkpoint-entries ad ms vs s)))
+        (values (/ loss-sum N) N))))
+
+  (format #t "training step: ~a (~a), seq ~a, row cap ~a~%"
+          (if checkpoint? "checkpointed" "monolithic") precision t row-cap)
+  (format #t "~a train samples, ~a macro-steps/epoch, plan ~a steps, resume at ~a, stop at ~a~%"
+          (length samples) (car steps-per-epoch) total done limit)
+
+  (let ((t0 (get-internal-real-time)))
+    (let loop-e ((e 0) (tokens 0))
+      (if (>= e epochs)
+          (begin
+            (format #t "planned steps complete~%")
+            (values tokens t0))
+          (let* ((v (list-ref plan e))
+                 (S (list-ref steps-per-epoch e))
+                 (offset (list-ref offsets e))
+                 (start (max 0 (- done offset))))
+            (let loop-i ((i start) (tokens tokens))
+              (cond
+               ((>= i S)
+                (let ((completed (+ offset S)))
+                  (when (> completed done)
+                    (let ((path (string-append epoch-dir
+                                               "/epoch-"
+                                               (number->string (+ e 1))
+                                               ".ckpt")))
+                      (save-params! path (checkpoint-entries ad ms vs s))
+                      (format #t "saved epoch-~a checkpoint to ~a~%"
+                              (+ e 1) path))
+                    (when have-val?
+                      (let* ((r (val-loss c base ad executor (/ alpha rank) t row-cap
+                                          val-samples))
+                             (vl (/ (car r) (cadr r))))
+                        (format #t "epoch ~a val loss ~,6f over ~a labelled tokens~%"
+                                (+ e 1) vl (cadr r))
+                        (when (< vl best)
+                          (set! best vl)
+                          (save-params! best-path (checkpoint-entries ad ms vs s))
+                          (format #t "saved best checkpoint (val ~,6f) to ~a~%"
+                                  vl best-path))))))
+                (loop-e (+ e 1) tokens))
+               ((> (+ offset i 1) limit)
+                (format #t "stopped after ~a macro-steps~%" limit)
+                (values tokens t0))
+               (else
+                (let* ((lo (* i grad-accum))
+                       (hi (min (vector-length v) (+ lo grad-accum)))
+                       (batch (map (lambda (j) (vector-ref v j))
+                                   (iota (- hi lo) lo))))
+                  (call-with-values
+                      (lambda () (run-macro! (+ offset i 1) e batch))
+                    (lambda (loss n)
+                      (loop-i (+ i 1) (+ tokens n)))))))))))))
+
+(define (sample-n s) (vector-ref s 4))
+
+(define (val-loss c base ad executor scale t row-cap samples)
+  (define validate (trace-function (make-validation-step c t)
+                                   #:executor executor))
+  (define causal (make-causal t))
+  (define total-sum 0.0)
+  (define total-n 0)
+  (let loop ((ss samples))
+    (if (null? ss)
+        (list total-sum total-n)
+        (let* ((smp (car ss))
+               (cts (sample-ctensors t row-cap smp))
+               (loss (ctensor-item (apply validate
+                                          (append (list base ad scale causal) cts))))
+               (n (sample-n smp)))
+          (set! total-sum (+ total-sum (* loss n)))
+          (set! total-n (+ total-n n))
+          (loop (cdr ss))))))
+
+(define (run argv)
+  (set! current-command "train")
+  (call-with-values (lambda () (parse-options argv %spec))
+    (lambda (opts pos)
+      (when (opt-value opts "help") (help) (exit 0))
+      (unless (null? pos)
+        (die "unexpected argument: ~a" (car pos)))
+      (let* ((model-path (require-option opts "model" "safetensors or directory"))
+             (shards-dir (require-option opts "shards" "shard directory"))
+             (def-path (opt-string opts "def" #f))
+             (gguf-path (opt-string opts "gguf" #f))
+             (epochs (opt-integer opts "epochs" 3))
+             (max-steps (opt-number opts "steps" (opt-number opts "max-steps" #f)))
+             (grad-accum (opt-integer opts "grad-accum" 8))
+             (save-path (opt-string opts "save" "boom-final.ckpt"))
+             (save-every-epoch (opt-string opts "save-every-epoch" #f))
+             (save-every-steps (opt-integer opts "save-every-steps" 0))
+             (resume-path (opt-string opts "resume" #f))
+             (export-merged (opt-string opts "export-merged" #f))
+             (export-adapter (opt-string opts "export-adapter" #f))
+             (precision-name (opt-string opts "precision" "tf32"))
+             (checkpoint? (not (opt-value opts "no-checkpoint")))
+             (lora (parse-lora (opt-string opts "lora" "r=16,alpha=32")))
+             (rank (car lora))
+             (alpha (cadr lora)))
+        (unless (member precision-name '("tf32" "strict"))
+          (die "--precision must be tf32 or strict"))
+        (unless (>= epochs 1) (die "--epochs must be at least 1"))
+        (unless (>= grad-accum 1) (die "--grad-accum must be at least 1"))
+        (let* ((c (load-mcfg model-path #:def-path def-path #:gguf-path gguf-path))
+               (manifest (read-manifest (string-append shards-dir "/manifest.txt")))
+               (train-entries (filter (lambda (e) (eq? (car e) 'train)) manifest)))
+          (unless (pair? train-entries)
+            (die "~a has no train split" shards-dir))
+          (let* ((t (apply max (map cadr train-entries)))
+                 (row-cap (apply max (map cadddr train-entries)))
+                 (base (load-base c))
+                 (ad0 (make-adapters c rank))
+                 (ad (fresh-leaves ad0))
+                 (ms (fresh-leaves (make-moments ad0)))
+                 (vs (fresh-leaves (make-moments ad0)))
+                 (s (make-leaf (make-step))))
+            (when resume-path
+              (let ((a0 (assoc "a0" (read-checkpoint-shapes resume-path))))
+                (unless a0
+                  (die "~a has no adapter entry 'a0'" resume-path))
+                (unless (= rank (cadr (cdr a0)))
+                  (die "~a holds a rank-~a adapter but --lora says rank ~a"
+                       resume-path (cadr (cdr a0)) rank)))
+              (load-checkpoint! resume-path ad ms vs s))
+            (format #t "base: ~a tensors, adapters: ~a leaves (rank ~a, alpha ~a, scale ~a), params ~,2f M~%"
+                    (length base) (length ad) rank alpha (/ alpha rank)
+                    (/ (fold + 0 (map (lambda (p)
+                                        (shape-numel (ctensor-shape
+                                                      (leaf-value p))))
+                                      ad))
+                       1e6))
+            (set! current-command "train")
+            (call-with-values
+                (lambda ()
+                  (run-train c opts base ad ms vs s
+                             #:t t #:row-cap row-cap
+                             #:shards-dir shards-dir
+                             #:epochs epochs
+                             #:grad-accum grad-accum
+                             #:rank rank
+                             #:alpha alpha
+                             #:peak-lr (opt-number opts "lr" 2e-4)
+                             #:min-lr (opt-number opts "min-lr" 1e-5)
+                             #:warmup-fraction (opt-number opts "warmup" 0.05)
+                             #:max-steps (and max-steps
+                                              (inexact->exact max-steps))
+                             #:save-path save-path
+                             #:save-every-epoch save-every-epoch
+                             #:save-every-steps save-every-steps
+                             #:checkpoint? checkpoint?
+                             #:precision (string->symbol precision-name)))
+              (lambda (tokens t0)
+                (ensure-dir! (parent-dir save-path))
+                (save-params! save-path (checkpoint-entries ad ms vs s))
+                (format #t "saved step-~a checkpoint to ~a~%"
+                        (- (step-ref s) 1) save-path)
+                (when export-adapter
+                  (write-adapter! c ad rank alpha export-adapter))
+                (when export-merged
+                  (write-merged! c base ad export-merged rank alpha))
+                (let ((wall (seconds t0)))
+                  (format #t "wall ~,1f s, labelled tokens this run ~a, tokens/s ~,1f, step leaf ~a~%"
+                          wall tokens (/ (* 1.0 tokens) (max wall 1e-9))
+                          (step-ref s)))))))))))

@@ -170,6 +170,9 @@ copy_common() {
   install -D -m 0644 "$ROOT/capi/include/sonicboom/capi.h" \
     "$P/include/sonicboom/capi.h"
   install -m 0755 "$ROOT/tools/sb-report.sh" "$P/bin/sb-report.sh"
+  # `boom' — the command line; it resolves the prefix's Scheme modules and
+  # libsonicboom.so from its own location, so it needs no environment.
+  install -m 0755 "$ROOT/bindings/guile/bin/boom" "$P/bin/boom"
 
   mkdir -p "$P/share/sonicboom/scripts"
   install -m 0644 "$ROOT/tools/run-api-server.scm" \
@@ -191,7 +194,8 @@ write_install_md() {
 
 This archive is built for $(variant_label "$variant"). It contains the runtime
 (\`lib/libsonicboom.so\`), the stable C ABI header (\`include/sonicboom/capi.h\`),
-the \`sb-tune\`, \`sb-explain\`, \`sb-numerics\`, \`sb-range\` and \`sb-moss\` tools,
+the \`boom\` command line, the \`sb-tune\`, \`sb-explain\`, \`sb-numerics\`,
+\`sb-range\` and \`sb-moss\` tools,
 the GNU Guile 3.0 binding sources and the documentation.
 
 The NVIDIA CUDA 13.0 runtime is **not** bundled. Install the runtime libraries
@@ -224,17 +228,23 @@ A recent NVIDIA driver providing \`libcuda.so.1\` is required as well. Guile
 
 \`/usr/local/lib\` is on the default loader path on Ubuntu, so no
 \`LD_LIBRARY_PATH\` is needed. The \`sb-*\` tools locate the library through
-their own relative RPATH (\`\$ORIGIN/../lib\`).
+their own relative RPATH (\`\$ORIGIN/../lib\`), and \`boom\` resolves both the
+library and its Guile modules from its own location.
 
-For a different prefix, unpack anywhere and point the loader and Guile at it:
+The archive can be unpacked anywhere, no environment variables required:
 
     PREFIX=\$HOME/opt/sonicboom
     tar -C "\$PREFIX" --strip-components=1 -xzf sonicboom-...-${variant}.tar.gz
-    export LD_LIBRARY_PATH="\$PREFIX/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
-    export GUILE_LOAD_PATH="\$PREFIX/share/guile/site/3.0\${GUILE_LOAD_PATH:+:\$GUILE_LOAD_PATH}"
+    \$PREFIX/bin/boom version
+
+\`boom\` prepends \`\$PREFIX/lib\` and \`\$PREFIX/share/guile/site/3.0\` to the
+child process only. Calling Guile directly (\`guile -c '(use-modules (sonicboom
+ffi)) ...'\`) still needs \`GUILE_LOAD_PATH\` and \`LD_LIBRARY_PATH\` set.
 
 ## Check the install
 
+    boom version
+    boom --help
     sb-explain --help
     guile -c '(use-modules (sonicboom ffi)) (display "ok\n")'
 

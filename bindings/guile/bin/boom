@@ -1,0 +1,87 @@
+#!/bin/sh
+# boom — the SonicBoom command line.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+#
+# Resolves everything from the location of this script, so the installed
+# `boom` needs no environment variables: the Scheme modules are found in the
+# prefix's Guile site directory and libsonicboom.so in the prefix's library
+# directory.  The same script serves three layouts:
+#
+#   <prefix>/bin/boom                      installed (tar.gz, /usr)
+#   <build>/bin/boom                       the CMake build tree
+#   <repo>/bindings/guile/bin/boom         the source tree
+#
+# GUILE_LOAD_PATH and LD_LIBRARY_PATH are set here for the child process only;
+# the user never sets them.
+
+set -e
+
+# Follow symlinks so an installed /usr/bin/boom -> ../lib/sonicboom/boom works.
+self=$0
+while [ -h "$self" ]; do
+    dir=$(cd -P "$(dirname "$self")" && pwd)
+    link=$(readlink "$self")
+    case $link in
+        /*) self=$link ;;
+        *) self=$dir/$link ;;
+    esac
+done
+bin_dir=$(cd -P "$(dirname "$self")" && pwd)
+prefix=$(dirname "$bin_dir")
+
+find_dir() {
+    for d in "$@"; do
+        if [ -d "$d" ]; then
+            (cd -P "$d" && pwd)
+            return 0
+        fi
+    done
+    return 1
+}
+
+scheme_dir=$(find_dir \
+    "$prefix/share/guile/site/3.0" \
+    "$prefix/share/sonicboom/scheme" \
+    "$bin_dir/../share/guile/site/3.0" \
+    "$bin_dir/../scheme" \
+    "$bin_dir/../../bindings/guile/scheme" \
+    "$bin_dir/../../share/guile/site/3.0" \
+    "$bin_dir/../../../share/guile/site/3.0") || {
+    echo "boom: cannot find the SonicBoom Scheme modules" >&2
+    exit 1
+}
+
+lib_dir=$(find_dir \
+    "$prefix/lib" \
+    "$prefix/lib64" \
+    "$prefix/lib/x86_64-linux-gnu" \
+    "$prefix/lib/aarch64-linux-gnu" \
+    "$bin_dir/../lib" \
+    "$bin_dir/../lib64" \
+    "$bin_dir/../lib/x86_64-linux-gnu" \
+    "$bin_dir/../core" \
+    "$bin_dir/../../core" \
+    "$bin_dir/../../lib" \
+    "$bin_dir/../../../lib" \
+    "$bin_dir/../../../build/core") || {
+    echo "boom: cannot find libsonicboom.so" >&2
+    exit 1
+}
+
+if [ ! -f "$scheme_dir/sonicboom/cli/main.scm" ]; then
+    echo "boom: $scheme_dir/sonicboom/cli/main.scm is missing" >&2
+    exit 1
+fi
+
+GUILE_LOAD_PATH=$scheme_dir${GUILE_LOAD_PATH:+:$GUILE_LOAD_PATH}
+LD_LIBRARY_PATH=$lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export GUILE_LOAD_PATH LD_LIBRARY_PATH
+# Load compiled modules when they are current, never compile at run time: an
+# installed prefix is read-only and a stale cache must not shadow the source.
+GUILE_AUTO_COMPILE=0
+export GUILE_AUTO_COMPILE
+
+exec guile --no-auto-compile -L "$scheme_dir" \
+     -s "$scheme_dir/sonicboom/cli/main.scm" "$@"

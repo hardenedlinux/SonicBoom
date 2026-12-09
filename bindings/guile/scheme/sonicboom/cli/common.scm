@@ -1,0 +1,344 @@
+;;; SonicBoom command line — shared helpers.
+;;;
+;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;; Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+;;;
+;;; Options, small file helpers, and the JSON reader/writer the CLI needs.
+;;; The CLI deliberately depends on nothing beyond Guile itself and the
+;;; SonicBoom library: a `boom` installed from a package must run in a bare
+;;; environment, so the JSON support here is local rather than guile-json.
+
+(define-module (sonicboom cli common)
+  #:use-module (srfi srfi-1)
+  #:use-module (srfi srfi-13)
+  #:use-module (ice-9 format)
+  #:use-module (ice-9 rdelim)
+  #:export (current-command
+            parse-options opt-value opt-string opt-number opt-integer
+            require-option die warn
+            ensure-dir! parent-dir path-basename path-dirname ends-with?
+            read-text-file read-file-lines write-text-file
+            json-parse-string json-escape json-number
+            seconds format-float))
+
+;;; --- errors -----------------------------------------------------------------
+
+(define current-command "boom")
+
+(define (die fmt . args)
+  "Print FMT and ARGS as `boom: COMMAND: ...` and exit with status 1."
+  (format (current-error-port) "boom: ~a: ~a~%"
+          current-command (apply format #f fmt args))
+  (exit 1))
+
+(define (warn fmt . args)
+  (format (current-error-port) "boom: ~a: warning: ~a~%"
+          current-command (apply format #f fmt args)))
+
+;;; --- options ----------------------------------------------------------------
+;;; A spec entry is (NAME ACCEPTS-VALUE? ALIAS...).  NAME is a string without
+;;; the leading dashes; aliases are complete option strings such as "-h" or
+;;; "--type".  --help and -h are accepted by every command.  The result is an
+;;; alist of (NAME . VALUE), VALUE being the argument string or #t for a flag;
+;;; positional arguments are returned as the second value.
+
+(define (spec-name e) (car e))
+(define (spec-value? e) (cadr e))
+(define (spec-aliases e) (cddr e))
+
+(define (find-spec spec token)
+  (find (lambda (e)
+          (or (string=? token (string-append "--" (spec-name e)))
+              (member token (spec-aliases e))))
+        spec))
+
+(define (parse-options argv spec)
+  (let loop ((args argv) (opts '()) (pos '()) (stop? #f))
+    (if (null? args)
+        (values (reverse opts) (reverse pos))
+        (let ((arg (car args)) (rest (cdr args)))
+          (cond
+           ((and (not stop?) (string=? arg "--"))
+            (loop rest opts pos #t))
+           ((and (not stop?) (string=? arg "--help"))
+            (loop rest (cons (cons "help" #t) opts) pos #f))
+           ((and (not stop?) (string=? arg "-h"))
+            (loop rest (cons (cons "help" #t) opts) pos #f))
+           ((and (not stop?) (string-prefix? "--" arg))
+            (let* ((eq (string-index arg #\=))
+                   (name (if eq (substring arg 2 eq) (substring arg 2)))
+                   (inline (and eq (substring arg (+ eq 1) (string-length arg))))
+                   (entry (find (lambda (e) (string=? name (spec-name e))) spec)))
+              (unless entry
+                (die "unknown option --~a (try --help)" name))
+              (cond
+               ((spec-value? entry)
+                (let ((value (or inline (and (pair? rest) (car rest)))))
+                  (unless value
+                    (die "option --~a needs a value" name))
+                  (loop (if inline rest (cdr rest))
+                        (cons (cons name value) opts) pos #f)))
+               (inline
+                (die "option --~a takes no value" name))
+               (else
+                (loop rest (cons (cons name #t) opts) pos #f)))))
+           ((and (not stop?)
+                 (> (string-length arg) 1)
+                 (char=? (string-ref arg 0) #\-))
+            (let ((entry (find-spec spec arg)))
+              (unless entry
+                (die "unknown option ~a (try --help)" arg))
+              (if (spec-value? entry)
+                  (if (or (null? rest)
+                          (and (> (string-length (car rest)) 0)
+                               (char=? (string-ref (car rest) 0) #\-)))
+                      (die "option ~a needs a value" arg)
+                      (loop (cdr rest)
+                            (cons (cons (spec-name entry) (car rest)) opts)
+                            pos #f))
+                  (loop rest (cons (cons (spec-name entry) #t) opts) pos #f))))
+           (else
+            (loop rest opts (cons arg pos) #f)))))))
+
+(define (opt-value opts name)
+  (let ((p (assoc name opts)))
+    (and p (cdr p))))
+
+(define (opt-string opts name default)
+  (let ((v (opt-value opts name)))
+    (if (string? v) v default)))
+
+(define (opt-number opts name default)
+  (let ((v (opt-value opts name)))
+    (cond ((not v) default)
+          ((number? v) v)
+          (else (or (string->number v)
+                    (die "option --~a: not a number: ~a" name v))))))
+
+(define (opt-integer opts name default)
+  (let ((n (opt-number opts name default)))
+    (unless (and (integer? n) (exact? n) (>= n 0))
+      (die "option --~a: expected a non-negative integer" name))
+    n))
+
+(define (require-option opts name what)
+  (or (opt-string opts name #f)
+      (die "missing required option --~a~@[ (~a)~]" name what)))
+
+;;; --- files ------------------------------------------------------------------
+
+(define (parent-dir path)
+  (let loop ((i (- (string-length path) 1)))
+    (cond ((< i 0) ".")
+          ((char=? (string-ref path i) #\/) (substring path 0 i))
+          (else (loop (- i 1))))))
+
+(define (path-basename path)
+  (let ((slash (string-rindex path #\/)))
+    (if slash (substring path (+ slash 1) (string-length path)) path)))
+
+(define (path-dirname path)
+  (let ((slash (string-rindex path #\/)))
+    (cond ((not slash) ".")
+          ((= slash 0) "/")
+          (else (substring path 0 slash)))))
+
+(define (ends-with? s suffix)
+  (let ((n (string-length s)) (m (string-length suffix)))
+    (and (>= n m) (string=? (substring s (- n m) n) suffix))))
+
+(define (ensure-dir! d)
+  (unless (or (string=? d "") (string=? d ".") (file-exists? d))
+    (ensure-dir! (parent-dir d))
+    (catch 'system-error
+      (lambda () (mkdir d))
+      (lambda (key . args)
+        (unless (file-exists? d) (apply throw key args))))))
+
+(define (read-text-file path)
+  (call-with-input-file path
+    (lambda (port)
+      (let loop ((chunks '()))
+        (let ((chunk (get-string-all port)))
+          (if (eof-object? chunk)
+              (apply string-append (reverse chunks))
+              (loop (cons chunk chunks))))))))
+
+(define (read-file-lines path)
+  (call-with-input-file path
+    (lambda (port)
+      (let loop ((lines '()))
+        (let ((line (read-line port)))
+          (if (eof-object? line)
+              (reverse lines)
+              (loop (cons line lines))))))))
+
+(define (write-text-file path text)
+  (ensure-dir! (parent-dir path))
+  (call-with-output-file path
+    (lambda (port) (display text port))))
+
+;;; --- JSON -------------------------------------------------------------------
+;;; A JSON value maps to: object -> alist of string keys (source order),
+;;; array -> list, string -> string, number -> number, true/false/null ->
+;;; #t/#f/'null.
+
+(define (json-parse-string s)
+  (define len (string-length s))
+  (define pos 0)
+  (define (peek) (and (< pos len) (string-ref s pos)))
+  (define (advance!) (set! pos (+ pos 1)))
+  (define (fail msg) (die "invalid JSON: ~a at offset ~a" msg pos))
+  (define (expect c)
+    (unless (eqv? (peek) c) (fail (format #f "expected ~c" c)))
+    (advance!))
+  (define (skip-ws)
+    (let loop ()
+      (let ((c (peek)))
+        (when (and c (memv c '(#\space #\tab #\newline #\return)))
+          (advance!)
+          (loop)))))
+  (define (hex4)
+    (let loop ((i 0) (v 0))
+      (if (= i 4)
+          v
+          (let ((c (peek)))
+            (unless c (fail "truncated \\u escape"))
+            (let ((d (cond ((and (char>=? c #\0) (char<=? c #\9)) (- (char->integer c) 48))
+                           ((and (char>=? c #\a) (char<=? c #\f)) (+ 10 (- (char->integer c) 97)))
+                           ((and (char>=? c #\A) (char<=? c #\F)) (+ 10 (- (char->integer c) 65)))
+                           (else (fail "bad hex digit in \\u escape")))))
+              (advance!)
+              (loop (+ i 1) (+ (* v 16) d)))))))
+  (define (string-body)
+    ;; The opening quote has been consumed.
+    (let loop ((chars '()))
+      (let ((c (peek)))
+        (cond ((not c) (fail "unterminated string"))
+              ((eqv? c #\") (advance!) (list->string (reverse chars)))
+              ((eqv? c #\\)
+               (advance!)
+               (let ((e (peek)))
+                 (unless e (fail "unterminated escape"))
+                 (advance!)
+                 (case e
+                   ((#\") (loop (cons #\" chars)))
+                   ((#\\) (loop (cons #\\ chars)))
+                   ((#\/) (loop (cons #\/ chars)))
+                   ((#\b) (loop (cons (integer->char 8) chars)))
+                   ((#\f) (loop (cons (integer->char 12) chars)))
+                   ((#\n) (loop (cons #\newline chars)))
+                   ((#\r) (loop (cons #\return chars)))
+                   ((#\t) (loop (cons #\tab chars)))
+                   ((#\u)
+                    (let ((hi (hex4)))
+                      (if (and (>= hi #xD800) (<= hi #xDBFF)
+                               (eqv? (peek) #\\) (eqv? (and (< (+ pos 1) len)
+                                                          (string-ref s (+ pos 1)))
+                                                      #\u))
+                          (begin
+                            (advance!) (advance!)
+                            (let ((lo (hex4)))
+                              (unless (and (>= lo #xDC00) (<= lo #xDFFF))
+                                (fail "bad low surrogate"))
+                              (loop (cons (integer->char
+                                           (+ #x10000
+                                              (* (- hi #xD800) #x400)
+                                              (- lo #xDC00)))
+                                          chars))))
+                          (loop (cons (integer->char hi) chars)))))
+                   (else (fail "unknown escape")))))
+              ((< (char->integer c) 32) (fail "control character in string"))
+              (else (advance!) (loop (cons c chars)))))))
+  (define (number-body)
+    (let loop ((start pos))
+      (let ((c (peek)))
+        (if (and c (memv c '(#\- #\+ #\0 #\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9
+                             #\. #\e #\E)))
+            (begin (advance!) (loop start))
+            (let ((text (substring s start pos)))
+              (or (string->number text)
+                  (fail (format #f "bad number ~a" text))))))))
+  (define (value)
+    (skip-ws)
+    (let ((c (peek)))
+      (cond ((not c) (fail "unexpected end of input"))
+            ((eqv? c #\{)
+             (advance!) (skip-ws)
+             (if (eqv? (peek) #\})
+                 (begin (advance!) '())
+                 (let loop ((acc '()))
+                   (skip-ws)
+                   (expect #\")
+                   (let ((key (string-body)))
+                     (skip-ws) (expect #\:)
+                     (let ((v (value)))
+                       (skip-ws)
+                       (let ((acc (cons (cons key v) acc)))
+                         (cond ((eqv? (peek) #\,) (advance!) (loop acc))
+                               ((eqv? (peek) #\}) (advance!) (reverse acc))
+                               (else (fail "expected , or } in object")))))))))
+            ((eqv? c #\[)
+             (advance!) (skip-ws)
+             (if (eqv? (peek) #\])
+                 (begin (advance!) '())
+                 (let loop ((acc '()))
+                   (let ((v (value)))
+                     (skip-ws)
+                     (let ((acc (cons v acc)))
+                       (cond ((eqv? (peek) #\,) (advance!) (loop acc))
+                             ((eqv? (peek) #\]) (advance!) (reverse acc))
+                             (else (fail "expected , or ] in array"))))))))
+            ((eqv? c #\") (advance!) (string-body))
+            ((or (eqv? c #\t) (eqv? c #\f) (eqv? c #\n))
+             (let ((word (cond ((eqv? c #\t) "true")
+                               ((eqv? c #\f) "false")
+                               (else "null"))))
+               (unless (and (<= (+ pos (string-length word)) len)
+                            (string=? word (substring s pos (+ pos (string-length word)))))
+                 (fail "bad literal"))
+               (set! pos (+ pos (string-length word)))
+               (case c ((#\t) #t) ((#\f) #f) (else 'null))))
+            (else (number-body)))))
+  (let ((v (value)))
+    (skip-ws)
+    (unless (= pos len) (fail "trailing characters after the value"))
+    v))
+
+(define (json-escape s)
+  "Return S as a JSON string literal, quotes included."
+  (let ((out (open-output-string)))
+    (write-char #\" out)
+    (string-for-each
+     (lambda (c)
+       (case c
+         ((#\") (display "\\\"" out))
+         ((#\\) (display "\\\\" out))
+         ((#\newline) (display "\\n" out))
+         ((#\return) (display "\\r" out))
+         ((#\tab) (display "\\t" out))
+         ((#\backspace) (display "\\b" out))
+         ((#\page) (display "\\f" out))
+         (else
+          (if (< (char->integer c) 32)
+              (format out "\\u~4,'0x" (char->integer c))
+              (write-char c out)))))
+     s)
+    (write-char #\" out)
+    (get-output-string out)))
+
+(define (json-number x)
+  "Format X as a JSON number; non-finite values become null."
+  (if (and (real? x) (finite? x))
+      (if (integer? x)
+          (number->string (inexact->exact x))
+          (number->string (exact->inexact x)))
+      "null"))
+
+;;; --- misc -------------------------------------------------------------------
+
+(define (seconds t0)
+  (/ (- (get-internal-real-time) t0) internal-time-units-per-second))
+
+(define (format-float x digits)
+  (format #f (string-append "~," (number->string digits) "f") x))

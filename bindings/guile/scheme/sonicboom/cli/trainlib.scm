@@ -1,0 +1,613 @@
+;;; SonicBoom command line — LoRA machinery shared by train/export/eval.
+;;;
+;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;; Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+;;;
+;;; The Qwen2/Llama transformer block with LoRA on the seven projections
+;;; (q, k, v, o, gate, up, down), the deterministic adapter initialisation,
+;;; per-block activation checkpointing, the assistant-only loss, AdamW over the
+;;; accumulated gradients, checkpoint contents, and the merged/adapter writers.
+;;; Base weights stay frozen; the embedding and the tied output head are never
+;;; adapted.
+
+(define-module (sonicboom cli trainlib)
+  #:use-module (srfi srfi-1)
+  #:use-module (srfi srfi-9)
+  #:use-module (srfi srfi-13)
+  #:use-module (rnrs bytevectors)
+  #:use-module (ice-9 binary-ports)
+  #:use-module (ice-9 iconv)
+  #:use-module (ice-9 format)
+  #:use-module (sonicboom cli common)
+  #:use-module (sonicboom cli gguf)
+  #:use-module (sonicboom cli model)
+  #:use-module (sonicboom trace tensor)
+  #:use-module (sonicboom trace symbolic)
+  #:use-module (sonicboom trace tracer)
+  #:use-module (sonicboom trace fused)
+  #:use-module (sonicboom trace backward)
+  #:use-module (sonicboom trace finetune)
+  #:use-module (sonicboom trace layers)
+  #:use-module (sonicboom trace device)
+  #:use-module (sonicboom checkpoint)
+  #:export (per-layer-base per-layer-adapter projection-weight-offsets
+            adapter-specs make-adapters make-moments make-step step-ref
+            fresh-leaves zero-tensor make-causal make-block
+            make-masked-forward make-checkpointed-micro-step
+            make-monolithic-micro-step make-optimizer-step
+            make-validation-step sample-ctensors
+            checkpoint-entries load-checkpoint! read-checkpoint-shapes
+            merged-base-tensors check-merged-logits merge-one
+            save-safetensors! write-merged! write-adapter!
+            adapter-export-entries max-abs-diff))
+
+(define per-layer-base 12)
+(define per-layer-adapter 14)
+
+;; Offsets of the seven projection weights within a layer's 12 base entries,
+;; in the adapter's order (q k v o gate up down).
+(define projection-weight-offsets '(1 3 5 7 9 10 11))
+
+(define (adapter-specs c r)
+  "A list of (rows cols) shapes, two per projection per layer."
+  (append-map
+   (lambda (_)
+     (let ((h (mcfg-hidden c)) (o (mcfg-q-width c))
+           (k (mcfg-kv-width c)) (f (mcfg-ff c)))
+       (append (list (list h r) (list r o))
+               (list (list h r) (list r k))
+               (list (list h r) (list r k))
+               (list (list h r) (list r h))
+               (list (list h r) (list r f))
+               (list (list h r) (list r f))
+               (list (list f r) (list r h)))))
+   (iota (mcfg-layers c))))
+
+;;; --- deterministic initialisation -------------------------------------------
+
+(define (make-lcg seed)
+  (lambda ()
+    (set! seed (modulo (+ (* seed 1103515245) 12345) 2147483648))
+    (- (* 2.0 (/ seed 2147483648.0)) 1.0)))
+
+(define (rand-tensor rnd shape scale)
+  (make-ctensor 'float32 shape
+                (map (lambda (_) (* scale (rnd)))
+                     (iota (shape-numel shape)))))
+
+(define (zero-tensor shape)
+  (make-ctensor 'float32 shape (make-list (shape-numel shape) 0)))
+
+;; A is random and small, B is zero, so the adapter is the identity at step 0.
+(define (make-adapters c r)
+  (let ((rnd (make-lcg 777)) (specs (adapter-specs c r)))
+    (let loop ((specs specs) (acc '()))
+      (if (null? specs)
+          (reverse acc)
+          (let* ((shape (car specs))
+                 (t (if (= (cadr shape) r)
+                        (rand-tensor rnd shape 0.01)
+                        (zero-tensor shape))))
+            (loop (cdr specs) (cons t acc)))))))
+
+(define (make-moments ts) (map (lambda (t) (zero-tensor (ctensor-shape t))) ts))
+
+(define (make-step) (make-ctensor 'int32 '() '(1)))
+
+(define (step-ref leaf) (inexact->exact (ctensor-item (leaf-value leaf))))
+
+(define (fresh-leaves ts)
+  (map (lambda (t)
+         (make-leaf (bytevector->ctensor 'float32 (ctensor-shape t)
+                                         (bytevector-copy (ctensor-data t)))))
+       ts))
+
+;;; --- model pieces -----------------------------------------------------------
+
+(define (make-causal t)
+  (make-ctensor 'float32 (list t t)
+                (append-map (lambda (i)
+                              (map (lambda (j) (if (<= j i) 0.0 -1e9)) (iota t)))
+                            (iota t))))
+
+(define (make-block c t)
+  (define hd (mcfg-hd c))
+  (define (rms x w) (fused-rms-norm x w #:eps (mcfg-eps c)))
+  (define (heads n x) (permute (reshape x (list t n hd)) (list 1 0 2)))
+  (define (merge x) (reshape (permute x (list 1 0 2)) (list t (mcfg-q-width c))))
+  (lambda (base ad scale causal i x)
+    (let* ((o (+ 1 (* per-layer-base i)))
+           (n1 (list-ref base o))
+           (wq (list-ref base (+ o 1))) (bq (list-ref base (+ o 2)))
+           (wk (list-ref base (+ o 3))) (bk (list-ref base (+ o 4)))
+           (wv (list-ref base (+ o 5))) (bv (list-ref base (+ o 6)))
+           (wo (list-ref base (+ o 7)))
+           (n2 (list-ref base (+ o 8)))
+           (wg (list-ref base (+ o 9)))
+           (wu (list-ref base (+ o 10)))
+           (wd (list-ref base (+ o 11)))
+           (d (* per-layer-adapter i))
+           (qa (list-ref ad (+ d 0))) (qb (list-ref ad (+ d 1)))
+           (ka (list-ref ad (+ d 2))) (kb (list-ref ad (+ d 3)))
+           (va (list-ref ad (+ d 4))) (vb (list-ref ad (+ d 5)))
+           (oa (list-ref ad (+ d 6))) (ob (list-ref ad (+ d 7)))
+           (ga (list-ref ad (+ d 8))) (gb (list-ref ad (+ d 9)))
+           (ua (list-ref ad (+ d 10))) (ub (list-ref ad (+ d 11)))
+           (da (list-ref ad (+ d 12))) (db (list-ref ad (+ d 13)))
+           (h (rms x n1))
+           (q (heads (mcfg-qh c) (fused-rope (add (lora-linear h wq qa qb scale) bq)
+                                             #:head-dim hd
+                                             #:theta-base (mcfg-theta c))))
+           (k (heads (mcfg-kvh c) (fused-rope (add (lora-linear h wk ka kb scale) bk)
+                                              #:head-dim hd
+                                              #:theta-base (mcfg-theta c))))
+           (v (heads (mcfg-kvh c) (add (lora-linear h wv va vb scale) bv)))
+           (g (quotient (mcfg-qh c) (mcfg-kvh c)))
+           (kr (repeat-interleave k g 0))
+           (vr (repeat-interleave v g 0))
+           (scores (mul (bmm q (transpose kr)) (/ 1.0 (sqrt hd))))
+           (attn (merge (bmm (fused-softmax (add scores causal)) vr)))
+           (x1 (add x (lora-linear attn wo oa ob scale)))
+           (m (rms x1 n2))
+           (act (fused-silu-mul (lora-linear m wg ga gb scale)
+                                (lora-linear m wu ua ub scale)))
+           (x2 (add x1 (lora-linear act wd da db scale))))
+      x2)))
+
+(define (make-masked-forward c t)
+  (let ((block (make-block c t)))
+    (lambda (base ad scale causal x-ids row-ids row-labels)
+      (let* ((emb (list-ref base 0))
+             (tail (list-ref base (+ 1 (* per-layer-base (mcfg-layers c)))))
+             (x0 (index-select emb 0 x-ids)))
+        (let loop ((i 0) (x x0))
+          (if (= i (mcfg-layers c))
+              (masked-lm-head-loss (fused-rms-norm x tail #:eps (mcfg-eps c))
+                                   (transpose emb) row-ids row-labels)
+              (loop (+ i 1) (block base ad scale causal i x))))))))
+
+;; One micro-batch: checkpointed forward, assistant-only head, and the
+;; gradient of the micro-batch scaled by its labelled-token count.
+(define (make-checkpointed-micro-step c t)
+  (let ((block (make-block c t)))
+    (lambda (base ad acc scale causal x-ids row-ids row-labels weight)
+      (let* ((n (mcfg-layers c))
+             (emb (list-ref base 0))
+             (tail (list-ref base (+ 1 (* per-layer-base n))))
+             (h0 (index-select emb 0 x-ids))
+             (hs (let loop ((i 0) (x h0) (out (list h0)))
+                   (if (= i n)
+                       (reverse out)
+                       (let ((nx (block base ad scale causal i x)))
+                         (loop (+ i 1) nx (cons nx out))))))
+             (h-last (list-ref hs n))
+             (loss (masked-lm-head-loss
+                    (fused-rms-norm h-last tail #:eps (mcfg-eps c))
+                    (transpose emb) row-ids row-labels))
+             (dh (car (backward! loss #:stops (list h-last)))))
+        (let loop ((i (- n 1)) (dh dh))
+          (when (>= i 0)
+            (let ((h (list-ref hs i)))
+              (loop (- i 1)
+                    (car (backward-seeded! (block base ad scale causal i h) dh
+                                           #:stops (list h)))))))
+        (gradient-accumulate! ad acc #:scale weight)
+        loss))))
+
+(define (make-monolithic-micro-step c t)
+  (let ((forward (make-masked-forward c t)))
+    (lambda (base ad acc scale causal x-ids row-ids row-labels weight)
+      (let ((loss (forward base ad scale causal x-ids row-ids row-labels)))
+        (backward! loss)
+        (gradient-accumulate! ad acc #:scale weight)
+        loss))))
+
+;; The optimizer update over a whole macro-batch.  The step leaf increments
+;; inside the graph and the accumulators return to zero.
+(define* (make-optimizer-step #:key (beta1 0.9) (beta2 0.999) (eps 1e-8)
+                              (weight-decay 0.01) (max-norm 1.0))
+  (lambda (ad acc ms vs s inv lr)
+    (car (apply-accumulated-grads! ad acc ms vs s inv
+                                   #:lr lr
+                                   #:beta1 beta1 #:beta2 beta2
+                                   #:eps eps
+                                   #:weight-decay weight-decay
+                                   #:max-norm max-norm))))
+
+(define (make-validation-step c t)
+  (let ((forward (make-masked-forward c t)))
+    (lambda (base ad scale causal x-ids row-ids row-labels)
+      (forward base ad scale causal x-ids row-ids row-labels))))
+
+;;; --- sample views -----------------------------------------------------------
+
+(define (sample-ctensors t row-cap s)
+  (list (make-ctensor 'int32 (list t) (vector-ref s 1))
+        (make-ctensor 'int32 (list row-cap) (vector-ref s 2))
+        (make-ctensor 'int32 (list row-cap) (vector-ref s 3))))
+
+;;; --- checkpoints ------------------------------------------------------------
+
+;; The checkpoint file ("SBCKPT1\n", u64 count, then per entry a u32 name
+;; length, the name, a dtype byte, a u32 rank, u64 dimensions, a u64 byte
+;; count and the float32 data) is read here only as far as the dimensions.
+(define (read-checkpoint-shapes path)
+  (call-with-input-file path
+    (lambda (port)
+      (define (read-u32)
+        (bytevector-u32-ref (get-bytevector-n port 4) 0 (endianness little)))
+      (define (read-u64)
+        (bytevector-u64-ref (get-bytevector-n port 8) 0 (endianness little)))
+      (let ((magic (get-bytevector-n port 8)))
+        (unless (and (bytevector? magic) (= (bytevector-length magic) 8)
+                     (string=? (utf8->string magic) "SBCKPT1\n"))
+          (die "~a is not a SonicBoom checkpoint" path)))
+      (let ((count (read-u64)))
+        (let loop ((i 0) (acc '()))
+          (if (= i count)
+              (reverse acc)
+              (let* ((nlen (read-u32))
+                     (name (utf8->string (get-bytevector-n port nlen)))
+                     (dtype (get-bytevector-n port 1))
+                     (rank (read-u32))
+                     (dims (map (lambda (_) (read-u64)) (iota rank)))
+                     (bytes (read-u64)))
+                (unless (and (= (bytevector-length dtype) 1)
+                             (= (bytevector-u8-ref dtype 0) 0))
+                  (die "~a: entry ~a is not float32" path name))
+                (seek port bytes SEEK_CUR)
+                (loop (+ i 1) (cons (cons name dims) acc)))))))))
+
+(define (checkpoint-entries ad ms vs s)
+  (append (map (lambda (p n) (cons (string-append "a" (number->string n))
+                                   (leaf-value p)))
+               ad (iota (length ad)))
+          (map (lambda (p n) (cons (string-append "m" (number->string n))
+                                   (leaf-value p)))
+               ms (iota (length ms)))
+          (map (lambda (p n) (cons (string-append "v" (number->string n))
+                                   (leaf-value p)))
+               vs (iota (length vs)))
+          (list (cons "step" (make-ctensor 'float32 '()
+                                           (list (exact->inexact (step-ref s))))))))
+
+(define (load-checkpoint! path ad ms vs s)
+  (let* ((templates
+          (append (map (lambda (p n) (cons (string-append "a" (number->string n))
+                                           (leaf-value p)))
+                       ad (iota (length ad)))
+                  (map (lambda (p n) (cons (string-append "m" (number->string n))
+                                           (leaf-value p)))
+                       ms (iota (length ms)))
+                  (map (lambda (p n) (cons (string-append "v" (number->string n))
+                                           (leaf-value p)))
+                       vs (iota (length vs)))
+                  (list (cons "step" (make-ctensor 'float32 '() '(0.0))))))
+         (vals (load-params! path templates))
+         (lookup (lambda (name) (cdr (assoc name vals)))))
+    (for-each (lambda (p n) (set-leaf-value! p (lookup (string-append "a" (number->string n)))))
+              ad (iota (length ad)))
+    (for-each (lambda (p n) (set-leaf-value! p (lookup (string-append "m" (number->string n)))))
+              ms (iota (length ms)))
+    (for-each (lambda (p n) (set-leaf-value! p (lookup (string-append "v" (number->string n)))))
+              vs (iota (length vs)))
+    (set-leaf-value! s (make-ctensor 'int32 '()
+                                     (list (inexact->exact
+                                            (ctensor-item (lookup "step"))))))))
+
+;;; --- safetensors writing ----------------------------------------------------
+
+(define (f32-transpose bv in out)
+  (let ((o (make-bytevector (* 4 in out))))
+    (do ((r 0 (+ r 1))) ((= r out))
+      (do ((c 0 (+ c 1))) ((= c in))
+        (bytevector-ieee-single-native-set!
+         o (* 4 (+ (* r in) c))
+         (bytevector-ieee-single-native-ref bv (* 4 (+ (* c out) r))))))
+    o))
+
+(define (u64-le n)
+  (let ((bv (make-bytevector 8)))
+    (bytevector-u64-set! bv 0 n (endianness little))
+    bv))
+
+(define (save-safetensors! path entries)
+  "Write ENTRIES (name shape bytes) to PATH, all F32, header padded to 8."
+  (ensure-dir! (parent-dir path))
+  (let* ((json
+          (string-append
+           "{"
+           (string-join
+            (let loop ((es entries) (off 0) (acc '()))
+              (if (null? es)
+                  (reverse acc)
+                  (let* ((e (car es)) (n (caddr e)) (len (bytevector-length n)))
+                    (loop (cdr es) (+ off len)
+                          (cons (format #f "~s:{\"dtype\":\"F32\",\"shape\":[~a],\"data_offsets\":[~a,~a]}"
+                                        (car e)
+                                        (string-join (map number->string (cadr e)) ",")
+                                        off (+ off len))
+                                acc)))))
+            ",")
+           "}"))
+         (pad (modulo (- 8 (modulo (string-length json) 8)) 8))
+         (header (string-append json (make-string pad #\space)))
+         (port (open-file path "wb")))
+    (put-bytevector port (u64-le (string-length header)))
+    (put-bytevector port (string->utf8 header))
+    (for-each (lambda (e) (put-bytevector port (caddr e))) entries)
+    (close-port port)))
+
+(define (adapter-export-entries c r ad)
+  "PEFT-named adapter tensors: model.layers.I.{self_attn|mlp}.P.lora_{A,B}.weight."
+  (let ((projs '(("q_proj" . "self_attn") ("k_proj" . "self_attn")
+                 ("v_proj" . "self_attn") ("o_proj" . "self_attn")
+                 ("gate_proj" . "mlp") ("up_proj" . "mlp")
+                 ("down_proj" . "mlp"))))
+    (append-map
+     (lambda (i)
+       (let ((base (* i per-layer-adapter)))
+         (append-map
+          (lambda (proj j)
+            (let* ((a (leaf-value (list-ref ad (+ base (* 2 j)))))
+                   (b (leaf-value (list-ref ad (+ base (* 2 j) 1))))
+                   (ashape (ctensor-shape a))
+                   (bshape (ctensor-shape b))
+                   (prefix (format #f "model.layers.~a.~a.~a.lora_"
+                                   i (cdr proj) (car proj))))
+              (unless (and (= r (cadr ashape)) (= r (car bshape)))
+                (error "export: adapter factors disagree with the rank" ashape bshape))
+              (list (list (string-append prefix "A.weight")
+                          (list r (car ashape))
+                          (f32-transpose (ctensor-data a) (car ashape) r))
+                    (list (string-append prefix "B.weight")
+                          (list (cadr bshape) r)
+                          (f32-transpose (ctensor-data b) r (cadr bshape))))))
+          projs (iota (length projs)))))
+     (iota (mcfg-layers c)))))
+
+(define (write-adapter! c ad rank alpha dir)
+  (ensure-dir! dir)
+  (let ((path (string-append dir "/adapter_model.safetensors")))
+    (save-safetensors! path (adapter-export-entries c rank ad))
+    (write-text-file
+     (string-append dir "/adapter_config.json")
+     (format #f
+             "{\"peft_type\":\"LORA\",\"r\":~a,\"lora_alpha\":~a,\"lora_dropout\":0.0,\"target_modules\":[\"q_proj\",\"k_proj\",\"v_proj\",\"o_proj\",\"gate_proj\",\"up_proj\",\"down_proj\"],\"task_type\":\"CAUSAL_LM\",\"base_model_name_or_path\":~s}~%"
+             rank alpha (path-basename (mcfg-model-dir c))))
+    (format #t "wrote adapter to ~a~%" path)))
+
+;;; --- merged weights ---------------------------------------------------------
+
+(define merge-op #f)
+(define merge-scale 1.0)
+
+(define (merge-one w a b)
+  (unless merge-op
+    (set! merge-op
+          (trace-function
+           (lambda (w a b)
+             (add w (mul (matmul (transpose b) (transpose a)) merge-scale)))
+           #:executor (device-executor #:precision 'strict))))
+  (merge-op w a b))
+
+(define (merged-base-tensors c base ad scale)
+  "Return the merged model as (name ctensor) in base-name order."
+  (let* ((n (mcfg-layers c))
+         (emb (list-ref base 0))
+         (tail (list-ref base (+ 1 (* per-layer-base n))))
+         (offs projection-weight-offsets))
+    (set! merge-scale scale)
+    (cons
+     (list "model.embed_tokens.weight" emb)
+     (append
+      (append-map
+       (lambda (i)
+         (let* ((o (+ 1 (* per-layer-base i)))
+                (d (* per-layer-adapter i))
+                (names (layer-base-names i)))
+           (map (lambda (k name)
+                  (let ((t (list-ref base (+ o k))))
+                    (if (memv k offs)
+                        (let* ((j (list-index (lambda (x) (= x k)) offs))
+                               (a (leaf-value (list-ref ad (+ d (* 2 j)))))
+                               (b (leaf-value (list-ref ad (+ d (* 2 j) 1)))))
+                          (list name (merge-one t a b)))
+                        (list name t))))
+                (iota per-layer-base) names)))
+       (iota n))
+      (list (list "model.norm.weight" tail))))))
+
+(define (max-abs-diff a b)
+  (let ((ba (ctensor-data a)) (bb (ctensor-data b)) (n (ctensor-numel a)))
+    (unless (= n (ctensor-numel b))
+      (error "logits check: shapes differ" (ctensor-shape a) (ctensor-shape b)))
+    (let loop ((i 0) (m 0.0))
+      (if (= i n)
+          m
+          (loop (+ i 1)
+                (max m (abs (- (bytevector-ieee-single-native-ref ba (* 4 i))
+                               (bytevector-ieee-single-native-ref bb (* 4 i))))))))))
+
+(define (make-full-forward-plain c t)
+  (define hd (mcfg-hd c))
+  (define (heads n x) (permute (reshape x (list t n hd)) (list 1 0 2)))
+  (define (merge-heads x) (reshape (permute x (list 1 0 2))
+                                   (list t (mcfg-q-width c))))
+  (define (lin x w) (transpose (matmul w (transpose x))))
+  (lambda (base causal i x)
+    (let* ((o (+ 1 (* per-layer-base i)))
+           (n1 (list-ref base o))
+           (wq (list-ref base (+ o 1))) (bq (list-ref base (+ o 2)))
+           (wk (list-ref base (+ o 3))) (bk (list-ref base (+ o 4)))
+           (wv (list-ref base (+ o 5))) (bv (list-ref base (+ o 6)))
+           (wo (list-ref base (+ o 7)))
+           (n2 (list-ref base (+ o 8)))
+           (wg (list-ref base (+ o 9)))
+           (wu (list-ref base (+ o 10)))
+           (wd (list-ref base (+ o 11)))
+           (h (fused-rms-norm x n1 #:eps (mcfg-eps c)))
+           (q (heads (mcfg-qh c) (fused-rope (add (lin h wq) bq)
+                                             #:head-dim hd
+                                             #:theta-base (mcfg-theta c))))
+           (k (heads (mcfg-kvh c) (fused-rope (add (lin h wk) bk)
+                                              #:head-dim hd
+                                              #:theta-base (mcfg-theta c))))
+           (v (heads (mcfg-kvh c) (add (lin h wv) bv)))
+           (g (quotient (mcfg-qh c) (mcfg-kvh c)))
+           (kr (repeat-interleave k g 0))
+           (vr (repeat-interleave v g 0))
+           (scores (mul (bmm q (transpose kr)) (/ 1.0 (sqrt hd))))
+           (attn (merge-heads (bmm (fused-softmax (add scores causal)) vr)))
+           (x1 (add x (lin attn wo)))
+           (m (fused-rms-norm x1 n2 #:eps (mcfg-eps c)))
+           (act (fused-silu-mul (lin m wg) (lin m wu)))
+           (x2 (add x1 (lin act wd))))
+      x2)))
+
+(define (make-full-forward c t)
+  (let ((block (make-block c t)))
+    (lambda (base ad scale causal x-ids)
+      (let* ((emb (list-ref base 0))
+             (x (index-select emb 0 x-ids)))
+        (let loop ((i 0) (x x))
+          (if (= i (mcfg-layers c))
+              (let* ((tail (list-ref base (+ 1 (* per-layer-base (mcfg-layers c)))))
+                     (h (fused-rms-norm x tail #:eps (mcfg-eps c))))
+                (transpose (matmul emb (transpose h))))
+              (loop (+ i 1) (block base ad scale causal i x))))))))
+
+(define (check-merged-logits c base ad scale merged-base)
+  (let* ((t 32)
+         (causal (make-causal t))
+         (ids (make-ctensor 'int32 (list t)
+                            (map (lambda (i) (modulo (+ 3 (* 5 i)) (mcfg-vocab c)))
+                                 (iota t))))
+         (executor (device-executor
+                    #:precision 'strict
+                    #:pinned (lambda (name) (string-prefix? "arg0." name))))
+         (plain (trace-function (make-full-forward-plain c t) #:executor executor))
+         (lora (trace-function (make-full-forward c t) #:executor executor))
+         (l-merged (plain merged-base causal ids))
+         (l-lora (lora base ad scale causal ids))
+         (d (max-abs-diff l-merged l-lora)))
+    (format #t "merged logits check: max |diff| = ~,3e (~a tokens ~a vocab)~%"
+            d t (mcfg-vocab c))
+    (unless (< d 1e-4)
+      (die "merged logits check: max |diff| exceeds 1e-4 (~a)" d))
+    d))
+
+;;; --- merged directory -------------------------------------------------------
+
+(define (mcfg-eos-ids c)
+  (let* ((meta (mcfg-meta c))
+         (v (and meta (gguf-ref meta "tokenizer.ggml.eos_token_id" #f))))
+    (cond ((number? v) (list v))
+          ((and (list? v) (pair? v) (number? (car v))) v)
+          ((string=? (mcfg-arch c) "qwen2") (list 151645))
+          (else (list 2)))))
+
+(define (mcfg-bos-ids c)
+  (let* ((meta (mcfg-meta c))
+         (v (and meta (gguf-ref meta "tokenizer.ggml.bos_token_id" #f))))
+    (cond ((number? v) (list v))
+          ((and (list? v) (pair? v) (number? (car v))) v)
+          (else (mcfg-eos-ids c)))))
+
+(define (write-config-json c dir)
+  (let* ((archs (if (string=? (mcfg-arch c) "qwen2")
+                    "Qwen2ForCausalLM"
+                    "LlamaForCausalLM"))
+         (model-type (if (string=? (mcfg-arch c) "qwen2") "qwen2" "llama"))
+         (eos (mcfg-eos-ids c))
+         (bos (mcfg-bos-ids c)))
+    (write-text-file
+     (string-append dir "/config.json")
+     (format #f "{
+  \"architectures\": [~s],
+  \"attention_dropout\": 0.0,
+  \"bos_token_id\": ~a,
+  \"eos_token_id\": ~a,
+  \"head_dim\": ~a,
+  \"hidden_act\": \"silu\",
+  \"hidden_size\": ~a,
+  \"intermediate_size\": ~a,
+  \"max_position_embeddings\": 32768,
+  \"model_type\": ~s,
+  \"num_attention_heads\": ~a,
+  \"num_hidden_layers\": ~a,
+  \"num_key_value_heads\": ~a,
+  \"rms_norm_eps\": ~a,
+  \"rope_theta\": ~a,
+  \"tie_word_embeddings\": true,
+  \"torch_dtype\": \"float32\",
+  \"use_cache\": true,
+  \"vocab_size\": ~a
+}
+"
+             archs (car bos) (car eos) (mcfg-hd c)
+             (mcfg-hidden c) (mcfg-ff c) model-type
+             (mcfg-qh c) (mcfg-layers c) (mcfg-kvh c)
+             (mcfg-eps c) (mcfg-theta c) (mcfg-vocab c)))))
+
+;; The merged directory keeps the source model's tokenizer files when it has
+;; them; Qwen2 models also get the ChatML template description this CLI trained
+;; against.
+(define (copy-tokenizer-files c dir)
+  (let ((src (mcfg-model-dir c)))
+    (for-each
+     (lambda (name)
+       (let ((from (string-append src "/" name)))
+         (when (and (not (string=? from (string-append dir "/" name)))
+                    (file-exists? from))
+           (let ((text (read-text-file from)))
+             (write-text-file (string-append dir "/" name) text)))))
+     '("tokenizer.json" "tokenizer_config.json" "special_tokens_map.json"
+       "vocab.json" "merges.txt"))))
+
+(define (write-merged-readme c dir rank alpha layers)
+  (write-text-file
+   (string-append dir "/README.md")
+   (format #f "\
+# Merged LoRA model
+
+`model.safetensors` and `merged.safetensors` hold the base weights with every
+LoRA factor merged in float32:
+
+    W_merged = W_base + (alpha / r) * B @ A
+
+for the q/k/v/o and gate/up/down projections of all ~a layers
+(r = ~a, alpha = ~a).
+
+`config.json` describes the model; the tokenizer files are the source
+model's, when it had any.  The tokenizer vocabulary itself stays in the
+source GGUF.
+" (mcfg-layers c) rank alpha)))
+
+(define (write-merged! c base ad dir rank alpha)
+  (let ((tensors (merged-base-tensors c base ad (/ alpha rank))))
+    (ensure-dir! dir)
+    (let* ((entries (map (lambda (e)
+                           (list (car e) (ctensor-shape (cadr e))
+                                 (ctensor-data (cadr e))))
+                         tensors))
+           (merged-path (string-append dir "/merged.safetensors"))
+           (model-path (string-append dir "/model.safetensors"))
+           (bytes (fold + 0 (map (lambda (e) (bytevector-length (caddr e)))
+                                 entries))))
+      (save-safetensors! merged-path entries)
+      (save-safetensors! model-path entries)
+      (format #t "wrote ~a and ~a (~a tensors, ~,2f GiB)~%"
+              merged-path model-path (length entries)
+              (/ bytes (expt 2.0 30)))
+      (write-config-json c dir)
+      (copy-tokenizer-files c dir)
+      ;; The tokenizer vocabulary lives in the GGUF; record which file supplied
+      ;; the architecture metadata so `boom eval' on the merged directory can
+      ;; find the tokenizer without another option.
+      (let ((gguf (find-sibling-gguf (mcfg-model-dir c))))
+        (when gguf
+          (write-text-file (string-append dir "/tokenizer_source.txt")
+                           (string-append gguf "\n"))))
+      (write-merged-readme c dir rank alpha)
+      (check-merged-logits c base ad (/ alpha rank) (map cadr tensors)))))
