@@ -429,7 +429,7 @@
                 (max m (abs (- (bytevector-ieee-single-native-ref ba (* 4 i))
                                (bytevector-ieee-single-native-ref bb (* 4 i))))))))))
 
-(define (make-full-forward-plain c t)
+(define (make-plain-block c t)
   (define hd (mcfg-hd c))
   (define (heads n x) (permute (reshape x (list t n hd)) (list 1 0 2)))
   (define (merge-heads x) (reshape (permute x (list 1 0 2))
@@ -464,6 +464,20 @@
            (act (fused-silu-mul (lin m wg) (lin m wu)))
            (x2 (add x1 (lin act wd))))
       x2)))
+
+;; The merged weights are plain base tensors, so the logits check runs a
+;; forward without adapters over them.
+(define (make-full-forward-plain c t)
+  (let ((block (make-plain-block c t)))
+    (lambda (base causal x-ids)
+      (let* ((emb (list-ref base 0))
+             (x (index-select emb 0 x-ids)))
+        (let loop ((i 0) (x x))
+          (if (= i (mcfg-layers c))
+              (let* ((tail (list-ref base (+ 1 (* per-layer-base (mcfg-layers c)))))
+                     (h (fused-rms-norm x tail #:eps (mcfg-eps c))))
+                (transpose (matmul emb (transpose h))))
+              (loop (+ i 1) (block base causal i x))))))))
 
 (define (make-full-forward c t)
   (let ((block (make-block c t)))
@@ -565,7 +579,7 @@
      '("tokenizer.json" "tokenizer_config.json" "special_tokens_map.json"
        "vocab.json" "merges.txt"))))
 
-(define (write-merged-readme c dir rank alpha layers)
+(define (write-merged-readme c dir rank alpha)
   (write-text-file
    (string-append dir "/README.md")
    (format #f "\
