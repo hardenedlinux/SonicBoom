@@ -325,14 +325,14 @@ if(GUILE_EXECUTABLE)
   # (`backward-seeded!`). The parameter gradients must be bit-identical on
   # the GPU and in the interpreter.
   add_test(
-    NAME guile-checkpoint
+    NAME guile-activation-checkpoint
     COMMAND ${CMAKE_COMMAND} -E env
             GUILE_AUTO_COMPILE=0
             LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
             ${GUILE_EXECUTABLE} --no-auto-compile
             -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/trace/test-checkpoint.scm)
-  set_tests_properties(guile-checkpoint PROPERTIES
+  set_tests_properties(guile-activation-checkpoint PROPERTIES
     LABELS quick
     RESOURCE_LOCK gpu_vram)
 
@@ -554,7 +554,8 @@ if(GUILE_EXECUTABLE)
   foreach(_quick_test IN ITEMS
       guile-tensor guile-bpe guile-loader guile-lr-schedule
       guile-numerics-strict guile-numerics-standard guile-nn guile-train
-      guile-model guile-checkpoint guile-explain guile-param
+      guile-model guile-checkpoint guile-activation-checkpoint guile-explain
+      guile-param
       guile-executable guile-executable-parameters guile-executable-lifetime
       guile-model-binding guile-model-concurrency guile-executable-cache
       guile-compile guile-trace-grad guile-trace-lower guile-train-tiny

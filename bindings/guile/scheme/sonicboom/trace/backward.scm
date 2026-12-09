@@ -129,16 +129,34 @@
 
 ;;; --- public API ----------------------------------------------------------------------
 
-(define (backward! loss)
+(define (resolve-stops stops)
+  "Validate the STOP boundary list and unwrap any leaves into their symbols."
+  (map (lambda (s)
+         (let ((s (if (leaf? s) (leaf-value s) s)))
+           (unless (sym? s)
+             (error "backward!: a stop boundary must be a symbolic tensor" s))
+           s))
+       stops))
+
+(define* (backward! loss #:key stops)
   "Reverse-mode differentiation of LOSS on the tape being traced.
 
 Walks the nodes recorded so far backwards from LOSS and appends the adjoint
 nodes to the same recording, so the graph holds the forward and the backward
 pass together. Each leaf's gradient is stored in its .grad slot.
 
+STOPS, when given, is a list of symbolic tensors at which the walk stops:
+their accumulated gradients are returned and the nodes that produced them are
+not differentiated. A leaf this walk does not reach keeps the gradient it
+already carries, so several stopped walks in one trace can differentiate
+disjoint parts of the model (activation checkpointing). Without STOPS every
+unreached leaf gets zeros.
+
 Args:
   loss: a rank-0 symbolic tensor.
-Returns: the list of gradients, in the order the leaves were bound.
+  stops: keyword; a list of symbolic boundary tensors (default none).
+Returns: the list of gradients, in the order the leaves were bound; with
+STOPS, the gradient of each stop boundary, in STOPS order.
 Example:
   (use-modules (sonicboom trace tensor) (sonicboom trace symbolic)
                (sonicboom trace macro) (sonicboom trace backward))
@@ -151,7 +169,8 @@ PyTorch: torch.autograd.backward
 Note: Gradients are recorded into the traced graph and land in each leaf's
 grad slot when it is replayed."
   (let* ((rec (current-tracer))
-         (loss (and rec (unwrap-leaf loss))))
+         (loss (and rec (unwrap-leaf loss)))
+         (stops (if stops (resolve-stops stops) '())))
     (unless rec
       (error "backward!: needs tracing (call it inside a traced function)"))
     (unless (sym? loss)
@@ -161,9 +180,11 @@ grad slot when it is replayed."
     (let ((seed (as-value rec
                           (make-ctensor (sym-dtype loss) (sym-shape loss) '(1))
                           #f)))
-      (%backward-walk! rec loss seed #f))))
+      (call-with-values (lambda () (%backward-walk! rec loss seed #f stops))
+        (lambda (leaf-grads stop-grads)
+          (if (null? stops) leaf-grads stop-grads))))))
 
-(define (backward-seeded! output seed)
+(define* (backward-seeded! output seed #:key stops)
   "Vector-Jacobian product of OUTPUT against SEED on the tape being traced.
 
 Like `backward!`, but the adjoint of OUTPUT is SEED (a tensor of OUTPUT's
@@ -173,13 +194,21 @@ slot. This is the primitive activation checkpointing needs: a recomputed
 block can be differentiated against the upstream gradient it produced in the
 forward pass, with no scalar reduction to broadcast back.
 
+STOPS behaves as in `backward!`: each listed boundary tensor ends the walk and
+its gradient is returned, and leaves this walk does not reach keep their
+existing gradient. A checkpointed step seeds the walk at a recomputed block's
+output, lets it stop at the block's input, and uses the returned input
+gradient as the next block's seed.
+
 The SEED leaf itself receives no gradient (it is the direction, not a
 parameter).
 
 Args:
   output: a symbolic tensor recorded in this trace.
   seed: a symbolic tensor of OUTPUT's shape.
-Returns: the list of leaf gradients, in the order the leaves were bound.
+  stops: keyword; a list of symbolic boundary tensors (default none).
+Returns: the list of leaf gradients, in the order the leaves were bound; with
+STOPS, the gradient of each stop boundary, in STOPS order.
 Example:
   (use-modules (sonicboom trace tensor) (sonicboom trace symbolic)
                (sonicboom trace macro) (sonicboom trace backward))
@@ -195,7 +224,8 @@ Note: The walk covers the nodes recorded before this call, so a recomputed
 forward must precede it in the same traced function."
   (let* ((rec (current-tracer))
          (output (and rec (unwrap-leaf output)))
-         (seed (and rec (unwrap-leaf seed))))
+         (seed (and rec (unwrap-leaf seed)))
+         (stops (if stops (resolve-stops stops) '())))
     (unless rec
       (error "backward-seeded!: needs tracing (call it inside a traced function)"))
     (unless (sym? output)
@@ -205,15 +235,24 @@ forward must precede it in the same traced function."
     (unless (equal? (sym-shape output) (sym-shape seed))
       (error "backward-seeded!: seed shape does not match the output"
              (sym-shape output) (sym-shape seed)))
-    (%backward-walk! rec output seed (sym-name seed))))
+    (call-with-values
+        (lambda ()
+          (%backward-walk! rec output seed (sym-name seed) stops))
+      (lambda (leaf-grads stop-grads)
+        (if (null? stops) leaf-grads stop-grads)))))
 
-(define (%backward-walk! rec loss seed seed-name)
+(define (%backward-walk! rec loss seed seed-name stops)
   "Walk REC's recorded nodes backwards from LOSS seeded with SEED (a symbolic
 tensor of LOSS's shape), accumulating leaf gradients. SEED-NAME, when given,
-is the leaf whose gradient is left untouched."
+is the leaf whose gradient is left untouched. STOPS, a list of symbolic
+tensors, are boundaries: their producers are not differentiated, and a leaf
+the walk does not reach keeps its existing gradient (without STOPS every
+unreached leaf is set to zeros). Returns two values: the leaf gradients in
+binding order, and each stop boundary's accumulated gradient."
   (let* ((ctx (recorder-context rec))
          (nodes (reverse (recorder-nodes rec)))
-         (leaves (trace-context-leaves ctx)))
+         (leaves (trace-context-leaves ctx))
+         (stop-names (map sym-name stops)))
     (let* ((leaf-names (filter-map (lambda (p)
                                      (let ((v (leaf-value (cdr p))))
                                        (and (sym? v) (sym-name v))))
@@ -244,7 +283,8 @@ is the leaf whose gradient is left untouched."
        (lambda (g)
          (let* ((out-name (car (gnode-output-names g)))
                 (entry (table-ref grads out-name #f)))
-           (when entry
+           ;; A boundary value ends the walk: its producers are not adjoints.
+           (when (and entry (not (member out-name stop-names)))
              (let* ((ins (map (lambda (n) (sym-of ctx n)) (gnode-inputs g)))
                     (out (sym-of ctx out-name))
                     (elementwise? (op-elementwise? (gnode-op g)))
@@ -273,24 +313,36 @@ is the leaf whose gradient is left untouched."
                       (accumulate! (sym-name in) reduced carry))))
                 ins locals (iota (length ins)))))))
        (reverse nodes))
-      ;; write the gradients into the leaves
-      (map (lambda (p)
-             (let* ((v (leaf-value (cdr p)))
-                    (name (and (sym? v) (sym-name v)))
-                    (entry (and name (table-ref grads name #f)))
-                    (g (if entry (car entry)
-                           (as-value rec (zeros-like v) #f)))
-                    (old (leaf-grad (cdr p)))
-                    (g (if (and (sym? old) (not (eq? entry #f)))
-                           (emit 'add (list old g) '())
-                           g)))
-               ;; The seed is the direction of the VJP, not a parameter.
-               (unless (and seed-name name (equal? seed-name name))
-                 (set-leaf-grad! (cdr p) g))
-               (if (and seed-name name (equal? seed-name name))
-                   (leaf-grad (cdr p))
-                   g)))
-           leaves))))
+      ;; write the gradients into the leaves. With STOPS the walk covers only
+      ;; part of the model, so a leaf it did not reach keeps its gradient;
+      ;; several stopped walks can then fill disjoint leaves in one trace.
+      (values
+       (map (lambda (p)
+              (let* ((v (leaf-value (cdr p)))
+                     (name (and (sym? v) (sym-name v)))
+                     (entry (and name (table-ref grads name #f)))
+                     (seed? (and seed-name name (equal? seed-name name))))
+                (cond
+                 (seed? (leaf-grad (cdr p)))
+                 (entry
+                  (let* ((old (leaf-grad (cdr p)))
+                         (g (if (sym? old)
+                                (emit 'add (list old (car entry)) '())
+                                (car entry))))
+                    (set-leaf-grad! (cdr p) g)
+                    g))
+                 ((null? stops)
+                  (let ((g (as-value rec (zeros-like v) #f)))
+                    (set-leaf-grad! (cdr p) g)
+                    g))
+                 (else (leaf-grad (cdr p))))))
+            leaves)
+       ;; The gradient of each boundary, with any mask its consumers left
+       ;; attached applied — its producing node is not processed to do it.
+       (map (lambda (s)
+              (let ((entry (table-ref grads (sym-name s) #f)))
+                (and entry (apply-masks (car entry) (cdr entry)))))
+            stops)))))
 
 (define* (zero-grad! leaves)
   "Clear the .grad slot of a leaf or of every leaf in a list.

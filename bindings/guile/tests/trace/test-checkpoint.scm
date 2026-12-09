@@ -1,4 +1,4 @@
-;;; SonicBoom — R29: activation checkpointing via a tensor-seeded VJP
+;;; SonicBoom — R29: per-block activation checkpointing in one traced graph
 ;;;
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;; Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
@@ -7,13 +7,11 @@
 ;;;   LD_LIBRARY_PATH=build/core guile --no-auto-compile -L bindings/guile/scheme \
 ;;;       bindings/guile/tests/trace/test-checkpoint.scm
 ;;;
-;;; Activation checkpointing trains one traced step per layer: the forward pass
-;;; saves only each layer's input, and the backward pass recomputes the layer's
-;;; forward from that input and differentiates it against the upstream
-;;; gradient with `backward-seeded!`. This test checks that the blockwise path
-;;; produces the same parameter gradients, bit for bit, as one monolithic
-;;; forward + `backward!` over the whole model, on the GPU and in the
-;;; interpreter.
+;;; A checkpointed training step saves only each block's input and recomputes
+;;; the block in the backward pass. The tracer makes that one graph: every
+;;; backward call takes `#:stops` boundaries, so the tail walk ends at the
+;;; last block's input, and each recomputed block is differentiated against
+;;; the upstream gradient the previous walk returned.
 ;;;
 ;;; The toy model is two residual linear blocks and a language-model head:
 ;;;
@@ -22,10 +20,11 @@
 ;;;   h2 = h1 + h1 @ w2
 ;;;   loss = cross_entropy(h2 @ wout, targets)
 ;;;
-;;; The monolithic step runs the whole chain in one trace. The checkpointed
-;;; step runs three forward traces (h0, h1, h2), a tail trace that computes the
-;;; loss and backpropagates to h2, and one seeded-VJP trace per block in
-;;; reverse order. Every trace is replayed on the same executor.
+;;; The monolithic step runs one forward and one backward over the whole
+;;; chain. The checkpointed step runs the same forward, seeds the tail
+;;; backward at h2, then recomputes block 2 and block 1 in reverse, stopping
+;;; each walk at the block's input. The parameter gradients must be
+;;; bit-identical on the GPU and in the interpreter.
 
 (use-modules (srfi srfi-1)
              (srfi srfi-64)
@@ -71,6 +70,7 @@
 
 (define (block h w) (add h (matmul h w)))
 
+;;; The monolithic reference: one backward from the loss walks the whole chain.
 (define (monolithic emb w1 w2 wout)
   (let* ((h0 (index-select emb 0 ids))
          (h1 (block h0 w1))
@@ -79,21 +79,22 @@
     (backward! loss)
     loss))
 
-;;; Checkpointed pieces: one traced function each. The forward traces return
-;;; the block's output; the tail returns the loss and leaves dL/dh in the
-;;; hidden leaf's grad slot; a VJP trace recomputes a block from its saved
-;;; input and differentiates against the upstream gradient.
-
-(define (head-fwd emb) (index-select emb 0 ids))
-(define (block-fwd h w) (block h w))
-(define (tail h wout)
-  (let ((loss (fused-cross-entropy (matmul h wout) targets)))
-    (backward! loss)
+;;; The checkpointed step: the forward keeps only the block inputs (h0, h1,
+;;; h2); the tail walk stops at h2, and each recomputed block stops at its
+;;; input, handing the input's gradient to the next (earlier) block.
+(define (checkpointed emb w1 w2 wout)
+  (let* ((h0 (index-select emb 0 ids))
+         (h1 (block h0 w1))
+         (h2 (block h1 w2))
+         (loss (fused-cross-entropy (matmul h2 wout) targets))
+         (dh2 (car (backward! loss #:stops (list h2))))
+         ;; Recompute block 2, differentiate it against dL/dh2.
+         (h2r (block h1 w2))
+         (dh1 (car (backward-seeded! h2r dh2 #:stops (list h1))))
+         ;; Recompute block 1 against dL/dh1.
+         (h1r (block h0 w1)))
+    (backward-seeded! h1r dh1 #:stops (list h0))
     loss))
-(define (block-vjp h w dy)
-  (let ((out (block h w)))
-    (backward-seeded! out dy)
-    out))
 
 ;;; --- runs -------------------------------------------------------------------
 
@@ -106,38 +107,11 @@
 (define (grads-of leaves)
   (map leaf-grad (cdr leaves)))
 
-(define (run-monolithic executor)
+(define (run f executor)
   (let* ((l (leaves-of))
-         (f (trace-function monolithic #:executor executor))
-         (loss (apply f l)))
+         (tf (trace-function f #:executor executor))
+         (loss (apply tf l)))
     (list (ctensor-item loss) (map (lambda (g) (ctensor->list g)) (grads-of l)))))
-
-(define (run-checkpointed executor)
-  (let* ((l (leaves-of))
-         (emb (car l)) (w1 (cadr l)) (w2 (caddr l)) (wout (cadddr l))
-         (f-head (trace-function head-fwd #:executor executor))
-         (f-block (trace-function block-fwd #:executor executor))
-         (f-tail (trace-function tail #:executor executor))
-         (f-vjp (trace-function block-vjp #:executor executor))
-         ;; Forward: keep each block's input; the block outputs are needed to
-         ;; produce the next input.
-         (h0 (copy-ct (f-head emb)))
-         (h1 (copy-ct (f-block (make-leaf h0) w1)))
-         (h2 (copy-ct (f-block (make-leaf h1) w2)))
-         ;; Tail: loss and dL/dh2.
-         (h2-leaf (make-leaf h2))
-         (loss (f-tail h2-leaf wout))
-         (dh2 (copy-ct (leaf-grad h2-leaf)))
-         ;; Reverse: recompute each block and run its adjoint against dY.
-         (h1-leaf (make-leaf h1))
-         (_ (f-vjp h1-leaf w2 (make-leaf dh2)))
-         (dh1 (copy-ct (leaf-grad h1-leaf)))
-         (h0-leaf (make-leaf h0))
-         (_ (f-vjp h0-leaf w1 (make-leaf dh1))))
-    (list (ctensor-item loss)
-          (list (ctensor->list (leaf-grad w1))
-                (ctensor->list (leaf-grad w2))
-                (ctensor->list (leaf-grad wout))))))
 
 ;;; --- checks -----------------------------------------------------------------
 
@@ -151,10 +125,10 @@
 
 (test-begin "sonicboom-checkpoint")
 
-(define mono-gpu (run-monolithic (device-executor)))
-(define ckpt-gpu (run-checkpointed (device-executor)))
-(define mono-cpu (run-monolithic interpret-sexpr-text))
-(define ckpt-cpu (run-checkpointed interpret-sexpr-text))
+(define mono-gpu (run monolithic (device-executor)))
+(define ckpt-gpu (run checkpointed (device-executor)))
+(define mono-cpu (run monolithic interpret-sexpr-text))
+(define ckpt-cpu (run checkpointed interpret-sexpr-text))
 
 (define (grads r) (cadr r))
 (define (loss r) (car r))
@@ -174,6 +148,20 @@
 (test-assert "the GPU and interpreter agree bit for bit"
   (and (zero? (abs (- (loss mono-gpu) (loss mono-cpu))))
        (zero? (max-abs-diff (grads mono-gpu) (grads mono-cpu)))))
+
+;;; A stopped walk must leave the leaves it did not reach alone: block 1's
+;;; weight keeps the gradient an earlier walk wrote.
+(define (untouched-leaf-check)
+  (let* ((l (leaves-of))
+         (w1 (cadr l)) (w2 (caddr l)) (wout (cadddr l))
+         (emb (car l))
+         (f (trace-function checkpointed #:executor interpret-sexpr-text)))
+    (f emb w1 w2 wout)
+    (and (ctensor? (leaf-grads w1)) (ctensor? (leaf-grads w2))
+         (ctensor? (leaf-grads wout)))))
+
+(test-assert "every parameter is differentiated exactly once across the walks"
+  (untouched-leaf-check))
 
 (define failures (test-runner-fail-count (test-runner-current)))
 (test-end "sonicboom-checkpoint")

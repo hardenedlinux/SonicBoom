@@ -77,6 +77,47 @@ at 1).
 L2 norm, and `sgd-update` / `adam-update` are pure-function alternatives to
 the leaf-rewriting AdamW op.
 
+## Activation checkpointing
+
+A step that no longer fits the card can trade compute for memory: keep only
+each block's input in the forward pass, and during the backward pass recompute
+the block from that input before differentiating it. `backward!` and
+`backward-seeded!` take a `#:stops` list of boundary tensors. A walk stops at
+each boundary, returns the boundary's accumulated gradient, and leaves the
+leaves it did not reach alone (without `#:stops`, unreached leaves are set to
+zeros as before).
+
+Write the checkpointed step as one traced function:
+
+```scheme
+(define (checkpointed-step params ...)
+  (let* ((h0 (embed params ids))
+         (h1 (block h0 w1))
+         (h2 (block h1 w2))
+         (loss (loss-of (head h2) targets))
+         ;; Tail walk stops at the last block's output.
+         (dh2 (car (backward! loss #:stops (list h2))))
+         ;; Recompute block 2 from its saved input, differentiate it, and
+         ;; hand h1's gradient to the next block.
+         (dh1 (car (backward-seeded! (block h1 w2) dh2 #:stops (list h1))))
+         (h1r (block h0 w1)))
+    (backward-seeded! h1r dh1 #:stops (list h0))
+    (optimizer-updates params ...)
+    loss))
+```
+
+Each recomputed block appends a fresh copy of its nodes to the same
+recording, so the planner's buffer reuse reclaims the first forward pass's
+intermediates as soon as the block's output is consumed. Live activation
+memory is the saved block inputs (24 × `[seq, hidden]` for a 24-block decoder)
+plus one block's recompute, instead of every layer's saved activations at
+once. The cost is one extra forward pass.
+
+The parameter gradients are bit-identical to a monolithic step — the
+recomputation runs the same kernels on the same values — so a checkpointed
+and an uncheckpointed run make the same updates; the binding's checkpoint test
+asserts exact equality on the GPU and in the interpreter.
+
 ## Checkpoints and resume
 
 `(sonicboom checkpoint)` stores named float32 tensors in one binary file
@@ -123,9 +164,9 @@ its weights are read-only inputs.
 
 - **float32 only.** The training tensors are float32; there is no bf16
   compute path yet.
-- **No activation checkpointing.** The whole graph's activations are live
-  during the backward pass. Sequence length and microbatch size are the knobs
-  that decide whether a job fits the card.
+- **Activation checkpointing costs a second forward pass.** It is written
+  explicitly in the traced step (see above), which keeps the graph one compiled
+  segment.
 - **Optimizers are per-op graph nodes.** There is no LR scheduler object; a
   schedule is delivered as a learning-rate tensor or by rebuilding the step
   with a new attribute.
