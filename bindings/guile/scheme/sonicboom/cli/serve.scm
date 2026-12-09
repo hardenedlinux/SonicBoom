@@ -17,6 +17,10 @@
   #:export (run help))
 
 (define (help)
+  "Print the serve usage text.
+
+Returns: unspecified.
+PyTorch: none"
   (display "\
 Usage: boom serve --model FILE.gguf [options]
 
@@ -47,6 +51,12 @@ the server's OpenAI-compatible surface.
     (and (pair? hits) (string-append (car hits) "/" rel))))
 
 (define (run argv)
+  "Run the serve subcommand with ARGV.
+
+Args:
+  argv: the arguments after the subcommand name.
+Returns: unspecified.
+PyTorch: none"
   (set! current-command "serve")
   (call-with-values (lambda () (parse-options argv %spec))
     (lambda (opts pos)

@@ -13,6 +13,10 @@
   #:export (run help))
 
 (define (help)
+  "Print the tune usage text.
+
+Returns: unspecified.
+PyTorch: none"
   (display "\
 Usage: boom tune ARG...
 
@@ -22,6 +26,12 @@ unchanged.  `sb-tune --help' lists the autotune options.
   (newline))
 
 (define (run argv)
+  "Run the tune subcommand with ARGV.
+
+Args:
+  argv: the arguments after the subcommand name.
+Returns: unspecified.
+PyTorch: none"
   (set! current-command "tune")
   (when (and (pair? argv) (null? (cdr argv))
              (member (car argv) '("-h" "--help")))

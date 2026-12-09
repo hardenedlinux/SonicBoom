@@ -34,6 +34,10 @@
   #:export (run help))
 
 (define (help)
+  "Print the train usage text.
+
+Returns: unspecified.
+PyTorch: none"
   (display "\
 Usage: boom train --model PATH --shards DIR [options]
 
@@ -322,6 +326,12 @@ Options:
           (loop (cdr ss))))))
 
 (define (run argv)
+  "Run the train subcommand with ARGV.
+
+Args:
+  argv: the arguments after the subcommand name.
+Returns: unspecified.
+PyTorch: none"
   (set! current-command "train")
   (call-with-values (lambda () (parse-options argv %spec))
     (lambda (opts pos)

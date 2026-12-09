@@ -20,6 +20,10 @@
   #:export (run help))
 
 (define (help)
+  "Print the export usage text.
+
+Returns: unspecified.
+PyTorch: none"
   (display "\
 Usage: boom export --model PATH --ckpt FILE [--merged DIR] [--adapter DIR]
 
@@ -70,6 +74,12 @@ Options:
       (cadr (cdr a0)))))
 
 (define (run argv)
+  "Run the export subcommand with ARGV.
+
+Args:
+  argv: the arguments after the subcommand name.
+Returns: unspecified.
+PyTorch: none"
   (set! current-command "export")
   (call-with-values (lambda () (parse-options argv %spec))
     (lambda (opts pos)

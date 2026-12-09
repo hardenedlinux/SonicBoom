@@ -46,6 +46,10 @@
   #:export (run help))
 
 (define (help)
+  "Print the eval usage text.
+
+Returns: unspecified.
+PyTorch: none"
   (display "\
 Usage: boom eval --model PATH --val FILE --out FILE [options]
 
@@ -841,6 +845,12 @@ The run is deterministic: no sampling and a fixed row order.
 ;;; --- run --------------------------------------------------------------------
 
 (define (run argv)
+  "Run the eval subcommand with ARGV.
+
+Args:
+  argv: the arguments after the subcommand name.
+Returns: unspecified.
+PyTorch: none"
   (set! current-command "eval")
   (call-with-values (lambda () (parse-options argv %spec))
     (lambda (opts pos)

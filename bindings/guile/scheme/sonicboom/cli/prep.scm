@@ -26,6 +26,10 @@
   #:export (run help))
 
 (define (help)
+  "Print the prep usage text.
+
+Returns: unspecified.
+PyTorch: none"
   (display "\
 Usage: boom prep --data FILE --tokenizer MODEL.gguf --out DIR [options]
 
@@ -205,6 +209,12 @@ Options:
             path (length all))))
 
 (define (run argv)
+  "Run the prep subcommand with ARGV.
+
+Args:
+  argv: the arguments after the subcommand name.
+Returns: unspecified.
+PyTorch: none"
   (set! current-command "prep")
   (call-with-values (lambda () (parse-options argv %spec))
     (lambda (opts pos)

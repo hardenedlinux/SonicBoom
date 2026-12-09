@@ -19,6 +19,10 @@
 (define %types '("q8_0" "q4_0" "q4_k_m" "q5_k_m"))
 
 (define (help)
+  "Print the quant usage text.
+
+Returns: unspecified.
+PyTorch: none"
   (display "\
 Usage: boom quant --in PATH --template FILE.gguf --type TYPE --out FILE.gguf
 
@@ -53,6 +57,12 @@ The output is deterministic: the same inputs produce the same bytes.
       path))
 
 (define (run argv)
+  "Run the quant subcommand with ARGV.
+
+Args:
+  argv: the arguments after the subcommand name.
+Returns: unspecified.
+PyTorch: none"
   (set! current-command "quant")
   (call-with-values (lambda () (parse-options argv %spec))
     (lambda (opts pos)

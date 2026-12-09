@@ -19,6 +19,10 @@
   #:export (run help))
 
 (define (help)
+  "Print the chat usage text.
+
+Returns: unspecified.
+PyTorch: none"
   (display "\
 Usage: boom chat --model FILE.gguf [options]
 
@@ -56,6 +60,12 @@ Commands while chatting: /exit or /quit ends the session.
   (list (cons "role" role) (cons "content" content)))
 
 (define (run argv)
+  "Run the chat subcommand with ARGV.
+
+Args:
+  argv: the arguments after the subcommand name.
+Returns: unspecified.
+PyTorch: none"
   (set! current-command "chat")
   (call-with-values (lambda () (parse-options argv %spec))
     (lambda (opts pos)
