@@ -30,6 +30,16 @@
             layer-base-names base-names tensor-shape tensor-present?
             load-base weight-zero))
 
+;; The model configuration a training or export run needs.
+;;
+;; It carries the architecture name, the structural sizes (hidden width,
+;; feed-forward width, layer count, query and key/value head counts, head
+;; dimension, vocabulary), the norm and RoPE constants, and the sources they
+;; came from: the model path and directory, the safetensors file, its tensor
+;; header, the GGUF metadata alist and the config.json alist. The accessors
+;; are named mcfg-FIELD; mcfg-q-width and mcfg-kv-width derive the fused
+;; query and key/value projection widths.
+;; PyTorch: none
 (define-record-type <mcfg>
   (make-mcfg arch hidden ff layers qh kvh hd vocab eps theta
              model-path model-dir safetensors header meta cfg-json)
@@ -51,13 +61,35 @@
   (meta mcfg-meta)
   (cfg-json mcfg-cfg-json))
 
-(define (mcfg-q-width c) (* (mcfg-qh c) (mcfg-hd c)))
-(define (mcfg-kv-width c) (* (mcfg-kvh c) (mcfg-hd c)))
+(define (mcfg-q-width c)
+  "Return the query projection width of model configuration C.
+
+It is the query head count times the head dimension.
+Args:
+  c: a model configuration.
+Returns: the query width as an exact integer.
+PyTorch: none"
+  (* (mcfg-qh c) (mcfg-hd c)))
+(define (mcfg-kv-width c)
+  "Return the key/value projection width of model configuration C.
+
+It is the key/value head count times the head dimension.
+Args:
+  c: a model configuration.
+Returns: the key/value width as an exact integer.
+PyTorch: none"
+  (* (mcfg-kvh c) (mcfg-hd c)))
 
 ;;; --- safetensors header -----------------------------------------------------
 
 (define (read-safetensors-header path)
-  "Read PATH's tensor table: an alist NAME -> (DTYPE SHAPE OFFSETS)."
+  "Read PATH's tensor table: an alist NAME -> (DTYPE SHAPE OFFSETS).
+
+The __metadata__ entry is dropped, leaving only tensor entries.
+Args:
+  path: a safetensors file.
+Returns: an alist describing each tensor.
+PyTorch: none"
   (call-with-input-file path
     (lambda (port)
       (let* ((len-bv (get-bytevector-n port 8))
@@ -78,15 +110,37 @@
                        obj)))))))
 
 (define (tensor-shape header name)
+  "Return the shape of tensor NAME in HEADER, or #f when absent.
+
+Args:
+  header: the alist from read-safetensors-header.
+  name: the tensor name.
+Returns: the shape list, or #f.
+PyTorch: none"
   (let ((e (assoc name header)))
     (and e (caddr e))))
 
 (define (tensor-present? header name)
+  "Return #t when tensor NAME appears in the safetensors HEADER.
+
+Args:
+  header: the alist from read-safetensors-header.
+  name: the tensor name.
+Returns: a boolean.
+PyTorch: none"
   (and (assoc name header) #t))
 
 ;;; --- paths ------------------------------------------------------------------
 
 (define (find-sibling-gguf dir)
+  "Return a .gguf file inside DIR, or #f when there is none.
+
+When several are present the alphabetically first is chosen, so the choice is
+deterministic.
+Args:
+  dir: the directory to scan.
+Returns: a path string, or #f.
+PyTorch: none"
   (let ((names (filter (lambda (n) (ends-with? n ".gguf"))
                        (scandir dir))))
     (and (pair? names)
@@ -151,7 +205,13 @@ was found (pass --gguf)" key))))
 
 GGUF-PATH is the metadata source; when absent, a sibling `*.gguf' is used,
 then a sibling config.json.  DEF-PATH optionally supplies a model definition
-whose :config overrides the structural fields."
+whose :config overrides the structural fields.
+Args:
+  path: a safetensors file or a directory holding one.
+  gguf-path: the GGUF metadata source, or #f.
+  def-path: an optional model definition file.
+Returns: an <mcfg> record checked against the tensor shapes.
+PyTorch: none"
   (let* ((st (safetensors-in-dir path))
          (safetensors (if st st path))
          (dir (path-dirname safetensors)))
@@ -272,6 +332,14 @@ supported" safetensors))
 ;;; --- base tensor layout -----------------------------------------------------
 
 (define (layer-base-names i)
+  "Return the base tensor names of decoder layer I, in forward order.
+
+The order is the input norm, the query, key, value and output projections with
+their biases, then the post-attention norm and the three MLP weights.
+Args:
+  i: the zero-based layer index.
+Returns: a list of twelve tensor names.
+PyTorch: none"
   (let ((p (format #f "model.layers.~a." i)))
     (list (string-append p "input_layernorm.weight")
           (string-append p "self_attn.q_proj.weight")
@@ -287,16 +355,34 @@ supported" safetensors))
           (string-append p "mlp.down_proj.weight"))))
 
 (define (base-names c)
+  "Return every frozen weight name of configuration C, in load order.
+
+The order is the token embedding, the layers in order, then the final norm.
+Args:
+  c: a model configuration.
+Returns: a list of tensor names.
+PyTorch: none"
   (append (list "model.embed_tokens.weight")
           (append-map layer-base-names (iota (mcfg-layers c)))
           (list "model.norm.weight")))
 
 (define (weight-zero shape)
+  "Return a float32 zero tensor of SHAPE.
+
+It stands in for a projection bias the checkpoint does not have.
+Args:
+  shape: the tensor shape list.
+Returns: a zero ctensor.
+PyTorch: none"
   (make-ctensor 'float32 shape (make-list (shape-numel shape) 0)))
 
 (define (load-base c)
-  "Load the frozen weights in base-names order as float32 ctensors.  A
-projection bias the checkpoint does not have (Llama-style) is zero."
+  "Load the frozen weights in base-names order as float32 ctensors.
+A projection bias the checkpoint does not have (Llama-style) is zero.
+Args:
+  c: a model configuration.
+Returns: a list of float32 ctensors.
+PyTorch: none"
   (let ((store (load-model (mcfg-safetensors c) #:convert-to-f32? #t)))
     (map (lambda (name)
            (if (tensor-present? (mcfg-header c) name)
