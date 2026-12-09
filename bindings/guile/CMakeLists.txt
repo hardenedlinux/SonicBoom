@@ -578,8 +578,13 @@ if(GUILE_EXECUTABLE)
   # `boom' — the command line. The build tree gets build/bin/boom, which
   # resolves the Scheme modules and libsonicboom.so from its own location; the
   # install prefix gets bin/boom plus the modules under share/guile/site/3.0.
+  # The modules are mirrored into <build>/share/guile/site/3.0 so the build
+  # tree has the install layout whatever its depth (the quality gate builds
+  # under .quality/build/), and boom-cli-smoke exercises the same resolution
+  # path an installed boom uses.
   set(BOOM_CLI ${CMAKE_CURRENT_SOURCE_DIR}/bin/boom)
   set(BOOM_BUILD_BIN ${CMAKE_BINARY_DIR}/bin/boom)
+  set(BOOM_BUILD_SCHEME ${CMAKE_BINARY_DIR}/share/guile/site/3.0)
   add_custom_command(
     OUTPUT ${BOOM_BUILD_BIN}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/bin
@@ -587,7 +592,14 @@ if(GUILE_EXECUTABLE)
     COMMAND chmod +x ${BOOM_BUILD_BIN}
     DEPENDS ${BOOM_CLI}
     COMMENT "Placing boom in the build tree")
+  add_custom_target(boom-scheme ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${BOOM_BUILD_SCHEME}
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            ${CMAKE_CURRENT_SOURCE_DIR}/scheme/sonicboom
+            ${BOOM_BUILD_SCHEME}/sonicboom
+    COMMENT "Mirroring the Guile modules into the build tree")
   add_custom_target(boom-cli ALL DEPENDS ${BOOM_BUILD_BIN})
+  add_dependencies(boom-cli boom-scheme)
 
   # boom-cli-smoke runs the build-tree command line the way a user does, with
   # no LD_LIBRARY_PATH and no GUILE_LOAD_PATH in the environment: the wrapper
