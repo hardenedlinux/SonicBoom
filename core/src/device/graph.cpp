@@ -2252,8 +2252,11 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode) {
       if (sh.back() > 0) rows = total / sh.back();
     }
     if (rows <= 0) continue;
+    // cross_entropy_bwd_dev asks for the row losses plus a 16-byte tail that
+    // holds the labelled-row count; the other kernels ask for rows floats.
     const std::uint64_t bytes =
-        static_cast<std::uint64_t>(rows) * sizeof(float);
+        static_cast<std::uint64_t>(rows) * sizeof(float) +
+        (n.op == OpKind::CrossEntropyBwd ? 16 : 0);
     const std::uint64_t h = planner::device::acquire(bytes);
     if (h != 0) planner::device::release(h, bytes);
   }

@@ -750,20 +750,28 @@ std::string string_attr(const GraphNodeDesc& node, std::string_view name,
 // Cross-entropy forward: mean over rows of -log softmax(logits)[target].
 float cross_entropy_loss(const float* logits, const std::int32_t* targets,
                          std::int64_t rows, std::int64_t cols) {
+  // A negative target is ignore_index (-100); an out-of-range one is treated
+  // the same way. Ignored rows add no loss and are left out of the mean's
+  // denominator (at least one, so an all-ignored batch yields 0). With every
+  // row labelled the result is the plain mean over rows, as before.
+  std::int64_t valid = 0;
+  for (std::int64_t r = 0; r < rows; ++r)
+    if (targets[r] >= 0 && targets[r] < cols) ++valid;
+  if (valid == 0) return 0.0f;
   double total = 0.0;
   for (std::int64_t r = 0; r < rows; ++r) {
     const float* x = logits + r * cols;
+    const std::int64_t t = targets[r];
+    if (t < 0 || t >= cols) continue;
     double max = -std::numeric_limits<double>::infinity();
     for (std::int64_t c = 0; c < cols; ++c)
       max = std::max(max, static_cast<double>(x[c]));
     double sum = 0.0;
     for (std::int64_t c = 0; c < cols; ++c)
       sum += std::exp(static_cast<double>(x[c]) - max);
-    const std::int64_t t = targets[r];
-    if (t < 0 || t >= cols) continue;
     total += -(static_cast<double>(x[t]) - max - std::log(sum));
   }
-  return static_cast<float>(rows > 0 ? total / static_cast<double>(rows) : 0.0);
+  return static_cast<float>(total / static_cast<double>(valid));
 }
 
 // --- node dispatch ----------------------------------------------------------

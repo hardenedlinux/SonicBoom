@@ -524,6 +524,124 @@ int main() {
     check(c, rel <= 1e-3f, "cross_entropy_bwd grad-check <= 1e-3");
   }
 
+  // -------------------------------------------- cross-entropy, ignore_index --
+  {
+    // Negative targets are the ignore_index (-100) convention: the row adds
+    // no loss and no gradient, and the mean divides by the labelled rows only.
+    Rng r6;
+    const std::size_t rows = 6, cols = 11;
+    std::vector<float> logits = rnd(rows * cols, -2.0f, 2.0f, r6);
+    std::vector<std::int32_t> targets(rows);
+    for (std::size_t r = 0; r < rows; ++r)
+      targets[r] = (r % 3 == 1) ? -100
+                                : static_cast<std::int32_t>(r6.next() % cols);
+    std::vector<float> dlogits(rows * cols), hlogits(rows * cols);
+    float device_loss = 0.0f;
+    check(c, sonicboom::training::cuda::cross_entropy_bwd(
+                 logits, targets, static_cast<int64_t>(rows),
+                 static_cast<int64_t>(cols), dlogits, &device_loss),
+          "masked cross_entropy_bwd device run");
+    const float host_loss = sonicboom::training::cross_entropy_bwd_f32(
+        logits.data(), targets.data(), static_cast<int64_t>(rows),
+        static_cast<int64_t>(cols), hlogits.data());
+
+    const std::vector<double> lg64 = as_double(logits);
+    // Independent masked reference (different loop order from the host op).
+    double ref_total = 0.0;
+    std::int64_t valid = 0;
+    for (std::size_t r = 0; r < rows; ++r) {
+      if (targets[r] < 0) continue;
+      ++valid;
+      double mx = -INFINITY;
+      for (std::size_t cc = 0; cc < cols; ++cc)
+        mx = std::max(mx, lg64[r * cols + cc]);
+      double sum = 0.0;
+      for (std::size_t cc = 0; cc < cols; ++cc)
+        sum += std::exp(lg64[r * cols + cc] - mx);
+      ref_total += -(lg64[r * cols + static_cast<std::size_t>(targets[r])] -
+                     mx - std::log(sum));
+    }
+    const double ref_loss = ref_total / static_cast<double>(valid);
+    std::vector<double> ref(lg64.size(), 0.0);
+    for (std::size_t r = 0; r < rows; ++r) {
+      if (targets[r] < 0) continue;  // stays zero
+      double mx = -INFINITY;
+      for (std::size_t cc = 0; cc < cols; ++cc)
+        mx = std::max(mx, lg64[r * cols + cc]);
+      double sum = 0.0;
+      for (std::size_t cc = 0; cc < cols; ++cc)
+        sum += std::exp(lg64[r * cols + cc] - mx);
+      for (std::size_t cc = 0; cc < cols; ++cc) {
+        double p = std::exp(lg64[r * cols + cc] - mx) / sum;
+        if (cc == static_cast<std::size_t>(targets[r])) p -= 1.0;
+        ref[r * cols + cc] = p / static_cast<double>(valid);
+      }
+    }
+    const float dev_err = max_abs(ref, dlogits);
+    const float host_err = max_abs(ref, hlogits);
+    const float loss_err = std::fabs(device_loss - static_cast<float>(ref_loss));
+    const float host_loss_err =
+        std::fabs(host_loss - static_cast<float>(ref_loss));
+    std::printf("masked ce: device %.3e host %.3e loss %.3e (host %.3e)\n",
+                dev_err, host_err, loss_err, host_loss_err);
+    check(c, dev_err <= 1e-5f, "masked ce device <= 1e-5");
+    check(c, host_err <= 1e-5f, "masked ce host <= 1e-5");
+    check(c, loss_err <= 1e-5f, "masked ce loss <= 1e-5");
+    check(c, host_loss_err <= 1e-5f, "masked ce host loss <= 1e-5");
+    // Device determinism: a second run is bit-identical.
+    std::vector<float> dlogits2(rows * cols);
+    float loss2 = 0.0f;
+    check(c, sonicboom::training::cuda::cross_entropy_bwd(
+                 logits, targets, static_cast<int64_t>(rows),
+                 static_cast<int64_t>(cols), dlogits2, &loss2),
+          "masked ce second device run");
+    check(c, dlogits2 == dlogits && loss2 == device_loss,
+          "masked ce device is bit-deterministic");
+
+    // All rows ignored: loss 0, every gradient 0.
+    std::vector<std::int32_t> none(rows, -100);
+    std::vector<float> dz(rows * cols, 1.0f), hz(rows * cols, 1.0f);
+    float zero_loss = 1.0f;
+    check(c, sonicboom::training::cuda::cross_entropy_bwd(
+                 logits, none, static_cast<int64_t>(rows),
+                 static_cast<int64_t>(cols), dz, &zero_loss),
+          "all-ignored ce device run");
+    const float host_zero_loss = sonicboom::training::cross_entropy_bwd_f32(
+        logits.data(), none.data(), static_cast<int64_t>(rows),
+        static_cast<int64_t>(cols), hz.data());
+    check(c, zero_loss == 0.0f && host_zero_loss == 0.0f,
+          "all-ignored ce loss is 0");
+    check(c, std::all_of(dz.begin(), dz.end(), [](float v) { return v == 0.0f; }),
+          "all-ignored ce gradient is 0 (device)");
+    check(c, std::all_of(hz.begin(), hz.end(), [](float v) { return v == 0.0f; }),
+          "all-ignored ce gradient is 0 (host)");
+
+    // Finite differences of the masked objective.
+    auto masked_loss = [&](const std::vector<double>& lv) {
+      double tot = 0.0;
+      std::int64_t v = 0;
+      for (std::size_t r = 0; r < rows; ++r) {
+        if (targets[r] < 0) continue;
+        ++v;
+        double mx = -INFINITY;
+        for (std::size_t cc = 0; cc < cols; ++cc)
+          mx = std::max(mx, lv[r * cols + cc]);
+        double sum = 0.0;
+        for (std::size_t cc = 0; cc < cols; ++cc)
+          sum += std::exp(lv[r * cols + cc] - mx);
+        tot += -(lv[r * cols + static_cast<std::size_t>(targets[r])] - mx -
+                 std::log(sum));
+      }
+      return tot / static_cast<double>(v);
+    };
+    std::vector<double> num(dlogits.size());
+    for (std::size_t i = 0; i < num.size(); ++i)
+      num[i] = fd_grad(masked_loss, lg64, i, kH);
+    const float rel = max_rel(as_double(dlogits), num);
+    std::printf("masked ce: grad-check %.3e\n", rel);
+    check(c, rel <= 1e-3f, "masked ce grad-check <= 1e-3");
+  }
+
   // ----------------------------------------------------------- RMSNorm bwd --
   {
     Rng r5;

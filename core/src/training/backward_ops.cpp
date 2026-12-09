@@ -64,26 +64,37 @@ void softmax_bwd_f32(const float* Y, const float* dY, int64_t rows,
 
 float cross_entropy_bwd_f32(const float* logits, const int32_t* targets,
                             int64_t rows, int64_t cols, float* dlogits) {
+  // A negative target is ignore_index (-100): no loss, zero gradient, and the
+  // row is left out of the mean's denominator. With every row labelled the
+  // denominator is `rows` and the arithmetic is unchanged.
+  int64_t valid = 0;
+  for (int64_t r = 0; r < rows; ++r)
+    if (targets[r] >= 0 && targets[r] < cols) ++valid;
+  const double denom = static_cast<double>(valid > 0 ? valid : 1);
   double total = 0.0;
   for (int64_t r = 0; r < rows; ++r) {
     const float* x = logits + r * cols;
     float* dx = dlogits + r * cols;
+    const int64_t t = targets[r];
+    if (t < 0 || t >= cols) {
+      for (int64_t c = 0; c < cols; ++c) dx[c] = 0.0f;
+      continue;
+    }
     double max = -INFINITY;
     for (int64_t c = 0; c < cols; ++c)
       max = std::fmax(max, static_cast<double>(x[c]));
     double sum = 0.0;
     for (int64_t c = 0; c < cols; ++c)
       sum += std::exp(static_cast<double>(x[c]) - max);
-    const int64_t t = targets[r];
     total += -(static_cast<double>(x[t]) - max - std::log(sum));
     for (int64_t c = 0; c < cols; ++c) {
       double p = std::exp(static_cast<double>(x[c]) - max) / sum;
       if (c == t)
         p -= 1.0;
-      dx[c] = static_cast<float>(p / static_cast<double>(rows));
+      dx[c] = static_cast<float>(p / denom);
     }
   }
-  return static_cast<float>(total / static_cast<double>(rows));
+  return static_cast<float>(total / denom);
 }
 
 void rmsnorm_bwd_f32(const float* x, const float* w, const float* dY,

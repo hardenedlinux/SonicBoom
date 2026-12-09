@@ -127,19 +127,43 @@ __global__ void softmax_bwd_kernel(const float* __restrict__ Y,
 
 // --- cross-entropy ----------------------------------------------------------
 
+// The number of labelled rows (target >= 0), the denominator the mean
+// cross-entropy uses. One block, fixed reduction tree, so the count is
+// deterministic for a given target vector.
+__global__ void ce_count_kernel(const int32_t* __restrict__ targets,
+                                int32_t* __restrict__ out, int64_t rows) {
+  __shared__ double sh[kBlock];
+  double c = 0.0;
+  for (int64_t r = threadIdx.x; r < rows; r += blockDim.x)
+    c += targets[r] >= 0 ? 1.0 : 0.0;
+  const double valid = block_reduce(c, sh, AddOp{});
+  if (threadIdx.x == 0) out[0] = static_cast<int32_t>(valid);
+}
+
 // One block per row: the row's loss goes to `row_loss`, its gradient to
-// dlogits (already divided by the number of rows).
+// dlogits (already divided by the number of labelled rows). A negative target
+// is ignore_index (-100): the row adds no loss and its gradient is zero.
 __global__ void ce_row_kernel(const float* __restrict__ logits,
                               const int32_t* __restrict__ targets,
                               float* __restrict__ dlogits,
-                              float* __restrict__ row_loss, int64_t rows,
-                              int64_t cols) {
+                              float* __restrict__ row_loss,
+                              const int32_t* __restrict__ valid_count,
+                              int64_t rows, int64_t cols) {
   __shared__ double sh_max[kBlock];
   __shared__ double sh_sum[kBlock];
   const int64_t r = blockIdx.x;
   const float* x = logits + r * cols;
   float* dx = dlogits + r * cols;
   const int32_t t = targets[r];
+
+  // Uniform across the block, before any barrier: an ignored row writes its
+  // zero fill and returns.
+  if (t < 0) {
+    if (threadIdx.x == 0) row_loss[r] = 0.0f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+      dx[c] = 0.0f;
+    return;
+  }
 
   double m = -INFINITY;
   for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
@@ -157,7 +181,9 @@ __global__ void ce_row_kernel(const float* __restrict__ logits,
     row_loss[r] =
         static_cast<float>(-(static_cast<double>(x[t]) - m - log(sum)));
 
-  const double inv_rows = 1.0 / static_cast<double>(rows);
+  const int32_t valid = *valid_count;
+  const double inv_rows =
+      1.0 / static_cast<double>(valid > 0 ? valid : 1);
   for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
     double p = exp(static_cast<double>(x[c]) - m) / sum;
     if (c == t)
@@ -169,14 +195,18 @@ __global__ void ce_row_kernel(const float* __restrict__ logits,
 // Deterministic reduction of the per-row losses: one block, ascending strided
 // slices, fixed shared-memory tree.
 __global__ void ce_sum_kernel(const float* __restrict__ row_loss,
+                              const int32_t* __restrict__ valid_count,
                               float* __restrict__ loss, int64_t rows) {
   __shared__ double sh[kBlock];
   double s = 0.0;
   for (int64_t r = threadIdx.x; r < rows; r += blockDim.x)
     s += static_cast<double>(row_loss[r]);
   const double total = block_reduce(s, sh, AddOp{});
-  if (threadIdx.x == 0)
-    loss[0] = static_cast<float>(total / static_cast<double>(rows));
+  if (threadIdx.x == 0) {
+    const int32_t valid = *valid_count;
+    loss[0] = static_cast<float>(
+        total / static_cast<double>(valid > 0 ? valid : 1));
+  }
 }
 
 // --- RMSNorm backward -------------------------------------------------------
@@ -355,18 +385,25 @@ bool cross_entropy_bwd_dev(std::uint64_t loss, std::uint64_t dlogits,
   if (rows <= 0 || cols <= 0 || loss == 0 || dlogits == 0 || logits == 0 ||
       targets == 0)
     return false;
+  // rows floats for the per-row losses, then one int32 for the labelled-row
+  // count (kept 16-byte aligned so the same pool block serves both).
   const std::uint64_t scratch_bytes =
-      static_cast<std::uint64_t>(rows) * sizeof(float);
+      static_cast<std::uint64_t>(rows) * sizeof(float) + 16;
   const std::uint64_t scratch = planner::device::acquire(scratch_bytes);
   if (!scratch)
     return false;
+  int32_t* valid_count = reinterpret_cast<int32_t*>(
+      scratch + static_cast<std::uint64_t>(rows) * sizeof(float));
   const cudaStream_t s = cur_stream();
+  ce_count_kernel<<<1, kBlock, 0, s>>>(
+      reinterpret_cast<const int32_t*>(targets), valid_count, rows);
   ce_row_kernel<<<rows, kBlock, 0, s>>>(
       reinterpret_cast<const float*>(logits),
       reinterpret_cast<const int32_t*>(targets),
       reinterpret_cast<float*>(dlogits), reinterpret_cast<float*>(scratch),
-      rows, cols);
+      valid_count, rows, cols);
   ce_sum_kernel<<<1, kBlock, 0, s>>>(reinterpret_cast<const float*>(scratch),
+                                     valid_count,
                                      reinterpret_cast<float*>(loss), rows);
   const bool good = ok();
   // The scratch returns to the pool after the reduction has finished; the
@@ -549,8 +586,9 @@ bool cross_entropy_bwd(std::span<const float> logits,
   if (logits.size() != n || targets.size() != static_cast<std::size_t>(rows) ||
       dlogits.size() != n)
     return false;
+  // Negative targets are ignore_index; only real out-of-range ids are invalid.
   for (int32_t t : targets)
-    if (t < 0 || t >= cols)
+    if (t >= cols)
       return false;
 
   DevBuf x(bytes_of(n, sizeof(float))), t(bytes_of(targets.size(), sizeof(int32_t))),
@@ -667,8 +705,10 @@ bool embedding_bwd(std::span<const int32_t> tokens, std::span<const float> dY,
       dY.size() != static_cast<std::size_t>(rows * dim) ||
       dW.size() != static_cast<std::size_t>(vocab * dim))
     return false;
+  // A negative token id (ignore_index) simply matches no vocabulary row, the
+  // same as embedding_bwd_f32; only real out-of-range ids are invalid.
   for (int32_t t : tokens)
-    if (t < 0 || t >= vocab)
+    if (t >= vocab)
       return false;
 
   const std::uint64_t tb = bytes_of(tokens.size(), sizeof(int32_t));
