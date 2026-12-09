@@ -402,13 +402,8 @@ The run is deterministic: no sampling and a fixed row order.
        bv (* 4 i) (if (<= i pos) 0.0 -1e9)))
     (bytevector->ctensor 'float32 (list 1 1 l) bv)))
 
-(define (zero-cache c l)
-  (let ((hd (mcfg-hd c)))
-    (bytevector->ctensor 'float32 (list 2 l hd)
-                         (make-bytevector (* 4 2 l hd) 0))))
-
 (define (body-inputs c l)
-  (let ((hd (mcfg-hd c)) (qw (q-width c)) (n (mcfg-layers c)))
+  (let ((hd (mcfg-hd c)) (kvh (mcfg-kvh c)) (qw (q-width c)) (n (mcfg-layers c)))
     (append (list (list 'ids 'int32 (list 1))
                   (list 'cos 'float32 (list 1 qw))
                   (list 'sin 'float32 (list 1 qw))
@@ -417,8 +412,8 @@ The run is deterministic: no sampling and a fixed row order.
              (lambda (i)
                (let ((k (string->symbol (string-append "ck" (number->string i))))
                      (v (string->symbol (string-append "cv" (number->string i)))))
-                 (list (list k 'float32 (list 2 l hd))
-                       (list v 'float32 (list 2 l hd)))))
+                 (list (list k 'float32 (list kvh l hd))
+                       (list v 'float32 (list kvh l hd)))))
              (iota n)))))
 
 (define (make-body-proc c l)
