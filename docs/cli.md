@@ -26,6 +26,7 @@ Run `boom --help` for the command list, `boom help COMMAND` or
 | `prep`    | tokenize ChatML JSONL into training shards |
 | `train`   | LoRA fine-tune, then export merged weights or an adapter |
 | `export`  | merge a checkpoint into base weights or write an adapter |
+| `prune`   | shrink the vocabulary to a corpus, losslessly |
 | `eval`    | deterministic greedy evaluation over ChatML JSONL |
 | `quant`   | quantize safetensors into a GGUF file |
 | `tune`    | forward arguments to `sb-tune` |
@@ -95,6 +96,7 @@ per-block activation checkpointing keeping the 0.5B case inside an 8 GB card.
 | `--resume PATH` | continue from a checkpoint |
 | `--export-merged DIR` | write merged weights after checking logits |
 | `--export-adapter DIR` | write a PEFT adapter |
+| `--dtype TYPE` | storage for `--export-merged`: `f32` (default) or `bf16` |
 
 A run stopped and resumed from its checkpoint continues byte-identically: the
 checkpoint carries the optimizer state and the data-order position, and the
@@ -112,6 +114,39 @@ or both. At least one of `--merged` and `--adapter` is required.
 | `--merged DIR` | write `merged.safetensors`, `model.safetensors` and the description, after a logits check |
 | `--adapter DIR` | write `adapter_model.safetensors` and `adapter_config.json` |
 | `--lora r=N,alpha=M` | rank/alpha (default: the checkpoint's rank, alpha = 2·rank) |
+| `--dtype TYPE` | storage for `--merged`: `f32` (default) or `bf16` |
+
+`--dtype bf16` stores the merged weights as BF16 with IEEE round-to-nearest-even
+and sets `torch_dtype` in `config.json` to `bfloat16`. The merged export writes
+`model.safetensors` as the single weight file (no duplicate copy) and copies
+the base model's Hugging Face tokenizer files next to it.
+
+## `boom prune`
+
+Shrinks a model's vocabulary to the tokens a ChatML JSONL corpus actually
+uses. The retained set is the 256 byte-level base tokens, every special token,
+every token the corpus produces, and every merge-tree ancestor of a kept
+token; every merge whose operands and result all survive is kept in its
+original priority order. New ids are the retained original ids in ascending
+order, a bijection, so the embedding and an untied output head are sliced row
+for row and the corpus still tokenizes to the same pieces under the new ids.
+
+| Option | Meaning |
+|--------|---------|
+| `--model DIR` | merged model directory (`model.safetensors`, `config.json`) (required) |
+| `--out DIR` | new directory for the pruned model; must not exist (required) |
+| `--tokenizer GGUF` | template GGUF supplying the vocabulary (default: `DIR/tokenizer_source.txt`, then `DIR`'s only GGUF) |
+| `--target-vocab N` | final size, rounded up to a multiple of 256 and to the required closure |
+| `--dtype TYPE` | storage of `model.safetensors`: `bf16` (default) or `f32` |
+| `CORPUS...` | one or more ChatML JSONL files |
+
+`--out` receives `model.safetensors`, `config.json` with the new
+`vocab_size`, the complete pruned Hugging Face tokenizer (`vocab.json`,
+`merges.txt`, `tokenizer.json`, `tokenizer_config.json`,
+`special_tokens_map.json`) and `vocab_remap.json`, whose `new_to_old` array
+maps every new id back to its original id. The command retokenizes every
+corpus row and refuses to write if any id moved. The output is deterministic:
+the same inputs produce the same bytes.
 
 ## `boom quant`
 
@@ -120,6 +155,14 @@ a merged model directory (`model.safetensors` or `merged.safetensors`) or a
 safetensors file; `--template` is a base GGUF of the same architecture, whose
 metadata and tensor names the output follows. Every template tensor must map
 to a checkpoint tensor — an unknown name is an error, not a guess.
+
+When `--in` is a directory written by `boom prune`, the `vocab_remap.json`
+beside the safetensors renumbers the template's tokenizer: `tokens`,
+`token_type`, `scores` and the surviving `merges` are selected in the new
+order, the special-token ids and any `*.vocab_size` value are rewritten, and
+`token_embd.weight` / `output.weight` take the pruned vocabulary dimension.
+The resulting GGUF carries the pruned vocabulary; no `--template` edit is
+needed.
 
 | Option | Meaning |
 |--------|---------|
