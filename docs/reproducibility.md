@@ -15,6 +15,12 @@ same: the SonicBoom version, the machine and its GPU, and the warm-up table.
   function of the model and the prompt length, so with the same version, the
   same machine and the same input the output is still the same every run.
 - Continuing a session, as described under [Continuing a session](#continuing-a-session).
+- Training and model conversion: with the same version, machine, base
+  weights, shards and seed, `boom train` is deterministic, and a run resumed
+  with `--resume` produces the same checkpoint an uninterrupted run would.
+  `boom export` (including the BF16 round-to-nearest-even storage),
+  `boom prune` and `boom quant` produce byte-identical files for the same
+  inputs. See [Training and fine-tuning](training.md).
 
 ## The warm-up table
 

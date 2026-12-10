@@ -205,12 +205,22 @@ The same calls are available from C (`boom_llm_*` in
 
 `boom`, built at `build/bin/boom` and installed to `bin/boom`, needs no
 environment variables and no Python. It runs the full pipeline — prepare
-ChatML JSONL, LoRA fine-tune, merge, quantize to GGUF, evaluate — and then
-chats with or serves the result:
+ChatML JSONL, LoRA fine-tune, merge (float32 or bfloat16), prune the
+vocabulary to the corpus, quantize to GGUF, evaluate — and then chats with or
+serves the result:
 
 ```sh
 build/bin/boom chat --model models/qwen2.5-7b-instruct-1m-q4_k_m.gguf
 build/bin/boom serve --model models/qwen2.5-7b-instruct-1m-q4_k_m.gguf --port 8000
+
+build/bin/boom prep  --data train.jsonl --val val.jsonl \
+  --tokenizer base.gguf --out shards
+build/bin/boom train --model model.safetensors --shards shards \
+  --export-merged merged
+build/bin/boom prune --model merged --tokenizer base.gguf \
+  --out pruned corpus.jsonl
+build/bin/boom quant --in pruned --template base.gguf \
+  --type q4_k_m --out model-q4_k_m.gguf
 ```
 
 Every subcommand is documented in [docs/cli.md](docs/cli.md).

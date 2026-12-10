@@ -9,6 +9,37 @@ This guide covers the traced training API in the Guile binding. It is the API
 the binding's own training tests use; a complete LoRA fine-tune of a 0.5B
 decoder runs with it on an 8 GB card.
 
+## The `boom train` command line
+
+The `boom` command builds the Python-free end-to-end path — `prep`, `train`,
+`export`, `prune`, `quant` — on this API and adds the data, schedule and
+checkpoint machinery a reproducible fine-tune needs. The option tables are in
+[The `boom` command line](cli.md); the semantics are:
+
+- `boom prep` tokenizes ChatML JSONL into length-bucketed shards. System and
+  user turns and padding are masked with -100, so the loss is computed over
+  the assistant reply and its end-of-sequence token alone. A row longer than
+  the largest bucket is dropped whole, never truncated.
+- `boom train` LoRA-fine-tunes a Qwen2/Llama-layout model with the step graph
+  compiled once and replayed. Per-block activation checkpointing is on by
+  default and keeps the 0.5B case (576-token sequences, rank 16) inside an
+  8 GB card. Training GEMMs use TF32 (`--precision tf32`, the default) with a
+  deterministic reduction order, or `--precision strict` for full float32.
+  The learning rate follows a linear warmup and a cosine decay to `--min-lr`
+  across the planned steps; `--grad-accum` micro-batches make one macro-step.
+  AdamW, global-norm gradient clipping, a data-order seed and periodic
+  checkpoints (`--save-every-epoch`, `--save-every-steps`) are part of the
+  command.
+- A run stopped and resumed with `--resume` continues byte-identically: the
+  checkpoint carries the optimizer state and the data-order position, and the
+  result is the same file an uninterrupted run produces.
+- `boom export --merged DIR --dtype bf16` merges the adapter into the base
+  weights and stores them as BF16 with IEEE round-to-nearest-even (the default
+  is `f32`), as a single `model.safetensors`, and copies the base model's
+  Hugging Face tokenizer files next to it.
+- `boom prune` shrinks the vocabulary to the corpus losslessly; `boom quant`
+  writes the GGUF. Both are deterministic and need no Python.
+
 ## How a training step is built
 
 The tracer records every operation performed on symbolic tensors. Inside a
@@ -162,14 +193,16 @@ its weights are read-only inputs.
 
 ## Limits
 
-- **float32 only.** The training tensors are float32; there is no bf16
-  compute path yet.
+- **float32 compute.** The training tensors are float32; training GEMMs may
+  run as TF32 (`--precision tf32`) or strict float32, and there is no bf16
+  compute path. BF16 is a storage format for the exported merged weights only.
 - **Activation checkpointing costs a second forward pass.** It is written
   explicitly in the traced step (see above), which keeps the graph one compiled
   segment.
-- **Optimizers are per-op graph nodes.** There is no LR scheduler object; a
-  schedule is delivered as a learning-rate tensor or by rebuilding the step
-  with a new attribute.
+- **Optimizers are per-op graph nodes.** There is no LR scheduler object at
+  the traced level; `boom train` computes the warmup/cosine schedule and
+  passes each step's learning rate. A traced caller delivers a schedule as a
+  learning-rate tensor or by rebuilding the step with a new attribute.
 - **`conv1d` has no backward yet.** It is a TTS-only forward op; decoder
   fine-tuning does not use it.
 
