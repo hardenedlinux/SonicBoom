@@ -16,7 +16,7 @@
 
 ;; Kept equal to the CMake project VERSION; `boom version' also prints the
 ;; library's build fingerprint, which is what identifies a build.
-(define %version "0.1.2")
+(define %version "0.1.3")
 
 (define %commands
   '(("chat"    "interactive chat with a GGUF model")

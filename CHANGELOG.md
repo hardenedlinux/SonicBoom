@@ -4,6 +4,57 @@ All notable changes to SonicBoom are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] — 2026-12-10
+
+### Added
+
+- **`boom`, a zero-environment command line.** One entry point for the whole
+  pipeline: `chat`, `serve`, `prep`, `train`, `export`, `prune`, `quant`,
+  `eval`, `tune`, `version`, `help`. The POSIX-sh launcher derives its prefix
+  from its own path and exports `GUILE_LOAD_PATH`, `LD_LIBRARY_PATH` and
+  `GUILE_AUTO_COMPILE` to the Guile child only, so an installed or extracted
+  tree runs without setting any variable. `boom COMMAND --help` and
+  `boom help COMMAND` work for every subcommand.
+- **Python-free, reproducible LoRA fine-tuning.** A deterministic TF32
+  training GEMM profile, per-block activation checkpointing (fine-tuning a
+  rank-16 adapter at sequence length 576 on an 8 GB RTX 3050), masked
+  cross-entropy with `ignore_index=-100`, token-weighted gradient
+  accumulation, warmup/cosine/constant schedules, and byte-identical
+  `--resume`. `boom export --merged DIR --dtype bf16` merges the adapter and
+  rounds to BF16 with IEEE round-to-nearest-even, writing a single
+  `model.safetensors` plus the complete Hugging Face tokenizer.
+- **Lossless vocabulary pruning.** `boom prune` keeps the GPT-2 byte alphabet,
+  every special token, every corpus token and every merge-tree ancestor,
+  renumbers the retained ids and slices the embedding/tied head, so a corpus
+  that uses a small corner of a 151,936-token vocabulary can ship a
+  4,096-token model with identical tokenization. Deterministic; writes the
+  pruned HF tokenizer and `vocab_remap.json`.
+- **Native quantizers and a GGUF v3 writer.** Q8_0, Q4_0, Q5_0, Q4_K, Q5_K and
+  Q6_K reference quantizers and a streaming GGUF writer, exposed as
+  `boom_gguf_quantize`; `boom quant` converts safetensors to GGUF against a
+  template tokenizer and, when `vocab_remap.json` is present, renumbers the
+  tokenizer tables and slices the embedding/output rows to the pruned
+  vocabulary. Byte-identical run to run.
+- **qwen35 dense hybrids.** Model loading through model definitions, the Qwen
+  chat family with the Qwen3.5 thinking-off template, and per-pair YaRN
+  magnitude (`mscale`) for partial-RoPE configurations.
+- **Synchronous strict model unload.** `boom_llm_model_unload` releases the
+  GGUF buffer, host pins and device weights synchronously and refuses while a
+  session is live, for callers that switch models per task.
+
+### Fixed
+
+- The `[threadpool-prof]` stderr line is gone.
+- `boom eval` stops GGUF generations at EOS and detokenizes them; merged KV
+  cache shapes and spot-adapter indexing are correct.
+- The CLI reads text files to EOF, accepts optional integer options, reports a
+  failing subcommand by name, and locates `libsonicboom.so` by file rather
+  than directory; the build mirrors the Guile modules into the build tree so
+  the smoke tests and the installed `bin/boom` load them.
+- The shipped library searches NVIDIA's standard CUDA installation locations.
+- The quantizer validates the source element size and covers every GGUF type
+  in its switch.
+
 ## [0.1.2] — 2026-12-08
 
 ### Fixed
