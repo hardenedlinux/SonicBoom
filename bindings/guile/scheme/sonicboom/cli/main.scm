@@ -26,6 +26,7 @@
     ("export"  "merge a checkpoint into base weights or write an adapter")
     ("eval"    "batch greedy evaluation over ChatML JSONL")
     ("quant"   "quantize safetensors to a GGUF file")
+    ("prune"   "shrink the vocabulary to a corpus, losslessly")
     ("tune"    "forward arguments to sb-tune")
     ("version" "print version and build fingerprint")))
 

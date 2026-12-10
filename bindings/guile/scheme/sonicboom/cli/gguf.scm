@@ -14,6 +14,7 @@
   #:use-module (rnrs bytevectors)
   #:use-module (ice-9 binary-ports)
   #:use-module (ice-9 iconv)
+  #:use-module (ice-9 optargs)
   #:use-module (sonicboom cli common)
   #:export (read-gguf-metadata gguf-ref gguf-arch))
 
@@ -70,7 +71,10 @@
                      (loop (+ i 1))))))
           (else (die "unknown GGUF metadata value type ~a" type))))))
 
-(define (read-value port type)
+;; MATERIALIZED bounds an array expansion; larger arrays are walked and
+;; skipped.  The tokenizer tables are the only large arrays, and a caller that
+;; needs them (prune, tokenizer rewriting) passes a limit above their size.
+(define (read-value port type materialized)
   (case type
     ((0) (read-u8 port))
     ((1) (read-i8 port))
@@ -86,11 +90,11 @@
     ((12) (read-f64 port))
     ((9)
      (let ((elem (read-u32 port)) (count (read-u64 port)))
-       (if (<= count %array-decode-limit)
+       (if (<= count materialized)
            (let loop ((i 0) (acc '()))
              (if (= i count)
                  (reverse acc)
-                 (loop (+ i 1) (cons (read-value port elem) acc))))
+                 (loop (+ i 1) (cons (read-value port elem materialized) acc))))
            (begin
              (let loop ((i 0))
                (when (< i count)
@@ -99,8 +103,12 @@
              '()))))
     (else (die "unknown GGUF metadata value type ~a" type))))
 
-(define (read-gguf-metadata path)
+(define* (read-gguf-metadata path #:key (array-limit %array-decode-limit))
   "Read PATH's GGUF metadata block and return it as an alist of string keys.
+
+ARRAY-LIMIT bounds which arrays are materialized: an array longer than it is
+skipped and yields the empty list.  The default keeps the tokenizer tables out
+of memory; pass a larger limit to read them.
 PyTorch: none"
   (call-with-input-file path
     (lambda (port)
@@ -117,7 +125,7 @@ PyTorch: none"
               (reverse acc)
               (let* ((key (read-string port))
                      (type (read-u32 port))
-                     (value (read-value port type)))
+                     (value (read-value port type array-limit)))
                 (loop (+ i 1) (cons (cons key value) acc)))))))))
 
 (define (gguf-ref metadata key default)

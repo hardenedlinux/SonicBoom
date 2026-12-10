@@ -25,7 +25,7 @@
   #:use-module (sonicboom cli common)
   #:export (shard-magic shard-version shard-file-name
             write-shard read-shard write-manifest read-manifest
-            message-role message-content))
+            message-role message-content chatml-segments))
 
 ;; The little-endian magic that opens a shard file, the ASCII bytes "SBDS".
 (define shard-magic #x53424453)           ; "SBDS"
@@ -159,3 +159,26 @@ Args:
 Returns: the content string.
 PyTorch: none"
   (assoc-ref m "content"))
+
+(define (chatml-segments messages)
+  "Render MESSAGES as the ChatML tokenizer segment list.
+
+Each message becomes five segments: the <|im_start|> marker and the role
+header are special plus text, the content is text, and the <|im_end|> marker
+and trailing newline are special plus text.  Markers are separate segments so
+a marker spelled inside a message stays text and cannot forge a turn.
+Args:
+  messages: a parsed message alist list.
+Returns: a list of (KIND . TEXT) pairs, KIND being 'special or 'text.
+PyTorch: none"
+  (append-map
+   (lambda (m)
+     (let ((role (message-role m)) (content (message-content m)))
+       (unless (and (string? role) (string? content))
+         (error "chatml-segments: every message needs string role and content"))
+       (list (cons 'special "<|im_start|>")
+             (cons 'text (string-append role "\n"))
+             (cons 'text content)
+             (cons 'special "<|im_end|>")
+             (cons 'text "\n"))))
+   messages))

@@ -35,6 +35,19 @@ if(GUILE_EXECUTABLE)
             -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/tokenizer/test-bpe.scm)
 
+  # test_vocab_prune checks the `boom prune' merge closure, the byte-level
+  # alphabet and the multiple-of-256 fill on a synthetic vocabulary; pure
+  # Scheme, no native library calls.
+  add_test(
+    NAME test_vocab_prune
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-vocab-prune.scm)
+  set_tests_properties(test_vocab_prune PROPERTIES LABELS quick)
+
   # guile-loader streams text/JSONL files into packed int32 batches; pure
   # Scheme, no native library dependency.
   add_test(
