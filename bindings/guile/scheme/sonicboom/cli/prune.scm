@@ -433,8 +433,26 @@ PyTorch: none"
                     obj)))
       (if hit out (append out (list (cons key value)))))))
 
-(define (write-pruned-config src dst vocab-size out-code)
+;; The special-token ids in config.json follow the vocabulary: a pruned model
+;; that kept <|endoftext|> and <|im_end|> names their new ids, not the ids the
+;; base model used.
+(define (write-pruned-config src dst vocab-size out-code new-to-old)
   (let* ((obj (json-parse-string (read-text-file src)))
+         (old->new (make-hash-table))
+         (_ (let loop ((new 0))
+              (when (< new (vector-length new-to-old))
+                (hashv-set! old->new (vector-ref new-to-old new) new)
+                (loop (+ new 1)))))
+         (remap (lambda (x)
+                  (cond ((and (exact? x) (integer? x))
+                         (or (hashv-ref old->new x) x))
+                        ((list? x) (map remap x))
+                        (else x))))
+         (obj (fold (lambda (key obj)
+                      (let ((hit (assoc key obj)))
+                        (if hit (with-key obj key (remap (cdr hit))) obj)))
+                    obj
+                    '("bos_token_id" "eos_token_id" "pad_token_id")))
          (obj (with-key obj "vocab_size" vocab-size))
          (obj (with-key obj "torch_dtype"
                         (if (eq? out-code 'bf16) "bfloat16" "float32"))))
@@ -786,7 +804,7 @@ PyTorch: none"
                 (write-pruned-safetensors st (string-append out "/model.safetensors")
                                           entries old-vocab new-to-old out-code)
                 (write-pruned-config config (string-append out "/config.json")
-                                     new-vocab out-code)
+                                     new-vocab out-code new-to-old)
                 (write-text-file (string-append out "/vocab.json")
                                  (string-append (vocab-object-text vocab new-to-old)
                                                 "\n"))
