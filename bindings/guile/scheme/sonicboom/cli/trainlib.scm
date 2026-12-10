@@ -18,9 +18,12 @@
   #:use-module (ice-9 binary-ports)
   #:use-module (ice-9 iconv)
   #:use-module (ice-9 format)
+  #:use-module (ice-9 optargs)
   #:use-module (sonicboom cli common)
   #:use-module (sonicboom cli gguf)
   #:use-module (sonicboom cli model)
+  #:use-module (sonicboom ffi)
+  #:use-module (system foreign)
   #:use-module (sonicboom trace tensor)
   #:use-module (sonicboom trace symbolic)
   #:use-module (sonicboom trace tracer)
@@ -39,7 +42,7 @@
             checkpoint-entries load-checkpoint! read-checkpoint-shapes
             merged-base-tensors check-merged-logits merge-one
             save-safetensors! write-merged! write-adapter!
-            adapter-export-entries max-abs-diff))
+            adapter-export-entries max-abs-diff f32->bf16 parse-dtype))
 
 ;; The number of base tensors one transformer layer uses.
 ;; A layer is two norms, the q/k/v biases and the seven projection weights.
@@ -451,16 +454,23 @@ PyTorch: none"
     (bytevector-u64-set! bv 0 n (endianness little))
     bv))
 
-(define (save-safetensors! path entries)
-  "Write ENTRIES (name shape bytes) to PATH, all F32, header padded to 8.
+(define* (save-safetensors! path entries #:key (dtype 'f32))
+  "Write ENTRIES (name shape bytes) to PATH, header padded to 8.
 
+DTYPE is 'f32 (the default) or 'bf16; the bytes must already be in that
+format (see `f32->bf16' for the rounding).
 Args:
   path: the destination file.
-  entries: a list of (name shape bytes) F32 entries.
+  entries: a list of (name shape bytes) entries.
+  dtype: the safetensors dtype to declare, 'f32 or 'bf16.
 Returns: unspecified; the file is written.
 PyTorch: none"
   (ensure-dir! (parent-dir path))
-  (let* ((json
+  (let* ((dtype-name (case dtype
+                       ((f32) "F32")
+                       ((bf16) "BF16")
+                       (else (error "save-safetensors!: unsupported dtype" dtype))))
+         (json
           (string-append
            "{"
            (string-join
@@ -469,8 +479,8 @@ PyTorch: none"
                   (reverse acc)
                   (let* ((e (car es)) (n (caddr e)) (len (bytevector-length n)))
                     (loop (cdr es) (+ off len)
-                          (cons (format #f "~s:{\"dtype\":\"F32\",\"shape\":[~a],\"data_offsets\":[~a,~a]}"
-                                        (car e)
+                          (cons (format #f "~s:{\"dtype\":\"~a\",\"shape\":[~a],\"data_offsets\":[~a,~a]}"
+                                        (car e) dtype-name
                                         (string-join (map number->string (cadr e)) ",")
                                         off (+ off len))
                                 acc)))))
@@ -483,6 +493,46 @@ PyTorch: none"
     (put-bytevector port (string->utf8 header))
     (for-each (lambda (e) (put-bytevector port (caddr e))) entries)
     (close-port port)))
+
+(define (parse-dtype text)
+  "Parse a storage dtype name: \"f32\" or \"bf16\".
+Args:
+  text: the option value.
+Returns: the symbol 'f32 or 'bf16.
+PyTorch: none"
+  (case (and text (string->symbol text))
+    ((f32) 'f32)
+    ((bf16) 'bf16)
+    (else (die "--dtype must be f32 or bf16"))))
+
+(define (f32->bf16 bv)
+  "Round little-endian float32 bytes BV to bfloat16 bytes.
+
+The rounding is IEEE round-to-nearest, ties to even, done in libsonicboom.so
+so the conversion stays element-wise and deterministic.
+Args:
+  bv: a bytevector of little-endian float32 values.
+Returns: a bytevector of the same length divided by two holding BF16 values.
+PyTorch: none"
+  (let* ((n (quotient (bytevector-length bv) 4))
+         (out (make-bytevector (* 2 n)))
+         (err (make-slot)))
+    (unless (zero? n)
+      (sb-check! ((proc 'boom_f32_to_bf16) (bytevector->pointer bv)
+                  (bytevector->pointer out) n (slot-ptr err))
+                 err "bfloat16 conversion"))
+    out))
+
+(define (entries->dtype entries dtype)
+  "Return ENTRIES with their float32 bytes converted to DTYPE.
+Args:
+  entries: a list of (name shape f32-bytes) entries.
+  dtype: 'f32 (unchanged) or 'bf16 (rounded).
+Returns: a list of entries whose bytes suit DTYPE.
+PyTorch: none"
+  (if (eq? dtype 'bf16)
+      (map (lambda (e) (list (car e) (cadr e) (f32->bf16 (caddr e)))) entries)
+      entries))
 
 (define (adapter-export-entries c r ad)
   "Return the adapter tensors under their PEFT names.
@@ -726,13 +776,14 @@ PyTorch: none"
           ((and (list? v) (pair? v) (number? (car v))) v)
           (else (mcfg-eos-ids c)))))
 
-(define (write-config-json c dir)
+(define* (write-config-json c dir #:key (dtype 'f32))
   (let* ((archs (if (string=? (mcfg-arch c) "qwen2")
                     "Qwen2ForCausalLM"
                     "LlamaForCausalLM"))
          (model-type (if (string=? (mcfg-arch c) "qwen2") "qwen2" "llama"))
          (eos (mcfg-eos-ids c))
-         (bos (mcfg-bos-ids c)))
+         (bos (mcfg-bos-ids c))
+         (torch-dtype (if (eq? dtype 'bf16) "bfloat16" "float32")))
     (write-text-file
      (string-append dir "/config.json")
      (format #f "{
@@ -752,7 +803,7 @@ PyTorch: none"
   \"rms_norm_eps\": ~a,
   \"rope_theta\": ~a,
   \"tie_word_embeddings\": true,
-  \"torch_dtype\": \"float32\",
+  \"torch_dtype\": ~s,
   \"use_cache\": true,
   \"vocab_size\": ~a
 }
@@ -760,7 +811,7 @@ PyTorch: none"
              archs (car bos) (car eos) (mcfg-hd c)
              (mcfg-hidden c) (mcfg-ff c) model-type
              (mcfg-qh c) (mcfg-layers c) (mcfg-kvh c)
-             (mcfg-eps c) (mcfg-theta c) (mcfg-vocab c)))))
+             (mcfg-eps c) (mcfg-theta c) torch-dtype (mcfg-vocab c)))))
 
 ;; The merged directory keeps the source model's tokenizer files when it has
 ;; them; Qwen2 models also get the ChatML template description this CLI trained
@@ -777,30 +828,33 @@ PyTorch: none"
      '("tokenizer.json" "tokenizer_config.json" "special_tokens_map.json"
        "vocab.json" "merges.txt"))))
 
-(define (write-merged-readme c dir rank alpha)
+(define (write-merged-readme c dir rank alpha dtype)
   (write-text-file
    (string-append dir "/README.md")
    (format #f "\
 # Merged LoRA model
 
-`model.safetensors` and `merged.safetensors` hold the base weights with every
-LoRA factor merged in float32:
+`model.safetensors` holds the base weights with every LoRA factor merged in
+~a:
 
     W_merged = W_base + (alpha / r) * B @ A
 
 for the q/k/v/o and gate/up/down projections of all ~a layers
 (r = ~a, alpha = ~a).
 
-`config.json` describes the model; the tokenizer files are the source
-model's, when it had any.  The tokenizer vocabulary itself stays in the
-source GGUF.
-" (mcfg-layers c) rank alpha)))
+`config.json` describes the model; the tokenizer files are copied from the
+source model directory, when it has any.  A model trained from a GGUF-only
+source keeps its vocabulary in the GGUF; `boom prune' writes complete
+Hugging Face tokenizer files.
+" (if (eq? dtype 'bf16) "bfloat16" "float32")
+  (mcfg-layers c) rank alpha)))
 
-(define (write-merged! c base ad dir rank alpha)
+(define* (write-merged! c base ad dir rank alpha #:key (dtype 'f32))
   "Write the merged model and its metadata into DIR.
 
-The directory gets model.safetensors, merged.safetensors, config.json, the
-source tokenizer files, a README and a tokenizer source note.
+The directory gets model.safetensors (float32 by default, bfloat16 with
+DTYPE 'bf16), config.json, the source tokenizer files, a README and a
+tokenizer source note.
 
 Args:
   c: a model configuration.
@@ -809,6 +863,7 @@ Args:
   dir: the destination directory.
   rank: the LoRA rank.
   alpha: the LoRA alpha.
+  dtype: the stored dtype, 'f32 or 'bf16.
 Returns: unspecified; the directory is written and the logits checked.
 PyTorch: none"
   (let ((tensors (merged-base-tensors c base ad (/ alpha rank))))
@@ -817,16 +872,16 @@ PyTorch: none"
                            (list (car e) (ctensor-shape (cadr e))
                                  (ctensor-data (cadr e))))
                          tensors))
-           (merged-path (string-append dir "/merged.safetensors"))
            (model-path (string-append dir "/model.safetensors"))
+           (out-entries (entries->dtype entries dtype))
            (bytes (fold + 0 (map (lambda (e) (bytevector-length (caddr e)))
-                                 entries))))
-      (save-safetensors! merged-path entries)
-      (save-safetensors! model-path entries)
-      (format #t "wrote ~a and ~a (~a tensors, ~,2f GiB)~%"
-              merged-path model-path (length entries)
-              (/ bytes (expt 2.0 30)))
-      (write-config-json c dir)
+                                 out-entries))))
+      (save-safetensors! model-path out-entries #:dtype dtype)
+      (format #t "wrote ~a (~a tensors, ~,2f GiB, ~a)~%"
+              model-path (length entries)
+              (/ bytes (expt 2.0 30))
+              (if (eq? dtype 'bf16) "bfloat16" "float32"))
+      (write-config-json c dir #:dtype dtype)
       (copy-tokenizer-files c dir)
       ;; The tokenizer vocabulary lives in the GGUF; record which file supplied
       ;; the architecture metadata so `boom eval' on the merged directory can
@@ -835,5 +890,5 @@ PyTorch: none"
         (when gguf
           (write-text-file (string-append dir "/tokenizer_source.txt")
                            (string-append gguf "\n"))))
-      (write-merged-readme c dir rank alpha)
+      (write-merged-readme c dir rank alpha dtype)
       (check-merged-logits c base ad (/ alpha rank) (map cadr tensors)))))

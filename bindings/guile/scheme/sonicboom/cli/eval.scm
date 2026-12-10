@@ -695,7 +695,8 @@ The run is deterministic: no sampling and a fixed row order.
 ;;; --- merged mode ------------------------------------------------------------
 
 (define (run-merged tok c arch model-path rows max-new limit)
-  (let* ((store (load-model (safetensors-file model-path) #:format 'safetensors))
+  (let* ((store (load-model (safetensors-file model-path) #:format 'safetensors
+                            #:convert-to-f32? #t))
          (ids (map (lambda (row) (row-prompt-ids tok row)) rows))
          (p (if (null? ids) 1 (apply max (map length ids))))
          (l (+ p max-new))

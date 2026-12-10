@@ -234,6 +234,10 @@ PyTorch: none"
                (boom_gguf_quantize
                 . ,(foreign-proc "boom_gguf_quantize" int
                                  (list '* '* '* '* '*)))
+               ;; float32 -> bfloat16 rounding (see capi.h)
+               (boom_f32_to_bf16
+                . ,(foreign-proc "boom_f32_to_bf16" int
+                                 (list '* '* size_t '*)))
                (boom_input_info . ,(foreign-proc "boom_input_info" int
                                                (list '* '* '* '* '*)))
                (boom_output_info . ,(foreign-proc "boom_output_info" int

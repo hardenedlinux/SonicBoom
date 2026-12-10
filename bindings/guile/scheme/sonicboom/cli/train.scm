@@ -69,8 +69,10 @@ Options:
                        DIR/best.ckpt at the lowest validation loss
   --save-every-steps N  atomically write <save dir>/latest.ckpt every N steps
   --resume PATH        continue from a checkpoint
-  --export-merged DIR  write DIR/merged.safetensors, DIR/model.safetensors
-                       and the model description, after checking logits
+  --export-merged DIR  write DIR/model.safetensors and the model description,
+                       after checking the logits
+  --dtype TYPE         stored weight type for --export-merged: f32 (default)
+                       or bf16, rounded to nearest even
   --export-adapter DIR write a PEFT adapter (adapter_model.safetensors)
   -h, --help           show this help
 ")
@@ -83,7 +85,7 @@ Options:
     ("lr" #t) ("min-lr" #t) ("warmup" #t) ("weight-decay" #t)
     ("grad-clip" #t) ("seed" #t) ("save" #t) ("save-every-epoch" #t)
     ("save-every-steps" #t) ("resume" #t) ("export-merged" #t)
-    ("export-adapter" #t)))
+    ("export-adapter" #t) ("dtype" #t)))
 
 (define (parse-lora text)
   (let loop ((parts (string-split text #\,)) (r 16) (alpha 32))
@@ -350,6 +352,7 @@ PyTorch: none"
              (save-every-steps (opt-integer opts "save-every-steps" 0))
              (resume-path (opt-string opts "resume" #f))
              (export-merged (opt-string opts "export-merged" #f))
+             (export-dtype (parse-dtype (opt-string opts "dtype" "f32")))
              (export-adapter (opt-string opts "export-adapter" #f))
              (precision-name (opt-string opts "precision" "tf32"))
              (checkpoint? (not (opt-value opts "no-checkpoint")))
@@ -420,7 +423,8 @@ PyTorch: none"
                 (when export-adapter
                   (write-adapter! c ad rank alpha export-adapter))
                 (when export-merged
-                  (write-merged! c base ad export-merged rank alpha))
+                  (write-merged! c base ad export-merged rank alpha
+                                 #:dtype export-dtype))
                 (let ((wall (seconds t0)))
                   (format #t "wall ~,1f s, labelled tokens this run ~a, tokens/s ~,1f, step leaf ~a~%"
                           wall tokens (/ (* 1.0 tokens) (max wall 1e-9))

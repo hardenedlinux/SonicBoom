@@ -1277,6 +1277,13 @@ boom_status boom_model_def_canonicalize(const char *def_text, size_t def_len,
                                     char *out, size_t cap, size_t *len_out,
                                     boom_error **err_out);
 
+/* Round `count` float32 values in `in` to bfloat16 in `out` (IEEE
+ * round-to-nearest, ties to even). Both buffers are caller-owned and must not
+ * overlap; `out` holds `count` uint16 bit patterns. The conversion is
+ * element-wise and deterministic. */
+boom_status boom_f32_to_bf16(const float *in, uint16_t *out, size_t count,
+                             boom_error **err_out);
+
 /* --- Model quantization (safetensors -> GGUF) -----------------------------
  *
  * Quantize a float32/f16/bf16 safetensors checkpoint into a GGUF file. The

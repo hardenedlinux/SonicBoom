@@ -4109,6 +4109,25 @@ boom_status boom_model_def_canonicalize(const char *def_text, size_t def_len,
       err_out);
 }
 
+// --- bfloat16 rounding ------------------------------------------------------
+
+boom_status boom_f32_to_bf16(const float *in, uint16_t *out, size_t count,
+                             boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if ((!in || !out) && count != 0) return fail_arg(err_out);
+        for (size_t i = 0; i < count; ++i) {
+          uint32_t bits;
+          std::memcpy(&bits, in + i, sizeof bits);
+          const uint32_t lsb = (bits >> 16) & 1u;
+          bits += 0x7fffu + lsb;  // round to nearest, ties to even
+          out[i] = static_cast<uint16_t>(bits >> 16);
+        }
+        return BOOM_OK;
+      },
+      err_out);
+}
+
 // --- Model quantization (safetensors -> GGUF) -------------------------------
 
 boom_status boom_gguf_quantize(const char *safetensors_path,

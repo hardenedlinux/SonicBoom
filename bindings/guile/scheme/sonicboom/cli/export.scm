@@ -33,8 +33,10 @@ both.  At least one of --merged and --adapter is required.
 Options:
   --model PATH    base model.safetensors or its directory (required)
   --ckpt FILE     checkpoint saved by `boom train' (required)
-  --merged DIR    write DIR/merged.safetensors, DIR/model.safetensors and
-                  the model description (the logits are checked)
+  --merged DIR    write DIR/model.safetensors and the model description
+                  (the logits are checked)
+  --dtype TYPE    stored weight type for --merged: f32 (default) or bf16,
+                  rounded to nearest even
   --adapter DIR   write DIR/adapter_model.safetensors and adapter_config.json
   --def FILE      optional model definition (.def)
   --gguf FILE     GGUF used for hyper-parameters (default: a sibling *.gguf,
@@ -47,7 +49,7 @@ Options:
 
 (define %spec
   '(("model" #t) ("ckpt" #t) ("merged" #t) ("adapter" #t)
-    ("def" #t) ("gguf" #t) ("lora" #t)))
+    ("def" #t) ("gguf" #t) ("lora" #t) ("dtype" #t)))
 
 (define (parse-lora text)
   (let loop ((parts (string-split text #\,)) (r #f) (alpha #f))
@@ -92,6 +94,7 @@ PyTorch: none"
             (adapter (opt-string opts "adapter" #f))
             (def-path (opt-string opts "def" #f))
             (gguf-path (opt-string opts "gguf" #f))
+            (dtype (parse-dtype (opt-string opts "dtype" "f32")))
             (lora (let ((s (opt-string opts "lora" #f)))
                     (and s (parse-lora s)))))
         (unless (or merged adapter)
@@ -99,8 +102,8 @@ PyTorch: none"
         (let* ((c (load-mcfg model-path #:def-path def-path #:gguf-path gguf-path))
                (base (load-base c))
                (rank0 (checkpoint-rank ckpt))
-               (rank (or (car lora) rank0))
-               (alpha (or (cdr lora) (* 2 rank)))
+               (rank (or (and lora (car lora)) rank0))
+               (alpha (or (and lora (cdr lora)) (* 2 rank)))
                (_ (unless (= rank rank0)
                     (die "--lora rank ~a disagrees with the checkpoint's ~a"
                          rank rank0)))
@@ -115,4 +118,4 @@ PyTorch: none"
           (when adapter
             (write-adapter! c ad rank alpha adapter))
           (when merged
-            (write-merged! c base ad merged rank alpha)))))))
+            (write-merged! c base ad merged rank alpha #:dtype dtype)))))))
