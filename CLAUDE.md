@@ -1,6 +1,6 @@
 # SonicBoom — Claude Code Project Guide
 
-SonicBoom is a **native tensor runtime**.
+SonicBoom is an **optimized AI compiler**.
 
 ## Project identity
 

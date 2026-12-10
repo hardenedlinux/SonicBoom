@@ -2,7 +2,7 @@
 
 <img src="assets/sonic-boom-logo.webp" height="600">
 
-**A native tensor runtime. No Python. One `.so`.**
+**An optimized AI compiler. No Python. One `.so`.**
 
 On a desktop RTX 3050, SonicBoom edits code at **657 tok/s with Gemma 4 E4B
 and 519 tok/s with Qwen2.5-7B** — decode to decode, 1.39× and 1.38×

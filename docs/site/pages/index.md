@@ -1,6 +1,6 @@
 # SonicBoom
 
-**A native tensor runtime. No Python. One `.so`.**
+**An optimized AI compiler. No Python. One `.so`.**
 
 SonicBoom is written from the ground up in C++ and CUDA, exposed through a
 stable C ABI, with GNU Guile as its first-class language. No Python

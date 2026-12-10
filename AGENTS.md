@@ -1,6 +1,6 @@
 # SonicBoom — Agent Instructions
 
-SonicBoom is a native tensor runtime. This file is the concise, tool-agnostic
+SonicBoom is an optimized AI compiler. This file is the concise, tool-agnostic
 reference for coding agents. The full guidance lives in `CLAUDE.md`; the two
 files must stay in agreement.
 

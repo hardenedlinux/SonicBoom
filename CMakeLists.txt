@@ -1,4 +1,4 @@
-# SonicBoom — native tensor runtime
+# SonicBoom — optimized AI compiler
 #
 # v0 is a generic interpreter: Layer 2 (SonicBoom) → Layer 1 (native-torch) →
 # Layer 0 (CPU). CPU-only for v0; CUDA is a deferred manifest amendment.
@@ -7,7 +7,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(SonicBoom
   VERSION 0.1.3
-  DESCRIPTION "Native tensor runtime"
+  DESCRIPTION "Optimized AI compiler"
   LANGUAGES C CXX)
 
 # Prefix layout for `cmake --install': bin/boom, lib/libsonicboom.so and the

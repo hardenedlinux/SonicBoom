@@ -1,6 +1,6 @@
 # SonicBoom — Guile binding
 
-The official Guile binding for SonicBoom, the native tensor runtime. It is the
+The official Guile binding for SonicBoom, the optimized AI compiler. It is the
 first-class language binding and sits at Layer 3:
 
 ```
