@@ -4155,3 +4155,31 @@ boom_status boom_gguf_quantize(const char *safetensors_path,
       },
       err_out);
 }
+
+boom_status boom_gguf_quantize_remap(const char *safetensors_path,
+                                     const char *template_gguf,
+                                     const char *quant_type,
+                                     const char *out_gguf,
+                                     const char *vocab_remap_json,
+                                     boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!safetensors_path || !template_gguf || !quant_type || !out_gguf ||
+            !vocab_remap_json)
+          return fail_arg(err_out);
+        auto res = gguf::quantize_model(safetensors_path, template_gguf,
+                                        quant_type, out_gguf, vocab_remap_json);
+        if (!res) {
+          set_error(err_out,
+                    res.error().category == gguf::ErrorCategory::Io
+                        ? BOOM_ERRKIND_WEIGHT
+                        : BOOM_ERRKIND_BINDING,
+                    res.error().message.c_str());
+          return res.error().category == gguf::ErrorCategory::Io
+                     ? BOOM_ERR_WEIGHT
+                     : BOOM_ERR_BINDING;
+        }
+        return BOOM_OK;
+      },
+      err_out);
+}

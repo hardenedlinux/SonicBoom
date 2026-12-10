@@ -248,12 +248,16 @@ void test_writer_roundtrip(const std::filesystem::path& dir) {
 // (the head is tied to the embedding).
 void write_mini_safetensors(const std::filesystem::path& path,
                             const std::vector<float>& embed,
-                            const std::vector<float>& norm) {
+                            const std::vector<float>& norm,
+                            uint64_t rows = 4) {
+  const uint64_t embed_bytes = rows * 32 * 4;
   const std::string json =
-      "{\"model.embed_tokens.weight\":{\"dtype\":\"F32\",\"shape\":[4,32],"
-      "\"data_offsets\":[0,512]},"
+      "{\"model.embed_tokens.weight\":{\"dtype\":\"F32\",\"shape\":[" +
+      std::to_string(rows) + ",32],\"data_offsets\":[0," +
+      std::to_string(embed_bytes) + "]},"
       "\"model.norm.weight\":{\"dtype\":\"F32\",\"shape\":[32],"
-      "\"data_offsets\":[512,640]}}";
+      "\"data_offsets\":[" + std::to_string(embed_bytes) + "," +
+      std::to_string(embed_bytes + 128) + "]}}";
   std::ofstream f(path, std::ios::binary | std::ios::trunc);
   const uint64_t len = json.size();
   f.write(reinterpret_cast<const char*>(&len), 8);
@@ -262,6 +266,11 @@ void write_mini_safetensors(const std::filesystem::path& path,
           std::streamsize(embed.size() * 4));
   f.write(reinterpret_cast<const char*>(norm.data()),
           std::streamsize(norm.size() * 4));
+}
+
+void write_text_file(const std::filesystem::path& path, const std::string& text) {
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  f << text;
 }
 
 void test_convert(const std::filesystem::path& dir) {
@@ -340,6 +349,163 @@ void test_convert(const std::filesystem::path& dir) {
         "F32 tensor is copied verbatim");
 }
 
+// A pruned-vocabulary conversion: the template's 5 tokens lose "c" (old id 3)
+// and the embedding follows new_to_old = [0,1,2,4].
+void test_convert_pruned(const std::filesystem::path& dir) {
+  using sbgguf::TensorSpec;
+  using sbgguf::Value;
+  using sbgguf::ValueType;
+
+  const auto vstr = [](std::string s) {
+    Value v;
+    v.type = ValueType::String;
+    v.s = std::move(s);
+    return v;
+  };
+  const auto vu32 = [](uint64_t n) {
+    Value v;
+    v.type = ValueType::UInt32;
+    v.u = n;
+    return v;
+  };
+  const auto vi32 = [](int64_t n) {
+    Value v;
+    v.type = ValueType::Int32;
+    v.i = n;
+    return v;
+  };
+  const auto vf32 = [](double x) {
+    Value v;
+    v.type = ValueType::Float32;
+    v.f = x;
+    return v;
+  };
+  const auto varray = [](ValueType elem_type, std::vector<Value> elems) {
+    Value v;
+    v.type = ValueType::Array;
+    v.elem_type = elem_type;
+    v.elems = std::move(elems);
+    return v;
+  };
+
+  const std::vector<std::string> old_tokens = {"a", "b", "ab", "c", "<s>"};
+  std::vector<float> old_embed;
+  for (uint64_t row = 0; row < 5; ++row) {
+    const auto r = make_values(32, 100 + uint32_t(row));
+    old_embed.insert(old_embed.end(), r.begin(), r.end());
+  }
+  const auto norm = make_values(32, 12);
+  const auto st = dir / "pruned.safetensors";
+  const uint64_t kept_rows[] = {0, 1, 2, 4};
+  std::vector<float> embed;
+  for (uint64_t row : kept_rows)
+    embed.insert(embed.end(), old_embed.begin() + row * 32,
+                 old_embed.begin() + (row + 1) * 32);
+  write_mini_safetensors(st, embed, norm, 4);
+
+  std::vector<std::pair<std::string, Value>> metadata;
+  metadata.emplace_back("general.architecture", vstr("qwen2"));
+  metadata.emplace_back("general.alignment", vu32(32));
+  metadata.emplace_back("qwen2.vocab_size", vu32(5));
+  std::vector<Value> tokens;
+  for (const auto& t : old_tokens) tokens.push_back(vstr(t));
+  metadata.emplace_back("tokenizer.ggml.tokens",
+                        varray(ValueType::String, std::move(tokens)));
+  metadata.emplace_back("tokenizer.ggml.token_type",
+                        varray(ValueType::Int32,
+                               {vi32(1), vi32(1), vi32(1), vi32(1), vi32(3)}));
+  metadata.emplace_back("tokenizer.ggml.scores",
+                        varray(ValueType::Float32,
+                               {vf32(0), vf32(0), vf32(0), vf32(0), vf32(0)}));
+  metadata.emplace_back("tokenizer.ggml.merges",
+                        varray(ValueType::String, {vstr("a b")}));
+  metadata.emplace_back("tokenizer.ggml.bos_token_id", vu32(4));
+  metadata.emplace_back("tokenizer.ggml.eos_token_id", vu32(4));
+  metadata.emplace_back("tokenizer.ggml.padding_token_id", vu32(4));
+
+  std::vector<TensorSpec> specs = {
+      {"output.weight", {32, 5}, 8, 5 * 34},
+      {"output_norm.weight", {32}, 0, 128},
+      {"token_embd.weight", {32, 5}, 8, 5 * 34},
+  };
+  std::vector<std::vector<std::byte>> zeros;
+  for (const auto& s : specs) zeros.emplace_back(s.byte_size);
+  auto produce = [&](size_t i) -> std::expected<std::vector<std::byte>, std::string> {
+    return zeros[i];
+  };
+  const auto tmpl = dir / "pruned-template.gguf";
+  check(bool(sbgguf::write_file(tmpl, 3, 32, metadata, specs, produce)),
+        "pruned template written");
+
+  const auto remap = dir / "vocab_remap.json";
+  write_text_file(remap,
+                  "{\"old_vocab_size\":5,\"vocab_size\":4,"
+                  "\"new_to_old\":[0,1,2,4]}");
+  const auto out = dir / "pruned-out.gguf";
+  auto res = sbgguf::quantize_model(st, tmpl, "q8_0", out, remap);
+  check(bool(res), "pruned conversion succeeds");
+  if (!res) {
+    std::cerr << "  " << res.error().message << "\n";
+    return;
+  }
+
+  auto r = sbgguf::Reader::load(out);
+  check(bool(r), "pruned file loads");
+  if (!r) return;
+
+  const auto* v_tokens = r->find("tokenizer.ggml.tokens");
+  check(v_tokens && v_tokens->elems.size() == 4 &&
+            v_tokens->elems[0].s == "a" && v_tokens->elems[1].s == "b" &&
+            v_tokens->elems[2].s == "ab" && v_tokens->elems[3].s == "<s>",
+        "tokens follow new_to_old");
+  const auto* types = r->find("tokenizer.ggml.token_type");
+  check(types && types->elems.size() == 4 && types->elems[3].i == 3,
+        "token types follow new_to_old");
+  const auto* scores = r->find("tokenizer.ggml.scores");
+  check(scores && scores->elems.size() == 4, "scores follow new_to_old");
+  const auto* merges = r->find("tokenizer.ggml.merges");
+  check(merges && merges->elems.size() == 1 && merges->elems[0].s == "a b",
+        "surviving merges are kept");
+  for (const char* key : {"tokenizer.ggml.bos_token_id",
+                          "tokenizer.ggml.eos_token_id",
+                          "tokenizer.ggml.padding_token_id"}) {
+    const auto* id = r->find(key);
+    check(id && id->u == 3, "special id is renumbered");
+  }
+  const auto* vs = r->find("qwen2.vocab_size");
+  check(vs && vs->u == 4, "vocab_size metadata is renumbered");
+
+  const auto* te = r->tensor("token_embd.weight");
+  const auto* ow = r->tensor("output.weight");
+  check(te && te->dims == std::vector<uint64_t>({32, 4}),
+        "pruned token_embd is [32,4]");
+  check(ow && ow->dims == std::vector<uint64_t>({32, 4}),
+        "pruned output is [32,4]");
+
+  std::vector<uint8_t> expect;
+  for (uint64_t row : kept_rows) {
+    const auto q8 = sbq::quantize_f32_to_q8_0(old_embed.data() + row * 32, 32);
+    expect.insert(expect.end(), q8.begin(), q8.end());
+  }
+  auto te0 = r->tensor_data("token_embd.weight");
+  check(te0 && te0->size() == expect.size() &&
+            std::memcmp(te0->data(), expect.data(), expect.size()) == 0,
+        "pruned embedding keeps the surviving rows exactly");
+  auto owd = r->tensor_data("output.weight");
+  check(owd && te0 && owd->size() == te0->size() &&
+            std::memcmp(owd->data(), te0->data(), owd->size()) == 0,
+        "pruned tied head equals the embedding");
+
+  // A remap that disagrees with the template's token count is refused.
+  const auto bad_remap = dir / "bad_remap.json";
+  write_text_file(bad_remap,
+                  "{\"old_vocab_size\":6,\"vocab_size\":4,"
+                  "\"new_to_old\":[0,1,2,4]}");
+  auto bad = sbgguf::quantize_model(st, tmpl, "q8_0", dir / "bad.gguf",
+                                    bad_remap);
+  check(!bad, "mismatched remap is rejected");
+}
+
 } // namespace
 
 int main() {
@@ -351,6 +517,7 @@ int main() {
   std::filesystem::create_directories(dir);
   test_writer_roundtrip(dir);
   test_convert(dir);
+  test_convert_pruned(dir);
   std::filesystem::remove_all(dir);
 
   if (g_failures) {

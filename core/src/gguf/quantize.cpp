@@ -25,11 +25,17 @@
 #include "../quant/quantize_q5_k.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace sonicboom::gguf {
@@ -58,6 +64,258 @@ std::optional<Recipe> parse_recipe(std::string_view name) {
 bool ends_with(std::string_view s, std::string_view suffix) {
   return s.size() >= suffix.size() &&
          s.substr(s.size() - suffix.size()) == suffix;
+}
+
+// --- pruned vocabulary ------------------------------------------------------
+//
+// `boom prune` writes vocab_remap.json beside the pruned checkpoint. Only the
+// new_to_old table and the two sizes are needed here, so a narrow scan of the
+// small deterministic document replaces a JSON dependency.
+
+struct VocabRemap {
+  std::vector<uint64_t> new_to_old;
+  uint64_t old_vocab = 0;  // 0 when the document omits the field
+  uint64_t new_vocab = 0;
+};
+
+std::expected<VocabRemap, Error> load_vocab_remap(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return std::unexpected(Error{ErrorCategory::Io,
+                                 "cannot read vocabulary remap '" +
+                                     path.string() + "'",
+                                 std::nullopt});
+  const std::string text((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+
+  const auto bad = [&](std::string_view what) {
+    return std::unexpected(Error{ErrorCategory::Format,
+                                 "vocabulary remap '" + path.string() +
+                                     "': " + std::string(what),
+                                 std::nullopt});
+  };
+  const auto skip_ws = [&](size_t p) {
+    while (p < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[p])))
+      ++p;
+    return p;
+  };
+  const auto find_key = [&](std::string_view key) -> std::optional<size_t> {
+    const std::string quoted = "\"" + std::string(key) + "\"";
+    size_t p = text.find(quoted);
+    if (p == std::string::npos) return std::nullopt;
+    p = text.find(':', p + quoted.size());
+    if (p == std::string::npos) return std::nullopt;
+    return skip_ws(p + 1);
+  };
+  const auto read_number = [&](size_t p, uint64_t& out)
+      -> std::optional<size_t> {
+    if (p >= text.size() ||
+        !std::isdigit(static_cast<unsigned char>(text[p])))
+      return std::nullopt;
+    size_t q = p;
+    uint64_t value = 0;
+    while (q < text.size() &&
+           std::isdigit(static_cast<unsigned char>(text[q]))) {
+      value = value * 10 + uint64_t(text[q] - '0');
+      ++q;
+    }
+    out = value;
+    return q;
+  };
+
+  VocabRemap remap;
+  if (auto p = find_key("old_vocab_size")) {
+    if (!read_number(*p, remap.old_vocab)) return bad("bad old_vocab_size");
+  }
+  if (auto p = find_key("vocab_size")) {
+    if (!read_number(*p, remap.new_vocab)) return bad("bad vocab_size");
+  }
+
+  auto p = find_key("new_to_old");
+  if (!p) return bad("no new_to_old array");
+  if (*p >= text.size() || text[*p] != '[') return bad("new_to_old is not an array");
+  ++*p;
+  for (;;) {
+    p = skip_ws(*p);
+    if (*p >= text.size()) return bad("unterminated new_to_old array");
+    if (text[*p] == ']') break;
+    uint64_t old_id = 0;
+    auto q = read_number(*p, old_id);
+    if (!q) return bad("bad new_to_old entry");
+    remap.new_to_old.push_back(old_id);
+    *p = skip_ws(*q);
+    if (*p >= text.size()) return bad("unterminated new_to_old array");
+    if (text[*p] == ',') { ++*p; continue; }
+    if (text[*p] == ']') break;
+    return bad("bad new_to_old separator");
+  }
+  if (remap.new_to_old.empty()) return bad("empty new_to_old");
+  if (remap.new_vocab && remap.new_vocab != remap.new_to_old.size())
+    return bad("vocab_size does not match new_to_old");
+  return remap;
+}
+
+Value* metadata_value(std::vector<std::pair<std::string, Value>>& metadata,
+                      std::string_view key) {
+  for (auto& [k, v] : metadata)
+    if (k == key) return &v;
+  return nullptr;
+}
+
+// Select ARRAY's elements with the remap and renumber it in place.
+std::expected<void, Error>
+remap_array(Value& array, ValueType elem_type, const VocabRemap& remap,
+            uint64_t old_vocab) {
+  if (array.type != ValueType::Array || array.elem_type != elem_type ||
+      array.elems.size() != old_vocab)
+    return std::unexpected(Error{ErrorCategory::Format,
+                                 "tokenizer table does not cover the old vocabulary",
+                                 std::nullopt});
+  std::vector<Value> selected;
+  selected.reserve(remap.new_to_old.size());
+  for (uint64_t old_id : remap.new_to_old) {
+    if (old_id >= old_vocab)
+      return std::unexpected(Error{ErrorCategory::Format,
+                                   "new_to_old entry " + std::to_string(old_id) +
+                                       " is outside the vocabulary",
+                                   std::nullopt});
+    selected.push_back(array.elems[old_id]);
+  }
+  array.elems = std::move(selected);
+  return {};
+}
+
+std::expected<void, Error> apply_vocab_remap(
+    std::vector<std::pair<std::string, Value>>& metadata,
+    std::vector<TensorInfo>& tensors, const std::filesystem::path& remap_path) {
+  auto remap = load_vocab_remap(remap_path);
+  if (!remap) return std::unexpected(remap.error());
+  const uint64_t new_vocab = remap->new_to_old.size();
+
+  auto* tokens = metadata_value(metadata, "tokenizer.ggml.tokens");
+  if (!tokens)
+    return std::unexpected(Error{ErrorCategory::Format,
+                                 "the template has no tokenizer vocabulary",
+                                 std::nullopt});
+  const uint64_t old_vocab = tokens->elems.size();
+  if (remap->old_vocab && remap->old_vocab != old_vocab)
+    return std::unexpected(Error{ErrorCategory::Format,
+                                 "the remap describes " +
+                                     std::to_string(remap->old_vocab) +
+                                     " tokens but the template has " +
+                                     std::to_string(old_vocab),
+                                 std::nullopt});
+
+  // Every old id maps to its new id (or -1 when pruned away).
+  std::vector<int64_t> new_id(old_vocab, -1);
+  for (size_t i = 0; i < remap->new_to_old.size(); ++i) {
+    const uint64_t old_id = remap->new_to_old[i];
+    if (old_id >= old_vocab)
+      return std::unexpected(Error{ErrorCategory::Format,
+                                   "new_to_old entry " +
+                                       std::to_string(old_id) +
+                                       " is outside the vocabulary",
+                                   std::nullopt});
+    new_id[old_id] = static_cast<int64_t>(i);
+  }
+
+  if (auto r = remap_array(*tokens, ValueType::String, *remap, old_vocab); !r)
+    return std::unexpected(r.error());
+  if (auto* types = metadata_value(metadata, "tokenizer.ggml.token_type"))
+    if (auto r = remap_array(*types, ValueType::Int32, *remap, old_vocab); !r)
+      return std::unexpected(r.error());
+  if (auto* scores = metadata_value(metadata, "tokenizer.ggml.scores"))
+    if (auto r = remap_array(*scores, ValueType::Float32, *remap, old_vocab); !r)
+      return std::unexpected(r.error());
+
+  // A merge survives only when both operands and the merged piece do.
+  if (auto* merges = metadata_value(metadata, "tokenizer.ggml.merges")) {
+    if (merges->type != ValueType::Array ||
+        merges->elem_type != ValueType::String)
+      return std::unexpected(Error{ErrorCategory::Format,
+                                   "the template merge table is not strings",
+                                   std::nullopt});
+    std::unordered_set<std::string> kept;
+    kept.reserve(new_vocab * 2);
+    for (const Value& v : tokens->elems) kept.insert(v.s);
+    std::vector<Value> filtered;
+    filtered.reserve(merges->elems.size());
+    for (const Value& v : merges->elems) {
+      const size_t space = v.s.find(' ');
+      if (space == std::string::npos) continue;
+      const std::string_view left(v.s.data(), space);
+      const std::string_view right(v.s.data() + space + 1,
+                                   v.s.size() - space - 1);
+      if (!kept.contains(std::string(left)) ||
+          !kept.contains(std::string(right)))
+        continue;
+      if (!kept.contains(std::string(left) + std::string(right))) continue;
+      filtered.push_back(v);
+    }
+    merges->elems = std::move(filtered);
+  }
+
+  // Special ids follow the tokens; a pruned special would be a bug in the
+  // pruner, so refuse rather than guess.
+  const auto map_id = [&](Value& v) -> std::expected<void, Error> {
+    const bool is_unsigned = v.type == ValueType::UInt8 ||
+                             v.type == ValueType::UInt16 ||
+                             v.type == ValueType::UInt32 ||
+                             v.type == ValueType::UInt64;
+    const uint64_t old_id =
+        is_unsigned ? v.u : static_cast<uint64_t>(v.i);
+    if (old_id >= old_vocab || new_id[old_id] < 0)
+      return std::unexpected(Error{ErrorCategory::Format,
+                                   "special token id " +
+                                       std::to_string(old_id) +
+                                       " did not survive pruning",
+                                   std::nullopt});
+    if (!is_unsigned)
+      v.i = new_id[old_id];
+    else
+      v.u = static_cast<uint64_t>(new_id[old_id]);
+    return {};
+  };
+  for (auto& [key, value] : metadata) {
+    if (key.starts_with("tokenizer.") && ends_with(key, "_token_id")) {
+      if (auto r = map_id(value); !r) return std::unexpected(r.error());
+    } else if (key == "tokenizer.ggml.eos_token_ids") {
+      if (value.type != ValueType::Array)
+        return std::unexpected(Error{ErrorCategory::Format,
+                                     "eos_token_ids is not an array",
+                                     std::nullopt});
+      for (Value& v : value.elems)
+        if (auto r = map_id(v); !r) return std::unexpected(r.error());
+    } else if (ends_with(key, ".vocab_size") &&
+               (value.type == ValueType::UInt32 ||
+                value.type == ValueType::Int32)) {
+      const uint64_t n = value.type == ValueType::UInt32
+                             ? value.u
+                             : static_cast<uint64_t>(value.i);
+      if (n == old_vocab) {
+        if (value.type == ValueType::UInt32)
+          value.u = new_vocab;
+        else
+          value.i = static_cast<int64_t>(new_vocab);
+      }
+    }
+  }
+
+  bool patched_embedding = false;
+  for (TensorInfo& t : tensors) {
+    if (t.dims.size() < 2 || t.dims[1] != old_vocab) continue;
+    t.dims[1] = new_vocab;
+    t.n_elements = std::accumulate(t.dims.begin(), t.dims.end(), uint64_t(1),
+                                   std::multiplies<uint64_t>());
+    if (t.name == "token_embd.weight") patched_embedding = true;
+  }
+  if (!patched_embedding)
+    return std::unexpected(Error{ErrorCategory::Format,
+                                 "the template has no token_embd.weight over the "
+                                 "old vocabulary",
+                                 std::nullopt});
+  return {};
 }
 
 // --- Hugging Face <-> GGUF tensor naming -----------------------------------
@@ -351,10 +609,13 @@ std::expected<Entry, Error> make_entry(const st::Reader& src,
 
 } // namespace
 
-std::expected<void, Error> quantize_model(const std::filesystem::path& safetensors_path,
-                                          const std::filesystem::path& template_gguf,
-                                          std::string_view recipe_name,
-                                          const std::filesystem::path& out_path) {
+namespace {
+
+std::expected<void, Error> quantize_impl(
+    const std::filesystem::path& safetensors_path,
+    const std::filesystem::path& template_gguf, std::string_view recipe_name,
+    const std::filesystem::path& out_path,
+    const std::filesystem::path* vocab_remap) {
   const auto recipe = parse_recipe(recipe_name);
   if (!recipe)
     return std::unexpected(Error{ErrorCategory::Format,
@@ -376,6 +637,11 @@ std::expected<void, Error> quantize_model(const std::filesystem::path& safetenso
     alignment = tmpl->alignment();
     metadata = tmpl->metadata();
     template_tensors = tmpl->tensors();
+  }
+
+  if (vocab_remap) {
+    auto applied = apply_vocab_remap(metadata, template_tensors, *vocab_remap);
+    if (!applied) return applied;
   }
 
   auto src = st::Reader::load(safetensors_path);
@@ -405,6 +671,24 @@ std::expected<void, Error> quantize_model(const std::filesystem::path& safetenso
   auto written = write_file(out_path, version, alignment, metadata, specs, produce);
   if (!written) return written;
   return {};
+}
+
+} // namespace
+
+std::expected<void, Error> quantize_model(const std::filesystem::path& safetensors,
+                                          const std::filesystem::path& template_gguf,
+                                          std::string_view recipe,
+                                          const std::filesystem::path& out_path) {
+  return quantize_impl(safetensors, template_gguf, recipe, out_path, nullptr);
+}
+
+std::expected<void, Error> quantize_model(
+    const std::filesystem::path& safetensors,
+    const std::filesystem::path& template_gguf, std::string_view recipe,
+    const std::filesystem::path& out_path,
+    const std::filesystem::path& vocab_remap_json) {
+  return quantize_impl(safetensors, template_gguf, recipe, out_path,
+                       &vocab_remap_json);
 }
 
 } // namespace sonicboom::gguf

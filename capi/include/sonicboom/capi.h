@@ -1297,6 +1297,19 @@ boom_status boom_gguf_quantize(const char *safetensors_path,
                                const char *out_gguf,
                                boom_error **err_out);
 
+/* boom_gguf_quantize for a checkpoint whose vocabulary was pruned (as
+ * written by `boom prune`). `vocab_remap_json` is the pruned directory's
+ * vocab_remap.json: its new_to_old table selects and renumbers the template's
+ * tokenizer tables (tokens, token_type, merges, scores and the special ids),
+ * rewrites a *.vocab_size metadata value, and patches the vocabulary
+ * dimension of token_embd.weight and output.weight before quantization. */
+boom_status boom_gguf_quantize_remap(const char *safetensors_path,
+                                     const char *template_gguf,
+                                     const char *quant_type,
+                                     const char *out_gguf,
+                                     const char *vocab_remap_json,
+                                     boom_error **err_out);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

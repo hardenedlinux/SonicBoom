@@ -234,6 +234,10 @@ PyTorch: none"
                (boom_gguf_quantize
                 . ,(foreign-proc "boom_gguf_quantize" int
                                  (list '* '* '* '* '*)))
+               ;; safetensors -> quantized GGUF for a pruned vocabulary
+               (boom_gguf_quantize_remap
+                . ,(foreign-proc "boom_gguf_quantize_remap" int
+                                 (list '* '* '* '* '* '*)))
                ;; float32 -> bfloat16 rounding (see capi.h)
                (boom_f32_to_bf16
                 . ,(foreign-proc "boom_f32_to_bf16" int

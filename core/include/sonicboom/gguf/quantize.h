@@ -50,4 +50,17 @@ std::expected<void, Error> quantize_model(const std::filesystem::path& safetenso
                                           std::string_view recipe,
                                           const std::filesystem::path& out_path);
 
+// The same conversion for a checkpoint whose vocabulary was pruned by
+// `boom prune`. VOCAB_REMAP_JSON is the pruned directory's vocab_remap.json:
+// its new_to_old table selects and renumbers the template's tokenizer tables
+// (tokens, token_type, merges, scores, the special ids), rewrites a
+// *.vocab_size metadata value, and patches the vocabulary dimension of
+// token_embd.weight and output.weight so the pruned embedding quantizes
+// against the template's naming.
+std::expected<void, Error> quantize_model(
+    const std::filesystem::path& safetensors,
+    const std::filesystem::path& template_gguf, std::string_view recipe,
+    const std::filesystem::path& out_path,
+    const std::filesystem::path& vocab_remap_json);
+
 } // namespace sonicboom::gguf

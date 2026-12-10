@@ -31,6 +31,11 @@ merged model directory (model.safetensors or merged.safetensors) or a
 safetensors file directly; the template supplies the GGUF metadata and tensor
 names, and must describe the same architecture.
 
+A directory written by `boom prune' also carries vocab_remap.json; when that
+file sits beside the safetensors, the template's tokenizer tables and the
+tokenizer's vocabulary size are renumbered to the pruned vocabulary before
+the weights are quantized.
+
 Options:
   --in PATH        safetensors file or merged model directory (required)
   --template FILE  base GGUF whose metadata and naming the output follows
@@ -55,6 +60,13 @@ The output is deterministic: the same inputs produce the same bytes.
               (else (die "~a has no model.safetensors or merged.safetensors"
                          path))))
       path))
+
+;; `boom prune' leaves vocab_remap.json in the pruned directory; pairing it
+;; with the safetensors beside it keeps the template usable for a vocabulary
+;; that no longer matches it.
+(define (remap-json in-path)
+  (let ((candidate (string-append (parent-dir in-path) "/vocab_remap.json")))
+    (and (file-exists? candidate) candidate)))
 
 (define (run argv)
   "Run the quant subcommand with ARGV.
@@ -82,12 +94,21 @@ PyTorch: none"
           (die "--type must be one of ~a" (string-join %types ", ")))
         (ensure-dir! (parent-dir out))
         (let* ((err (make-slot))
-               (st ((proc 'boom_gguf_quantize)
-                    (string->pointer in-path)
-                    (string->pointer template)
-                    (string->pointer type)
-                    (string->pointer out)
-                    (slot-ptr err))))
+               (remap (remap-json in-path))
+               (st (if remap
+                       ((proc 'boom_gguf_quantize_remap)
+                        (string->pointer in-path)
+                        (string->pointer template)
+                        (string->pointer type)
+                        (string->pointer out)
+                        (string->pointer remap)
+                        (slot-ptr err))
+                       ((proc 'boom_gguf_quantize)
+                        (string->pointer in-path)
+                        (string->pointer template)
+                        (string->pointer type)
+                        (string->pointer out)
+                        (slot-ptr err)))))
           (unless (sb-status-ok? st)
             (die "quantization failed: ~a" (capture-error err)))
           (format #t "wrote ~a (~a, ~,1f MiB)~%" out type
