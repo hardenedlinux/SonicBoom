@@ -125,23 +125,39 @@ them, and the tarball's `INSTALL.md` has the install commands. A current
 driver providing `libcuda.so.1` is required.
 
 `boom` is a Guile program, so GNU Guile 3.0.9+ and guile-json 4.7.3+ must be
-installed. Both come from the Debian/Ubuntu archive:
+installed. Guile comes from the Debian/Ubuntu archive:
 
 ```sh
-sudo apt install guile-3.0 guile-json
+sudo apt install guile-3.0
+```
+
+guile-json must be built from its upstream source,
+[aconchillo/guile-json](https://github.com/aconchillo/guile-json); **do not
+install the distribution's `guile-json` package**:
+
+```sh
+git clone --depth 1 --branch 4.7.3 https://github.com/aconchillo/guile-json.git
+cd guile-json
+autoreconf -i
+./configure --prefix=/usr/local
+make -j"$(nproc)"
+sudo make install
 ```
 
 ### Server dependencies
 
 `boom serve` is a GNU Artanis app. If you need the server, install GNU Artanis
-from <https://artanis.dev>; a SonicBoom-packaged Artanis is planned.
+following the installation section of the
+[GNU Artanis manual](https://www.gnu.org/software/artanis/manual/manual.html#org2697439).
+A SonicBoom-packaged Artanis is planned.
 
 ## Quick start
 
 Requirements: Linux x86-64, g++-13, CMake, Ninja, CUDA 13.0 (12.0 is the
 minimum supported toolkit), an NVIDIA GPU
 (tested on sm_86), GNU Guile 3.0 with
-[guile-json](https://github.com/aconchillo/guile-json) 4.7.3, and
+[guile-json](https://github.com/aconchillo/guile-json) 4.7.3 built from
+source (not the distribution package), and
 [SonicCross](https://github.com/hardenedlinux/SonicCross) v0.0.2 at build
 time. Full details are in [docs/build.md](docs/build.md).
 

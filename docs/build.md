@@ -19,9 +19,11 @@ nothing else is needed at run time.
   *CUDA architecture*); the release is built and tested for **sm_86**
   (RTX 30-series).
 - GNU Guile 3.0 and
-  [guile-json](https://github.com/aconchillo/guile-json) (the `(json)` module,
-  used by the Guile binding for build info and by the serve front end).
-  `apt install guile-3.0 guile-json` on Debian/Ubuntu.
+  [guile-json](https://github.com/aconchillo/guile-json) 4.7.3+ (the `(json)`
+  module, used by the Guile binding for build info and by the serve front end).
+  Install Guile with `apt install guile-3.0` on Debian/Ubuntu; build guile-json
+  from its upstream source and do **not** install the distribution's
+  `guile-json` package.
 - [SonicCross](https://github.com/hardenedlinux/SonicCross), a required
   build-time dependency (see below)
 - LLVM/MLIR 23, either built by the in-tree script or installed elsewhere
