@@ -2,6 +2,9 @@
 
 <img src="assets/sonic-boom-logo.webp" height="600">
 
+[![Quality Gate](https://github.com/hardenedlinux/SonicBoom/actions/workflows/quality.yml/badge.svg)](https://github.com/hardenedlinux/SonicBoom/actions/workflows/quality.yml)
+[![Release](https://img.shields.io/github/v/release/hardenedlinux/SonicBoom?label=release)](https://github.com/hardenedlinux/SonicBoom/releases/latest)
+
 **An optimized AI compiler. No Python. One `.so`.**
 
 On a desktop RTX 3050, SonicBoom edits code at **657 tok/s with Gemma 4 E4B
@@ -99,74 +102,6 @@ export it and import it elsewhere with `sb-tune`, which carries a run to
 another machine with the same GPU. Batched execution is not covered yet.
 
 Details: [docs/reproducibility.md](docs/reproducibility.md).
-
-## What's new in v0.1.2
-
-- **Decode attention fixed under short contexts.** When the decode context
-  held fewer slots than one key tile, the generated decode-attention kernel
-  wrapped its shared-memory key index past the end of the stage and issued an
-  out-of-bounds `cp.async`. The wrap now lands inside the stage;
-  `compute-sanitizer --tool memcheck` reports zero errors on the default path.
-- **Decode shapes in one family take one kernel.** Numerics now resolves the
-  decode family from the shipped per-architecture table before any cached
-  record, so a warm and a cold cache make the same choice.
-
-## What's new in v0.1.1
-
-- **Numerics that depend on the model, not the clock.** Every autotuner
-  record is now classified neutral (the candidates write identical bytes) or
-  affecting (the choice changes arithmetic). Affecting picks come from a
-  table shipped for the GPU architecture, never from a timed race; only an
-  explicit offline run can retime them. Speculative decoding on and off now
-  produce bit-identical token streams under a cold, warm or read-only tune
-  cache and under a deliberately jittered tuner, on all three test models.
-- **The whole model in VRAM when it fits.** The expert pool sizes itself from
-  the free device memory after the non-expert weights and the KV cache; on a
-  card that holds every expert plus a 5% margin it becomes a preloaded,
-  non-streaming pool. The result is identical to streaming, and the choice is
-  logged.
-- **LoRA fine-tuning on the traced training pipeline.** A 0.5B decoder
-  fine-tunes on the 8 GB card with the base frozen; the adapter exports as a
-  peft-compatible `safetensors` file next to the model definition.
-- **Equal pools with speculation on or off.** The verify runtime's memory is
-  reserved before the pool is sized, so the two arms run with the same pool.
-
-## What's new in v0.1.0
-
-- **Routed-expert models on one card.** Qwen3.6-35B-A3B runs on the 8 GB
-  card: its experts stream from pinned host memory by direct DMA through a
-  bounded device pool, with prefetch of predicted experts, least-used
-  eviction and a device-memory ledger. Its gated-delta-net blocks run on new
-  CPU and CUDA scan kernels with per-sequence state, checkpointed at prefill
-  segment boundaries.
-- **A speculative gate that prices itself.** Auto prices each verify against
-  the plain step it replaces and learns the cost curve from the requests it
-  sees. Verify rows tile past 16 tokens, routed-expert verify rows run
-  grouped and bit-identically, and a verify that cannot allocate falls back to
-  the plain step.
-- **Reproducible replies.** The server keys a reply to a seed and reports the
-  fingerprint — engine, build, GPU, driver, tune table and model — inside
-  which the same request gives the same bytes. `--replay-store` with
-  `POST /sonicboom/replay/:id` regenerates a stored reply, and
-  `tools/repro-conformance` checks any OpenAI-compatible server the same way.
-  Every reply also carries its own timing.
-- **Serving.** Sampling parameters travel over HTTP and the reply carries the
-  seed it was drawn with; one model stays resident on the device and switches
-  on request; image generation streams its steps and can be cancelled.
-- **A documentation site.** Generated from the sources, with full-text search
-  over pages and symbols, extracted reference pages for every Guile module, a
-  PyTorch-name lookup, and the models-tested record. `ctest -L docs` keeps the
-  docstrings, examples, name map and site consistent.
-- **One harness per metric.** `tools/community-bench.sh` runs the canonical
-  comparison into one log; the code-edit rate is in-process, chat-templated
-  and decode-only, reproducible with `tools/bench.sh --spec`; Output Decay has
-  its own harness, tool and charts; `tools/bench-toolcall.sh` covers
-  constrained JSON tool calls.
-- **A smaller binary surface.** Every exported C symbol carries the `boom_`
-  prefix, and implementation symbols are hidden from the dynamic table of
-  `libsonicboom.so`.
-- **CUDA 13.0** is the default toolkit, and the build targets the host GPU's
-  architecture as SASS.
 
 ## Install
 
