@@ -168,6 +168,39 @@ Details: [docs/reproducibility.md](docs/reproducibility.md).
 - **CUDA 13.0** is the default toolkit, and the build targets the host GPU's
   architecture as SASS.
 
+## Install
+
+Linux x86-64 packages are published with every release; no build step and no
+environment variables are needed. Pick the build for your GPU from
+[v0.1.3](https://github.com/hardenedlinux/SonicBoom/releases/tag/v0.1.3) —
+`sm86` (RTX 30-series), `sm89`, `sm120`, or `all`.
+
+```sh
+# tarball: bin/, lib/, include/, share/guile/, INSTALL.md
+tar xzf sonicboom-0.1.3-linux-x86_64-cuda13-sm86.tar.gz
+sonicboom-0.1.3-linux-x86_64-cuda13-sm86/bin/boom version
+
+# Debian package: /usr/bin/boom, /usr/lib/x86_64-linux-gnu/libsonicboom.so
+sudo apt install ./sonicboom-sm86_0.1.3-1_amd64.deb
+```
+
+The CUDA 13.0 runtime is not bundled. NVIDIA's apt packages under
+`/usr/local/cuda-13.0` are found without configuration; the `.deb` depends on
+them, and the tarball's `INSTALL.md` has the install commands. A current
+driver providing `libcuda.so.1` is required.
+
+`boom` is a Guile program, so GNU Guile 3.0.9+ and guile-json 4.7.3+ must be
+installed. Both come from the Debian/Ubuntu archive:
+
+```sh
+sudo apt install guile-3.0 guile-json
+```
+
+### Server dependencies
+
+`boom serve` is a GNU Artanis app. If you need the server, install GNU Artanis
+from <https://artanis.dev>; a SonicBoom-packaged Artanis is planned.
+
 ## Quick start
 
 Requirements: Linux x86-64, g++-13, CMake, Ninja, CUDA 13.0 (12.0 is the
