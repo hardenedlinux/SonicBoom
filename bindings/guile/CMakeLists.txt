@@ -622,9 +622,12 @@ if(GUILE_EXECUTABLE)
   add_test(
     NAME boom-cli-smoke
     COMMAND ${BOOM_BUILD_BIN} version)
+  # Derive the expected version from the project so a release bump does not
+  # break the smoke test (the regex needs the dots escaped).
+  string(REPLACE "." "\\." BOOM_VERSION_REGEX "${PROJECT_VERSION}")
   set_tests_properties(boom-cli-smoke PROPERTIES
     LABELS quick
-    PASS_REGULAR_EXPRESSION "SonicBoom 0\\.1\\.2"
+    PASS_REGULAR_EXPRESSION "SonicBoom ${BOOM_VERSION_REGEX}"
     ENVIRONMENT_MODIFICATION
       "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
 
