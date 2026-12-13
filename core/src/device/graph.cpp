@@ -44,6 +44,8 @@
 
 #include <sonicboom/device/graph.h>
 
+#include <sonicboom/device/activation_arena.h>
+
 #include "../training/backward_internal.h"
 #include "../training/device_graph_kernels.h"
 
@@ -310,9 +312,19 @@ void fuse_flash_attention(Graph& g) {
 // transA mirror, when the permute is a rank-2 transpose consumed only by that
 // operand. The value is unchanged — the contraction runs over the same
 // elements in the same order — but the materialised transpose disappears and
-// the GEMM becomes the NT shape the TF32 tensor-core kernel accelerates. Only
-// the training fast profile reaches here; strict graphs are the golden and
-// keep their node set.
+// the contraction becomes a transposed-operand shape the TF32 tile
+// accelerates. The traced `matmul` takes the same fold (it becomes a `gemm`
+// node with the flag), which is how the adjoint `matmul(permute(w), dY)` loses
+// its weight-sized transpose.
+//
+// The second idiom is the one every projection of the training graph is
+// written in: `permute(matmul(W, permute(X)))`, i.e. (W @ X^T)^T, which is
+// X @ W^T. With all three nodes single-use it becomes one `gemm(X, W,
+// transB=1)` writing the outer permute's result: two transposes and their
+// buffers disappear and the base product runs on the tensor-core tile.
+//
+// Only the training fast profile reaches here; strict graphs are the golden
+// and keep their node set.
 void set_int_attr(GraphNodeDesc& node, std::string_view name,
                   std::int64_t value) {
   for (sx::Attribute& a : node.attributes) {
@@ -322,6 +334,17 @@ void set_int_attr(GraphNodeDesc& node, std::string_view name,
     }
   }
   node.attributes.push_back(sx::Attribute{std::string(name), value});
+}
+
+void set_float_attr(GraphNodeDesc& node, std::string_view name, float value) {
+  for (sx::Attribute& a : node.attributes) {
+    if (a.name == name) {
+      a.value = static_cast<double>(value);
+      return;
+    }
+  }
+  node.attributes.push_back(
+      sx::Attribute{std::string(name), static_cast<double>(value)});
 }
 
 void fold_gemm_transposes(Graph& g) {
@@ -335,31 +358,342 @@ void fold_gemm_transposes(Graph& g) {
   for (TensorId id : g.outputs) is_output[id.value] = true;
 
   std::vector<char> drop(g.nodes.size(), 0);
-  for (GraphNodeDesc& n : g.nodes) {
-    if (n.op != OpKind::Gemm || n.inputs.size() < 2) continue;
-    const bool flags[2] = {int_attr(n, "transA", 0) != 0,
-                           int_attr(n, "transB", 0) != 0};
+
+  // permute(matmul(w, permute(x))) -> gemm(x, w, transB=1), all single-use.
+  for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+    if (drop[i]) continue;
+    GraphNodeDesc& p2 = g.nodes[i];
+    if (p2.op != OpKind::Permute || p2.inputs.size() != 1 ||
+        p2.outputs.size() != 1 || p2.outputs[0].value >= g.tensors.size())
+      continue;
+    if (ints_attr(p2, "dims") != std::vector<std::int64_t>{1, 0}) continue;
+    const TensorId t = p2.inputs[0];
+    if (is_output[t.value] || uses[t.value] != 1) continue;
+    const std::size_t m = producer[t.value];
+    if (drop[m]) continue;
+    const GraphNodeDesc& mm = g.nodes[m];
+    if (mm.op != OpKind::Matmul || mm.inputs.size() != 2 ||
+        mm.outputs.size() != 1 || mm.outputs[0] != t)
+      continue;
+    const TensorId bt = mm.inputs[1];
+    if (is_output[bt.value] || uses[bt.value] != 1) continue;
+    const std::size_t p = producer[bt.value];
+    if (drop[p]) continue;
+    const GraphNodeDesc& perm = g.nodes[p];
+    if (perm.op != OpKind::Permute || perm.inputs.size() != 1 ||
+        perm.outputs.size() != 1 || perm.outputs[0] != bt)
+      continue;
+    if (ints_attr(perm, "dims") != std::vector<std::int64_t>{1, 0}) continue;
+    const TensorId x = perm.inputs[0];
+    const TensorId w = mm.inputs[0];
+    const TensorId y = p2.outputs[0];
+    if (x.value >= g.tensors.size() || w.value >= g.tensors.size()) continue;
+    const auto& xs = g.tensors[x.value].shape;
+    const auto& ws = g.tensors[w.value].shape;
+    const auto& ys = g.tensors[y.value].shape;
+    if (xs.size() != 2 || ws.size() != 2 || ys.size() != 2) continue;
+    // (W[o,i] @ X[n,i]^T)^T = X[n,i] @ W[o,i]^T
+    if (ys[0] != xs[0] || ys[1] != ws[0] || xs[1] != ws[1]) continue;
+    if (g.tensors[x.value].dtype != sx::DType::Float32 ||
+        g.tensors[w.value].dtype != sx::DType::Float32 ||
+        g.tensors[y.value].dtype != sx::DType::Float32)
+      continue;
+    p2.op = OpKind::Gemm;
+    p2.inputs = {x, w};
+    p2.attributes.clear();
+    set_int_attr(p2, "transB", 1);
+    drop[m] = 1;
+    drop[p] = 1;
+  }
+
+  // Fold a single-use transposed operand into a `gemm` or `matmul` node; a
+  // `matmul` takes the flag by becoming a `gemm` node. A permute folded into
+  // an already-transposed operand un-folds that flag instead (the double
+  // transpose is the source itself), and the rules alternate, so the walk
+  // repeats per operand until the chain is gone. This is how the tied head's
+  // adjoint `matmul(dlogits, permute(permute(emb)))` ends on `emb` without
+  // materialising its [hidden, vocab] transpose.
+  for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+    if (drop[i]) continue;
+    GraphNodeDesc& n = g.nodes[i];
+    if ((n.op != OpKind::Gemm && n.op != OpKind::Matmul) ||
+        n.inputs.size() < 2)
+      continue;
     const char* names[2] = {"transA", "transB"};
-    for (int w = 0; w < 2; ++w) {
-      if (flags[w]) continue;
-      const TensorId t = n.inputs[static_cast<std::size_t>(w)];
-      if (is_output[t.value] || uses[t.value] != 1) continue;
-      const std::size_t p = producer[t.value];
-      const GraphNodeDesc& perm = g.nodes[p];
-      if (perm.op != OpKind::Permute || perm.inputs.size() != 1 ||
-          perm.outputs.size() != 1 || perm.outputs[0] != t) continue;
-      if (ints_attr(perm, "dims") !=
-          std::vector<std::int64_t>{1, 0}) continue;
-      if (g.tensors[t.value].shape.size() != 2 ||
-          g.tensors[perm.inputs[0].value].shape.size() != 2)
+    bool folded = false;
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (int w = 0; w < 2; ++w) {
+        const TensorId t = n.inputs[static_cast<std::size_t>(w)];
+        if (is_output[t.value] || uses[t.value] != 1) continue;
+        const std::size_t p = producer[t.value];
+        if (drop[p]) continue;
+        const GraphNodeDesc& perm = g.nodes[p];
+        if (perm.op != OpKind::Permute || perm.inputs.size() != 1 ||
+            perm.outputs.size() != 1 || perm.outputs[0] != t) continue;
+        if (ints_attr(perm, "dims") !=
+            std::vector<std::int64_t>{1, 0}) continue;
+        if (g.tensors[t.value].shape.size() != 2 ||
+            g.tensors[perm.inputs[0].value].shape.size() != 2)
+          continue;
+        if (g.tensors[perm.inputs[0].value].dtype != sx::DType::Float32 ||
+            g.tensors[t.value].dtype != sx::DType::Float32)
+          continue;
+        const bool was = int_attr(n, names[w], 0) != 0;
+        n.inputs[static_cast<std::size_t>(w)] = perm.inputs[0];
+        set_int_attr(n, names[w], was ? 0 : 1);
+        drop[p] = 1;
+        folded = true;
+        changed = true;
+      }
+    }
+    if (folded && n.op == OpKind::Matmul) n.op = OpKind::Gemm;
+  }
+
+  // A transpose shared by several GEMM operands. Once the adjoint folds the
+  // reverse transpose onto the same tensor, the forward head's
+  // `matmul(sel, permute(emb))` is no longer single-use even though every use
+  // is a matrix operand that can carry the flag itself. Rewriting each use
+  // reads the source through the flag -- the same contraction over the same
+  // K-order, so the value is unchanged -- and the materialised transpose
+  // disappears. Repeat to closure: un-folding one operand can expose the
+  // tensor below a double transpose as another candidate.
+  for (bool changed = true; changed;) {
+    changed = false;
+    std::vector<std::size_t> live_uses(g.tensors.size(), 0);
+    for (std::size_t i = 0; i < g.nodes.size(); ++i)
+      if (!drop[i])
+        for (TensorId in : g.nodes[i].inputs) ++live_uses[in.value];
+    for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+      if (drop[i]) continue;
+      GraphNodeDesc& p = g.nodes[i];
+      if (p.op != OpKind::Permute || p.inputs.size() != 1 ||
+          p.outputs.size() != 1)
         continue;
-      if (g.tensors[perm.inputs[0].value].dtype != sx::DType::Float32 ||
+      const TensorId t = p.outputs[0];
+      if (t.value >= g.tensors.size() || is_output[t.value] ||
+          live_uses[t.value] == 0)
+        continue;
+      if (ints_attr(p, "dims") != std::vector<std::int64_t>{1, 0}) continue;
+      const TensorId u = p.inputs[0];
+      if (u.value >= g.tensors.size()) continue;
+      if (g.tensors[t.value].shape.size() != 2 ||
+          g.tensors[u.value].shape.size() != 2)
+        continue;
+      if (g.tensors[u.value].dtype != sx::DType::Float32 ||
           g.tensors[t.value].dtype != sx::DType::Float32)
         continue;
-      n.inputs[static_cast<std::size_t>(w)] = perm.inputs[0];
-      set_int_attr(n, names[w], 1);
-      drop[p] = 1;
+      // Every live use must be the A or B operand of a GEMM; a bias or any
+      // later operand cannot take the flag.
+      std::vector<std::pair<std::size_t, int>> consumers;
+      bool ok = true;
+      for (std::size_t j = 0; j < g.nodes.size() && ok; ++j) {
+        if (drop[j] || j == i) continue;
+        const GraphNodeDesc& n = g.nodes[j];
+        for (int w = 0; w < 2; ++w) {
+          if (n.inputs.size() <= static_cast<std::size_t>(w)) continue;
+          if (n.inputs[static_cast<std::size_t>(w)] != t) continue;
+          if (n.op != OpKind::Gemm && n.op != OpKind::Matmul) {
+            ok = false;
+            break;
+          }
+          consumers.emplace_back(j, w);
+        }
+        for (std::size_t in = 2; in < n.inputs.size() && ok; ++in)
+          if (n.inputs[in] == t) ok = false;
+      }
+      if (!ok || consumers.empty()) continue;
+      for (const auto& [j, w] : consumers) {
+        GraphNodeDesc& n = g.nodes[j];
+        const char* flag = w == 0 ? "transA" : "transB";
+        const bool was = int_attr(n, flag, 0) != 0;
+        n.inputs[static_cast<std::size_t>(w)] = u;
+        set_int_attr(n, flag, was ? 0 : 1);
+        if (n.op == OpKind::Matmul) n.op = OpKind::Gemm;
+      }
+      drop[i] = 1;
+      changed = true;
     }
+  }
+  if (std::none_of(drop.begin(), drop.end(), [](char c) { return c != 0; }))
+    return;
+  std::vector<GraphNodeDesc> kept;
+  kept.reserve(g.nodes.size());
+  for (std::size_t i = 0; i < g.nodes.size(); ++i)
+    if (!drop[i]) kept.push_back(std::move(g.nodes[i]));
+  g.nodes = std::move(kept);
+}
+
+// The float value of a one-element inline constant tensor, if T is one.
+bool constant_scalar(const Graph& g,
+                     const std::map<std::string, const sx::Parameter*>& params,
+                     TensorId t, float* out) {
+  if (t.value >= g.tensors.size()) return false;
+  const TensorDesc& d = g.tensors[t.value];
+  const bool scalar_shape =
+      d.shape.empty() || (d.shape.size() == 1 && d.shape[0] == 1);
+  if (!d.is_constant || !scalar_shape || d.dtype != sx::DType::Float32)
+    return false;
+  auto it = params.find(d.name);
+  if (it == params.end()) return false;
+  const auto* values = std::get_if<sx::ValuesData>(&it->second->data);
+  if (values == nullptr || values->values.size() != 1) return false;
+  if (const auto* dv = std::get_if<double>(&values->values[0])) {
+    *out = static_cast<float>(*dv);
+    return true;
+  }
+  if (const auto* iv = std::get_if<std::int64_t>(&values->values[0])) {
+    *out = static_cast<float>(*iv);
+    return true;
+  }
+  return false;
+}
+
+// `add(gemm(A,B), U)` and `add(gemm(A,B), mul(U, s))` become `gemm(A,B,U)`
+// with beta = s: the sum joins the GEMM's bias epilogue, which computes it as
+// alpha*acc + beta*U — the same multiply and add the Mul and Add kernels
+// perform, in the same order — so the arithmetic is unchanged while the
+// adapter product is written and read once instead of three times. This is
+// the LoRA epilogue of every projection.
+void fold_gemm_epilogue(
+    Graph& g, const std::map<std::string, const sx::Parameter*>& params) {
+  std::vector<std::size_t> uses(g.tensors.size(), 0);
+  std::vector<std::size_t> producer(g.tensors.size(), 0);
+  for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+    for (TensorId in : g.nodes[i].inputs) ++uses[in.value];
+    for (TensorId out : g.nodes[i].outputs) producer[out.value] = i;
+  }
+  std::vector<bool> is_output(g.tensors.size(), false);
+  for (TensorId id : g.outputs) is_output[id.value] = true;
+
+  std::vector<char> drop(g.nodes.size(), 0);
+  for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+    GraphNodeDesc& add = g.nodes[i];
+    if (add.op != OpKind::Add || add.inputs.size() != 2 ||
+        add.outputs.size() != 1)
+      continue;
+    const TensorId y = add.outputs[0];
+    const auto& ys = g.tensors[y.value].shape;
+    if (ys.size() != 2 || g.tensors[y.value].dtype != sx::DType::Float32)
+      continue;
+    for (int w = 0; w < 2; ++w) {
+      const TensorId gt = add.inputs[static_cast<std::size_t>(w)];
+      const TensorId ot = add.inputs[static_cast<std::size_t>(1 - w)];
+      if (gt.value >= g.tensors.size() || ot.value >= g.tensors.size())
+        continue;
+      if (is_output[gt.value] || uses[gt.value] != 1) continue;
+      const std::size_t gi = producer[gt.value];
+      if (drop[gi]) continue;
+      const GraphNodeDesc& gn = g.nodes[gi];
+      if (gn.op != OpKind::Gemm || gn.inputs.size() != 2 ||
+          gn.outputs.size() != 1 || gn.outputs[0] != gt)
+        continue;
+      if (g.tensors[gt.value].shape != ys) continue;
+      // The other operand is the adapter product, optionally scaled by an
+      // inline constant.
+      TensorId u = ot;
+      float beta = 1.0f;
+      std::size_t mi = g.nodes.size();
+      if (g.tensors[u.value].shape != ys) {
+        if (is_output[u.value] || uses[u.value] != 1) continue;
+        mi = producer[u.value];
+        if (drop[mi]) continue;
+        const GraphNodeDesc& mul = g.nodes[mi];
+        if (mul.op != OpKind::Mul || mul.inputs.size() != 2 ||
+            mul.outputs.size() != 1 || mul.outputs[0] != u)
+          continue;
+        if (!constant_scalar(g, params, mul.inputs[0], &beta)) {
+          if (!constant_scalar(g, params, mul.inputs[1], &beta)) continue;
+          u = mul.inputs[0];
+        } else {
+          u = mul.inputs[1];
+        }
+        if (g.tensors[u.value].shape != ys) continue;
+      }
+      if (g.tensors[u.value].dtype != sx::DType::Float32) continue;
+      GraphNodeDesc fused = gn;
+      fused.inputs = {gn.inputs[0], gn.inputs[1], u};
+      fused.outputs = add.outputs;
+      if (beta != 1.0f) set_float_attr(fused, "beta", beta);
+      add = std::move(fused);
+      drop[gi] = 1;
+      if (mi < g.nodes.size()) drop[mi] = 1;
+      break;
+    }
+  }
+  if (std::none_of(drop.begin(), drop.end(), [](char c) { return c != 0; }))
+    return;
+  std::vector<GraphNodeDesc> kept;
+  kept.reserve(g.nodes.size());
+  for (std::size_t i = 0; i < g.nodes.size(); ++i)
+    if (!drop[i]) kept.push_back(std::move(g.nodes[i]));
+  g.nodes = std::move(kept);
+}
+
+// `mul(dY, s)` whose every live use is the gradient operand of a matrix
+// adjoint. Both adjoint products are linear in dY, so the scale joins each
+// contraction as `alpha` -- one float multiply per loaded element, the same
+// product the Mul kernel would have written -- and the scaled temporary
+// disappears. This is the LoRA backward: the scale that formed the adapter's
+// forward update rides on the adjoint that dA and dB share, so one Mul per
+// projection is folded into the nodes that already read its result.
+void fold_scaled_vjp(
+    Graph& g, const std::map<std::string, const sx::Parameter*>& params) {
+  std::vector<std::size_t> uses(g.tensors.size(), 0);
+  for (std::size_t i = 0; i < g.nodes.size(); ++i)
+    for (TensorId in : g.nodes[i].inputs) ++uses[in.value];
+  std::vector<bool> is_output(g.tensors.size(), false);
+  for (TensorId id : g.outputs) is_output[id.value] = true;
+
+  std::vector<char> drop(g.nodes.size(), 0);
+  for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+    GraphNodeDesc& m = g.nodes[i];
+    if (m.op != OpKind::Mul || m.inputs.size() != 2 || m.outputs.size() != 1)
+      continue;
+    const TensorId y = m.outputs[0];
+    if (y.value >= g.tensors.size() || is_output[y.value] ||
+        uses[y.value] == 0)
+      continue;
+    if (g.tensors[y.value].shape.size() != 2 ||
+        g.tensors[y.value].dtype != sx::DType::Float32)
+      continue;
+    float beta = 1.0f;
+    TensorId t;
+    if (constant_scalar(g, params, m.inputs[0], &beta))
+      t = m.inputs[1];
+    else if (constant_scalar(g, params, m.inputs[1], &beta))
+      t = m.inputs[0];
+    else
+      continue;
+    if (t.value >= g.tensors.size() ||
+        g.tensors[t.value].shape != g.tensors[y.value].shape)
+      continue;
+    // Every live use must be the gradient operand of an adjoint; a use as a
+    // matrix operand or any output is not foldable.
+    std::vector<std::size_t> consumers;
+    bool ok = true;
+    for (std::size_t j = 0; j < g.nodes.size() && ok; ++j) {
+      if (drop[j] || j == i) continue;
+      const GraphNodeDesc& n = g.nodes[j];
+      bool used_here = false;
+      for (std::size_t w = 0; w < n.inputs.size() && ok; ++w) {
+        if (n.inputs[w] != y) continue;
+        if (n.op != OpKind::MatmulBwd || w != 2 || used_here) {
+          ok = false;
+          break;
+        }
+        used_here = true;
+      }
+      if (used_here) consumers.push_back(j);
+    }
+    if (!ok || consumers.empty()) continue;
+    for (std::size_t j : consumers) {
+      GraphNodeDesc& n = g.nodes[j];
+      n.inputs[2] = t;
+      set_float_attr(n, "alpha", float_attr(n, "alpha", 1.0f) * beta);
+    }
+    drop[i] = 1;
   }
   if (std::none_of(drop.begin(), drop.end(), [](char c) { return c != 0; }))
     return;
@@ -451,6 +785,40 @@ struct DeviceGraph::Impl {
   // in-place mark), and by an optimizer update's operand and result, so this is
   // where memory is released.
   std::vector<std::uint64_t> slot_buffers;
+  // The bytes each slot was allocated with, parallel to slot_buffers. Binding
+  // an input to an external buffer releases the slot's own allocation, and its
+  // size is what leaves activation_bytes.
+  std::vector<std::uint64_t> slot_sizes;
+  // The shared activation arena, when the graph was compiled with one. A slot
+  // in the arena is a view (base + offset), not an allocation: another graph
+  // of the model may own the same bytes, because only one runs at a time.
+  std::shared_ptr<ActivationArena> arena;
+  static constexpr std::uint64_t kNoArena = ~std::uint64_t{0};
+  std::vector<bool> slot_in_arena;             // parallel to slot_buffers
+  std::vector<std::uint64_t> slot_arena_offset; // parallel to slot_buffers
+  std::vector<std::uint64_t> tensor_arena_offset; // by tensor id, or kNoArena
+  std::uint64_t arena_generation = 0;
+
+  // Re-resolve the arena views after the arena grew (its base moved), and
+  // drop a captured launch sequence that baked the old addresses.
+  bool refresh_arena() {
+    if (!arena || arena->generation() == arena_generation) return true;
+    const std::uint64_t base = arena->base();
+    for (std::size_t k = 0; k < slot_buffers.size(); ++k)
+      if (slot_in_arena[k]) slot_buffers[k] = base + slot_arena_offset[k];
+    for (std::size_t t = 0; t < buffers.size(); ++t)
+      if (tensor_arena_offset[t] != kNoArena)
+        buffers[t] = base + tensor_arena_offset[t];
+    arena_generation = arena->generation();
+#ifdef SONICBOOM_USE_CUDA
+    if (graph_exec != nullptr) {
+      detail::dev_graph_free(graph_exec);
+      graph_exec = nullptr;
+      captured_key.clear();
+    }
+#endif
+    return true;
+  }
   std::vector<TensorId> input_ids;
   std::vector<TensorId> output_ids;
   std::vector<DeviceTensorInfo> input_info;
@@ -467,6 +835,7 @@ struct DeviceGraph::Impl {
     MemoryStats m;
     m.activation_bytes = activation_bytes;
     m.scratch_bytes = ce_bytes;
+    m.weight_bytes = bound_input_bytes;
     for (const DeviceWeightInfo& w : weight_info)
       if (w.bound) m.weight_bytes += w.num_bytes;
     m.total_bytes = m.activation_bytes + m.weight_bytes + m.scratch_bytes;
@@ -481,6 +850,11 @@ struct DeviceGraph::Impl {
   // first successful run and then never again. `state_uploaded` gates that,
   // exactly as it does for a resident input.
   std::vector<bool> pinned_input;
+  // Bound inputs: frozen training operands whose device buffer is the weight
+  // store's, registered before the first run. They are never uploaded, and the
+  // slot allocation compile made for them is gone.
+  std::vector<bool> bound_input;
+  std::uint64_t bound_input_bytes = 0;
   bool state_uploaded = false;
 
   // The training arithmetic profile; inference reads SONICBOOM_FIDELITY
@@ -508,8 +882,9 @@ struct DeviceGraph::Impl {
   ~Impl() {
 #ifdef SONICBOOM_USE_CUDA
     if (graph_exec != nullptr) detail::dev_graph_free(graph_exec);
-    for (std::uint64_t b : slot_buffers)
-      if (b != 0) detail::dev_free(b);
+    for (std::size_t k = 0; k < slot_buffers.size(); ++k)
+      if (slot_buffers[k] != 0 && !slot_in_arena[k])
+        detail::dev_free(slot_buffers[k]);
     if (ce_scratch != 0) detail::dev_free(ce_scratch);
     if (stream != 0) detail::dev_stream_destroy(stream);
 #endif
@@ -575,6 +950,96 @@ bool DeviceGraph::bind_weight(std::size_t index, std::uint64_t device_buffer,
 #endif
   s.buffers[s.weight_ids[index].value] = device_buffer;
   s.weight_info[index].bound = true;
+  return true;
+}
+
+bool DeviceGraph::input_is_bound(std::size_t index) const noexcept {
+  return index < impl_->bound_input.size() && impl_->bound_input[index];
+}
+
+bool DeviceGraph::bind_input(std::size_t index, std::uint64_t device_buffer,
+                             std::string* error) {
+  Impl& s = *impl_;
+  if (index >= s.input_ids.size()) {
+    if (error)
+      *error = "bind_input: input index " + std::to_string(index) +
+               " is out of range (" + std::to_string(s.input_ids.size()) +
+               " input(s))";
+    return false;
+  }
+  const std::string& name = s.input_info[index].name;
+  if (s.state_uploaded) {
+    if (error)
+      *error = "bind_input: bind input " + std::to_string(index) + " ('" +
+               name + "') before the first run";
+    return false;
+  }
+  if (device_buffer == 0) {
+    if (error)
+      *error = "bind_input: the buffer for input " + std::to_string(index) +
+               " ('" + name + "') is null";
+    return false;
+  }
+  // The launches recorded so far baked in the previous buffer address.
+#ifdef SONICBOOM_USE_CUDA
+  if (s.graph_exec != nullptr) {
+    detail::dev_graph_free(s.graph_exec);
+    s.graph_exec = nullptr;
+    s.captured_key.clear();
+  }
+#endif
+  const TensorId id = s.input_ids[index];
+  const std::uint64_t old = s.buffers[id.value];
+  s.bound_input.resize(s.input_ids.size(), false);
+  if (s.bound_input[index])
+    s.bound_input_bytes -= s.input_info[index].num_bytes;
+  s.bound_input[index] = true;
+  s.bound_input_bytes += s.input_info[index].num_bytes;
+  if (index < s.pinned_input.size()) s.pinned_input[index] = false;
+  s.buffers[id.value] = device_buffer;
+  // A resident input's slot is aliased by the in-place results the graph
+  // writes through it (the AdamW carry, the accumulator update). They must
+  // address the bound buffer too, exactly as the input does, so the graph's
+  // next-value writes land in the store; the old slot's allocation is then
+  // unreferenced and released below.
+  if (old != 0 && old != device_buffer)
+    for (std::size_t t = 0; t < s.buffers.size(); ++t)
+      if (t != id.value && s.buffers[t] == old) s.buffers[t] = device_buffer;
+  // Release the slot copy compile made for this input. The reuse pass never
+  // lends an input's slot to another tensor and any resident carry has been
+  // moved to the bound buffer above, so the slot is the input's own; the scan
+  // is kept as a guard.
+  if (old != 0 && old != device_buffer) {
+    bool shared = false;
+    for (std::size_t t = 0; t < s.buffers.size(); ++t)
+      if (t != id.value && s.buffers[t] == old) {
+        shared = true;
+        break;
+      }
+    if (!shared)
+      for (std::size_t k = 0; k < s.slot_buffers.size(); ++k)
+        if (s.slot_buffers[k] == old) {
+          // An input's slot is private by construction (inputs are persistent
+          // tensors and never arena views), so its allocation is released.
+          const bool was_arena = s.slot_in_arena[k];
+          s.activation_bytes -= s.slot_sizes[k];
+          s.slot_buffers.erase(s.slot_buffers.begin() +
+                               static_cast<std::ptrdiff_t>(k));
+          s.slot_sizes.erase(s.slot_sizes.begin() +
+                             static_cast<std::ptrdiff_t>(k));
+          s.slot_in_arena.erase(s.slot_in_arena.begin() +
+                                static_cast<std::ptrdiff_t>(k));
+          s.slot_arena_offset.erase(s.slot_arena_offset.begin() +
+                                    static_cast<std::ptrdiff_t>(k));
+#ifdef SONICBOOM_USE_CUDA
+          if (!was_arena) detail::dev_free(old);
+#else
+          (void)was_arena;
+          (void)old;
+#endif
+          break;
+        }
+  }
   return true;
 }
 
@@ -942,23 +1407,26 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       const auto b = shape(n.inputs[1]);
       if (a.size() != 2 || b.size() != 2)
         return fail("expects rank-2 operands");
-      // Fast profiles take the VJP as two GEMMs: dA = dY @ B^T is the NT shape
-      // the TF32 kernel accelerates; dB = A^T @ dY is TN, which runs on the
-      // tiled f32 kernel. Strict keeps the reference double-accumulation
-      // kernels.
+      // Fast profiles take the VJP as two GEMMs: dA = dY @ B^T is NT and
+      // dB = A^T @ dY is TN; the TF32 tile reads both transposed layouts, so
+      // both products run on the tensor cores. Strict keeps the reference
+      // double-accumulation kernels. ALPHA is the scale the folding pass
+      // moved here from a `mul(dY, s)`; it is 1 unless that fold fired.
+      const float alpha = float_attr(n, "alpha", 1.0f);
       const bool ok =
           s.tf32 && !s.inference
               ? (detail::graph_gemm(buf(n.outputs[0]), buf(n.inputs[2]),
                                     buf(n.inputs[1]), 0, a[0], b[1], a[1],
-                                    /*trans_a=*/false, /*trans_b=*/true, 1.0f,
+                                    /*trans_a=*/false, /*trans_b=*/true, alpha,
                                     1.0f, false, true) &&
                  detail::graph_gemm(buf(n.outputs[1]), buf(n.inputs[0]),
                                     buf(n.inputs[2]), 0, a[1], a[0], b[1],
-                                    /*trans_a=*/true, /*trans_b=*/false, 1.0f,
+                                    /*trans_a=*/true, /*trans_b=*/false, alpha,
                                     1.0f, false, true))
               : detail::matmul_bwd_dev(buf(n.outputs[0]), buf(n.outputs[1]),
                                        buf(n.inputs[0]), buf(n.inputs[1]),
-                                       buf(n.inputs[2]), a[0], a[1], b[1]);
+                                       buf(n.inputs[2]), a[0], a[1], b[1],
+                                       alpha);
       if (!ok) return fail("kernel launch failed");
       return true;
     }
@@ -2104,8 +2572,15 @@ bool execute_nodes(const Graph& graph,
 
 std::expected<std::unique_ptr<DeviceGraph>, std::string>
 DeviceGraph::compile(const sx::Document& doc, Mode mode,
-                     [[maybe_unused]] Precision precision) {
+                     [[maybe_unused]] Precision precision,
+                     std::shared_ptr<ActivationArena> arena) {
   const bool inference = mode == Mode::Inference;
+#ifndef SONICBOOM_USE_CUDA
+  // A CPU-only build has no device buffers for the arena to back. Drop the
+  // reference instead of ignoring it: the CUDA build below moves it into the
+  // executor, and both builds consume the parameter the same way.
+  arena.reset();
+#endif
   // Lower and pass first, on every build: a graph the IR rejects must be
   // rejected for that reason, not for the device's.
   mlir::MLIRContext context;
@@ -2131,6 +2606,7 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
   detail::graph_forward_init();
   auto out = std::unique_ptr<DeviceGraph>(new DeviceGraph());
   Impl& s = *out->impl_;
+  s.arena = inference ? nullptr : std::move(arena);
   s.mode = mode;
   s.precision = inference ? Precision::Strict : precision;
   s.graph = std::move(*lowered);
@@ -2138,15 +2614,28 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
   // The Forward phase's semantic-neutral passes leave the attention span as
   // five nodes; fuse it so the T x T score tensor is never produced.
   if (inference) fuse_flash_attention(s.graph);
-  // Training's fast profile folds a single-use transpose operand into the
-  // GEMM's trans flag, which also makes its shape the TF32-eligible NT form.
-  if (!inference && precision == Precision::Tf32)
-    fold_gemm_transposes(s.graph);
-
-  const Graph& g = s.graph;
-
+  // Training folds a single-use transpose operand into the GEMM's trans flag,
+  // in the fast (tf32) profile only. The strict profile is the reference and
+  // keeps its traced node set: its `matmul` accumulates the contraction in
+  // double (see `matmul_kernel`), while the folded graph runs the f32 tile.
+  // The two tiled forms the fold chooses between are themselves bit-identical
+  // (same K-ascending FMA order), so the fast profile's product is exactly
+  // what its tile computes -- but the fold does move the sum off the double
+  // accumulator, which is why the strict graph stays unfolded. The fold also
+  // stops the graph materializing the transpose -- the 544 MB f32 transposed
+  // embedding a tied head would otherwise build -- and its NT form is the
+  // TF32-eligible one. The LoRA epilogue then joins the GEMM's bias term, and
+  // the parameters are indexed here for the constant lookup it needs (the
+  // constant-upload path below reuses it).
   std::map<std::string, const sx::Parameter*> params;
   for (const sx::Parameter& p : doc.graph.parameters) params[p.name] = &p;
+  if (!inference && s.precision == Precision::Tf32) {
+    fold_gemm_transposes(s.graph);
+    fold_gemm_epilogue(s.graph, params);
+    fold_scaled_vjp(s.graph, params);
+  }
+
+  const Graph& g = s.graph;
 
   // An inference weight is a `(data :bound "<name>")` parameter: a constant
   // whose bytes the document does not hold. The store supplies them, by name,
@@ -2287,17 +2776,57 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
   std::vector<int64_t> input_pos(g.tensors.size(), -1);
   for (std::size_t i = 0; i < g.inputs.size(); ++i)
     input_pos[g.inputs[i].value] = int64_t(i);
-  for (std::size_t i = 0; i < g.nodes.size(); ++i) {
-    const GraphNodeDesc& n = g.nodes[i];
-    if (n.op != OpKind::AdamW || n.outputs.size() != 3 || n.inputs.size() < 4)
-      continue;
-    // AdamW: (param, grad, m1, m2, step[, lr]) -> (param', m1', m2').
-    static constexpr int kCarry[3][2] = {{0, 0}, {2, 1}, {3, 2}};
-    for (const auto& c : kCarry) {
-      const TensorId in = n.inputs[c[0]];
-      const TensorId out = n.outputs[c[1]];
+  if (!inference) {
+    for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+      const GraphNodeDesc& n = g.nodes[i];
+      if (n.op != OpKind::AdamW || n.outputs.size() != 3 || n.inputs.size() < 4)
+        continue;
+      // AdamW: (param, grad, m1, m2, step[, lr]) -> (param', m1', m2').
+      static constexpr int kCarry[3][2] = {{0, 0}, {2, 1}, {3, 2}};
+      for (const auto& c : kCarry) {
+        const TensorId in = n.inputs[c[0]];
+        const TensorId out = n.outputs[c[1]];
+        if (input_pos[in.value] < 0) continue;
+        if (last_use[in.value] != int64_t(i)) continue;
+        if (g.tensors[in.value].size_bytes != g.tensors[out.value].size_bytes)
+          continue;
+        slot_of[out.value] = slot_of[in.value];
+        s.resident_input[static_cast<std::size_t>(input_pos[in.value])] = true;
+      }
+    }
+
+    // A gradient accumulator is updated as `acc' = acc + (grad * scale)` and
+    // reset as `acc - acc`, with the updated value a graph output. When the
+    // accumulator operand's last use is that elementwise node, the result may
+    // be written into the input's buffer in place: the kernel reads an
+    // element's operands before writing that element, the same property
+    // BufferReusePass relies on for its own inplace marks. The accumulator
+    // then lives on the device between microbatches, which is what lets a
+    // training driver bind it to its state store. Float32 only: the
+    // accumulator is the only state an elementwise update carries.
+    std::vector<int64_t> producer(g.tensors.size(), -1);
+    for (std::size_t i = 0; i < g.nodes.size(); ++i)
+      for (TensorId out : g.nodes[i].outputs) producer[out.value] = int64_t(i);
+    for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+      const GraphNodeDesc& n = g.nodes[i];
+      if ((n.op != OpKind::Add && n.op != OpKind::Sub) ||
+          n.outputs.size() != 1 || n.inputs.size() != 2)
+        continue;
+      const TensorId in = n.inputs[0];
+      const TensorId out = n.outputs[0];
+      const bool reset =
+          n.op == OpKind::Sub && n.inputs[0].value == n.inputs[1].value;
+      if (!reset) {
+        // `acc + dg`: the addend must be the scaled gradient.
+        const int64_t p = producer[n.inputs[1].value];
+        if (p < 0 || g.nodes[static_cast<std::size_t>(p)].op != OpKind::Mul)
+          continue;
+      }
       if (input_pos[in.value] < 0) continue;
+      if (!is_output[out.value]) continue;
       if (last_use[in.value] != int64_t(i)) continue;
+      if (g.tensors[in.value].dtype != sx::DType::Float32) continue;
+      if (g.tensors[out.value].dtype != sx::DType::Float32) continue;
       if (g.tensors[in.value].size_bytes != g.tensors[out.value].size_bytes)
         continue;
       slot_of[out.value] = slot_of[in.value];
@@ -2305,25 +2834,74 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
     }
   }
 
+  // Persistent tensors -- the graph's inputs and outputs and its constants --
+  // keep private allocations even when the graph shares an arena. The inputs
+  // and outputs carry state from run to run (adapter parameters, gradients,
+  // moments, logits); a constant is uploaded once at compile (the causal mask,
+  // the rope tables), so an arena slot another graph aliased would hold
+  // someone else's values on the next run. Both outlive a run; an arena slot
+  // does not.
+  std::vector<bool> persistent_slot(slot_bytes.size(), false);
+  for (std::size_t t = 0; t < g.tensors.size(); ++t) {
+    if (external[t]) continue;
+    const int64_t sl = slot_of[t];
+    if (sl >= 0 && (input_pos[t] >= 0 || is_output[t] || g.tensors[t].is_constant))
+      persistent_slot[static_cast<std::size_t>(sl)] = true;
+  }
+
   // One allocation per slot some tensor still uses. A result moved onto its
   // operand's slot above leaves its own slot unreferenced, so it is dropped.
+  // With an arena, every graph views its non-persistent slots from offset 0:
+  // only one graph of the model runs at a time, so each may start where the
+  // previous one's plan ended.
   std::vector<int64_t> slot_remap(slot_bytes.size(), -1);
   s.buffers.assign(g.tensors.size(), 0);
+  s.tensor_arena_offset.assign(g.tensors.size(), Impl::kNoArena);
+  std::uint64_t arena_need = 0;
   for (std::size_t t = 0; t < g.tensors.size(); ++t) {
     if (external[t]) continue;
     const int64_t sl = slot_of[t];
     if (sl < 0) continue;  // left without storage by the rewrite
-    if (slot_remap[sl] < 0) {
-      const std::uint64_t b = detail::dev_alloc(slot_bytes[sl]);
-      if (b == 0)
-        return std::unexpected("cannot allocate " +
-                               std::to_string(slot_bytes[sl]) +
-                               " bytes for tensor '" + g.tensors[t].name + "'");
-      slot_remap[sl] = int64_t(s.slot_buffers.size());
+    const std::size_t six = static_cast<std::size_t>(sl);
+    if (slot_remap[six] < 0) {
+      const bool in_arena = s.arena != nullptr && !persistent_slot[six];
+      std::uint64_t b = 0;
+      std::uint64_t offset = 0;
+      if (in_arena) {
+        arena_need = (arena_need + 255) & ~std::uint64_t{255};
+        offset = arena_need;
+        arena_need += slot_bytes[six];
+      } else {
+        b = detail::dev_alloc(slot_bytes[six]);
+        if (b == 0)
+          return std::unexpected("cannot allocate " +
+                                 std::to_string(slot_bytes[six]) +
+                                 " bytes for tensor '" + g.tensors[t].name +
+                                 "'");
+      }
+      slot_remap[six] = int64_t(s.slot_buffers.size());
       s.slot_buffers.push_back(b);
-      s.activation_bytes += slot_bytes[sl];
+      s.slot_sizes.push_back(slot_bytes[six]);
+      s.slot_in_arena.push_back(in_arena);
+      s.slot_arena_offset.push_back(offset);
+      s.activation_bytes += slot_bytes[six];
     }
-    s.buffers[t] = s.slot_buffers[slot_remap[sl]];
+    const std::size_t k = static_cast<std::size_t>(slot_remap[six]);
+    s.buffers[t] = s.slot_buffers[k];
+    if (s.slot_in_arena[k])
+      s.tensor_arena_offset[t] = s.slot_arena_offset[k];
+  }
+  if (s.arena && arena_need > 0) {
+    std::string arena_error;
+    if (!s.arena->reserve(arena_need, &arena_error))
+      return std::unexpected(arena_error);
+    s.arena_generation = s.arena->generation();
+    for (std::size_t k = 0; k < s.slot_buffers.size(); ++k)
+      if (s.slot_in_arena[k])
+        s.slot_buffers[k] = s.arena->base() + s.slot_arena_offset[k];
+    for (std::size_t t = 0; t < g.tensors.size(); ++t)
+      if (s.tensor_arena_offset[t] != Impl::kNoArena)
+        s.buffers[t] = s.arena->base() + s.tensor_arena_offset[t];
   }
 
   // Cross-entropy reads its whole row set before reducing; the scratch is a
@@ -2459,6 +3037,7 @@ bool DeviceGraph::run(const std::byte* const* input_data,
     if (error) *error = "run: malformed compiled graph";
     return false;
   }
+  s.refresh_arena();
   for (const DeviceWeightInfo& w : s.weight_info) {
     if (!w.bound) {
       if (error)
@@ -2481,7 +3060,8 @@ bool DeviceGraph::run(const std::byte* const* input_data,
     }
     const bool pinned =
         i < s.pinned_input.size() && s.pinned_input[i] && s.state_uploaded;
-    if (!pinned && input_data[i] == nullptr && want != 0) {
+    const bool bound = input_is_bound(i);
+    if (!pinned && !bound && input_data[i] == nullptr && want != 0) {
       if (error)
         *error = "input " + std::to_string(i) + " ('" +
                  s.input_info[i].name + "') is null";
@@ -2491,6 +3071,8 @@ bool DeviceGraph::run(const std::byte* const* input_data,
 
   StreamGuard guard(s.stream);
   for (std::size_t i = 0; i < s.input_ids.size(); ++i) {
+    // A bound input reads the store's resident buffer; nothing is uploaded.
+    if (input_is_bound(i)) continue;
     // A pinned input's device copy was made by the first run and is held.
     if (i < s.pinned_input.size() && s.pinned_input[i] && s.state_uploaded)
       continue;
@@ -2555,6 +3137,13 @@ bool DeviceGraph::pin_input(std::size_t index, std::string* error) {
                "be pinned";
     return false;
   }
+  if (input_is_bound(index)) {
+    if (error)
+      *error = "pin_input: input " + std::to_string(index) + " ('" +
+               s.input_info[index].name +
+               "') is already bound to an external buffer";
+    return false;
+  }
   if (s.state_uploaded) {
     if (error)
       *error = "pin_input: pin input " + std::to_string(index) + " ('" +
@@ -2595,6 +3184,7 @@ bool DeviceGraph::run_resident(
     if (error) *error = "run_resident: malformed compiled graph";
     return false;
   }
+  s.refresh_arena();
   for (const DeviceWeightInfo& w : s.weight_info) {
     if (!w.bound) {
       if (error)
@@ -2626,7 +3216,8 @@ bool DeviceGraph::run_resident(
         i < s.resident_input.size() && s.resident_input[i] && s.state_uploaded;
     const bool pinned =
         i < s.pinned_input.size() && s.pinned_input[i] && s.state_uploaded;
-    if (!held && !pinned && input_data[i] == nullptr && want != 0) {
+    const bool bound = input_is_bound(i);
+    if (!held && !pinned && !bound && input_data[i] == nullptr && want != 0) {
       if (error)
         *error = "input " + std::to_string(i) + " ('" +
                  s.input_info[i].name + "') is null and not resident";
@@ -2636,6 +3227,7 @@ bool DeviceGraph::run_resident(
 
   StreamGuard guard(s.stream);
   for (std::size_t i = 0; i < s.input_ids.size(); ++i) {
+    if (input_is_bound(i)) continue;  // the store's resident buffer
     if (i < s.resident_input.size() && s.resident_input[i] &&
         s.state_uploaded && input_data[i] == nullptr)
       continue;  // the previous step's update is already on the device

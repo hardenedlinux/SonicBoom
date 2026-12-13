@@ -61,6 +61,8 @@
 
 namespace sonicboom::device {
 
+class ActivationArena;
+
 // One tensor the compiled graph accepts or produces, in binding order.
 struct DeviceTensorInfo {
   std::string name;
@@ -93,9 +95,12 @@ public:
   // contraction accumulates in double or plain FP32 FMA in a fixed order, the
   // behaviour the training tests and goldens pin. Tf32 is the opt-in fast
   // profile: an eligible GEMM (row-major A, transposed B, K a multiple of
-  // four) runs on the TF32 tensor-core kernel, a transpose operand of a GEMM
-  // is folded into its transB/transA flag, and the matmul VJP routes through
-  // the tiled kernels. It is for training throughput, not for a golden.
+  // four) runs on the TF32 tensor-core kernel and the matmul VJP routes
+  // through the tiled kernels. It is for training throughput, not for a
+  // golden. Both profiles fold a single-use transpose operand of a GEMM into
+  // its transB/transA flag: the tiled kernels read the operand through the
+  // flag in the same K-ascending order, so the product is unchanged and the
+  // transpose is never materialized.
   // Inference ignores it: that mode has its own fidelity switch
   // (SONICBOOM_FIDELITY).
   enum class Precision { Strict, Tf32 };
@@ -105,9 +110,16 @@ public:
   // when a weight parameter is not one a store can supply. An inference
   // graph compiles with its weights unbound; `bind_weight` supplies each one
   // before the first run.
+  //
+  // With an ARENA, a training graph's activation and workspace slots are
+  // views into that shared allocation instead of private ones; the graph's
+  // inputs and outputs keep their own buffers. The arena may grow later
+  // (another graph needs more); this graph refreshes its slot addresses at
+  // the start of the next run.
   static std::expected<std::unique_ptr<DeviceGraph>, std::string>
   compile(const sx::Document& doc, Mode mode = Mode::Training,
-          Precision precision = Precision::Strict);
+          Precision precision = Precision::Strict,
+          std::shared_ptr<ActivationArena> arena = nullptr);
 
   ~DeviceGraph();
   DeviceGraph(DeviceGraph&&) noexcept;
@@ -145,10 +157,10 @@ public:
            std::string* error);
 
   // A resident input is one the graph updates on the device: an optimizer
-  // step's parameter/moment operand, whose result is written back into the
-  // same device buffer. Its value therefore survives from one run to the next,
-  // and a step does not have to upload it again. Always false in inference
-  // mode.
+  // step's parameter/moment operand, or a gradient accumulator's `acc + dg`
+  // update, whose result is written back into the same device buffer. Its
+  // value therefore survives from one run to the next, and a step does not
+  // have to upload it again. Always false in inference mode.
   bool input_is_resident(std::size_t index) const noexcept;
 
   // Pin input INDEX: its bytes are uploaded by the first successful run only
@@ -161,6 +173,25 @@ public:
   // input whose declared size changed since the pin.
   bool pin_input(std::size_t index, std::string* error);
   bool input_is_pinned(std::size_t index) const noexcept;
+
+  // Bind input INDEX to a device buffer owned by someone else (a weight store
+  // or a training state store): the graph reads and writes it in place,
+  // uploads nothing, and releases the slot copy it allocated at compile. It is
+  // the training counterpart of `bind_weight` and the same contract — every
+  // graph of a model binds its base weights to one resident copy per model
+  // instead of carrying its own, and every graph of a training run binds its
+  // parameter/accumulator/moment operands to the state store's one copy. A
+  // resident input may be bound too: its buffer is the store's, and the
+  // in-place results the graph writes through that input's slot address the
+  // store buffer as well. The buffer must be at least the input's declared
+  // size and the caller keeps ownership, so it must outlive the executable.
+  // Binding must happen before the first run. Rebinding replaces the buffer
+  // and invalidates any captured launch sequence. Returns false with a
+  // diagnostic on an out-of-range index, a late bind, a null buffer or an
+  // undersized one.
+  bool bind_input(std::size_t index, std::uint64_t device_buffer,
+                  std::string* error);
+  bool input_is_bound(std::size_t index) const noexcept;
 
   // Run one step with the resident state left on the device. The graph's
   // resident inputs are uploaded by the first successful run (this call or a
@@ -187,8 +218,8 @@ public:
   bool capture_enabled() const noexcept;
 
   // Device memory this executable holds: activation slots (the BufferReusePass
-  // assignment), bound weights (owned by the weight store, counted here), and
-  // compile-time scratch. Total is their sum.
+  // assignment), weights bound from a store (owned by the store, counted here),
+  // and compile-time scratch. Total is their sum.
   struct MemoryStats {
     std::uint64_t activation_bytes = 0;
     std::uint64_t weight_bytes = 0;
