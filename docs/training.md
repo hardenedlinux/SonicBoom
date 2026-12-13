@@ -21,10 +21,16 @@ checkpoint machinery a reproducible fine-tune needs. The option tables are in
   the assistant reply and its end-of-sequence token alone. A row longer than
   the largest bucket is dropped whole, never truncated.
 - `boom train` LoRA-fine-tunes a Qwen2/Llama-layout model with the step graph
-  compiled once and replayed. Per-block activation checkpointing is on by
-  default and keeps the 0.5B case (576-token sequences, rank 16) inside an
-  8 GB card. Training GEMMs use TF32 (`--precision tf32`, the default) with a
-  deterministic reduction order, or `--precision strict` for full float32.
+  compiled once and replayed. Per-block activation checkpointing is planned
+  from free device memory by default (`--checkpoint auto`); `--checkpoint all`
+  checkpoints every block and `--checkpoint none` keeps them all. The plan
+  keeps the 0.5B case (576-token sequences, rank 16) inside an 8 GB card.
+  Training GEMMs use TF32 (`--precision tf32`, the default) with a
+  deterministic reduction order, or `--precision strict` for full float32. The
+  strict profile keeps the traced node set (its matmul accumulates the
+  contraction in double) and is the reference arithmetic the merged-export
+  logits check runs in; the fast profile folds transposed operands into the
+  GEMMs and is accepted on determinism plus the validation loss.
   The learning rate follows a linear warmup and a cosine decay to `--min-lr`
   across the planned steps; `--grad-accum` micro-batches make one macro-step.
   AdamW, global-norm gradient clipping, a data-order seed and periodic
@@ -33,10 +39,12 @@ checkpoint machinery a reproducible fine-tune needs. The option tables are in
 - A run stopped and resumed with `--resume` continues byte-identically: the
   checkpoint carries the optimizer state and the data-order position, and the
   result is the same file an uninterrupted run produces.
-- `boom export --merged DIR --dtype bf16` merges the adapter into the base
-  weights and stores them as BF16 with IEEE round-to-nearest-even (the default
-  is `f32`), as a single `model.safetensors`, and copies the base model's
-  Hugging Face tokenizer files next to it.
+- `boom export --merged DIR` merges the adapter into the base weights and
+  stores them in the base model's dtype (BF16 for a BF16 base, with IEEE
+  round-to-nearest-even; `--dtype f32|bf16` overrides), as a single
+  `model.safetensors`. An older `merged.safetensors` in the directory becomes a
+  relative symlink to it, so the weights are stored once. The base model's
+  Hugging Face tokenizer files are copied next to it.
 - `boom prune` shrinks the vocabulary to the corpus losslessly; `boom quant`
   writes the GGUF. Both are deterministic and need no Python.
 
@@ -95,6 +103,68 @@ gradient.
 `[in, rank]` and `b` `[rank, out]` are adapter leaves. Initialise `b` to zero
 so the adapted model starts as the base model exactly.
 
+### One weight store per model
+
+`boom train` opens the frozen base once — a `(sonicboom compile)` weight store
+over the safetensors or GGUF file — and every device graph of the model binds
+its frozen operands by name from that store (`device-executor` `#:weights` and
+`#:weight-name`, backed by `boom_executable_bind_input_weight`). The training
+step, the validation forward and the export's logits check all read the same
+resident buffers; a graph allocates no per-graph copy of the base weights and
+the cache-eviction call is never needed between them, so validation runs
+beside the training graphs.
+
+The store keeps the frozen base in its **storage dtype** (BF16 or the GGUF
+quantized blocks) and converts a tensor once, on first binding, into the
+float32 compute form the training graph reads. The 0.5B decoder's base is
+988 MiB on disk; the f32 compute form is the only copy that reaches the
+device. No transposed copy is materialized either: the tied embedding head
+reads `embed_tokens.weight` transposed through the GEMM's transposed-operand
+form (`fold_gemm_transposes`), which changes shared-memory indexing, not the
+FMA order, so the 544 MiB f32 transposed embedding of the early path no longer
+exists.
+
+## Training graph fusions
+
+Two compile-time rewrites remove the adapter's glue nodes, and the optimizer
+runs over packed parameter groups:
+
+- **LoRA epilogue.** The adapter branch `s · (x A) B` is added into the base
+  projection by `fold_gemm_epilogue`: the GEMM's epilogue takes the branch's
+  output as a beta-biased accumulator, so `y = x W + s·(x A) B` is written
+  once instead of a GEMM plus an elementwise add.
+- **Scaled VJP.** In the backward pass the adapter's gradient reaches the
+  matmul-backward node as `dY = s · ∂L/∂y`. `fold_scaled_vjp` drops that
+  elementwise multiply and carries its scalar as the matmul-backward's
+  `alpha` attribute, which both the `dA = dY·Bᵀ` and `dB = Aᵀ·dY` products
+  apply inside their kernels. The rewrite fires only when every live use of
+  the multiply is the matmul-backward's `dY` input, so a value that anything
+  else reads keeps its explicit node.
+- **Packed AdamW.** The parameters, accumulators and both moment groups are
+  each laid out in one contiguous device region
+  (`state-store-pack!` on the training state store); the graph's parameter
+  leaves become views into it. `adamw_packed` then runs three kernels per
+  step — a `det_lane_reduce` gradient-norm reduction, the clip-scale, and one
+  elementwise update over the packed region — instead of three launches per
+  parameter. The arithmetic is the per-leaf AdamW's: fp32 moment updates with
+  double bias-correction and decay factors, clip only above `max-norm`, and
+  the elementwise kernel zeroes each gradient in the same pass that reads it.
+
+Both rewrites apply in the training phase only; the inference phase keeps the
+explicit nodes.
+
+## One activation arena per model
+
+All non-persistent device buffers — activations and workspace — of every graph
+of one model are addressed inside a single `boom_activation_arena`
+(`make-activation-arena`, `#:arena` on `device-executor`). The arena is sized
+to the largest graph's need, not the sum: the training step, a checkpointed
+recompute block and the validation forward run one at a time, so their scratch
+may alias. Persistent state — the adapter parameters, their moments, the
+evaluator's accumulators — stays outside the arena in the graphs' own resident
+slots. Placement never changes arithmetic; the graphs emit exactly the nodes
+and reduction orders they always did.
+
 ## Optimizer
 
 `adamw-step!` is a graph op: fp32 master weights and moments, decoupled weight
@@ -117,6 +187,30 @@ the block from that input before differentiating it. `backward!` and
 each boundary, returns the boundary's accumulated gradient, and leaves the
 leaves it did not reach alone (without `#:stops`, unreached leaves are set to
 zeros as before).
+
+`boom train --checkpoint auto` (the default) chooses how many blocks to keep
+from the device's free memory at step time. The budget is 95% of the free
+VRAM, or `SONICBOOM_TRAIN_MEM_MB` when set. Per-block activation bytes are
+estimated as `4 × (10·t·d + 2·t·ff + 2·q·t²)` (t sequence length, d hidden,
+ff feed-forward, q query heads); persistent adapter state, the block-boundary
+saved inputs and the frozen weights are subtracted, and the plan keeps the
+largest number of whole blocks that fits, always the *last* blocks — their
+kept intervals are the shortest, so the least memory is held across the
+monolithic tail. The run logs the decision, for example:
+
+```text
+checkpoint plan: auto: keep K/N blocks (budget <MiB>, weights <MiB>,
+block <MiB>, free <MiB>)
+training step: planned keep/recompute (576 tokens, rank 16)
+```
+
+When nothing fits the checkpointed form is used (plan `all`); when everything
+fits, the monolithic backward (plan `none`); in between, the kept blocks keep
+their forward activations and the recomputed blocks run their forward again
+during the backward. `--checkpoint all|none` overrides the plan. The
+recomputed activation is bit-identical to the one a monolithic run keeps — the
+same kernels on the same inputs — and the determinism harness asserts it
+bytewise on the device (`--recompute-check`).
 
 Write the checkpointed step as one traced function:
 
@@ -196,9 +290,9 @@ its weights are read-only inputs.
 - **float32 compute.** The training tensors are float32; training GEMMs may
   run as TF32 (`--precision tf32`) or strict float32, and there is no bf16
   compute path. BF16 is a storage format for the exported merged weights only.
-- **Activation checkpointing costs a second forward pass.** It is written
-  explicitly in the traced step (see above), which keeps the graph one compiled
-  segment.
+- **Activation checkpointing costs a second forward pass** for every
+  recomputed block. The traced step expresses it explicitly (see above), so
+  the whole thing remains one compiled segment.
 - **Optimizers are per-op graph nodes.** There is no LR scheduler object at
   the traced level; `boom train` computes the warmup/cosine schedule and
   passes each step's learning rate. A traced caller delivers a schedule as a

@@ -82,7 +82,7 @@ per-block activation checkpointing keeping the 0.5B case inside an 8 GB card.
 | `--gguf FILE` | GGUF for hyper-parameters (default: a sibling `*.gguf`, then `config.json`) |
 | `--lora r=16,alpha=32` | adapter rank and alpha |
 | `--precision P` | `tf32` (default) or `strict` float32 |
-| `--checkpoint` / `--no-checkpoint` | per-block activation checkpointing (default on) |
+| `--checkpoint[=auto\|all\|none]` | activation plan: `auto` (default) plans from free device memory, `all` recomputes every block, `none` keeps every block; a bare `--checkpoint` means `all` |
 | `--epochs N` | epochs to plan (default 3) |
 | `--steps N` | stop after N macro-steps in total |
 | `--grad-accum K` | micro-batches per macro-batch (default 8) |
@@ -96,7 +96,7 @@ per-block activation checkpointing keeping the 0.5B case inside an 8 GB card.
 | `--resume PATH` | continue from a checkpoint |
 | `--export-merged DIR` | write merged weights after checking logits |
 | `--export-adapter DIR` | write a PEFT adapter |
-| `--dtype TYPE` | storage for `--export-merged`: `f32` (default) or `bf16` |
+| `--dtype TYPE` | storage for `--export-merged`: default the base model's dtype, or `f32` / `bf16` |
 
 A run stopped and resumed from its checkpoint continues byte-identically: the
 checkpoint carries the optimizer state and the data-order position, and the
@@ -111,15 +111,25 @@ or both. At least one of `--merged` and `--adapter` is required.
 |--------|---------|
 | `--model PATH` | base `model.safetensors` or its directory (required) |
 | `--ckpt FILE` | checkpoint from `boom train` (required) |
-| `--merged DIR` | write `merged.safetensors`, `model.safetensors` and the description, after a logits check |
+| `--merged DIR` | write `model.safetensors`, the description and the tokenizer files, after a logits check |
 | `--adapter DIR` | write `adapter_model.safetensors` and `adapter_config.json` |
 | `--lora r=N,alpha=M` | rank/alpha (default: the checkpoint's rank, alpha = 2·rank) |
-| `--dtype TYPE` | storage for `--merged`: `f32` (default) or `bf16` |
+| `--dtype TYPE` | storage for `--merged`: default the base model's dtype, or `f32` / `bf16` |
 
 `--dtype bf16` stores the merged weights as BF16 with IEEE round-to-nearest-even
 and sets `torch_dtype` in `config.json` to `bfloat16`. The merged export writes
-`model.safetensors` as the single weight file (no duplicate copy) and copies
-the base model's Hugging Face tokenizer files next to it.
+`model.safetensors` as the single weight file (a stale `merged.safetensors` in
+the directory becomes a relative symlink to it) and copies the base model's
+Hugging Face tokenizer files next to it, including `chat_template.jinja` when
+the base stores its template as a file.
+
+Before writing, the export checks that the merged weights reproduce the LoRA
+forward: the same traced forward runs with the adapter factors zeroed over the
+merged weights, and with the live adapter over the base, and the two logits
+must agree to within 1e-4. The check runs in the `strict` reference profile,
+whose traced matmul accumulates the contraction in double; the fast profile's
+folded TF32 GEMMs reassociate the same sum and are not the arithmetic this
+check is about.
 
 ## `boom prune`
 
@@ -199,10 +209,23 @@ accuracy report.
 | `--ckpt FILE` / `--base PATH` | spot-check base + adapter against the merged model |
 | `--compare FILE` | tally token agreement with another predictions file |
 | `--def FILE` / `--gguf FILE` | architecture and configuration overrides |
+| `--engine MODE` | `engine` (default) or `graph` (see below) |
+
+Both `eval` and `chat` decode through the LLM engine by default: its KV cache,
+graph captures and speculative decode are what make a full validation sweep
+fast. A GGUF model is loaded as is. A merged safetensors model is not, so the
+engine route converts it once to a q8_0 GGUF — with the tokenizer GGUF (a full
+model of the same architecture) supplying the metadata and tensor names — and
+caches it under `$SONICBOOM_ENGINE_CACHE`, `$XDG_CACHE_HOME/sonicboom/engine`
+or `~/.cache/sonicboom/engine`. The conversion is deterministic, so a cache hit
+and a fresh conversion are the same bytes. `boom eval --engine graph` instead
+runs the traced device graphs on the safetensors file itself; `chat` has no
+traced path.
 
 ## `boom chat` and `boom serve`
 
-`chat` is an interactive session against a GGUF file; the conversation is
+`chat` is an interactive session against a model — a GGUF file, or a merged
+safetensors directory decoded through the engine as above; the conversation is
 re-rendered with the model family's chat template each turn, and `/exit` or
 `/quit` ends it. `serve` runs the OpenAI-compatible HTTP server on a GGUF
 file; its endpoints and request format are described in
@@ -210,7 +233,8 @@ file; its endpoints and request format are described in
 
 | Option | `chat` | `serve` |
 |--------|--------|---------|
-| `--model FILE` | GGUF (required) | GGUF (required) |
+| `--model PATH` | GGUF or merged directory (required) | GGUF (required) |
+| `--tokenizer FILE` | tokenizer GGUF for a merged model | — |
 | `--n-ctx N` | default 2048 | default 16384 |
 | `--temp X` / `--seed N` | sampling | — |
 | `--max-tokens N` | per reply, default 512 | — |
@@ -229,3 +253,11 @@ loaded `libsonicboom.so` (commit, release type, LLVM, CUDA architectures and
 toolkit) and the platform. The fingerprint identifies the library actually in
 use, which is what matters when a prefix, a build tree and a package are all
 present on one machine.
+
+## Diagnostics
+
+`SONICBOOM_THREADPOOL_PROF=1` makes the CPU thread pool print one
+`[threadpool-prof]` line to stderr when the process exits: the number of calls
+run inline and dispatched to the pool, the total time the callers spent waiting
+for the workers to finish (handshake) and the summed worker slice time (work).
+Unset, nothing is timed or printed.

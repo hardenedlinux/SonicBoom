@@ -561,7 +561,12 @@ is `models_def/qwen3.6-35b-a3b/`, whose expansion is checked field for field
 against the C++ recipe and whose plans, token streams, pool sizes, speculative
 and prefix-reuse paths are checked identical to the C++ path.
 `models_def/qwen2.5-0.5b-instruct/` covers a dense Qwen2 with bias on the Q/K/V
-projections and the lm head tied to the token embedding.
+projections and the lm head tied to the token embedding. `models_def/qwen2.5-0.5b/`
+is the engine-bridge definition for the same family: a merged fine-tune's GGUF
+materializes the tied head as `output.weight`, and `SONICBOOM_MODEL_DEF`
+pointing there lets the LLM engine serve it. `test_llm_def` checks both when
+`SONICBOOM_QWEN05_GGUF` and `SONICBOOM_QWEN05B_GGUF` name a Qwen2.5-0.5B
+checkpoint.
 
 ### Conformance corpus
 
