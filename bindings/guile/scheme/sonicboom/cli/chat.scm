@@ -14,6 +14,7 @@
   #:use-module (ice-9 format)
   #:use-module (ice-9 rdelim)
   #:use-module (sonicboom cli common)
+  #:use-module (sonicboom cli model)
   #:use-module (sonicboom inference)
   #:use-module (sonicboom serve chat-template)
   #:export (run help))
@@ -24,13 +25,19 @@
 Returns: unspecified.
 PyTorch: none"
   (display "\
-Usage: boom chat --model FILE.gguf [options]
+Usage: boom chat --model PATH [options]
 
-Interactive chat with a local GGUF model.  The conversation is kept in memory
-and re-rendered with the model family's chat template on every turn.
+Interactive chat with a local model, decoded by the LLM engine (KV cache,
+captures and speculative decode).  The conversation is kept in memory and
+re-rendered with the model family's chat template on every turn.
 
 Options:
-  --model FILE     GGUF model file (required)
+  --model PATH     GGUF model file or merged model directory (required)
+  --tokenizer FILE GGUF that supplies the tokenizer and the metadata template
+                   for a merged safetensors model (default: a sibling GGUF,
+                   or the export's recorded tokenizer source)
+  --engine MODE    engine (default); graph is not supported by chat, use
+                   `boom eval --engine graph' for the traced device graphs
   --n-ctx N        context length in tokens (default 2048)
   --temp X         sampling temperature; 0 is greedy (default 0.8)
   --seed N         sampling seed (default 0)
@@ -38,13 +45,25 @@ Options:
   --system TEXT    system message for the conversation
   -h, --help       show this help
 
+A merged safetensors model is converted once to a q8_0 GGUF cached under
+$XDG_CACHE_HOME/sonicboom/engine (or ~/.cache/sonicboom/engine) and the engine
+loads that.
+
 Commands while chatting: /exit or /quit ends the session.
 ")
   (newline))
 
 (define %spec
-  '(("model" #t) ("n-ctx" #t) ("temp" #t) ("temperature" #t)
-    ("seed" #t) ("max-tokens" #t) ("system" #t)))
+  '(("model" #t) ("tokenizer" #t) ("engine" #t) ("n-ctx" #t) ("temp" #t)
+    ("temperature" #t) ("seed" #t) ("max-tokens" #t) ("system" #t)))
+
+(define (engine-mode opts)
+  (let ((v (opt-value opts "engine")))
+    (cond ((not v) 'engine)
+          ((member v '("engine" "auto")) 'engine)
+          ((equal? v "graph")
+           (die "chat has no traced graph path; use `boom eval --engine graph'"))
+          (else (die "--engine must be engine")))))
 
 (define (template-family arch)
   (cond ((string-prefix? "gemma" arch) 'gemma)
@@ -81,7 +100,13 @@ PyTorch: none"
              (system-text (opt-string opts "system" #f)))
         (unless (> n-ctx 0) (die "--n-ctx must be positive"))
         (unless (> max-tokens 0) (die "--max-tokens must be positive"))
-        (let* ((model (load-model model-path))
+        (engine-mode opts)
+        (let* ((tokenizer (or (resolve-tokenizer model-path
+                                                 (opt-value opts "tokenizer"))
+                              (die "no tokenizer GGUF found for ~a; pass --tokenizer"
+                                   model-path)))
+               (engine-file (engine-gguf model-path tokenizer))
+               (model (load-model engine-file))
                (arch (model-arch model))
                (family (template-family arch))
                (session (make-session model n-ctx))

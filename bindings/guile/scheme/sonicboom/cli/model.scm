@@ -18,17 +18,20 @@
   #:use-module (rnrs bytevectors)
   #:use-module (ice-9 binary-ports)
   #:use-module (ice-9 iconv)
+  #:use-module (system foreign)
   #:use-module (sonicboom cli common)
   #:use-module (sonicboom cli gguf)
   #:use-module (sonicboom compile)
+  #:use-module (sonicboom ffi)
   #:use-module (sonicboom trace tensor)
   #:export (read-safetensors-header find-sibling-gguf
+            safetensors-in-dir resolve-tokenizer engine-gguf
             load-mcfg mcfg? mcfg-arch mcfg-hidden mcfg-ff mcfg-layers
             mcfg-qh mcfg-kvh mcfg-hd mcfg-vocab mcfg-eps mcfg-theta
             mcfg-q-width mcfg-kv-width mcfg-model-path mcfg-model-dir
-            mcfg-safetensors mcfg-header mcfg-meta
+            mcfg-safetensors mcfg-header mcfg-meta mcfg-storage-dtype
             layer-base-names base-names tensor-shape tensor-present?
-            load-base weight-zero))
+            open-base base-weight-name weight-zero))
 
 ;; The model configuration a training or export run needs.
 ;;
@@ -146,14 +149,134 @@ PyTorch: none"
     (and (pair? names)
          (string-append dir "/" (car (sort names string<?))))))
 
-;; A directory may hold the base (`model.safetensors') or a merged export
-;; (`merged.safetensors' and `model.safetensors'); prefer `model.safetensors'.
 (define (safetensors-in-dir dir)
+  "Return DIR's safetensors checkpoint, preferring `model.safetensors'.
+
+A merged export directory holds `merged.safetensors' and a `model.safetensors'
+beside or linked to it; a base model directory holds `model.safetensors'.
+Args:
+  dir: a model directory.
+Returns: a path string, or #f when the directory holds neither file.
+PyTorch: none"
   (let ((a (string-append dir "/model.safetensors"))
         (b (string-append dir "/merged.safetensors")))
     (cond ((file-exists? a) a)
           ((file-exists? b) b)
           (else #f))))
+
+;; A merged export records the GGUF that supplied its tokenizer; a base model
+;; normally has that GGUF beside it.
+(define (resolve-tokenizer model-path explicit)
+  "Return the GGUF that supplies the tokenizer for MODEL-PATH.
+
+EXPLICIT wins. A GGUF model is its own tokenizer. Otherwise the model
+directory's sibling GGUF, then its recorded tokenizer_source.txt, is tried.
+Args:
+  model-path: a GGUF file, a safetensors file or a merged model directory.
+  explicit: the --tokenizer value, or #f.
+Returns: a path string, or #f.
+PyTorch: none"
+  (cond
+   (explicit explicit)
+   ((and (file-exists? model-path) (ends-with? model-path ".gguf"))
+    model-path)
+   (else
+    (let* ((dir (if (file-is-directory? model-path)
+                    model-path
+                    (path-dirname model-path)))
+           (sibling (find-sibling-gguf dir))
+           (recorded (string-append dir "/tokenizer_source.txt")))
+      (cond (sibling sibling)
+            ((file-exists? recorded)
+             (let* ((text (read-text-file recorded))
+                    (p (string-trim-both text)))
+               (and (file-exists? p) p)))
+            (else #f))))))
+
+;;; --- the engine route -------------------------------------------------------
+;;; The LLM engine (boom_llm_*, `(sonicboom inference)') reads GGUF files: the
+;;; metadata names every tensor and the weights live in GGUF's quantized
+;;; blocks. A merged safetensors export is not one, so the engine route converts
+;;; it once into a q8_0 GGUF cached outside the model directory. The template
+;;; GGUF supplies the metadata and tensor names; the closest quantized type is
+;;; q8_0, whose decode agrees with the float checkpoint far more often than the
+;;; 4-bit release quants while staying small. `--engine graph' runs the traced
+;;; device graphs on the safetensors file itself instead.
+
+(define (engine-cache-dir)
+  (let ((env (getenv "SONICBOOM_ENGINE_CACHE"))
+        (xdg (getenv "XDG_CACHE_HOME"))
+        (home (getenv "HOME")))
+    (cond
+     ((and env (not (string-null? env))) env)
+     ((and xdg (not (string-null? xdg))) (string-append xdg "/sonicboom/engine"))
+     (else (string-append (or home ".") "/.cache/sonicboom/engine")))))
+
+(define (cache-stem path)
+  (let* ((base (path-basename path))
+         (clean (string-map (lambda (c)
+                              (if (or (char-alphabetic? c) (char-numeric? c)
+                                      (memv c '(#\. #\- #\_)))
+                                  c #\_))
+                            base)))
+    (if (string-null? clean) "model" clean)))
+
+;; The cache key is what changes the conversion's inputs: the checkpoint's and
+;; the template's size and mtime. A rebuilt export gets a new file rather than
+;; silently reusing stale weights.
+(define (cache-key safetensors template)
+  (let ((s (stat safetensors)) (t (stat template)))
+    (format #f "~a-~a-~a-~a-~a-q8_0.gguf"
+            (cache-stem safetensors)
+            (vector-ref s 7) (vector-ref s 11)
+            (vector-ref t 7) (vector-ref t 11))))
+
+(define (engine-gguf model-path template)
+  "Return a GGUF file the LLM engine can load for MODEL-PATH.
+
+A GGUF model is returned as is. A merged safetensors file or directory is
+quantized to q8_0 once, with TEMPLATE (a full model GGUF of the same
+architecture) supplying the metadata and tensor names, and cached under
+$SONICBOOM_ENGINE_CACHE, $XDG_CACHE_HOME/sonicboom/engine or
+~/.cache/sonicboom/engine. The conversion is deterministic, so a cache hit and
+a fresh conversion describe the same bytes.
+Args:
+  model-path: a GGUF file, a safetensors file or a merged model directory.
+  template: the template GGUF, or #f.
+Returns: a path string.
+PyTorch: none"
+  (cond
+   ((and (file-exists? model-path) (ends-with? model-path ".gguf"))
+    model-path)
+   (else
+    (let ((st (if (file-is-directory? model-path)
+                  (safetensors-in-dir model-path)
+                  model-path)))
+      (unless (and st (file-exists? st))
+        (die "~a has no safetensors checkpoint" model-path))
+      (unless (and template (file-exists? template))
+        (die "the engine route needs a template GGUF that describes ~a; \
+pass --tokenizer FILE or --gguf FILE" model-path))
+      (let* ((out (string-append (engine-cache-dir) "/"
+                                 (cache-key st template))))
+        (unless (file-exists? out)
+          (ensure-dir! (engine-cache-dir))
+          (format #t "engine: converting ~a to q8_0 (~a, cached)~%"
+                  (path-basename st) out)
+          (let* ((tmp (string-append out ".tmp-"
+                                     (number->string (getpid))))
+                 (err (make-slot))
+                 (status ((proc 'boom_gguf_quantize)
+                          (string->pointer st)
+                          (string->pointer template)
+                          (string->pointer "q8_0")
+                          (string->pointer tmp)
+                          (slot-ptr err))))
+            (unless (sb-status-ok? status)
+              (when (file-exists? tmp) (delete-file tmp))
+              (die "engine conversion failed: ~a" (capture-error err)))
+            (rename-file tmp out)))
+        out)))))
 
 ;;; --- model definition (optional) --------------------------------------------
 
@@ -311,6 +434,19 @@ supported" safetensors))
              (mcfg-qh c) (mcfg-kvh c)))
       c)))
 
+(define (mcfg-storage-dtype c)
+  "The dtype C's checkpoint stores its weights in, as 'bf16 or 'f32.
+
+The safetensors header names it per tensor; a merged export defaults to the
+same dtype, so the written file matches the source model's size and the
+weights are rounded once, not stored as a widened copy.
+PyTorch: none"
+  (let ((header (mcfg-header c)))
+    (if (and (pair? header)
+             (string=? "BF16" (cadr (car header))))
+        'bf16
+        'f32)))
+
 (define (first-scalar v)
   (cond ((number? v) v)
         ((and (list? v) (pair? v) (number? (car v))) (car v))
@@ -376,23 +512,48 @@ Returns: a zero ctensor.
 PyTorch: none"
   (make-ctensor 'float32 shape (make-list (shape-numel shape) 0)))
 
-(define (load-base c)
-  "Load the frozen weights in base-names order as float32 ctensors.
-A projection bias the checkpoint does not have (Llama-style) is zero.
+(define (base-weight-name c)
+  "Return a procedure mapping a traced input name to the base entry it holds.
+
+A device graph of the training side takes the base list as its first traced
+argument, so the tracer names the k-th entry `arg0.k`. The procedure returns
+that entry's weight name when the store holds it, and #f for a stand-in (a
+projection bias the checkpoint does not have), which is then uploaded normally.
 Args:
   c: a model configuration.
-Returns: a list of float32 ctensors.
+Returns: a procedure from an input name to a weight name or #f.
+PyTorch: none"
+  (let ((names (list->vector (base-names c)))
+        (header (mcfg-header c)))
+    (lambda (input)
+      (and (string-prefix? "arg0." input)
+           (let ((k (string->number (substring input 5))))
+             (and k (exact? k) (>= k 0) (< k (vector-length names))
+                  (let ((name (vector-ref names k)))
+                    (and (tensor-present? header name) name))))))))
+
+(define (open-base c)
+  "Load the frozen weights in base-names order as float32 ctensors.
+
+The ctensors view a weight store's host bytes, so the caller keeps the store
+alive. A projection bias the checkpoint does not have (Llama-style) is zero. A
+device executor given the store binds the same resident copy into every graph
+instead of each graph uploading its own (see `base-weight-name`).
+Args:
+  c: a model configuration.
+Returns: two values, the weight store and the list of float32 ctensors.
 PyTorch: none"
   (let ((store (load-model (mcfg-safetensors c) #:convert-to-f32? #t)))
-    (map (lambda (name)
-           (if (tensor-present? (mcfg-header c) name)
-               (weight-tensor store name)
-               (cond ((ends-with? name "q_proj.bias")
-                      (weight-zero (list (mcfg-q-width c))))
-                     ((or (ends-with? name "k_proj.bias")
-                          (ends-with? name "v_proj.bias"))
-                      (weight-zero (list (mcfg-kv-width c))))
-                     (else
-                      (die "~a: missing required tensor ~a"
-                           (mcfg-safetensors c) name)))))
-         (base-names c))))
+    (values store
+            (map (lambda (name)
+                   (if (tensor-present? (mcfg-header c) name)
+                       (weight-tensor store name)
+                       (cond ((ends-with? name "q_proj.bias")
+                              (weight-zero (list (mcfg-q-width c))))
+                             ((or (ends-with? name "k_proj.bias")
+                                  (ends-with? name "v_proj.bias"))
+                              (weight-zero (list (mcfg-kv-width c))))
+                             (else
+                              (die "~a: missing required tensor ~a"
+                                   (mcfg-safetensors c) name)))))
+                 (base-names c)))))

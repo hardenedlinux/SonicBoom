@@ -53,8 +53,11 @@ Options:
                        *.gguf, then config.json)
   --lora r=16,alpha=32 adapter rank and alpha (defaults shown)
   --precision P        tf32 (default) or strict float32
-  --checkpoint         per-block activation checkpointing (default)
-  --no-checkpoint      monolithic backward instead
+  --checkpoint MODE    activation plan: auto (default; keep the blocks the
+                       device budget holds), all (recompute every block) or
+                       none (monolithic backward).  A bare --checkpoint means
+                       all, as before.
+  --no-checkpoint      same as --checkpoint none
   --epochs N           epochs to plan (default 3)
   --steps N            stop after N macro-steps in total
   --grad-accum K       micro-batches per macro-batch (default 8)
@@ -71,8 +74,9 @@ Options:
   --resume PATH        continue from a checkpoint
   --export-merged DIR  write DIR/model.safetensors and the model description,
                        after checking the logits
-  --dtype TYPE         stored weight type for --export-merged: f32 (default)
-                       or bf16, rounded to nearest even
+  --dtype TYPE         stored weight type for --export-merged: f32 or bf16,
+                       rounded to nearest even (default: the base model's
+                       dtype)
   --export-adapter DIR write a PEFT adapter (adapter_model.safetensors)
   -h, --help           show this help
 ")
@@ -80,7 +84,7 @@ Options:
 
 (define %spec
   '(("model" #t) ("shards" #t) ("def" #t) ("gguf" #t) ("lora" #t)
-    ("precision" #t) ("checkpoint" #f) ("no-checkpoint" #f)
+    ("precision" #t) ("checkpoint" optional) ("no-checkpoint" #f)
     ("epochs" #t) ("steps" #t) ("max-steps" #t) ("grad-accum" #t)
     ("lr" #t) ("min-lr" #t) ("warmup" #t) ("weight-decay" #t)
     ("grad-clip" #t) ("seed" #t) ("save" #t) ("save-every-epoch" #t)
@@ -170,29 +174,198 @@ Options:
     (if (file-exists? path) (delete-file path))
     (rename-file tmp path)))
 
+;;; --- activation plan --------------------------------------------------------
+
+(define (tensor-bytes tensors)
+  (fold + 0 (map (lambda (x)
+                   (* 4 (shape-numel
+                         (ctensor-shape (if (leaf? x) (leaf-value x) x)))))
+                 tensors)))
+
+(define (per-block-activation-bytes c t)
+  "The float32 bytes one block keeps for its backward.
+
+Float32 because every graph intermediate is stored in one dtype; the
+estimate covers the boundary and the projections, the two attention matrices
+and the MLP pair. It is an estimator for planning, not the arena's exact
+figure -- the run logs the arena's measured peak beside it."
+  (let ((d (mcfg-hidden c)) (f (mcfg-ff c)) (qh (mcfg-qh c)))
+    (* 4 (+ (* 10 t d) (* 2 t f) (* 2 qh t t)))))
+
+(define (parse-checkpoint-mode opts)
+  (let ((v (opt-value opts "checkpoint")))
+    (cond ((eq? v #t) 'all)
+          ((string? v)
+           (if (member v '("auto" "all" "none"))
+               (string->symbol v)
+               (die "--checkpoint must be auto, all or none (got ~a)" v)))
+          ((opt-value opts "no-checkpoint") 'none)
+          (else 'auto))))
+
+(define (plan-kept-blocks c t mode base ad)
+  "Decide which blocks keep their forward activation for the backward.
+
+Blocks are homogeneous, so 'bytes saved per recomputed FLOP' ranks them
+equally; the tie is broken toward the loss (the last blocks), whose kept
+intervals are the shortest. The budget is the free device memory less 5%,
+or SONICBOOM_TRAIN_MEM_MB when set. Returns (values KEEP MODE USED TEXT):
+KEEP is a vector of booleans, MODE the effective step ('none, 'all or
+'planned) and TEXT the decision line to log."
+  (let* ((n (mcfg-layers c))
+         (per-block (per-block-activation-bytes c t))
+         (boundaries (* 4 (+ n 1) t (mcfg-hidden c)))
+         (weights (tensor-bytes base))
+         (persistent (* 3 (tensor-bytes ad)))
+         (override (getenv "SONICBOOM_TRAIN_MEM_MB"))
+         (dev (device-memory-info))
+         (free (car dev))
+         (budget (cond (override
+                        (* 1024 1024 (string->number override)))
+                       (free (* free 0.95))
+                       (else #f))))
+    (case mode
+      ((none)
+       (values (make-vector n #t) 'none
+               (format #f "none: monolithic (~,1f MiB saved per block, free ~a)"
+                       (/ per-block 1048576.0)
+                       (if free (format #f "~,1f MiB" (/ free 1048576.0))
+                           "unavailable"))))
+      ((all)
+       (values (make-vector n #f) 'all
+               (format #f "all: every block recomputed (~,1f MiB each)"
+                       (/ per-block 1048576.0))))
+      (else
+       (if (not budget)
+           (values (make-vector n #f) 'all
+                   "auto: no free-memory figure; every block recomputed")
+           (let* ((avail (- budget weights persistent boundaries))
+                  ;; One working set is needed for the recomputed blocks.
+                  (k (max 0 (min n (- (inexact->exact
+                                       (floor (/ (max 0 avail) per-block)))
+                                      1))))
+                  (keep (let ((v (make-vector n #f)))
+                          (do ((i (- n k) (+ i 1))) ((>= i n) v)
+                            (vector-set! v i #t)))))
+             (values keep
+                     (cond ((= k 0) 'all)
+                           ((= k n) 'none)
+                           (else 'planned))
+                     (format #f "auto: keep ~a/~a blocks (budget ~,1f MiB, weights ~,1f MiB, block ~,1f MiB, free ~,1f MiB)"
+                             k n (/ budget 1048576.0) (/ weights 1048576.0)
+                             (/ per-block 1048576.0)
+                             (/ free 1048576.0)))))))))
+
+;; Device-resident training state. The step and validation graphs take
+;; (base ad acc ...): ad is arg1, acc arg2. The optimizer takes
+;; (ad acc ms vs s inv lr): arg0..arg3. Adapter leaf k lives in entry
+;; "<group>.k"; the store is uploaded once and every graph reads and writes it
+;; in place, so no parameter, accumulator or moment crosses PCIe per step.
+(define (train-state-name input)
+  (cond ((string-prefix? "arg1." input)
+         (string-append "ad." (substring input 5)))
+        ((string-prefix? "arg2." input)
+         (string-append "acc." (substring input 5)))
+        (else #f)))
+
+(define (optimizer-state-name input)
+  (cond ((string-prefix? "arg0." input)
+         (string-append "ad." (substring input 5)))
+        ((string-prefix? "arg1." input)
+         (string-append "acc." (substring input 5)))
+        ((string-prefix? "arg2." input)
+         (string-append "ms." (substring input 5)))
+        ((string-prefix? "arg3." input)
+         (string-append "vs." (substring input 5)))
+        (else #f)))
+
+(define (train-state-leaf? name)
+  (or (string-prefix? "arg1." name) (string-prefix? "arg2." name)))
+
+(define (optimizer-state-leaf? name)
+  (or (string-prefix? "arg0." name) (string-prefix? "arg1." name)
+      (string-prefix? "arg2." name) (string-prefix? "arg3." name)))
+
+(define (install-state! store prefix leaves)
+  (for-each (lambda (leaf k)
+              (let ((name (string-append prefix "." (number->string k)))
+                    (v (leaf-value leaf)))
+                (state-store-add! store name (ctensor-shape v))
+                (state-store-write! store name v)))
+            leaves (iota (length leaves))))
+
+(define (sync-state-leaves! store prefix leaves)
+  (for-each (lambda (leaf k)
+              (set-leaf-value!
+               leaf
+               (state-store-read store
+                                 (string-append prefix "." (number->string k)))))
+            leaves (iota (length leaves))))
+
 ;; Returns (values total-labelled-tokens wall-start).
 (define* (run-train c opts base ad ms vs s
                     #:key t row-cap shards-dir epochs grad-accum
                     rank alpha
                     peak-lr min-lr warmup-fraction max-steps
                     save-path save-every-epoch save-every-steps
-                    checkpoint? precision)
+                    checkpoint-mode precision weights)
   (unless (device-available?)
     (die "libsonicboom.so was built without CUDA; training needs the device"))
+  ;; Every graph that reads the base list binds it from the one store, so the
+  ;; model holds one resident copy instead of one per graph. All training
+  ;; graphs likewise share one activation arena, sized to the largest graph's
+  ;; need; they run one at a time, so their scratch can alias.
+  (define arena (make-activation-arena))
+  (define acc-leaves (fresh-leaves (make-accumulators (map leaf-value ad))))
+  ;; One store holds the parameters (ad), accumulators (acc) and moments
+  ;; (ms/vs) for the whole run; the step, validation and optimizer graphs all
+  ;; bind their operands to it instead of carrying host copies.
+  (define state (make-state-store))
+  (install-state! state "ad" ad)
+  (install-state! state "acc" acc-leaves)
+  (install-state! state "ms" ms)
+  (install-state! state "vs" vs)
+  (format #t "state store: ~,1f MiB resident~%"
+          (/ (state-store-bytes state) 1048576.0))
   (define executor (device-executor
                     #:precision precision
-                    #:pinned (lambda (name) (string-prefix? "arg0." name))))
+                    #:weights weights
+                    #:weight-name (base-weight-name c)
+                    #:arena arena
+                    #:state state
+                    #:state-name train-state-name))
+  (define optimizer-executor (device-executor #:precision precision
+                                              #:arena arena
+                                              #:state state
+                                              #:state-name optimizer-state-name))
+  (define-values (keep step-mode plan-text)
+    (plan-kept-blocks c t checkpoint-mode base ad))
   (define micro
-    (trace-function (if checkpoint?
-                        (make-checkpointed-micro-step c t)
-                        (make-monolithic-micro-step c t))
-                    #:executor executor))
+    (trace-function
+     (case step-mode
+       ((none) (make-monolithic-micro-step c t))
+       ((all) (make-checkpointed-micro-step c t))
+       (else (make-planned-micro-step c t keep)))
+     #:executor executor
+     #:device-state train-state-leaf?))
   (define optimizer
     (trace-function (make-optimizer-step #:beta1 0.9 #:beta2 0.999
                                          #:eps 1e-8
                                          #:weight-decay (opt-number opts "weight-decay" 0.01)
                                          #:max-norm (opt-number opts "grad-clip" 1.0))
-                    #:executor executor))
+                    #:executor optimizer-executor
+                    #:device-state optimizer-state-leaf?))
+  ;; Parameters and moments are updated on the device; read them back before
+  ;; anything saves or exports them.
+  (define (sync-state!)
+    (sync-state-leaves! state "ad" ad)
+    (sync-state-leaves! state "ms" ms)
+    (sync-state-leaves! state "vs" vs))
+  (define (save-checkpoint! path)
+    (sync-state!)
+    (save-params! path (checkpoint-entries ad ms vs s)))
+  (define (save-checkpoint-atomic! path)
+    (sync-state!)
+    (atomic-save! path (checkpoint-entries ad ms vs s)))
   (define causal (make-causal t))
   (define samples (read-split-samples shards-dir 'train t row-cap))
   (define plan (map (lambda (e) (shuffled-samples samples (+ (opt-integer opts "seed" 20261209) e)))
@@ -202,7 +375,6 @@ Options:
   (define total (fold + 0 steps-per-epoch))
   (define done (- (step-ref s) 1))
   (define limit (min total (or max-steps total)))
-  (define acc-leaves (fresh-leaves (make-accumulators (map leaf-value ad))))
   (define offsets
     (let loop ((ss steps-per-epoch) (acc 0) (out '()))
       (if (null? ss)
@@ -242,12 +414,17 @@ Options:
                   k total (+ e 1) (/ loss-sum N) lr-value step-ms))
         (when (and save-every-steps (> save-every-steps 0)
                    (zero? (modulo k save-every-steps)))
-          (atomic-save! (string-append (parent-dir save-path) "/latest.ckpt")
-                        (checkpoint-entries ad ms vs s)))
+          (save-checkpoint-atomic!
+           (string-append (parent-dir save-path) "/latest.ckpt")))
         (values (/ loss-sum N) N))))
 
+  (format #t "checkpoint plan: ~a~%" plan-text)
   (format #t "training step: ~a (~a), seq ~a, row cap ~a~%"
-          (if checkpoint? "checkpointed" "monolithic") precision t row-cap)
+          (case step-mode
+            ((none) "monolithic")
+            ((all) "checkpointed")
+            (else "planned keep/recompute"))
+          precision t row-cap)
   (format #t "~a train samples, ~a macro-steps/epoch, plan ~a steps, resume at ~a, stop at ~a~%"
           (length samples) (car steps-per-epoch) total done limit)
 
@@ -256,6 +433,12 @@ Options:
       (if (>= e epochs)
           (begin
             (format #t "planned steps complete~%")
+            (let ((info (activation-arena-info arena)))
+              (when (and (car info) (> (car info) 0))
+                (format #t "activation arena: capacity ~,1f MiB, peak need ~,1f MiB~%"
+                        (/ (car info) 1048576.0)
+                        (/ (cdr info) 1048576.0))))
+            (sync-state!)
             (values tokens t0))
           (let* ((v (list-ref plan e))
                  (S (list-ref steps-per-epoch e))
@@ -270,32 +453,27 @@ Options:
                                                "/epoch-"
                                                (number->string (+ e 1))
                                                ".ckpt")))
-                      (save-params! path (checkpoint-entries ad ms vs s))
+                      (save-checkpoint! path)
                       (format #t "saved epoch-~a checkpoint to ~a~%"
                               (+ e 1) path))
                     (when have-val?
-                      ;; The training graphs stay cached with their own pinned
-                      ;; base weights; the validation forward graph does not
-                      ;; fit in device memory beside them. Drop the cached
-                      ;; graphs around the pass (traced functions recompile on
-                      ;; next use), so the two peaks stay sequential.
-                      (dynamic-wind
-                        evict-device-cache!
-                        (lambda ()
-                          (let* ((r (val-loss c base ad executor (/ alpha rank) t row-cap
-                                              val-samples))
-                                 (vl (/ (car r) (cadr r))))
-                            (format #t "epoch ~a val loss ~,6f over ~a labelled tokens~%"
-                                    (+ e 1) vl (cadr r))
-                            (when (< vl best)
-                              (set! best vl)
-                              (save-params! best-path (checkpoint-entries ad ms vs s))
-                              (format #t "saved best checkpoint (val ~,6f) to ~a~%"
-                                      vl best-path))))
-                        evict-device-cache!))))
+                      ;; The validation forward graph binds the same store the
+                      ;; training graphs do, so it runs beside them with no
+                      ;; eviction and no second copy of the base.
+                      (let* ((r (val-loss c base ad executor (/ alpha rank) t row-cap
+                                          val-samples))
+                             (vl (/ (car r) (cadr r))))
+                        (format #t "epoch ~a val loss ~,6f over ~a labelled tokens~%"
+                                (+ e 1) vl (cadr r))
+                        (when (< vl best)
+                          (set! best vl)
+                          (save-checkpoint! best-path)
+                          (format #t "saved best checkpoint (val ~,6f) to ~a~%"
+                                  vl best-path))))))
                 (loop-e (+ e 1) tokens))
                ((> (+ offset i 1) limit)
                 (format #t "stopped after ~a macro-steps~%" limit)
+                (sync-state!)
                 (values tokens t0))
                (else
                 (let* ((lo (* i grad-accum))
@@ -352,10 +530,10 @@ PyTorch: none"
              (save-every-steps (opt-integer opts "save-every-steps" 0))
              (resume-path (opt-string opts "resume" #f))
              (export-merged (opt-string opts "export-merged" #f))
-             (export-dtype (parse-dtype (opt-string opts "dtype" "f32")))
+             (dtype-name (opt-string opts "dtype" #f))
              (export-adapter (opt-string opts "export-adapter" #f))
              (precision-name (opt-string opts "precision" "tf32"))
-             (checkpoint? (not (opt-value opts "no-checkpoint")))
+             (checkpoint-mode (parse-checkpoint-mode opts))
              (lora (parse-lora (opt-string opts "lora" "r=16,alpha=32")))
              (rank (car lora))
              (alpha (cadr lora)))
@@ -364,13 +542,19 @@ PyTorch: none"
         (unless (>= epochs 1) (die "--epochs must be at least 1"))
         (unless (>= grad-accum 1) (die "--grad-accum must be at least 1"))
         (let* ((c (load-mcfg model-path #:def-path def-path #:gguf-path gguf-path))
+               (export-dtype
+                (parse-dtype (or dtype-name
+                                 (if (eq? (mcfg-storage-dtype c) 'bf16)
+                                     "bf16" "f32"))))
                (manifest (read-manifest (string-append shards-dir "/manifest.txt")))
                (train-entries (filter (lambda (e) (eq? (car e) 'train)) manifest)))
           (unless (pair? train-entries)
             (die "~a has no train split" shards-dir))
           (let* ((t (apply max (map cadr train-entries)))
                  (row-cap (apply max (map cadddr train-entries)))
-                 (base (load-base c))
+                 (bs (call-with-values (lambda () (open-base c)) list))
+                 (store (car bs))
+                 (base (cadr bs))
                  (ad0 (make-adapters c rank))
                  (ad (fresh-leaves ad0))
                  (ms (fresh-leaves (make-moments ad0)))
@@ -409,13 +593,10 @@ PyTorch: none"
                              #:save-path save-path
                              #:save-every-epoch save-every-epoch
                              #:save-every-steps save-every-steps
-                             #:checkpoint? checkpoint?
-                             #:precision (string->symbol precision-name)))
+                             #:checkpoint-mode checkpoint-mode
+                             #:precision (string->symbol precision-name)
+                             #:weights store))
               (lambda (tokens t0)
-                ;; Export compiles its own logits-check graphs, which pin
-                ;; their own base weights; the training graphs must be gone
-                ;; first or the two do not fit in device memory together.
-                (evict-device-cache!)
                 (ensure-dir! (parent-dir save-path))
                 (save-params! save-path (checkpoint-entries ad ms vs s))
                 (format #t "saved step-~a checkpoint to ~a~%"
@@ -424,7 +605,7 @@ PyTorch: none"
                   (write-adapter! c ad rank alpha export-adapter))
                 (when export-merged
                   (write-merged! c base ad export-merged rank alpha
-                                 #:dtype export-dtype))
+                                 #:dtype export-dtype #:store store))
                 (let ((wall (seconds t0)))
                   (format #t "wall ~,1f s, labelled tokens this run ~a, tokens/s ~,1f, step leaf ~a~%"
                           wall tokens (/ (* 1.0 tokens) (max wall 1e-9))

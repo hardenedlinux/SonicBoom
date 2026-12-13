@@ -49,7 +49,10 @@ PyTorch: none"
 ;;; --- options ----------------------------------------------------------------
 ;;; A spec entry is (NAME ACCEPTS-VALUE? ALIAS...).  NAME is a string without
 ;;; the leading dashes; aliases are complete option strings such as "-h" or
-;;; "--type".  --help and -h are accepted by every command.  The result is an
+;;; "--type".  ACCEPTS-VALUE? is #t for an option that always takes a value,
+;;; #f for a flag, and `optional' for an option whose value may be omitted
+;;; (`--opt', `--opt=value' or `--opt value' when VALUE does not begin with a
+;;; dash).  --help and -h are accepted by every command.  The result is an
 ;;; alist of (NAME . VALUE), VALUE being the argument string or #t for a flag;
 ;;; positional arguments are returned as the second value.
 
@@ -92,6 +95,13 @@ PyTorch: none"
               (unless entry
                 (die "unknown option --~a (try --help)" name))
               (cond
+               ((eq? (spec-value? entry) 'optional)
+                (let* ((word (and (pair? rest) (car rest)))
+                       (separate (and word (> (string-length word) 0)
+                                      (not (char=? (string-ref word 0) #\-))))
+                       (value (or inline (and separate word))))
+                  (loop (if separate (cdr rest) rest)
+                        (cons (cons name (or value #t)) opts) pos #f)))
                ((spec-value? entry)
                 (let ((value (or inline (and (pair? rest) (car rest)))))
                   (unless value

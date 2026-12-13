@@ -74,6 +74,11 @@ Options:
   --compare FILE      merged predictions JSONL to tally token agreement with
   --def FILE          model definition for unusual architectures
   --gguf FILE         GGUF metadata source for the model configuration
+  --engine MODE       engine (default) evaluates with the LLM engine's KV
+                      cache, captures and speculative decode; a merged
+                      safetensors model is first converted once to a cached
+                      q8_0 GGUF. graph runs the traced device graphs on the
+                      safetensors file itself
   -h, --help          show this help
 
 The run is deterministic: no sampling and a fixed row order.
@@ -83,7 +88,17 @@ The run is deterministic: no sampling and a fixed row order.
 (define %spec
   '(("model" #t) ("val" #t) ("out" #t) ("max-tokens" #t) ("temp" #t)
     ("tokenizer" #t) ("limit" #t) ("ckpt" #t) ("base" #t) ("lora" #t)
-    ("compare" #t) ("def" #t) ("gguf" #t)))
+    ("compare" #t) ("def" #t) ("gguf" #t) ("engine" #t)))
+
+;; `--engine graph' selects the traced device graphs; the default is the LLM
+;; engine, which decodes a GGUF (a merged safetensors model is converted once
+;; to a cached q8_0 GGUF with the tokenizer GGUF as template).
+(define (engine-mode opts)
+  (let ((v (opt-value opts "engine")))
+    (cond ((not v) 'engine)
+          ((member v '("engine" "auto")) 'engine)
+          ((equal? v "graph") 'graph)
+          (else (die "--engine must be engine or graph")))))
 
 (define %categories
   '(benign anomaly credential-access defense-evasion discovery execution
@@ -334,26 +349,6 @@ The run is deterministic: no sampling and a fixed row order.
               (else (die "~a has no model.safetensors or merged.safetensors"
                          path))))
       path))
-
-;; A merged export records the GGUF that supplied its tokenizer; a base model
-;; normally has that GGUF beside it.
-(define (resolve-tokenizer model-path explicit)
-  (cond
-   (explicit explicit)
-   ((and (file-exists? model-path) (ends-with? model-path ".gguf"))
-    model-path)
-   (else
-    (let* ((dir (if (file-is-directory? model-path)
-                    model-path
-                    (path-dirname model-path)))
-           (sibling (find-sibling-gguf dir))
-           (recorded (string-append dir "/tokenizer_source.txt")))
-      (cond (sibling sibling)
-            ((file-exists? recorded)
-             (let* ((text (read-text-file recorded))
-                    (p (string-trim-both text)))
-               (and (file-exists? p) p)))
-            (else #f))))))
 
 (define (stop-ids tok-model arch)
   (let* ((base (inf:model-eos tok-model))
@@ -763,12 +758,14 @@ The run is deterministic: no sampling and a fixed row order.
 (define (run-spot tok c arch rows max-new limit base-path ckpt-path rank alpha)
   (unless (device-available?)
     (die "spot mode needs the CUDA device build"))
-  (let* ((executor (device-executor
+  (let* ((bc (load-mcfg base-path))
+         (bs (call-with-values (lambda () (open-base bc)) list))
+         (bstore (car bs))
+         (base (cadr bs))
+         (executor (device-executor
                     #:precision 'strict
-                    #:pinned (lambda (name)
-                               (string-prefix? "arg0." name))))
-         (bc (load-mcfg base-path))
-         (base (load-base bc))
+                    #:weights bstore
+                    #:weight-name (base-weight-name bc)))
          (ad0 (make-adapters bc rank))
          (ad (fresh-leaves ad0))
          (ms (fresh-leaves (make-moments ad0)))
@@ -876,40 +873,48 @@ PyTorch: none"
           (die "--temp must be 0: boom eval is deterministic greedy"))
         (when (and ckpt (not base-path))
           (die "--ckpt needs --base (the unmerged model to apply it to)"))
-        (let* ((tokenizer (or (resolve-tokenizer model-path (opt-value opts
-                                                                     "tokenizer"))
-                              (die "no tokenizer GGUF found for ~a; pass --tokenizer"
-                                   model-path)))
-               (tok (inf:load-model tokenizer)))
-          (let* ((rows (read-jsonl val-path))
-                 (rows (if limit (take rows (min limit (length rows))) rows))
-                 (gguf-model? (ends-with? model-path ".gguf")))
-            (when (null? rows) (die "no rows in ~a" val-path))
-            (let* ((arch (if gguf-model?
-                             (inf:model-arch tok)
-                             (mcfg-arch (load-mcfg model-path #:def-path def-path
-                                                   #:gguf-path gguf-path))))
-                   (c (if gguf-model?
-                          #f
-                          (load-mcfg model-path #:def-path def-path
-                                     #:gguf-path gguf-path))))
-              (set! stop-ids-global (stop-ids tok arch))
-              (format #t "eval: ~a rows, ~a, tokenizer ~a, stop ~a~%"
-                      (length rows) model-path tokenizer stop-ids-global)
-              (let* ((t1 (get-internal-real-time))
-                     (recs
-                      (cond
-                       (ckpt
-                        (let-values (((rank alpha) (apply values
-                                                          (parse-lora
-                                                           (opt-value opts "lora")))))
-                          (run-spot tok c arch rows max-new limit base-path ckpt
-                                    rank alpha)))
-                       (gguf-model?
-                        (run-gguf tok rows max-new))
-                       (else
-                        (run-merged tok c arch model-path rows max-new limit))))
-                     (t2 (get-internal-real-time)))
+        (let* ((mode (engine-mode opts))
+               (gguf-model? (ends-with? model-path ".gguf"))
+               (traced? (or ckpt (eq? mode 'graph))))
+          (when (and (eq? mode 'graph) gguf-model?)
+            (die "--engine graph evaluates a merged safetensors model; ~a is a \
+GGUF (the engine is its only path)" model-path))
+          (let* ((tokenizer (or (resolve-tokenizer model-path
+                                                   (opt-value opts "tokenizer"))
+                                (die "no tokenizer GGUF found for ~a; pass --tokenizer"
+                                     model-path)))
+                 (engine-file (and (not traced?)
+                                   (if gguf-model?
+                                       model-path
+                                       (engine-gguf model-path tokenizer))))
+                 (tok (inf:load-model (or engine-file tokenizer))))
+            (let* ((rows (read-jsonl val-path))
+                   (rows (if limit (take rows (min limit (length rows))) rows)))
+              (when (null? rows) (die "no rows in ~a" val-path))
+              (let* ((c (and traced?
+                             (load-mcfg model-path #:def-path def-path
+                                        #:gguf-path gguf-path)))
+                     (arch (if c (mcfg-arch c) (inf:model-arch tok))))
+                (set! stop-ids-global (stop-ids tok arch))
+                (format #t "eval: ~a rows, ~a, tokenizer ~a, stop ~a~%"
+                        (length rows) model-path tokenizer stop-ids-global)
+                (when engine-file
+                  (format #t "engine: ~a~%" engine-file))
+                (let* ((t1 (get-internal-real-time))
+                       (recs
+                        (cond
+                         (ckpt
+                          (let-values (((rank alpha)
+                                        (apply values
+                                               (parse-lora
+                                                (opt-value opts "lora")))))
+                            (run-spot tok c arch rows max-new limit base-path
+                                      ckpt rank alpha)))
+                         ((eq? mode 'graph)
+                          (run-merged tok c arch model-path rows max-new limit))
+                         (else
+                          (run-gguf tok rows max-new))))
+                       (t2 (get-internal-real-time)))
                 (ensure-dir! (parent-dir out-path))
                 (with-output-to-file out-path
                   (lambda ()
@@ -931,7 +936,7 @@ PyTorch: none"
                            (length recs))
                         out-path)
                 (inf:free-model! tok)
-                (exit 0)))))))))
+                (exit 0))))))))))
 
 ;; The session decoder returns every produced token; the caller decides where
 ;; the reply ends, so cut the stream at the first EOS id and report the stop.

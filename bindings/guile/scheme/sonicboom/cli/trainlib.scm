@@ -37,6 +37,7 @@
             adapter-specs make-adapters make-moments make-step step-ref
             fresh-leaves zero-tensor make-causal make-block
             make-masked-forward make-checkpointed-micro-step
+            make-planned-micro-step
             make-monolithic-micro-step make-optimizer-step
             make-validation-step sample-ctensors
             checkpoint-entries load-checkpoint! read-checkpoint-shapes
@@ -275,6 +276,51 @@ PyTorch: none"
               (loop (- i 1)
                     (car (backward-seeded! (block base ad scale causal i h) dh
                                            #:stops (list h)))))))
+        (gradient-accumulate! ad acc #:scale weight)
+        loss))))
+
+(define (make-planned-micro-step c t keep)
+  "Return one micro-batch step keeping the blocks KEEP selects.
+
+KEEP is a vector of booleans: block i keeps its forward activation when
+(vector-ref KEEP i) is true, and is recomputed in the backward otherwise.
+A kept block seeds its backward from the forward boundary tensor still live
+in the trace, so its intermediates are not recomputed; a recomputed block
+runs its forward again immediately before the seeded backward. Either way
+the per-block arithmetic and the walk order are the same, so the gradient
+matches `make-checkpointed-micro-step' bit for bit.
+
+Args:
+  c: a model configuration.
+  t: the number of token positions in the sequence.
+  keep: a vector of booleans, one per block.
+Returns: a procedure (base ad acc scale causal x-ids row-ids row-labels weight).
+PyTorch: none"
+  (let ((block (make-block c t)))
+    (lambda (base ad acc scale causal x-ids row-ids row-labels weight)
+      (let* ((n (mcfg-layers c))
+             (emb (list-ref base 0))
+             (tail (list-ref base (+ 1 (* per-layer-base n))))
+             (h0 (index-select emb 0 x-ids))
+             (hs (let loop ((i 0) (x h0) (out (list h0)))
+                   (if (= i n)
+                       (reverse out)
+                       (let ((nx (block base ad scale causal i x)))
+                         (loop (+ i 1) nx (cons nx out))))))
+             (h-last (list-ref hs n))
+             (loss (masked-lm-head-loss
+                    (fused-rms-norm h-last tail #:eps (mcfg-eps c))
+                    (transpose emb) row-ids row-labels))
+             (dh (car (backward! loss #:stops (list h-last)))))
+        (let loop ((i (- n 1)) (dh dh))
+          (when (>= i 0)
+            (let ((h (list-ref hs i)))
+              (loop (- i 1)
+                    (car (backward-seeded!
+                          (if (vector-ref keep i)
+                              (list-ref hs (+ i 1))
+                              (block base ad scale causal i h))
+                          dh #:stops (list h)))))))
         (gradient-accumulate! ad acc #:scale weight)
         loss))))
 
@@ -667,56 +713,6 @@ PyTorch: none"
                 (max m (abs (- (bytevector-ieee-single-native-ref ba (* 4 i))
                                (bytevector-ieee-single-native-ref bb (* 4 i))))))))))
 
-(define (make-plain-block c t)
-  (define hd (mcfg-hd c))
-  (define (heads n x) (permute (reshape x (list t n hd)) (list 1 0 2)))
-  (define (merge-heads x) (reshape (permute x (list 1 0 2))
-                                   (list t (mcfg-q-width c))))
-  (define (lin x w) (transpose (matmul w (transpose x))))
-  (lambda (base causal i x)
-    (let* ((o (+ 1 (* per-layer-base i)))
-           (n1 (list-ref base o))
-           (wq (list-ref base (+ o 1))) (bq (list-ref base (+ o 2)))
-           (wk (list-ref base (+ o 3))) (bk (list-ref base (+ o 4)))
-           (wv (list-ref base (+ o 5))) (bv (list-ref base (+ o 6)))
-           (wo (list-ref base (+ o 7)))
-           (n2 (list-ref base (+ o 8)))
-           (wg (list-ref base (+ o 9)))
-           (wu (list-ref base (+ o 10)))
-           (wd (list-ref base (+ o 11)))
-           (h (fused-rms-norm x n1 #:eps (mcfg-eps c)))
-           (q (heads (mcfg-qh c) (fused-rope (add (lin h wq) bq)
-                                             #:head-dim hd
-                                             #:theta-base (mcfg-theta c))))
-           (k (heads (mcfg-kvh c) (fused-rope (add (lin h wk) bk)
-                                              #:head-dim hd
-                                              #:theta-base (mcfg-theta c))))
-           (v (heads (mcfg-kvh c) (add (lin h wv) bv)))
-           (g (quotient (mcfg-qh c) (mcfg-kvh c)))
-           (kr (repeat-interleave k g 0))
-           (vr (repeat-interleave v g 0))
-           (scores (mul (bmm q (transpose kr)) (/ 1.0 (sqrt hd))))
-           (attn (merge-heads (bmm (fused-softmax (add scores causal)) vr)))
-           (x1 (add x (lin attn wo)))
-           (m (fused-rms-norm x1 n2 #:eps (mcfg-eps c)))
-           (act (fused-silu-mul (lin m wg) (lin m wu)))
-           (x2 (add x1 (lin act wd))))
-      x2)))
-
-;; The merged weights are plain base tensors, so the logits check runs a
-;; forward without adapters over them.
-(define (make-full-forward-plain c t)
-  (let ((block (make-plain-block c t)))
-    (lambda (base causal x-ids)
-      (let* ((emb (list-ref base 0))
-             (x (index-select emb 0 x-ids)))
-        (let loop ((i 0) (x x))
-          (if (= i (mcfg-layers c))
-              (let* ((tail (list-ref base (+ 1 (* per-layer-base (mcfg-layers c)))))
-                     (h (fused-rms-norm x tail #:eps (mcfg-eps c))))
-                (transpose (matmul emb (transpose h))))
-              (loop (+ i 1) (block base causal i x))))))))
-
 (define (make-full-forward c t)
   (let ((block (make-block c t)))
     (lambda (base ad scale causal x-ids)
@@ -729,8 +725,37 @@ PyTorch: none"
                 (transpose (matmul emb (transpose h))))
               (loop (+ i 1) (block base ad scale causal i x))))))))
 
-(define (check-merged-logits c base ad scale merged-base)
+(define (logit-argmax-mismatches a b vocab)
+  "Return how many rows of A and B disagree on their argmax.
+  Args: a, b: [tokens vocab] float32 ctensors. vocab: the row length.
+  Returns: an integer. PyTorch: none"
+  (let ((ba (ctensor-data a)) (bb (ctensor-data b)) (n (ctensor-numel a)))
+    (let loop ((row 0) (bad 0))
+      (if (= n (* row vocab))
+          bad
+          (let ((ia 0) (ib 0) (ma -1e30) (mb -1e30))
+            (do ((k 0 (+ k 1)))
+                ((= k vocab))
+              (let ((x (bytevector-ieee-single-native-ref ba (* 4 (+ (* row vocab) k))))
+                    (y (bytevector-ieee-single-native-ref bb (* 4 (+ (* row vocab) k)))))
+                (when (> x ma) (set! ma x) (set! ia k))
+                (when (> y mb) (set! mb y) (set! ib k))))
+            (loop (+ row 1) (if (= ia ib) bad (+ bad 1))))))))
+
+(define* (check-merged-logits c base ad scale merged-base #:key store)
   "Check that the merged weights reproduce the LoRA forward logits.
+
+Both logits come from the same traced forward, compiled in the strict profile.
+The strict profile keeps the traced node set and its `matmul` accumulates the
+contraction in double; the fast profile's GEMM folds run the f32 tile instead,
+whose reassociation noise over 24 layers is larger than this check's tolerance
+with no weight wrong, so the check stays in the reference arithmetic. The
+merged weights run in the base slot with the adapter factors zeroed and the
+LoRA side binds the base from the store, so the program is the same on both
+sides and the only difference is how the update was combined -- W_merged in
+one product versus W plus the live adapter product. Binding the base from the
+store and pinning it as an input were measured bit-identical, so the two sides
+need no further alignment.
 
 Args:
   c: a model configuration.
@@ -738,26 +763,38 @@ Args:
   ad: the adapter leaves.
   scale: the LoRA scale (alpha / r).
   merged-base: the merged weight ctensors.
+  store: the base weight store, whose resident base the LoRA graph binds.
 Returns: the largest absolute logit difference.
 PyTorch: none"
+  (unless store
+    (die "merged logits check: the base weight store is required"))
   (let* ((t 32)
          (causal (make-causal t))
          (ids (make-ctensor 'int32 (list t)
                             (map (lambda (i) (modulo (+ 3 (* 5 i)) (mcfg-vocab c)))
                                  (iota t))))
-         (executor (device-executor
-                    #:precision 'strict
-                    #:pinned (lambda (name) (string-prefix? "arg0." name))))
-         (plain (trace-function (make-full-forward-plain c t) #:executor executor))
+         (pinned (lambda (name) (string-prefix? "arg0." name)))
+         (executor (device-executor #:precision 'strict #:weights store
+                                    #:weight-name (base-weight-name c)))
+         (pinned-executor (device-executor #:precision 'strict #:pinned pinned))
          (lora (trace-function (make-full-forward c t) #:executor executor))
-         (l-merged (plain merged-base causal ids))
-         (l-lora (lora base ad scale causal ids))
-         (d (max-abs-diff l-merged l-lora)))
-    (format #t "merged logits check: max |diff| = ~,3e (~a tokens ~a vocab)~%"
-            d t (mcfg-vocab c))
-    (unless (< d 1e-4)
-      (die "merged logits check: max |diff| exceeds 1e-4 (~a)" d))
-    d))
+         (merged-forward (trace-function (make-full-forward c t)
+                                         #:executor pinned-executor))
+         (saved (map leaf-value ad))
+         (zeros (map (lambda (v) (zero-tensor (ctensor-shape v))) saved))
+         (l-lora (lora base ad scale causal ids)))
+    (dynamic-wind
+      (lambda () (for-each set-leaf-value! ad zeros))
+      (lambda ()
+        (let* ((l-merged (merged-forward merged-base ad scale causal ids))
+               (d (max-abs-diff l-merged l-lora)))
+          (format #t "merged logits check: max |diff| = ~,3e (~a tokens ~a vocab), argmax mismatches ~a~%"
+                  d t (mcfg-vocab c)
+                  (logit-argmax-mismatches l-merged l-lora (mcfg-vocab c)))
+          (unless (< d 1e-4)
+            (die "merged logits check: max |diff| exceeds 1e-4 (~a)" d))
+          d))
+      (lambda () (for-each set-leaf-value! ad saved)))))
 
 ;;; --- merged directory -------------------------------------------------------
 
@@ -826,7 +863,7 @@ PyTorch: none"
            (let ((text (read-text-file from)))
              (write-text-file (string-append dir "/" name) text)))))
      '("tokenizer.json" "tokenizer_config.json" "special_tokens_map.json"
-       "vocab.json" "merges.txt"))))
+       "chat_template.jinja" "vocab.json" "merges.txt"))))
 
 (define (write-merged-readme c dir rank alpha dtype)
   (write-text-file
@@ -849,12 +886,13 @@ Hugging Face tokenizer files.
 " (if (eq? dtype 'bf16) "bfloat16" "float32")
   (mcfg-layers c) rank alpha)))
 
-(define* (write-merged! c base ad dir rank alpha #:key (dtype 'f32))
+(define* (write-merged! c base ad dir rank alpha #:key (dtype 'f32) store)
   "Write the merged model and its metadata into DIR.
 
-The directory gets model.safetensors (float32 by default, bfloat16 with
-DTYPE 'bf16), config.json, the source tokenizer files, a README and a
-tokenizer source note.
+The directory gets model.safetensors (in DTYPE, 'f32 or 'bf16), config.json,
+the source tokenizer files, a README and a tokenizer source note. A stale
+`merged.safetensors' from an older export is replaced by a relative symlink to
+model.safetensors, so the weights are stored once.
 
 Args:
   c: a model configuration.
@@ -864,6 +902,8 @@ Args:
   rank: the LoRA rank.
   alpha: the LoRA alpha.
   dtype: the stored dtype, 'f32 or 'bf16.
+  store: keyword; the base weight store, when the caller has one, so the
+    logits check binds it instead of pinning a second copy.
 Returns: unspecified; the directory is written and the logits checked.
 PyTorch: none"
   (let ((tensors (merged-base-tensors c base ad (/ alpha rank))))
@@ -877,6 +917,12 @@ PyTorch: none"
            (bytes (fold + 0 (map (lambda (e) (bytevector-length (caddr e)))
                                  out-entries))))
       (save-safetensors! model-path out-entries #:dtype dtype)
+      ;; Older exports also wrote `merged.safetensors'; keep the name working
+      ;; with a relative symlink instead of a second copy of the weights.
+      (let ((alias (string-append dir "/merged.safetensors")))
+        (when (file-exists? alias) (delete-file alias))
+        (catch #t (lambda () (symlink "model.safetensors" alias))
+          (lambda _ #f)))
       (format #t "wrote ~a (~a tensors, ~,2f GiB, ~a)~%"
               model-path (length entries)
               (/ bytes (expt 2.0 30))
@@ -891,4 +937,5 @@ PyTorch: none"
           (write-text-file (string-append dir "/tokenizer_source.txt")
                            (string-append gguf "\n"))))
       (write-merged-readme c dir rank alpha dtype)
-      (check-merged-logits c base ad (/ alpha rank) (map cadr tensors)))))
+      (check-merged-logits c base ad (/ alpha rank) (map cadr tensors)
+                           #:store store))))

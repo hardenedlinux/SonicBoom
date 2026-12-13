@@ -35,8 +35,8 @@ Options:
   --ckpt FILE     checkpoint saved by `boom train' (required)
   --merged DIR    write DIR/model.safetensors and the model description
                   (the logits are checked)
-  --dtype TYPE    stored weight type for --merged: f32 (default) or bf16,
-                  rounded to nearest even
+  --dtype TYPE    stored weight type for --merged: f32 or bf16, rounded to
+                  nearest even (default: the base model's dtype)
   --adapter DIR   write DIR/adapter_model.safetensors and adapter_config.json
   --def FILE      optional model definition (.def)
   --gguf FILE     GGUF used for hyper-parameters (default: a sibling *.gguf,
@@ -94,13 +94,19 @@ PyTorch: none"
             (adapter (opt-string opts "adapter" #f))
             (def-path (opt-string opts "def" #f))
             (gguf-path (opt-string opts "gguf" #f))
-            (dtype (parse-dtype (opt-string opts "dtype" "f32")))
+            (dtype-name (opt-string opts "dtype" #f))
             (lora (let ((s (opt-string opts "lora" #f)))
                     (and s (parse-lora s)))))
         (unless (or merged adapter)
           (die "nothing to do: give --merged DIR and/or --adapter DIR"))
         (let* ((c (load-mcfg model-path #:def-path def-path #:gguf-path gguf-path))
-               (base (load-base c))
+               (dtype (parse-dtype
+                       (or dtype-name
+                           (if (eq? (mcfg-storage-dtype c) 'bf16)
+                               "bf16" "f32"))))
+               (bs (call-with-values (lambda () (open-base c)) list))
+               (store (car bs))
+               (base (cadr bs))
                (rank0 (checkpoint-rank ckpt))
                (rank (or (and lora (car lora)) rank0))
                (alpha (or (and lora (cdr lora)) (* 2 rank)))
@@ -118,4 +124,5 @@ PyTorch: none"
           (when adapter
             (write-adapter! c ad rank alpha adapter))
           (when merged
-            (write-merged! c base ad merged rank alpha #:dtype dtype)))))))
+            (write-merged! c base ad merged rank alpha #:dtype dtype
+                           #:store store)))))))
