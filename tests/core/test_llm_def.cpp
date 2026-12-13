@@ -30,7 +30,9 @@
 // the expanded recipe as the override. SONICBOOM_QWEN05_GGUF does the same for
 // models_def/qwen2.5-0.5b-instruct; a file without output.weight ties its head,
 // which the C++ Qwen2 recipe does not express, so the head fields are compared
-// against the tie rule instead.
+// against the tie rule instead. SONICBOOM_QWEN05B_GGUF checks the engine-bridge
+// definition models_def/qwen2.5-0.5b, which a merged Qwen2.5-0.5B fine-tune
+// serves through.
 //
 // Skips (exit 77) when no model is configured.
 
@@ -318,6 +320,8 @@ int main() {
                                 src / "models_def/qwen3.6-35b-a3b");
   ran |= test_model_against("SONICBOOM_QWEN05_GGUF",
                             src / "models_def/qwen2.5-0.5b-instruct");
+  ran |= test_model_against("SONICBOOM_QWEN05B_GGUF",
+                            src / "models_def/qwen2.5-0.5b");
   if (g_failures != 0) {
     std::fprintf(stderr, "test_llm_def FAILED: %d check(s)\n", g_failures);
     return 1;

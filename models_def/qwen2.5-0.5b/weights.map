@@ -1,0 +1,24 @@
+# Qwen2.5-0.5B-Instruct: GGUF tensor name -> definition weight name.
+# One mapping per line, state_dict_name<TAB>logical_name. `{i}` is the block
+# index, substituted for every trunk block.
+#
+# The tokenizer, chat template and generation defaults are GGUF metadata, not
+# graph weights; they are not listed here. The checkpoint's tied head comes
+# back from the GGUF conversion as a separate `output.weight`, so the head
+# reads it like any other stored weight.
+
+blk.{i}.attn_norm.weight	attn-norm
+blk.{i}.attn_q.weight	attn-q
+blk.{i}.attn_q.bias	attn-q-bias
+blk.{i}.attn_k.weight	attn-k
+blk.{i}.attn_k.bias	attn-k-bias
+blk.{i}.attn_v.weight	attn-v
+blk.{i}.attn_v.bias	attn-v-bias
+blk.{i}.attn_output.weight	attn-output
+
+blk.{i}.ffn_norm.weight	ffn-norm
+blk.{i}.ffn_gate.weight	ffn-gate
+blk.{i}.ffn_up.weight	ffn-up
+blk.{i}.ffn_down.weight	ffn-down
+
+output.weight	output
