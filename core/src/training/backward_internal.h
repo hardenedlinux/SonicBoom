@@ -26,9 +26,12 @@
 
 namespace sonicboom::training::detail {
 
+// The gradient operand may carry a scale folded out of a `mul(dY, s)`; the
+// kernels multiply it by ALPHA in float before accumulating, which is exactly
+// the product the dropped Mul node wrote.
 bool matmul_bwd_dev(std::uint64_t dA, std::uint64_t dB, std::uint64_t A,
                     std::uint64_t B, std::uint64_t dY, std::int64_t M,
-                    std::int64_t K, std::int64_t N);
+                    std::int64_t K, std::int64_t N, float alpha = 1.0f);
 
 bool softmax_bwd_dev(std::uint64_t dX, std::uint64_t Y, std::uint64_t dY,
                      std::int64_t rows, std::int64_t cols);

@@ -14,13 +14,23 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-// TF32 tensor-core GEMM for the forward-mode device graph.
+// TF32 tensor-core GEMM for the device training graph.
 //
-// C[M,N] = alpha * A[M,K] * B[N,K]^T + beta * bias
+// C[M,N] = alpha * a * b + beta * bias
 //
-// The Flow graph's every `gemm` is A row-major (B,T,D) and B row-major
-// (N,D) with :transB 1, so this kernel covers exactly that pair and the
-// device graph keeps its f32 tiled GEMM for every other transposition.
+// where a is A[M,K] or transpose(A[K,M]) and b is transpose(B[N,K]) or
+// B[K,N], selected by the TA/TB template flags. The traced training graph
+// produces the three shapes that occur:
+//
+//   NT  A[M,K] row-major, B[N,K] row-major   (a `gemm` with :transB 1)
+//   NN  A[M,K] row-major, B[K,N] row-major   (the forward `matmul`)
+//   TN  A[K,M] row-major, B[N,K] row-major   (an adjoint dX = dY @ W)
+//
+// and TT (both operands transposed) as well, which the transpose folds can
+// produce from an adjoint. Both operands are staged in one canonical
+// orientation per stage — M-major for A, N-major for B — so the mma fragment
+// mapping is a function of the tile and the lane alone; a transposed operand
+// is staged K-major with the same 16-byte copy groups.
 //
 // Determinism (the rules are stated in full in device_graph_kernels.cu):
 //
@@ -99,8 +109,17 @@ __device__ __forceinline__ int tile_off(int row, int col) {
   return row * kBK + (col ^ ((row & 7) << 2));
 }
 
+// Offset of shared element (krow, col) in a K-major staged tile W floats
+// wide. Same swizzle, masked to the row width (W is 16 or 128, both powers
+// of two, so the group stays inside the row).
+template <int W>
+__device__ __forceinline__ int tile_off_k(int krow, int col) {
+  return krow * W + (col ^ (((krow & 7) << 2) & (W - 1)));
+}
+
 // WARPS_M = BM / WARP_M, WARPS_N * WARPS_M == 8.
-template <int BM, int BN, int WARP_M, int WARP_N, int WARPS_N>
+template <int BM, int BN, int WARP_M, int WARP_N, int WARPS_N, bool TA,
+          bool TB>
 __global__ __launch_bounds__(256) void gemm_kernel(
     float* __restrict__ c, const float* __restrict__ a,
     const float* __restrict__ b, const float* __restrict__ bias, int m, int k,
@@ -120,27 +139,55 @@ __global__ __launch_bounds__(256) void gemm_kernel(
   const auto copy_stage = [&](int stage, int k0) {
     float* as = smem + stage * kStage;
     float* bs = as + BM * kBK;
-    // A: BM rows x BK columns, 4 floats per copy.
-    for (int idx = threadIdx.x; idx < BM * kBK / 4; idx += 256) {
-      const int e = idx * 4;
-      const int r = e / kBK;
-      const int cc = e % kBK;
-      const int gr = row0 + r;
-      const int gk = k0 + cc;
-      const bool ok = gr < m && gk + 3 < k;
-      const float* src = ok ? a + gr * k + gk : a;
-      cp_async16(&as[tile_off(r, cc)], src, ok ? 16 : 0);
+    if constexpr (!TA) {
+      // A: BM rows x BK columns, 4 floats per copy along K.
+      for (int idx = threadIdx.x; idx < BM * kBK / 4; idx += 256) {
+        const int e = idx * 4;
+        const int r = e / kBK;
+        const int cc = e % kBK;
+        const int gr = row0 + r;
+        const int gk = k0 + cc;
+        const bool ok = gr < m && gk + 3 < k;
+        const float* src = ok ? a + gr * k + gk : a;
+        cp_async16(&as[tile_off(r, cc)], src, ok ? 16 : 0);
+      }
+    } else {
+      // A^T: BK rows (K) x BM columns (M), 4 contiguous floats along M.
+      constexpr int kPer = BM / 4;
+      for (int idx = threadIdx.x; idx < BM * kBK / 4; idx += 256) {
+        const int kk = idx / kPer;
+        const int r = (idx % kPer) * 4;
+        const int gk = k0 + kk;
+        const int gr = row0 + r;
+        const bool ok = gk < k && gr + 3 < m;
+        const float* src = ok ? a + gk * m + gr : a;
+        cp_async16(&as[tile_off_k<BM>(kk, r)], src, ok ? 16 : 0);
+      }
     }
-    // B: BN rows (the N dimension) x BK columns.
-    for (int idx = threadIdx.x; idx < BN * kBK / 4; idx += 256) {
-      const int e = idx * 4;
-      const int r = e / kBK;
-      const int cc = e % kBK;
-      const int gn = col0 + r;
-      const int gk = k0 + cc;
-      const bool ok = gn < n && gk + 3 < k;
-      const float* src = ok ? b + gn * k + gk : b;
-      cp_async16(&bs[tile_off(r, cc)], src, ok ? 16 : 0);
+    if constexpr (TB) {
+      // B: BN rows (the N dimension) x BK columns, 4 floats per copy along K.
+      for (int idx = threadIdx.x; idx < BN * kBK / 4; idx += 256) {
+        const int e = idx * 4;
+        const int r = e / kBK;
+        const int cc = e % kBK;
+        const int gn = col0 + r;
+        const int gk = k0 + cc;
+        const bool ok = gn < n && gk + 3 < k;
+        const float* src = ok ? b + gn * k + gk : b;
+        cp_async16(&bs[tile_off(r, cc)], src, ok ? 16 : 0);
+      }
+    } else {
+      // B: BK rows (K) x BN columns (N), 4 contiguous floats along N.
+      constexpr int kPer = BN / 4;
+      for (int idx = threadIdx.x; idx < BN * kBK / 4; idx += 256) {
+        const int kk = idx / kPer;
+        const int c = (idx % kPer) * 4;
+        const int gk = k0 + kk;
+        const int gn = col0 + c;
+        const bool ok = gk < k && gn + 3 < n;
+        const float* src = ok ? b + gk * n + gn : b;
+        cp_async16(&bs[tile_off_k<BN>(kk, c)], src, ok ? 16 : 0);
+      }
     }
   };
 
@@ -180,16 +227,28 @@ __global__ __launch_bounds__(256) void gemm_kernel(
 #pragma unroll
       for (int i = 0; i < MI; ++i) {
         const int r = wm + i * 16 + gid;
-        af[i][0] = to_tf32(as[tile_off(r, kk + tig)]);
-        af[i][1] = to_tf32(as[tile_off(r + 8, kk + tig)]);
-        af[i][2] = to_tf32(as[tile_off(r, kk + tig + 4)]);
-        af[i][3] = to_tf32(as[tile_off(r + 8, kk + tig + 4)]);
+        if constexpr (!TA) {
+          af[i][0] = to_tf32(as[tile_off(r, kk + tig)]);
+          af[i][1] = to_tf32(as[tile_off(r + 8, kk + tig)]);
+          af[i][2] = to_tf32(as[tile_off(r, kk + tig + 4)]);
+          af[i][3] = to_tf32(as[tile_off(r + 8, kk + tig + 4)]);
+        } else {
+          af[i][0] = to_tf32(as[tile_off_k<BM>(kk + tig, r)]);
+          af[i][1] = to_tf32(as[tile_off_k<BM>(kk + tig, r + 8)]);
+          af[i][2] = to_tf32(as[tile_off_k<BM>(kk + tig + 4, r)]);
+          af[i][3] = to_tf32(as[tile_off_k<BM>(kk + tig + 4, r + 8)]);
+        }
       }
 #pragma unroll
       for (int j = 0; j < NJ; ++j) {
         const int r = wn + j * 8 + gid;
-        bf[j][0] = to_tf32(bs[tile_off(r, kk + tig)]);
-        bf[j][1] = to_tf32(bs[tile_off(r, kk + tig + 4)]);
+        if constexpr (TB) {
+          bf[j][0] = to_tf32(bs[tile_off(r, kk + tig)]);
+          bf[j][1] = to_tf32(bs[tile_off(r, kk + tig + 4)]);
+        } else {
+          bf[j][0] = to_tf32(bs[tile_off_k<BN>(kk + tig, r)]);
+          bf[j][1] = to_tf32(bs[tile_off_k<BN>(kk + tig + 4, r)]);
+        }
       }
 #pragma unroll
       for (int i = 0; i < MI; ++i)
@@ -228,13 +287,14 @@ __global__ __launch_bounds__(256) void gemm_kernel(
 // Shared-memory opt-in, once per instantiation. It must not run while a
 // stream is capturing, so the graph compiler calls init_default() before the
 // first execute; `launch` still configures lazily for standalone callers.
-template <int BM, int BN, int WARP_M, int WARP_N, int WARPS_N>
+template <int BM, int BN, int WARP_M, int WARP_N, int WARPS_N, bool TA,
+          bool TB>
 inline bool configure() {
   static const bool ok = [] {
     constexpr int kBytes = 2 * (BM + BN) * kBK * sizeof(float);
     if (kBytes <= 48 * 1024) return true;
     return cudaFuncSetAttribute(
-               gemm_kernel<BM, BN, WARP_M, WARP_N, WARPS_N>,
+               gemm_kernel<BM, BN, WARP_M, WARP_N, WARPS_N, TA, TB>,
                cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes) ==
            cudaSuccess;
   }();
@@ -242,20 +302,27 @@ inline bool configure() {
 }
 
 inline void init_gemm_tiles() {
-  (void)configure<16, 128, 16, 16, 8>();
-  (void)configure<128, 128, 32, 64, 2>();
+  (void)configure<16, 128, 16, 16, 8, false, true>();
+  (void)configure<128, 128, 32, 64, 2, false, true>();
+  (void)configure<16, 128, 16, 16, 8, false, false>();
+  (void)configure<128, 128, 32, 64, 2, false, false>();
+  (void)configure<16, 128, 16, 16, 8, true, false>();
+  (void)configure<128, 128, 32, 64, 2, true, false>();
+  (void)configure<16, 128, 16, 16, 8, true, true>();
+  (void)configure<128, 128, 32, 64, 2, true, true>();
 }
 
 // Launch one shape on `stream`. Both tiles stay under the 48 KiB static
 // limit except the 128x128 one, which asks for its 64 KiB.
-template <int BM, int BN, int WARP_M, int WARP_N, int WARPS_N>
+template <int BM, int BN, int WARP_M, int WARP_N, int WARPS_N, bool TA,
+          bool TB>
 inline bool launch(float* c, const float* a, const float* b, const float* bias,
                    int m, int k, int n, float alpha, float beta,
                    int bias_full, cudaStream_t stream) {
   constexpr int kBytes = 2 * (BM + BN) * kBK * sizeof(float);
-  if (!configure<BM, BN, WARP_M, WARP_N, WARPS_N>()) return false;
+  if (!configure<BM, BN, WARP_M, WARP_N, WARPS_N, TA, TB>()) return false;
   const dim3 grid((n + BN - 1) / BN, (m + BM - 1) / BM);
-  gemm_kernel<BM, BN, WARP_M, WARP_N, WARPS_N>
+  gemm_kernel<BM, BN, WARP_M, WARP_N, WARPS_N, TA, TB>
       <<<grid, 256, kBytes, stream>>>(c, a, b, bias, m, k, n, alpha, beta,
                                       bias_full);
   return cudaGetLastError() == cudaSuccess;
@@ -264,14 +331,15 @@ inline bool launch(float* c, const float* a, const float* b, const float* bias,
 // The two tuned geometries: a full 128x128 tile for sequence-length rows and
 // a 16-row tile for the adaLN / time-embedding projections (M = 2), whose
 // cost is K*N and which a 128-row tile would launch almost idle.
+template <bool TA, bool TB>
 inline bool launch_default(float* c, const float* a, const float* b,
                            const float* bias, int m, int k, int n, float alpha,
                            float beta, int bias_full, cudaStream_t stream) {
   if (m <= 16)
-    return launch<16, 128, 16, 16, 8>(c, a, b, bias, m, k, n, alpha, beta,
-                                      bias_full, stream);
-  return launch<128, 128, 32, 64, 2>(c, a, b, bias, m, k, n, alpha, beta,
-                                     bias_full, stream);
+    return launch<16, 128, 16, 16, 8, TA, TB>(c, a, b, bias, m, k, n, alpha,
+                                              beta, bias_full, stream);
+  return launch<128, 128, 32, 64, 2, TA, TB>(c, a, b, bias, m, k, n, alpha,
+                                             beta, bias_full, stream);
 }
 
 }  // namespace sonicboom::training::detail::tf32

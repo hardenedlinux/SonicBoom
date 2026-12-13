@@ -563,6 +563,75 @@ __global__ void sumsq_kernel(const float* __restrict__ x, std::int64_t n,
   if (threadIdx.x == 0) atomicAdd(acc, s);
 }
 
+// --- packed-parameter optimizer ---------------------------------------------
+
+// The squared L2 norm of the packed accumulator region scaled by INV (the
+// macro-batch mean gradient, exactly what the traced optimizer clips): one
+// deterministic lane reduction over the whole array, so the clipping
+// decision below sees the same value on every run of the same macro-batch.
+__global__ void packed_norm_kernel(const float* __restrict__ g,
+                                   std::int64_t n, float inv,
+                                   float* __restrict__ sumsq) {
+  __shared__ float sh[kThreads];
+  const float s = det_lane_reduce<kThreads>(sh, n, [&](std::int64_t i) {
+    const float v = g[i] * inv;
+    return v * v;
+  });
+  if (threadIdx.x == 0) *sumsq = s;
+}
+
+// The clip decision: one thread, the per-tensor clip_grad_norm formula
+// (the norm and the division in double).
+__global__ void packed_scale_kernel(const float* __restrict__ sumsq,
+                                    float max_norm,
+                                    float* __restrict__ scale) {
+  const double norm = std::sqrt(static_cast<double>(sumsq[0]));
+  const double m = static_cast<double>(max_norm);
+  *scale = norm > m ? static_cast<float>(m / (norm + 1e-6)) : 1.0f;
+}
+
+// One AdamW pass over the packed parameter, accumulator, gradient and moment
+// arrays: the per-element arithmetic of adamw_kernel with INV folded into the
+// gradient and the clip scale applied exactly as scale_copy_kernel applies
+// it. The accumulator is zeroed in the same pass, so the next macro-batch
+// starts from zero without a second sweep.
+__global__ void packed_adamw_kernel(float* __restrict__ p,
+                                    float* __restrict__ g,
+                                    float* __restrict__ m1,
+                                    float* __restrict__ m2, std::int64_t n,
+                                    std::int32_t step, double rate, float inv,
+                                    double beta1, double beta2, double eps,
+                                    double weight_decay,
+                                    const float* __restrict__ scale) {
+  const double t = static_cast<double>(step);
+  const double bc1 = 1.0 / (1.0 - std::pow(beta1, t));
+  const double bc2 = 1.0 / (1.0 - std::pow(beta2, t));
+  const float sc = *scale;
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < n; i += stride) {
+    const float gs = g[i] * inv;
+    const float gc =
+        sc == 1.0f
+            ? gs
+            : static_cast<float>(static_cast<double>(gs) *
+                                 static_cast<double>(sc));
+    const double gi = static_cast<double>(gc);
+    const double mi = beta1 * static_cast<double>(m1[i]) + (1.0 - beta1) * gi;
+    const double vi =
+        beta2 * static_cast<double>(m2[i]) + (1.0 - beta2) * gi * gi;
+    m1[i] = static_cast<float>(mi);
+    m2[i] = static_cast<float>(vi);
+    const double mh = mi * bc1;
+    const double vh = vi * bc2;
+    const double update = rate * (mh / (std::sqrt(vh) + eps) +
+                                  weight_decay * static_cast<double>(p[i]));
+    p[i] = static_cast<float>(static_cast<double>(p[i]) - update);
+    g[i] = 0.0f;
+  }
+}
+
 __global__ void scale_copy_kernel(float* __restrict__ out,
                                   const float* __restrict__ in,
                                   std::int64_t n, double scale) {
@@ -1077,6 +1146,15 @@ bool dev_copy(DevBuf dst, DevBuf src, std::int64_t n) {
 
 bool dev_sync() { return cudaStreamSynchronize(cur_stream()) == cudaSuccess; }
 
+bool dev_memory_info(std::uint64_t* free_bytes, std::uint64_t* total_bytes) {
+  if (free_bytes == nullptr || total_bytes == nullptr) return false;
+  std::size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+  *free_bytes = free_b;
+  *total_bytes = total_b;
+  return true;
+}
+
 std::uint64_t dev_stream_create() {
   cudaStream_t s = nullptr;
   if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess)
@@ -1197,21 +1275,44 @@ bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
                 std::int64_t k, std::int64_t n, bool trans_a, bool trans_b,
                 float alpha, float beta, bool bias_full, bool use_tf32) {
   const int bf = bias_full ? 1 : 0;
-  // The `.def` model path multiplies A[M,K] (row-major) by B[N,K]^T, which is
-  // what the TF32 tile consumes directly. K must be a multiple of 4 so every
-  // 16-byte copy group lies wholly inside or wholly outside the row; the
-  // shapes the Flow graph produces all qualify. If the launch fails the
-  // FP32 tile below still runs.
-  if (use_tf32 && !trans_a && trans_b && k % 4 == 0 && m > 0 && n > 0 &&
-      k > 0 && m <= std::numeric_limits<int>::max() &&
-      k <= std::numeric_limits<int>::max() &&
-      n <= std::numeric_limits<int>::max() &&
-      tf32::launch_default(
-          ptr<float>(c), ptr<const float>(a), ptr<const float>(b),
-          bias == 0 ? nullptr : ptr<const float>(bias),
-          static_cast<int>(m), static_cast<int>(k), static_cast<int>(n), alpha,
-          beta, bf, cur_stream()))
-    return true;
+  // The TF32 tile stages each operand in its canonical orientation: A as
+  // M x K, B as N x K, reading a transposed operand K-major. A row-major
+  // operand is copied in 4-float groups along K, and a transposed one in
+  // 4-float groups along M (A) or N (B), so the extent that runs in copy
+  // groups must be a multiple of 4 for every group to lie wholly inside the
+  // row; the shapes the graphs produce all qualify. Any launch the
+  // tensor-core tile rejects still runs on the FP32 tile.
+  const bool tf32_groups = (trans_a ? m % 4 == 0 : k % 4 == 0) &&
+                           (trans_b ? k % 4 == 0 : n % 4 == 0);
+  const bool tf32_shape = use_tf32 && tf32_groups && m > 0 && n > 0 && k > 0 &&
+                          m <= std::numeric_limits<int>::max() &&
+                          k <= std::numeric_limits<int>::max() &&
+                          n <= std::numeric_limits<int>::max();
+  if (tf32_shape) {
+    float* cc = ptr<float>(c);
+    const float* aa = ptr<const float>(a);
+    const float* bb = ptr<const float>(b);
+    const float* bp = bias == 0 ? nullptr : ptr<const float>(bias);
+    const int mi = static_cast<int>(m), ki = static_cast<int>(k),
+              ni = static_cast<int>(n);
+    const bool ok = !trans_a && trans_b
+                        ? tf32::launch_default<false, true>(cc, aa, bb, bp, mi,
+                                                            ki, ni, alpha, beta,
+                                                            bf, cur_stream())
+                    : !trans_a
+                        ? tf32::launch_default<false, false>(cc, aa, bb, bp,
+                                                             mi, ki, ni, alpha,
+                                                             beta, bf,
+                                                             cur_stream())
+                    : !trans_b
+                        ? tf32::launch_default<true, false>(cc, aa, bb, bp, mi,
+                                                            ki, ni, alpha, beta,
+                                                            bf, cur_stream())
+                        : tf32::launch_default<true, true>(cc, aa, bb, bp, mi,
+                                                           ki, ni, alpha, beta,
+                                                           bf, cur_stream());
+    if (ok) return true;
+  }
   if (trans_a && trans_b)
     return launch_gemm<true, true>(c, a, b, bias, m, k, n, alpha, beta, bf);
   if (trans_a)
@@ -1473,6 +1574,35 @@ bool graph_adamw_step_lr(DevBuf param_out, DevBuf m1_out, DevBuf m2_out,
       static_cast<double>(beta2), static_cast<double>(eps),
       static_cast<double>(weight_decay));
   return ok();
+}
+
+// The whole optimizer update over contiguous parameter groups: the norm, the
+// clip decision and one elementwise AdamW pass. SCRATCH is at least two
+// floats (the squared norm and the scale) and is reused across steps.
+bool packed_adamw(DevBuf p, DevBuf g, DevBuf m1, DevBuf m2, std::int64_t n,
+                  std::int32_t step, float lr, float beta1, float beta2,
+                  float eps, float weight_decay, float inv, float max_norm,
+                  DevBuf scratch, float* grad_norm_out) {
+  if (n <= 0 || p == 0 || g == 0 || m1 == 0 || m2 == 0 || scratch == 0)
+    return false;
+  const DevBuf sumsq = scratch;
+  const DevBuf scale = scratch + sizeof(float);
+  packed_norm_kernel<<<1, kThreads, 0, cur_stream()>>>(
+      ptr<const float>(g), n, inv, ptr<float>(sumsq));
+  packed_scale_kernel<<<1, 1, 0, cur_stream()>>>(
+      ptr<const float>(sumsq), max_norm, ptr<float>(scale));
+  packed_adamw_kernel<<<grid_for(n), kThreads, 0, cur_stream()>>>(
+      ptr<float>(p), ptr<float>(g), ptr<float>(m1), ptr<float>(m2), n, step,
+      static_cast<double>(lr), inv, static_cast<double>(beta1),
+      static_cast<double>(beta2), static_cast<double>(eps),
+      static_cast<double>(weight_decay), ptr<const float>(scale));
+  if (!ok()) return false;
+  if (grad_norm_out) {
+    if (!dev_sync() || !dev_download(sumsq, grad_norm_out, sizeof(float)))
+      return false;
+    *grad_norm_out = std::sqrt(*grad_norm_out);
+  }
+  return true;
 }
 
 bool graph_sumsq_acc(DevBuf acc, DevBuf x, std::int64_t n) {

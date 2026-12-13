@@ -69,11 +69,12 @@ struct MaxOp {
 
 // --- matmul backward --------------------------------------------------------
 
-// dA[m,k] = sum_n dY[m,n] * B[k,n].
+// dA[m,k] = sum_n dY[m,n] * B[k,n]. The scale is the float product the
+// folding pass removed from in front of the adjoint.
 __global__ void matmul_bwd_da_kernel(const float* __restrict__ dY,
                                      const float* __restrict__ B,
                                      float* __restrict__ dA, int64_t M,
-                                     int64_t K, int64_t N) {
+                                     int64_t K, int64_t N, float alpha) {
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < M * K; i += stride) {
@@ -81,7 +82,7 @@ __global__ void matmul_bwd_da_kernel(const float* __restrict__ dY,
     const int64_t k = i % K;
     double s = 0.0;
     for (int64_t n = 0; n < N; ++n)
-      s += static_cast<double>(dY[m * N + n]) *
+      s += static_cast<double>(alpha * dY[m * N + n]) *
            static_cast<double>(B[k * N + n]);
     dA[i] = static_cast<float>(s);
   }
@@ -91,7 +92,7 @@ __global__ void matmul_bwd_da_kernel(const float* __restrict__ dY,
 __global__ void matmul_bwd_db_kernel(const float* __restrict__ A,
                                      const float* __restrict__ dY,
                                      float* __restrict__ dB, int64_t M,
-                                     int64_t K, int64_t N) {
+                                     int64_t K, int64_t N, float alpha) {
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < K * N; i += stride) {
@@ -100,7 +101,7 @@ __global__ void matmul_bwd_db_kernel(const float* __restrict__ A,
     double s = 0.0;
     for (int64_t m = 0; m < M; ++m)
       s += static_cast<double>(A[m * K + k]) *
-           static_cast<double>(dY[m * N + n]);
+           static_cast<double>(alpha * dY[m * N + n]);
     dB[i] = static_cast<float>(s);
   }
 }
@@ -355,17 +356,17 @@ namespace detail {
 
 bool matmul_bwd_dev(std::uint64_t dA, std::uint64_t dB, std::uint64_t A,
                     std::uint64_t B, std::uint64_t dY, std::int64_t M,
-                    std::int64_t K, std::int64_t N) {
+                    std::int64_t K, std::int64_t N, float alpha) {
   if (M <= 0 || K <= 0 || N <= 0 || dA == 0 || dB == 0 || A == 0 || B == 0 ||
       dY == 0)
     return false;
   const cudaStream_t s = cur_stream();
   matmul_bwd_da_kernel<<<grid_for(M * K), kBlock, 0, s>>>(
       reinterpret_cast<const float*>(dY), reinterpret_cast<const float*>(B),
-      reinterpret_cast<float*>(dA), M, K, N);
+      reinterpret_cast<float*>(dA), M, K, N, alpha);
   matmul_bwd_db_kernel<<<grid_for(K * N), kBlock, 0, s>>>(
       reinterpret_cast<const float*>(A), reinterpret_cast<const float*>(dY),
-      reinterpret_cast<float*>(dB), M, K, N);
+      reinterpret_cast<float*>(dB), M, K, N, alpha);
   return ok();
 }
 

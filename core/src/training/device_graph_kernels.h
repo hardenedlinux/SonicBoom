@@ -40,6 +40,8 @@ bool dev_zero(DevBuf dst, std::uint64_t bytes);
 bool dev_copy(DevBuf dst, DevBuf src, std::int64_t n);
 // Wait for every kernel submitted on the current stream.
 bool dev_sync();
+// The device's free and total memory in bytes; false without CUDA.
+bool dev_memory_info(std::uint64_t* free_bytes, std::uint64_t* total_bytes);
 
 // The executor's private stream: one non-blocking stream per compiled graph,
 // pushed as the thread's current stream for the duration of a run. Work that
@@ -150,6 +152,22 @@ bool graph_adamw_step_lr(DevBuf param_out, DevBuf m1_out, DevBuf m2_out,
                          std::int64_t n, DevBuf step, DevBuf lr,
                          float beta1, float beta2, float eps,
                          float weight_decay);
+
+// The packed-parameter optimizer update over contiguous parameter, gradient,
+// moment-one and moment-two arrays of N float32 elements each, laid out in
+// the same order (the state store's packed groups). INV is the reciprocal of
+// the macro-batch's labelled-token count: the norm, the clip decision and the
+// AdamW pass all read the mean gradient G*INV, exactly as the traced
+// optimizer's scale-then-clip order does. The gradient norm is one
+// deterministic lane reduction over the whole packed accumulator, the clip
+// scale is decided by one thread, and one elementwise pass applies the AdamW
+// update and zeroes the accumulator. SCRATCH holds at least two floats (the
+// squared norm and the scale) and is reused across steps. With
+// grad_norm_out non-null the call synchronizes and returns the norm.
+bool packed_adamw(DevBuf p, DevBuf g, DevBuf m1, DevBuf m2, std::int64_t n,
+                  std::int32_t step, float lr, float beta1, float beta2,
+                  float eps, float weight_decay, float inv, float max_norm,
+                  DevBuf scratch, float* grad_norm_out);
 
 // Global-norm clipping. graph_sumsq_acc adds sum(x^2) over N float32 elements
 // into ACC, a one-element double device buffer the caller has zeroed; the
