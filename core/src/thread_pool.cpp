@@ -17,6 +17,11 @@
 #include <sonicboom/thread_pool.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace sonicboom {
 
@@ -24,6 +29,34 @@ namespace {
 // Below this many indices the pool handshake costs more than the work; run
 // inline on the calling thread instead.
 constexpr uint64_t k_min_parallel_elements = 64;
+
+// Opt-in profiling: SONICBOOM_THREADPOOL_PROF=1 makes the destructor print one
+// line to stderr when the process exits. Atomics because every worker
+// accumulates work_ms while callers accumulate the other fields concurrently;
+// the values are diagnostics only, so relaxed ordering is enough (no other
+// memory is published through them). When the variable is unset nothing is
+// timed or counted.
+struct PoolProf {
+  bool enabled = false;
+  std::atomic<long> inline_calls{0};
+  std::atomic<long> dispatch_calls{0};
+  std::atomic<double> handshake_ms{0.0};
+  std::atomic<double> work_ms{0.0};  // sum of per-worker slice durations
+  PoolProf() {
+    const char* e = std::getenv("SONICBOOM_THREADPOOL_PROF");
+    enabled = e != nullptr && std::strcmp(e, "1") == 0;
+  }
+  ~PoolProf() {
+    if (!enabled) return;
+    std::fprintf(stderr,
+                 "[threadpool-prof] %ld inline, %ld dispatch, handshake %.2f ms, "
+                 "work %.2f ms\n",
+                 inline_calls.load(std::memory_order_relaxed),
+                 dispatch_calls.load(std::memory_order_relaxed),
+                 handshake_ms.load(std::memory_order_relaxed),
+                 work_ms.load(std::memory_order_relaxed));
+  }
+} g_pool_prof;
 } // namespace
 
 ThreadPool& ThreadPool::instance() {
@@ -54,10 +87,15 @@ void ThreadPool::parallel_for(
   if (end <= begin) return;
 
   if (n_workers_ <= 1 || (end - begin) < k_min_parallel_elements) {
+    if (g_pool_prof.enabled)
+      g_pool_prof.inline_calls.fetch_add(1, std::memory_order_relaxed);
     fn(begin, end);
     return;
   }
 
+  if (g_pool_prof.enabled)
+    g_pool_prof.dispatch_calls.fetch_add(1, std::memory_order_relaxed);
+  const auto t0 = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lk(mu_);
     fn_ = &fn;
@@ -70,6 +108,12 @@ void ThreadPool::parallel_for(
 
   std::unique_lock<std::mutex> lk(mu_);
   done_cv_.wait(lk, [this] { return remaining_ == 0; });
+  if (g_pool_prof.enabled)
+    g_pool_prof.handshake_ms.fetch_add(
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0)
+            .count(),
+        std::memory_order_relaxed);
 }
 
 void ThreadPool::worker_loop(int id) {
@@ -92,7 +136,19 @@ void ThreadPool::worker_loop(int id) {
       e = std::min(s + slice, end_);
       f = fn_;
     }
-    if (f != nullptr && s < e) (*f)(s, e);
+    if (f != nullptr && s < e) {
+      if (g_pool_prof.enabled) {
+        const auto w0 = std::chrono::steady_clock::now();
+        (*f)(s, e);
+        g_pool_prof.work_ms.fetch_add(
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - w0)
+                .count(),
+            std::memory_order_relaxed);
+      } else {
+        (*f)(s, e);
+      }
+    }
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (--remaining_ == 0) done_cv_.notify_all();
