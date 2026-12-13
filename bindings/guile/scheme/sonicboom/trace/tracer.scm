@@ -47,7 +47,7 @@
   #:use-module (sonicboom trace dce)
   #:use-module (sonicboom trace symbolic)
   #:use-module (sonicboom trace interp)
-  #:export (current-executor trace-function traced-function?
+  #:export (current-executor current-deferred-outputs trace-function traced-function?
             trace-stats trace-segments trace-tree trace-warnings
             trace-strict-warnings
             trace->sexpr))
@@ -82,14 +82,20 @@
   (children tnode-children set-tnode-children!)
   (compiled tnode-compiled set-tnode-compiled!))   ; <cseg>, set by analyze!
 
-;; A compiled (DCE'd, emitted) segment.
+;; A compiled (DCE'd, emitted) segment. DEFERRED lists outputs a device
+;; executor may leave on the device instead of returning: the value or .grad
+;; of a leaf #:device-state accepts, when no later segment of the same call
+;; reads it (it is not a required output). `sync-leaf-state!` skips the names
+;; absent from the environment, so the caller's leaf keeps its `#:device-state`
+;; store as the source of truth.
 (define-record-type <cseg>
-  (make-cseg label inputs outputs text)
+  (make-cseg label inputs outputs text deferred)
   cseg?
-  (label   cseg-label)
-  (inputs  cseg-inputs)
-  (outputs cseg-outputs)
-  (text    cseg-text))
+  (label    cseg-label)
+  (inputs   cseg-inputs)
+  (outputs  cseg-outputs)
+  (text     cseg-text)
+  (deferred cseg-deferred))
 
 ;; One cached trace: the guard values it was traced under, its tree and the
 ;; leaves (name -> trace-time leaf) registered by that trace. A traced function
@@ -106,7 +112,7 @@
 ;; Per traced function.
 (define-record-type <tstate>
   (make-tstate proc ctx multi? max-depth executor retrace? guards
-               trees env stats warnings)
+               trees env stats warnings device-state)
   tstate?
   (proc      tstate-proc)
   (ctx       tstate-ctx)
@@ -118,7 +124,8 @@
   (trees     tstate-trees)                    ; table: signature -> (entry ...)
   (env       tstate-env set-tstate-env!)      ; table: name -> ctensor (per call)
   (stats     tstate-stats)                    ; table: counter -> integer
-  (warnings  tstate-warnings set-tstate-warnings!))
+  (warnings  tstate-warnings set-tstate-warnings!)
+  (device-state tstate-device-state))         ; leaf-name predicate, or #f
 
 (define (stat! st key)
   (table-set! (tstate-stats st) key (+ 1 (table-ref (tstate-stats st) key 0))))
@@ -129,37 +136,54 @@
   (append (append-map gnode-output-names nodes) (map gparam-name params)))
 
 (define (segment-leaf-outputs st nodes params outputs)
-  "OUTPUTS plus the value and .grad of every registered leaf that this segment
-defines. A traced call reads those back: the gradient is written into the
-caller's leaf, and a value the body replaced (an optimizer step's new
-parameter/moment) replaces the caller's leaf value (see sync-leaf-state!)."
+  "Values: OUTPUTS plus the value and .grad of every registered leaf that this
+segment defines, and the subset of those leaf outputs a device executor may
+keep on the device instead of returning. A traced call reads the outputs back:
+the gradient is written into the caller's leaf, and a value the body replaced
+(an optimizer step's new parameter/moment) replaces the caller's leaf value
+(see sync-leaf-state!).
+
+A leaf the #:device-state predicate accepts lives in a device store the
+executor binds; its value and gradient need not come back to the host. A
+leaf output that is also in OUTPUTS is read by a later segment of the same
+call and is never deferred."
   (let* (;; Only values a node produces can be graph outputs: a leaf whose
          ;; gradient is a constant (a leaf the loss does not use) needs no
          ;; output, and marking the parameter as one would be rejected by the
          ;; verifier (a graph output must be produced by a node).
          (defs (append-map gnode-output-names nodes))
-         (leaves (filter-map
-                  (lambda (p)
-                    (let ((v (leaf-value (cdr p))) (g (leaf-grad (cdr p))))
-                      (append
-                       ;; A leaf whose value is still its own input symbol was
-                       ;; not updated by this segment.
-                       (if (and (sym? v) (not (equal? (sym-name v) (car p)))
-                                (member (sym-name v) defs))
-                           (list (sym-name v)) '())
-                       (if (and (sym? g) (member (sym-name g) defs))
-                           (list (sym-name g)) '()))))
-                  (trace-context-leaves (tstate-ctx st)))))
-    (delete-duplicates (append outputs (apply append leaves)))))
+         (state? (tstate-device-state st))
+         (leaf-outputs
+          (lambda (p)
+            (let ((v (leaf-value (cdr p))) (g (leaf-grad (cdr p))))
+              (append
+               ;; A leaf whose value is still its own input symbol was
+               ;; not updated by this segment.
+               (if (and (sym? v) (not (equal? (sym-name v) (car p)))
+                        (member (sym-name v) defs))
+                   (list (sym-name v)) '())
+               (if (and (sym? g) (member (sym-name g) defs))
+                   (list (sym-name g)) '())))))
+         (leaves (filter-map leaf-outputs (trace-context-leaves (tstate-ctx st))))
+         (state (if state?
+                    (apply append
+                           (filter-map (lambda (p)
+                                         (and (state? (car p))
+                                              (leaf-outputs p)))
+                                       (trace-context-leaves (tstate-ctx st))))
+                    '()))
+         (all (delete-duplicates (append outputs (apply append leaves)))))
+    (values all (and state? (lset-difference equal? state outputs)))))
 
 (define (compile-segment st label nodes params outputs)
   "DCE NODES/PARAMS from OUTPUTS and emit the S-Expr v0.1 text. Inputs are the
 values referenced but not defined by what survives. Leaf state this segment
 defines is always an output, so a traced call observes it."
-  (let ((outputs (segment-leaf-outputs st nodes params outputs)))
-    (compile-segment-1 st label nodes params outputs)))
+  (call-with-values (lambda () (segment-leaf-outputs st nodes params outputs))
+    (lambda (outputs deferred)
+      (compile-segment-1 st label nodes params outputs deferred))))
 
-(define (compile-segment-1 st label nodes params outputs)
+(define (compile-segment-1 st label nodes params outputs deferred)
   (call-with-values (lambda () (eliminate-dead-nodes nodes params outputs))
     (lambda (nodes* params*)
       (let* ((defs (segment-defs nodes* params*))
@@ -174,10 +198,16 @@ defines is always an output, so a traced call observes it."
                          ins)))
         (make-cseg label ins outputs
                    (sexpr->text
-                    (graph->sexpr label typed outputs params* nodes*)))))))
+                    (graph->sexpr label typed outputs params* nodes*))
+                   deferred)))))
 
 (define (truth t)
   (let ((v (ctensor-item t))) (if (boolean? v) v (not (zero? v)))))
+
+;; The outputs the running segment may leave on the device (see <cseg>).
+;; The device executor consults it; every other executor ignores it and
+;; returns all its outputs.
+(define current-deferred-outputs (make-parameter '()))
 
 (define (run-segment! st cs)
   "Execute compiled segment CS on the current call's environment and bind its
@@ -190,7 +220,8 @@ outputs there."
                                  (error "trace: no concrete value for" n))))
                    (cseg-inputs cs))))
     (for-each (lambda (r) (table-set! env (car r) (cdr r)))
-              (exec (cseg-text cs) ins))))
+              (parameterize ((current-deferred-outputs (cseg-deferred cs)))
+                (exec (cseg-text cs) ins)))))
 
 (define (run-segment-silently! st cs)
   ;; Executions that only rebuild concrete values (at a graph break, or after
@@ -740,7 +771,8 @@ ENTRY is the cached tree that ran, whose registry names its own trace leaves."
 
 (define* (trace-function proc #:key (multi-resume? #f) (max-side-nodes 16)
                          (max-depth 3) (executor #f) (retrace-on-miss? #f)
-                         (guards '()) (strict? 'default) (max-unroll 64))
+                         (guards '()) (strict? 'default) (max-unroll 64)
+                         (device-state #f))
   "Return a procedure that runs PROC through the tracer.
 
 Tensor arguments become symbolic inputs named \"arg0\", \"arg1\", ...; arguments
@@ -765,6 +797,11 @@ Args:
     walker did not cover; #t, #f or 'default (default 'default).
   max-unroll: keyword; how many loop iterations are unrolled into the graph
     before a loop becomes a host loop over one body graph (default 64).
+  device-state: keyword; a predicate over leaf names (\"arg1.3\"). A leaf it
+    accepts is device-resident training state: the device executor binds the
+    leaf's input to its store and leaves the leaf's updated value and
+    gradient on the device, and the caller syncs the leaf from the store
+    before reading it (default #f, every leaf returns to the host).
 Returns: a procedure with PROC's arity.
 Example:
   (use-modules (sonicboom trace tensor) (sonicboom trace symbolic)
@@ -777,7 +814,7 @@ Note: torch.compile returns a compiled callable; this returns a wrapper that
 records the graph on the first call and replays it afterwards."
   (let* ((st (make-tstate proc (make-trace-context max-side-nodes strict? max-unroll)
                           multi-resume? max-depth executor retrace-on-miss? guards
-                          (make-table) #f (make-table) '()))
+                          (make-table) #f (make-table) '() device-state))
          (wrapper (lambda args
                     (if (or (any sym? args) (tracing?))
                         (apply proc args)    ; called while tracing: inline

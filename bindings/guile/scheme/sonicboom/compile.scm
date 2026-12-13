@@ -53,7 +53,7 @@
   #:use-module (sonicboom trace symbolic)
   #:use-module (sonicboom trace device)
   #:export (load-model weights? weights-path weight-tensor free-weights!
-            reap-weights!
+            weights-native-handle weights-resident-bytes reap-weights!
             compile-forward compiled-forward?
             compiled-forward-memory-stats compiled-forward-backend
             free-compiled-forward! reap-compiled-forwards!
@@ -82,6 +82,14 @@
   (freed weights-freed? set-weights-freed!))
 
 (define %weights-guardian (make-guardian))
+
+(define (weights-native-handle model)
+  "Return the native weight store handle behind MODEL.
+
+The trace device executor binds frozen graph inputs by name through this
+handle; the accessor itself is not exported, so this procedure is.
+PyTorch: none"
+  (weights-ptr model))
 
 (define (free-weights! model)
   "Release a weight store handle.
@@ -824,6 +832,20 @@ byte-count difference."
                       '())))
       (list (pointer->string (slot-ref dtype-slot)) shape
             (bytevector-u64-native-ref bytes-bv 0)))))
+
+(define (weights-resident-bytes model)
+  "Return the device bytes MODEL holds for its weights.
+
+That is its one resident copy of each uploaded weight, float32 as the graph
+reads it.
+Returns: an exact byte count.
+PyTorch: none"
+  (let ((bv (make-bytevector 8 0))
+        (err (make-slot)))
+    (sb-check! ((proc 'boom_weights_resident_bytes) (weights-ptr model)
+                (bytevector->pointer bv) (slot-ptr err))
+               err "weights-resident-bytes")
+    (bytevector-u64-native-ref bv 0)))
 
 (define (weight-tensor model name)
   "One stored weight as a float32 ctensor over the store's host bytes.

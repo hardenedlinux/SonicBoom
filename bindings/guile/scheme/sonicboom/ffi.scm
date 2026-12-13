@@ -255,6 +255,9 @@ PyTorch: none"
                (boom_weights_open . ,(foreign-proc "boom_weights_open" int
                                                  (list '* int int '* '*)))
                (boom_weights_free . ,(foreign-proc "boom_weights_free" void (list '*)))
+               (boom_weights_resident_bytes
+                . ,(foreign-proc "boom_weights_resident_bytes" int
+                                 (list '* '* '*)))
                (boom_weights_data_f32 . ,(foreign-proc "boom_weights_data_f32" int
                                                      (list '* '* '* '* '*)))
                (boom_weights_tensor_info
@@ -270,9 +273,53 @@ PyTorch: none"
                (boom_compile_device_prec
                 . ,(foreign-proc "boom_compile_device_prec" int
                                  (list '* int int '* '*)))
+               ;; shared activation arena: one allocation for a model's graphs
+               (boom_activation_arena_create
+                . ,(foreign-proc "boom_activation_arena_create" int
+                                 (list '* '*)))
+               (boom_activation_arena_free
+                . ,(foreign-proc "boom_activation_arena_free" void (list '*)))
+               (boom_activation_arena_info
+                . ,(foreign-proc "boom_activation_arena_info" int
+                                 (list '* '* '* '*)))
+               (boom_compile_device_arena
+                . ,(foreign-proc "boom_compile_device_arena" int
+                                 (list '* int int '* '* '*)))
+               (boom_device_memory_info
+                . ,(foreign-proc "boom_device_memory_info" int
+                                 (list '* '* '*)))
                (boom_executable_pin_input
                 . ,(foreign-proc "boom_executable_pin_input" int
                                  (list '* size_t '*)))
+               (boom_executable_bind_input_weight
+                . ,(foreign-proc "boom_executable_bind_input_weight" int
+                                 (list '* size_t '* '* '*)))
+               (boom_state_store_create
+                . ,(foreign-proc "boom_state_store_create" int (list '* '*)))
+               (boom_state_store_free
+                . ,(foreign-proc "boom_state_store_free" void (list '*)))
+               (boom_state_store_add
+                . ,(foreign-proc "boom_state_store_add" int
+                                 (list '* '* '* size_t '*)))
+               (boom_state_store_write
+                . ,(foreign-proc "boom_state_store_write" int
+                                 (list '* '* '* size_t '*)))
+               (boom_state_store_read
+                . ,(foreign-proc "boom_state_store_read" int
+                                 (list '* '* '* size_t '* '*)))
+               (boom_state_store_device_bytes
+                . ,(foreign-proc "boom_state_store_device_bytes" int
+                                 (list '* '* '*)))
+               (boom_state_store_pack
+                . ,(foreign-proc "boom_state_store_pack" int
+                                 (list '* '* '*)))
+               (boom_state_store_adamw_packed
+                . ,(foreign-proc "boom_state_store_adamw_packed" int
+                                 (list '* '* '* '* '* int float float float
+                                       float float float float '* '*)))
+               (boom_executable_bind_input_state
+                . ,(foreign-proc "boom_executable_bind_input_state" int
+                                 (list '* size_t '* '* '*)))
                (boom_executable_memory_stats
                 . ,(foreign-proc "boom_executable_memory_stats" int
                                  (list '* '* '*)))
