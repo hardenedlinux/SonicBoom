@@ -259,6 +259,41 @@ boom_status boom_compile_device_prec(const boom_document *doc, int inference,
                                      int precision, boom_executable **exe_out,
                                      boom_error **err_out);
 
+/* A device allocation shared by the training graphs of one model. Graphs run
+ * one at a time, so each addresses its activation and workspace slots from
+ * offset 0 and the resident cost is the largest graph's need, not the sum.
+ * A graph's inputs and outputs keep their own buffers (parameters, gradients,
+ * moments, logits survive from run to run). The arena grows when a later
+ * graph needs more; its base address moves only then, and every executable
+ * refreshes its slot addresses at the start of its next run. Compile and run
+ * the graphs sequentially (the training driver does). Release with
+ * boom_activation_arena_free; executables keep it alive while they use it. */
+typedef struct boom_activation_arena boom_activation_arena;
+
+boom_status boom_activation_arena_create(boom_activation_arena **arena_out,
+                                         boom_error **err_out);
+void boom_activation_arena_free(boom_activation_arena *arena);
+/* CAPACITY_OUT is the allocated size, PEAK_NEED_OUT the largest graph plan
+ * asked for (0 when no graph has been compiled into the arena yet). */
+boom_status boom_activation_arena_info(const boom_activation_arena *arena,
+                                       uint64_t *capacity_out,
+                                       uint64_t *peak_need_out,
+                                       boom_error **err_out);
+
+/* boom_compile_device_prec into ARENA. A null arena fails with
+ * BOOM_ERR_BINDING. An inference graph ignores the arena. */
+boom_status boom_compile_device_arena(const boom_document *doc, int inference,
+                                      int precision,
+                                      boom_activation_arena *arena,
+                                      boom_executable **exe_out,
+                                      boom_error **err_out);
+
+/* The device's free and total memory in bytes, for a driver sizing a
+ * training plan (SONICBOOM_TRAIN_MEM_MB). Fails with BOOM_ERR_UNSUPPORTED on
+ * a build without CUDA. */
+boom_status boom_device_memory_info(uint64_t *free_out, uint64_t *total_out,
+                                    boom_error **err_out);
+
 /* Pin input INDEX of a training executable: its bytes are uploaded by the
  * first successful run and the device copy is then held for the executable's
  * lifetime. The caller promises the value never changes (the LoRA base
@@ -268,6 +303,111 @@ boom_status boom_compile_device_prec(const boom_document *doc, int inference,
  * late pins fail with BOOM_ERR_INTERNAL. */
 boom_status boom_executable_pin_input(boom_executable *exe, size_t index,
                                       boom_error **err_out);
+
+/* Bind training input INDEX to the device buffer of weight NAME in WEIGHTS:
+ * the store uploads it once (converting f16/bf16/f64 to the float32 the graph
+ * reads), the graph reads it in place, and the per-graph copy it allocated at
+ * compile is released. This is the frozen-base contract of a training run:
+ * every graph of a model — the micro-step, the validation forward, an export
+ * check — binds the same store entry, so the model holds one resident copy of
+ * each base weight instead of one per graph. The executable keeps the store
+ * alive, and binding must happen before the first run. An out-of-range index,
+ * a resident or already-run input, a missing weight, a stored type the graph
+ * cannot read, or a shape mismatch is BOOM_ERR_BINDING (both shapes are
+ * named). A GPU-less executable fails with BOOM_ERR_UNSUPPORTED. */
+boom_status boom_executable_bind_input_weight(boom_executable *exe, size_t index,
+                                              boom_weights *weights,
+                                              const char *name,
+                                              boom_error **err_out);
+
+/* --- Training state store -------------------------------------------------- */
+
+/* A training state store: named float32 device buffers shared by every graph
+ * of one training run. A traced step would otherwise upload its parameter
+ * leaves, gradient accumulators and optimizer moments every call and
+ * download them again; bound to a state store, those values stay on the
+ * device between the micro-step, the validation forward and the optimizer
+ * update, and the host reads them back only for a checkpoint or an export.
+ * The store owns its buffers; executables bound to it keep it alive.
+ * Graphs of one store run one at a time (a training driver is sequential).
+ * Release with boom_state_store_free. */
+
+typedef struct boom_state_store boom_state_store;
+
+boom_status boom_state_store_create(boom_state_store **store_out,
+                                    boom_error **err_out);
+void boom_state_store_free(boom_state_store *store);
+
+/* Add NAME as a float32 buffer of SHAPE (RANK entries): allocated and zeroed
+ * on the device. A duplicate name, a non-positive extent, or a build without
+ * CUDA fails with BOOM_ERR_BINDING. */
+boom_status boom_state_store_add(boom_state_store *store, const char *name,
+                                 const int64_t *shape, size_t rank,
+                                 boom_error **err_out);
+
+/* Write NAME's initial values from the host and wait for the upload to
+ * complete, so a later graph run observes them. BYTES must be the entry's
+ * exact size (4 bytes per element). */
+boom_status boom_state_store_write(boom_state_store *store, const char *name,
+                                   const void *data, size_t bytes,
+                                   boom_error **err_out);
+
+/* Read NAME's current values back into the host (a checkpoint, an export, a
+ * resumed run). BYTES is the caller's capacity; the entry's size is written
+ * to BYTES_OUT when it fits. The last graph run has already synchronized. */
+boom_status boom_state_store_read(boom_state_store *store, const char *name,
+                                  void *data, size_t bytes, size_t *bytes_out,
+                                  boom_error **err_out);
+
+/* The store's resident size in bytes (its entries only). */
+boom_status boom_state_store_device_bytes(const boom_state_store *store,
+                                          uint64_t *bytes_out,
+                                          boom_error **err_out);
+
+/* Lay every entry named PREFIX.<k> out in one contiguous device buffer, in
+ * numeric k order, and point the entries into it. The optimizer then reads a
+ * whole parameter class as one packed array and covers it with one kernel
+ * pass instead of one launch per parameter. Pack before any executable binds
+ * an entry: the entries move. An unknown PREFIX, a repeated pack of the same
+ * group, or an allocation failure is BOOM_ERR_BINDING. */
+boom_status boom_state_store_pack(boom_state_store *store, const char *prefix,
+                                  boom_error **err_out);
+
+/* One packed AdamW update over four groups of the same layout: PARAMS,
+ * GRADS (the step's accumulated gradients), M1 and M2 (first and second
+ * moments). INV is the reciprocal labelled-token count of the macro-batch, so
+ * GRADS * INV is the mean gradient. The gradient norm, the clip decision and
+ * the elementwise update run on the device in one pass; the accumulator is
+ * zeroed in the same pass. When GRAD_NORM_OUT is non-null the call
+ * synchronizes and writes the pre-clip gradient norm there. Pack all four
+ * groups with boom_state_store_pack first; a missing or mismatched group is
+ * BOOM_ERR_BINDING. */
+boom_status boom_state_store_adamw_packed(boom_state_store *store,
+                                          const char *params,
+                                          const char *grads, const char *m1s,
+                                          const char *m2s, int32_t step,
+                                          float lr, float beta1, float beta2,
+                                          float eps, float weight_decay,
+                                          float inv, float max_norm,
+                                          float *grad_norm_out,
+                                          boom_error **err_out);
+
+/* Bind training input INDEX to the device buffer of state NAME in STORE: the
+ * graph reads and writes it in place and uploads nothing, and the per-graph
+ * copy it allocated at compile is released. Every graph of the run (a
+ * micro-step, the optimizer update, a validation forward) binds its
+ * parameter, accumulator and moment operands to the same entries, so the
+ * state lives in one place for the whole run. Unlike a weight binding, a
+ * resident input (one the graph updates in place) may be bound: the graph
+ * writes its next value into the store buffer. The executable keeps the
+ * store alive, and binding must happen before the first run. An out-of-range
+ * index, an already-run input, a missing entry, a non-float32 input or a
+ * shape mismatch is BOOM_ERR_BINDING. A GPU-less executable fails with
+ * BOOM_ERR_UNSUPPORTED. */
+boom_status boom_executable_bind_input_state(boom_executable *exe, size_t index,
+                                             boom_state_store *store,
+                                             const char *name,
+                                             boom_error **err_out);
 
 /* --- Weight store (inference) ---------------------------------------------- */
 
@@ -302,6 +442,12 @@ void boom_weights_free(boom_weights *weights);
  * it is the same bytes a device bind uploads. This is how a CPU fallback feeds
  * one file's weights to the interpreter. An absent name or a stored type the
  * float32 form cannot represent is BOOM_ERR_WEIGHT. */
+/* The device bytes the store holds (each named tensor's one resident copy,
+ * converted to float32 where the file stores f16/bf16/f64). */
+boom_status boom_weights_resident_bytes(const boom_weights *weights,
+                                        uint64_t *bytes_out,
+                                        boom_error **err_out);
+
 boom_status boom_weights_data_f32(boom_weights *weights, const char *name,
                                   const void **data_out, uint64_t *bytes_out,
                                   boom_error **err_out);

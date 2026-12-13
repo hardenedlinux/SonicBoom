@@ -41,6 +41,7 @@
 #include <sonicboom/sx/parser.h>
 #include <sonicboom/tensor.h>
 #include <sonicboom/training/clip_grad_norm.h>
+#include <sonicboom/device/activation_arena.h>
 #include <sonicboom/device/graph.h>
 #include <sonicboom/training/param.h>
 #include <sonicboom/vocab/grammar.h>
@@ -48,12 +49,14 @@
 
 // core/src is a private include directory for this target (core/CMakeLists):
 // the decision registry is internal runtime state, not a Layer 2 header.
+#include "device/state_store.h"
 #include "device/weight_store.h"
 #include "planner/autotune.h"
 #include "planner/decision_registry.h"
 // Private to this directory: boom_error's definition + the guard/set_error
 // helpers shared with capi_image.cpp.
 #include "capi_private.h"
+#include "training/device_graph_kernels.h"
 // Generated at build time (cmake/WriteBuildTag.cmake, a private include
 // directory of this target): the revision the library was built from. It is
 // rewritten only when the revision changes.
@@ -99,9 +102,12 @@ struct boom_executable {
   // this handle; freeing it here only drops this reference.
   std::shared_ptr<sx::Executable> exe;
   std::unique_ptr<sonicboom::device::DeviceGraph> device;
-  // The store an inference executable bound its weights from. Kept alive here
-  // so the device buffers stay valid whatever order the two handles are freed.
+  // The store an inference executable bound its weights from, and the store a
+  // training executable bound its parameter/accumulator/moment inputs from.
+  // Kept alive here so the device buffers stay valid whatever order the two
+  // handles are freed.
   std::shared_ptr<sonicboom::device::WeightStore> weights_store;
+  std::shared_ptr<sonicboom::device::StateStore> state_store;
   bool input_bound = false;
   sx::Bytes input;    // copied at bind time
   sx::Bytes output;   // retained after execute
@@ -128,6 +134,14 @@ struct boom_tensor {
 
 struct boom_weights {
   std::shared_ptr<sonicboom::device::WeightStore> store;
+};
+
+struct boom_activation_arena {
+  std::shared_ptr<sonicboom::device::ActivationArena> arena;
+};
+
+struct boom_state_store {
+  std::shared_ptr<sonicboom::device::StateStore> store;
 };
 
 // A read-only host view of one executable parameter. The shared owner keeps
@@ -687,7 +701,8 @@ namespace {
 boom_status compile_device_mode(
     const boom_document *doc, bool inference,
     sonicboom::device::DeviceGraph::Precision precision,
-    boom_executable **exe_out, boom_error **err_out) {
+    boom_executable **exe_out, boom_error **err_out,
+    std::shared_ptr<sonicboom::device::ActivationArena> arena = nullptr) {
   return guard(
       [&]() -> boom_status {
         if (!doc || !exe_out)
@@ -697,7 +712,7 @@ boom_status compile_device_mode(
         auto graph = sonicboom::device::DeviceGraph::compile(
             doc->doc, inference ? sonicboom::device::DeviceGraph::Mode::Inference
                                 : sonicboom::device::DeviceGraph::Mode::Training,
-            precision);
+            precision, std::move(arena));
         if (!graph) {
           set_error(err_out, BOOM_ERRKIND_COMPILE, graph.error().c_str());
           return BOOM_ERR_COMPILE;
@@ -739,6 +754,82 @@ boom_status boom_compile_device_prec(const boom_document *doc, int inference,
       precision == 1 ? sonicboom::device::DeviceGraph::Precision::Tf32
                      : sonicboom::device::DeviceGraph::Precision::Strict,
       exe_out, err_out);
+}
+
+// --- Shared activation arena (training) -------------------------------------
+
+boom_status boom_activation_arena_create(boom_activation_arena **arena_out,
+                                         boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!arena_out) return fail_arg(err_out);
+        *arena_out = nullptr;
+        auto *out = new boom_activation_arena();
+        out->arena = std::make_shared<sonicboom::device::ActivationArena>();
+        *arena_out = out;
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+void boom_activation_arena_free(boom_activation_arena *arena) { delete arena; }
+
+boom_status boom_activation_arena_info(const boom_activation_arena *arena,
+                                       uint64_t *capacity_out,
+                                       uint64_t *peak_need_out,
+                                       boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!arena || !arena->arena || !capacity_out || !peak_need_out)
+          return fail_arg(err_out);
+        *capacity_out = arena->arena->capacity();
+        *peak_need_out = arena->arena->peak_need();
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_compile_device_arena(const boom_document *doc, int inference,
+                                      int precision,
+                                      boom_activation_arena *arena,
+                                      boom_executable **exe_out,
+                                      boom_error **err_out) {
+  if (precision != 0 && precision != 1)
+    return guard([&]() { return fail_arg(err_out); }, err_out);
+  return guard(
+      [&]() -> boom_status {
+        if (!arena || !arena->arena) {
+          set_error(err_out, BOOM_ERRKIND_BINDING,
+                    "boom_compile_device_arena: the arena is null");
+          return BOOM_ERR_BINDING;
+        }
+        return compile_device_mode(
+            doc, inference != 0,
+            precision == 1 ? sonicboom::device::DeviceGraph::Precision::Tf32
+                           : sonicboom::device::DeviceGraph::Precision::Strict,
+            exe_out, err_out, arena->arena);
+      },
+      err_out);
+}
+
+boom_status boom_device_memory_info(uint64_t *free_out, uint64_t *total_out,
+                                    boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!free_out || !total_out) return fail_arg(err_out);
+        std::uint64_t free_bytes = 0, total_bytes = 0;
+        if (!sonicboom::training::detail::dev_memory_info(&free_bytes,
+                                                          &total_bytes)) {
+          set_error(err_out, BOOM_ERRKIND_RUNTIME,
+                    "boom_device_memory_info: the device's memory is not "
+                    "queryable (a build without CUDA?)");
+          return BOOM_ERR_UNSUPPORTED;
+        }
+        *free_out = free_bytes;
+        *total_out = total_bytes;
+        return BOOM_OK;
+      },
+      err_out);
 }
 
 // --- Weight store (inference) -----------------------------------------------
@@ -796,6 +887,19 @@ boom_status boom_weights_data_f32(boom_weights *weights, const char *name,
           set_error(err_out, BOOM_ERRKIND_WEIGHT, msg.c_str());
           return BOOM_ERR_WEIGHT;
         }
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_weights_resident_bytes(const boom_weights *weights,
+                                        uint64_t *bytes_out,
+                                        boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!weights || !weights->store || !bytes_out)
+          return fail_arg(err_out);
+        *bytes_out = weights->store->resident_bytes();
         return BOOM_OK;
       },
       err_out);
@@ -900,6 +1004,226 @@ boom_status boom_executable_pin_input(boom_executable *exe, size_t index,
           set_error(err_out, BOOM_ERRKIND_INTERNAL, msg.c_str());
           return BOOM_ERR_INTERNAL;
         }
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_executable_bind_input_weight(boom_executable *exe, size_t index,
+                                              boom_weights *weights,
+                                              const char *name,
+                                              boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!exe || !weights || !weights->store || !name)
+          return fail_arg(err_out);
+        if (!exe->is_device()) {
+          set_error(err_out, BOOM_ERRKIND_RUNTIME,
+                    "a CPU executable (boom_compile) has no device inputs to "
+                    "bind");
+          return BOOM_ERR_UNSUPPORTED;
+        }
+        const auto &ins = exe->device->inputs();
+        if (index >= ins.size()) {
+          const std::string msg =
+              "input index " + std::to_string(index) + " is out of range (" +
+              std::to_string(ins.size()) + " input(s))";
+          set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
+          return BOOM_ERR_BINDING;
+        }
+        if (exe->device->input_is_resident(index)) {
+          const std::string msg =
+              "input " + std::to_string(index) + " ('" +
+              exe->device->inputs()[index].name +
+              "') is resident (the graph writes its next value); a weight "
+              "is a frozen operand";
+          set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
+          return BOOM_ERR_BINDING;
+        }
+        std::string msg;
+        // The store uploads the float32 form the training graph reads.
+        const std::uint64_t buffer = weights->store->device_buffer(
+            name, ins[index].dtype, ins[index].shape, &msg);
+        if (buffer == 0 || !exe->device->bind_input(index, buffer, &msg)) {
+          set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
+          return BOOM_ERR_BINDING;
+        }
+        // Hold the store: the bound buffer is its memory.
+        exe->weights_store = weights->store;
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+// --- Training state store ----------------------------------------------------
+
+boom_status boom_state_store_create(boom_state_store **store_out,
+                                    boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!store_out) return fail_arg(err_out);
+        auto *handle = new boom_state_store();
+        handle->store = std::make_shared<sonicboom::device::StateStore>();
+        *store_out = handle;
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+void boom_state_store_free(boom_state_store *store) { delete store; }
+
+boom_status boom_state_store_add(boom_state_store *store, const char *name,
+                                 const int64_t *shape, size_t rank,
+                                 boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!store || !store->store || !name) return fail_arg(err_out);
+        if (rank != 0 && !shape) return fail_arg(err_out);
+        std::vector<std::int64_t> dims;
+        if (rank != 0) dims.assign(shape, shape + rank);
+        std::string msg;
+        if (!store->store->add(name, dims, &msg)) {
+          set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
+          return BOOM_ERR_BINDING;
+        }
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_state_store_write(boom_state_store *store, const char *name,
+                                   const void *data, size_t bytes,
+                                   boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!store || !store->store || !name || (bytes != 0 && !data))
+          return fail_arg(err_out);
+        std::string msg;
+        if (!store->store->upload(name, data, bytes, &msg)) {
+          set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
+          return BOOM_ERR_BINDING;
+        }
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_state_store_read(boom_state_store *store, const char *name,
+                                  void *data, size_t bytes, size_t *bytes_out,
+                                  boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!store || !store->store || !name || !data || !bytes_out)
+          return fail_arg(err_out);
+        const std::uint64_t need = store->store->bytes_of(name);
+        if (need == 0) {
+          const std::string msg = "state entry '" + std::string(name) +
+                                  "' does not exist";
+          set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
+          return BOOM_ERR_BINDING;
+        }
+        if (bytes < need) {
+          const std::string msg =
+              "state entry '" + std::string(name) + "' is " +
+              std::to_string(need) + " bytes, the buffer has " +
+              std::to_string(bytes);
+          set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
+          return BOOM_ERR_BINDING;
+        }
+        std::string msg;
+        if (!store->store->download(name, data, need, &msg)) {
+          set_error(err_out, BOOM_ERRKIND_RUNTIME, msg.c_str());
+          return BOOM_ERR_RUNTIME;
+        }
+        *bytes_out = static_cast<size_t>(need);
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_state_store_device_bytes(const boom_state_store *store,
+                                          uint64_t *bytes_out,
+                                          boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!store || !store->store || !bytes_out) return fail_arg(err_out);
+        *bytes_out = store->store->resident_bytes();
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_state_store_pack(boom_state_store *store, const char *prefix,
+                                  boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!store || !store->store || !prefix || !*prefix)
+          return fail_arg(err_out);
+        std::string msg;
+        if (!store->store->pack(prefix, &msg)) {
+          set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
+          return BOOM_ERR_BINDING;
+        }
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_state_store_adamw_packed(boom_state_store *store,
+                                          const char *params,
+                                          const char *grads, const char *m1s,
+                                          const char *m2s, int32_t step,
+                                          float lr, float beta1, float beta2,
+                                          float eps, float weight_decay,
+                                          float inv, float max_norm,
+                                          float *grad_norm_out,
+                                          boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!store || !store->store || !params || !grads || !m1s || !m2s)
+          return fail_arg(err_out);
+        std::string msg;
+        if (!store->store->adamw_packed(params, grads, m1s, m2s, step, lr,
+                                        beta1, beta2, eps, weight_decay, inv,
+                                        max_norm, grad_norm_out, &msg)) {
+          set_error(err_out, BOOM_ERRKIND_RUNTIME, msg.c_str());
+          return BOOM_ERR_RUNTIME;
+        }
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_executable_bind_input_state(boom_executable *exe, size_t index,
+                                             boom_state_store *store,
+                                             const char *name,
+                                             boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!exe || !store || !store->store || !name) return fail_arg(err_out);
+        if (!exe->is_device()) {
+          set_error(err_out, BOOM_ERRKIND_RUNTIME,
+                    "a CPU executable (boom_compile) has no device inputs to "
+                    "bind");
+          return BOOM_ERR_UNSUPPORTED;
+        }
+        const auto &ins = exe->device->inputs();
+        if (index >= ins.size()) {
+          const std::string msg =
+              "input index " + std::to_string(index) + " is out of range (" +
+              std::to_string(ins.size()) + " input(s))";
+          set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
+          return BOOM_ERR_BINDING;
+        }
+        std::string msg;
+        const std::uint64_t buffer = store->store->device_buffer(
+            name, ins[index].dtype, ins[index].shape, &msg);
+        if (buffer == 0 || !exe->device->bind_input(index, buffer, &msg)) {
+          set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
+          return BOOM_ERR_BINDING;
+        }
+        // Hold the store: the bound buffer is its memory.
+        exe->state_store = store->store;
         return BOOM_OK;
       },
       err_out);
