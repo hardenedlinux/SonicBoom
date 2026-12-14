@@ -186,14 +186,22 @@ Example: `drv13.2-rt12.0-aot-src36663b84de839790-reg1`.
 | KV dtype | the staging path |
 | mask kind (`swa` / `global`) | how many KV rows a query reads |
 | KV span bucket | power-of-two bucket of `slots + queries` (global) or `min(slots, window)` (sliding window) |
+| query bucket | power-of-two bucket of the query count, saturating at 4096 |
 
-Example: `hd512-gqa4-f16-global-kv2048`.
+Example: `hd512-gqa4-f16-global-kv2048-q64`.
 
-The query count is not a separate field: the span bound is the coarsest
-host-side measure of how much work one row does, and it is bucketed to a power
-of two so that neighbouring context lengths share a class. Run rule R1 (one
-kernel per shape class) is preserved in the sense that matters: the same query
-row is computed by the same candidate within a class.
+Both buckets keep neighbouring shapes in one class: the KV span is the
+coarsest host-side measure of how much work one row does, and the query count
+decides how many query tiles are live at once. The query count is a separate
+field because the two regimes are different: a decode step of one row and a
+prefill chunk of 512 rows have different parallelism and a measurement made for
+one must not decide the other (round 30 found exactly that: a q=1 decode
+measurement could decide a prefill class). Splitting the class cannot change
+numerics, because every selectable candidate is bit-identical to the reference
+(see below), so a finer bucket only costs one more measurement, never a
+different byte. Run rule R1 (one kernel per shape class) is preserved in the
+sense that matters: the same query row is computed by the same candidate within
+a class.
 
 The span **can** differ between two chunks of one prefill. That is safe here
 only because every selectable candidate is **bit-identical** to the reference:
@@ -229,7 +237,7 @@ bucket is part of the key** (or the bucket must be dropped).
 | kernel source change | the software component and the PTX hash change |
 | driver/runtime/NVRTC change | the software component changes (retune) |
 | different device capabilities/resources | the capability component changes |
-| a different context-length bucket | the workload component changes |
+| a different context-length or query-count bucket | the workload component changes |
 | a record naming an unknown candidate, or one the device cannot run | `cache_status=invalidated`, the class is measured again |
 | an older schema file | `cache_status=version-mismatch`, nothing is read, the next store rewrites the file |
 
@@ -254,8 +262,8 @@ line, on cache hits as well as after a fresh measurement:
 [SonicBoom autotune] GPU="..." CC=8.6 SM=20 smem/block=101376 smem/mp=102400 \
     regs/mp=65536 maxthr/block=1024 driver_cuda=13.2 runtime_cuda=12.0 ... \
     source=cache selected=k8-v0-s2-pipe id=1 BR=16 BK=16 KSTRIDE=520 BKP=16 ... \
-    cache=hit cache_status=hit fingerprint=v1 capability=cc86-sm20-... \
-    software=drv13.2-rt12.0-aot-src...-reg1 workload=hd512-gqa4-f16-global-kv2048
+    cache=hit cache_status=hit fingerprint=v2 capability=cc86-sm20-... \
+    software=drv13.2-rt12.0-aot-src...-reg1 workload=hd512-gqa4-f16-global-kv2048-q64
 [SonicBoom autotune JSON] {"schema_version":2,"event":"fattn_selection",...}
 ```
 
@@ -312,6 +320,11 @@ class is measured again (`source=measured`), or falls back to the reference
 
 `SONICBOOM_FATTN_REPORT=0` silences both lines; `SONICBOOM_FATTN_REPORT_FILE=<path>`
 appends the JSON line followed by the human line for each class to a file.
+Every resolved class is also appended, JSON only, to
+`$XDG_CACHE_HOME/sonicboom/autotune/fattn-reports.jsonl` (default
+`~/.cache/sonicboom/autotune/`). When `SONICBOOM_TUNE_DIR` is set it overrides
+that root, so a gate or test that points the tune snapshot somewhere receives
+the reports there instead of in the user's cache.
 
 ## Switches
 

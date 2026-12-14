@@ -248,6 +248,25 @@ file; its endpoints and request format are described in
 `boom tune ARG...` runs `sb-tune` (found on `PATH`, normally beside `boom`)
 with its arguments unchanged; `sb-tune --help` lists the autotuning options.
 
+`boom tune --plan --model FILE [--n-ctx N] [--free-mib M]` prints the
+runtime's own memory-budget plan for `FILE` on a device with `M` MiB free (the
+live device when `--free-mib` is absent), at context length `N` (the file's
+`context_length` when absent). The plan is the one the load and every request
+boundary use — not an estimate of it — and prints one `[mem-plan]` line per
+tier:
+
+| Tier | Contents |
+|------|----------|
+| 1 | non-expert weights plus a 1 GiB safety margin |
+| 2 | KV cache for the configured `n_ctx` plus the verify runtime's reserve |
+| 3 | prefill chunk workspace, with the chunk auto-downgraded (4096 → 2048 → 1024 → 512) when memory is tight |
+| 4 | the expert pool, in whole 64-slot blocks; `resident` when the device holds every expert |
+
+The same lines are logged to stderr by the runtime when a model loads and when
+a session replans at a request boundary. A `[mem-plan]` query is also
+available to other bindings as `boom_llm_model_memory_plan` (see
+[capi.md](capi.md)).
+
 `boom version` prints the command line's version, the build fingerprint of the
 loaded `libsonicboom.so` (commit, release type, LLVM, CUDA architectures and
 toolkit) and the platform. The fingerprint identifies the library actually in
@@ -261,3 +280,35 @@ present on one machine.
 run inline and dispatched to the pool, the total time the callers spent waiting
 for the workers to finish (handshake) and the summed worker slice time (work).
 Unset, nothing is timed or printed.
+
+### Routed experts
+
+A mixture-of-experts model keeps its routed experts on the host and streams
+the ones a node selects into a bounded device pool through a pinned,
+double-buffered staging ring. A model loaded through the C API is
+memory-mapped, not read whole: an expert's file pages are faulted in when a
+miss copies it and dropped again once the copy has consumed them, so the
+process's resident set tracks the pool's working set rather than the file size.
+
+- `SONICBOOM_EXPERT_PIN=ring` (the default) leaves the expert bytes where the
+  loader found them (unpinned file pages under the mapped reader) and streams
+  every miss through the ring. `full` pins every expert's host bytes in place
+  for one direct DMA per upload; the locked-memory charge then grows by the
+  expert bytes, which matters on a small machine.
+- `SONICBOOM_STAGE_RING_MB=N` sizes the staging ring in MiB (default 128). The
+  ring is allocated at pool creation; nothing is allocated per request.
+
+Neither switch can change a result: an expert's bytes are read from whichever
+copy is resident, and the arithmetic, including the per-node summation order,
+is unchanged.
+
+`SONICBOOM_EXPERT_CPU` decides where a decode node's selected experts compute:
+`off` (the default) keeps every expert in the device pool; `all` computes each
+selected expert on the host instead of uploading it; `auto` follows the
+placement solver's per-expert labels, which watch the tokens' activation rate
+and keep the hot experts on the device while the rest compute on the host. The
+host path uses the same q8_1 activation quantization and the same per-expert
+dot-product order as the device kernel, and within one node the host-computed
+experts and the device ones mix; a stream therefore does not depend on where
+an expert ran. The switch applies to decode only — prefill and the verify
+step stay grouped on the device.

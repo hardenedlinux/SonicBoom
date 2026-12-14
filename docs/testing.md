@@ -38,17 +38,38 @@ export SONICBOOM_QWEN7B_GGUF=/path/to/qwen2.5-7b-instruct-1m-q4_k_m.gguf
 export SONICBOOM_QWEN36_GGUF=/path/to/Qwen3.6-35B-A3B-Q4_K_M.gguf
 ```
 
-Tests that allocate device memory take a CTest resource lock, and several
-suites share a process-global tuning/compile cache that is only isolated
-within one test process. Run the suite with `-j1`: parallel test processes
-contend for the device and can observe each other's cache state.
+Each test also carries an execution label: `gpu` when it creates a CUDA
+context (the same set that takes the `gpu_vram` CTest resource lock) and `cpu`
+otherwise. Device work therefore stays serial even when ctest runs tests in
+parallel. The `model` and `long` suites also share a process-global
+tuning/compile cache that is only isolated within one test process, so they
+run one at a time.
 
 `test_spec_invariance` walks 441 verify-vs-decode cases and takes about an
 hour. `SONICBOOM_SPEC_INVARIANCE_SAMPLE=N` runs only the cases whose
 enumeration index modulo `N` is 0 — a deterministic 1/N subsample of the same
 ordered (model, depth, k) walk, with no randomness. Unset (the default) runs
-every case. The round driver's `--part` sets it to 10; `--final` leaves it
-unset, so the closing gate still checks all 441 cases.
+every case. The round driver's `--part` sets it to 10 and `--final` to 4; only
+`--release` runs all 441 cases.
+
+## Closing runs
+
+The round driver is out of tree; it has two closing tiers.
+
+`--final` is sized to finish in about three hours:
+
+- the suite in three phases — the quick `cpu` tests with `-j6`, the quick
+  `gpu` tests serially (so no device measurement runs beside the parallel
+  phase), then every `model`/`long` test serially;
+- `test_spec_invariance` at the 25% sample and the training determinism
+  drivers at 20 macro-steps (save at 10, resume to 20, capture on/off);
+- the numerics goldens, plan-ab, bench-ab and the headline, each serial and
+  alone;
+- one PASS/FAIL line and a wall time per item, and a time total at the end.
+
+`--release` is the exhaustive tier: the full 441-case invariance walk, the
+200-step LoRA determinism driver, the pool-identity and tune-identity arms,
+the auto matrix and the quality CI. Run it before a release, not every round.
 
 ## Test economy
 

@@ -331,6 +331,7 @@ plus the `(sonicboom inference)` wrappers):
 | logit mask before sampling | the session's compiled grammar; the argmax / sampled-select kernel applies its bitmap |
 | tokenizer and EOS ids from GGUF metadata | `boom_llm_tokenize(_ex)`, `boom_llm_detokenize`, `boom_llm_model_eos` |
 | model introspection (not used by the serving path) | `boom_llm_model_info` / `boom_image_model_info`: a JSON document read from the model's own files (header-level), with the architecture, parameter count, quantization mixture, context length, vocabulary size and capability flags; the Guile `model-info` / `image-model-info` bindings return it parsed |
+| memory-budget planning | `boom_llm_model_memory_plan`: the runtime's plan for a model at an `n_ctx` and a free-bytes figure, one `[mem-plan]` line per tier (non-expert weights and margin, KV and verify reserve, prefill chunk workspace, expert pool), the same text the load and request-boundary logs carry; `boom_train_kept_blocks`: the training driver's kept-block decision from the same planner |
 | style steering and residual capture | a `steer` node the prefill and decode graphs carry after block L (one `add_bias` over the residual rows, the vector in a device slot the backend owns), and the prefill graph truncated after block L for the capture; a steered session runs the executor's uncaptured steps |
 
 Not in the ABI yet: session fork (`boom_llm_session_fork`), a sampler handle
