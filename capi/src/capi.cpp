@@ -53,6 +53,7 @@
 #include "device/weight_store.h"
 #include "planner/autotune.h"
 #include "planner/decision_registry.h"
+#include "planner/memory_budget.h"
 // Private to this directory: boom_error's definition + the guard/set_error
 // helpers shared with capi_image.cpp.
 #include "capi_private.h"
@@ -832,6 +833,34 @@ boom_status boom_device_memory_info(uint64_t *free_out, uint64_t *total_out,
       err_out);
 }
 
+boom_status boom_train_kept_blocks(int free_known, uint64_t free_bytes,
+                                   int override_known, uint64_t override_bytes,
+                                   uint64_t weights_bytes,
+                                   uint64_t persistent_bytes,
+                                   uint64_t boundaries_bytes,
+                                   uint64_t per_block_bytes, uint32_t n_layers,
+                                   uint32_t *keep_out, int *all_out,
+                                   double *budget_out, boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!keep_out || !all_out || per_block_bytes == 0)
+          return fail_arg(err_out);
+        const planner::TrainMemoryPlan p = planner::plan_train_memory(
+            free_known != 0, free_bytes, override_known != 0, override_bytes,
+            weights_bytes, persistent_bytes, boundaries_bytes, per_block_bytes,
+            n_layers);
+        *keep_out = static_cast<uint32_t>(p.keep_blocks);
+        *all_out = p.all ? 1 : 0;
+        if (budget_out) {
+          *budget_out = override_known ? static_cast<double>(override_bytes)
+                       : free_known   ? static_cast<double>(free_bytes) * 0.95
+                                      : 0.0;
+        }
+        return BOOM_OK;
+      },
+      err_out);
+}
+
 // --- Weight store (inference) -----------------------------------------------
 
 boom_status boom_weights_open(const char *path, boom_weight_format format,
@@ -1009,6 +1038,18 @@ boom_status boom_executable_pin_input(boom_executable *exe, size_t index,
       err_out);
 }
 
+namespace {
+// SONICBOOM_TRAIN_WEIGHT_F32=1 keeps every frozen base weight in float32 on
+// the device even when the store holds it bf16. The bf16 storage path widens
+// it to exactly the float32 values, so it is the identity test's ablation
+// switch: the same run must produce byte-identical tokens with it set. Read
+// per call so a test can drive both forms from one process.
+bool train_weight_f32() {
+  const char *e = std::getenv("SONICBOOM_TRAIN_WEIGHT_F32");
+  return e && *e && !(e[0] == '0' && e[1] == '\0');
+}
+} // namespace
+
 boom_status boom_executable_bind_input_weight(boom_executable *exe, size_t index,
                                               boom_weights *weights,
                                               const char *name,
@@ -1041,10 +1082,21 @@ boom_status boom_executable_bind_input_weight(boom_executable *exe, size_t index
           return BOOM_ERR_BINDING;
         }
         std::string msg;
-        // The store uploads the float32 form the training graph reads.
+        // A frozen weight the graph reads only as a contraction operand or an
+        // embedding table stays in the store's bf16 form when it was stored
+        // bf16: the kernels widen it on read, which is exact, so the step's
+        // numerics are unchanged at half the weight memory. Every other input
+        // takes the float32 form the graph was traced in.
+        sx::DType storage_dtype = ins[index].dtype;
+        const auto stored = weights->store->dtype_of(name);
+        if (!train_weight_f32() &&
+            exe->device->input_supports_storage_bf16(index) && stored &&
+            *stored == sx::DType::BFloat16)
+          storage_dtype = sx::DType::BFloat16;
         const std::uint64_t buffer = weights->store->device_buffer(
-            name, ins[index].dtype, ins[index].shape, &msg);
-        if (buffer == 0 || !exe->device->bind_input(index, buffer, &msg)) {
+            name, storage_dtype, ins[index].shape, &msg);
+        if (buffer == 0 || !exe->device->bind_input(index, buffer,
+                                                    storage_dtype, &msg)) {
           set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
           return BOOM_ERR_BINDING;
         }
@@ -2778,7 +2830,13 @@ boom_status boom_llm_model_load(const char *gguf_path, boom_llm_model **model_ou
           return fail_arg(err_out);
         *model_out = nullptr;
 
-        auto reader = gguf::Reader::load(std::string(gguf_path));
+        // Map the file instead of reading it into memory: the routed experts
+        // are the bulk of a mixture model and the pool only touches the ones
+        // it streams, so the resident set should be the working set, not the
+        // whole file. A file the kernel will not map is read instead (same
+        // bytes, anonymous, and the pool's ring streams them the same way).
+        auto reader = gguf::Reader::map(std::string(gguf_path));
+        if (!reader) reader = gguf::Reader::load(std::string(gguf_path));
         if (!reader) {
           set_error(err_out, BOOM_ERRKIND_WEIGHT, reader.error().message.c_str());
           return BOOM_ERR_WEIGHT;
@@ -3117,6 +3175,29 @@ boom_status boom_llm_model_info(const boom_llm_model *model, char *out, size_t c
         return sonicboom::capi_private::copy_json_document(
             llm_model_info_json(*model->bundle), out, cap, len_out, err_out,
             "boom_llm_model_info");
+      },
+      err_out);
+}
+
+boom_status boom_llm_model_memory_plan(const boom_llm_model *model,
+                                   uint64_t n_ctx, int free_bytes_known,
+                                   uint64_t free_bytes, char *out, size_t cap,
+                                   size_t *len_out, boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (model == nullptr || len_out == nullptr) return fail_arg(err_out);
+        ModelRef ref(model);
+        if (!ref) return fail_freed_model(err_out);
+        const std::string text = model::memory_plan_text(
+            model->bundle->model, n_ctx, free_bytes_known != 0, free_bytes);
+        if (text.empty()) {
+          set_error(err_out, BOOM_ERRKIND_RUNTIME,
+                    "no device memory figure; pass free_bytes_known with a "
+                    "free-bytes value");
+          return BOOM_ERR_UNSUPPORTED;
+        }
+        return sonicboom::capi_private::copy_json_document(
+            text, out, cap, len_out, err_out, "boom_llm_model_memory_plan");
       },
       err_out);
 }

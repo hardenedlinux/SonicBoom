@@ -110,6 +110,21 @@ planner::Graph build_decode_graph(const Gemma4Model& m,
 // ever sees the resulting planner::KvCacheSpec, never Gemma4Config.
 planner::KvCacheSpec kv_cache_spec(const Gemma4Config& cfg);
 
+// The same spec with the prefill segment forced to `chunk` tokens (a session's
+// planned size). `chunk` 0 keeps the configuration's default policy. A
+// windowed model still takes its ring size: the window is a correctness
+// boundary.
+planner::KvCacheSpec kv_cache_spec(const Gemma4Config& cfg, uint64_t chunk);
+
+// The device-memory plan for `m` at `n_ctx`, one line per tier (round 31,
+// part 1). `free_bytes_known` supplies a hypothetical free-VRAM figure (a
+// capacity query for another card); false reads the live device. Plans with
+// the same planner the pool and every session use, so the text is what the
+// runtime decided, not an estimate of it. No allocation and no context: a
+// build without a device can answer with an explicit figure.
+std::string memory_plan_text(const Gemma4Model& m, uint64_t n_ctx,
+                             bool free_bytes_known, uint64_t free_bytes);
+
 // Expand the whole-prompt prefill (mirrors build_gemma4_graph per block) into a
 // static, acyclic planner::Graph over [n, dim] position-major batched tensors,
 // where n is the prompt length and dim is innermost. Every node is pinned to

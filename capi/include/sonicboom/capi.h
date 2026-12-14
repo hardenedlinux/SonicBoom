@@ -294,6 +294,23 @@ boom_status boom_compile_device_arena(const boom_document *doc, int inference,
 boom_status boom_device_memory_info(uint64_t *free_out, uint64_t *total_out,
                                     boom_error **err_out);
 
+/* How many trailing blocks a training run may keep their forward activations
+ * for the backward. The budget is `override_bytes` when `override_known`
+ * (SONICBOOM_TRAIN_MEM_MB), else 95% of `free_bytes` when `free_known`,
+ * else no budget at all: *ALL_OUT = 1 and every block is recomputed. The
+ * arithmetic is the planner's (planner::plan_train_memory), so the kept-block
+ * decision is identical to the one the driver logs. `n_layers` bounds
+ * *KEEP_OUT; *BUDGET_OUT (optional, may be NULL) is the budget in bytes as a
+ * double, the figure the decision line prints. */
+boom_status boom_train_kept_blocks(int free_known, uint64_t free_bytes,
+                                   int override_known, uint64_t override_bytes,
+                                   uint64_t weights_bytes,
+                                   uint64_t persistent_bytes,
+                                   uint64_t boundaries_bytes,
+                                   uint64_t per_block_bytes, uint32_t n_layers,
+                                   uint32_t *keep_out, int *all_out,
+                                   double *budget_out, boom_error **err_out);
+
 /* Pin input INDEX of a training executable: its bytes are uploaded by the
  * first successful run and the device copy is then held for the executable's
  * lifetime. The caller promises the value never changes (the LoRA base
@@ -305,9 +322,13 @@ boom_status boom_executable_pin_input(boom_executable *exe, size_t index,
                                       boom_error **err_out);
 
 /* Bind training input INDEX to the device buffer of weight NAME in WEIGHTS:
- * the store uploads it once (converting f16/bf16/f64 to the float32 the graph
- * reads), the graph reads it in place, and the per-graph copy it allocated at
- * compile is released. This is the frozen-base contract of a training run:
+ * the store uploads it once, the graph reads it in place, and the per-graph
+ * copy it planned at compile is released. A weight the graph reads only where
+ * a bfloat16 buffer can be widened in the kernel (a matmul/gemm B operand or a
+ * gathered table) stays bf16 when the store holds it bf16: the widened value
+ * is exactly the float32 form, so the arithmetic is unchanged at half the
+ * weight memory. Every other weight is converted to the float32 the graph
+ * declares. This is the frozen-base contract of a training run:
  * every graph of a model — the micro-step, the validation forward, an export
  * check — binds the same store entry, so the model holds one resident copy of
  * each base weight instead of one per graph. The executable keeps the store
@@ -1070,6 +1091,20 @@ boom_status boom_llm_model_eos(const boom_llm_model *model, boom_token *out, siz
  * the NUL; a NULL or short buffer answers BOOM_ERR_BINDING. */
 boom_status boom_llm_model_info(const boom_llm_model *model, char *out, size_t cap,
                             size_t *len_out, boom_error **err_out);
+
+/* The memory plan for this model serving `n_ctx` tokens, as the planner will
+ * produce it at load and at request boundaries: one `[mem-plan]` line per
+ * budget tier (non-expert weights + margin, KV for n_ctx, prefill chunk
+ * workspace, expert pool / residency). `free_bytes_known` != 0 supplies a
+ * hypothetical free-VRAM figure; 0 asks the device for the live figure.
+ * `n_ctx` 0 means the file's context_length. Returns BOOM_ERR_UNSUPPORTED
+ * when the live figure is asked for and no device memory is readable. Two-call sizing
+ * like boom_llm_model_info: *len_out always receives the byte count including
+ * the NUL; a NULL or short buffer answers BOOM_ERR_BINDING. */
+boom_status boom_llm_model_memory_plan(const boom_llm_model *model,
+                                   uint64_t n_ctx, int free_bytes_known,
+                                   uint64_t free_bytes, char *out, size_t cap,
+                                   size_t *len_out, boom_error **err_out);
 
 /* The model's residual-stream width (top-level embedding length). The length
  * boom_llm_session_set_steering requires of its vector, and the row width of a

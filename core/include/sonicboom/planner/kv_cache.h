@@ -130,6 +130,14 @@ struct KvCacheSession {
   uint64_t cache_id = 0;
   std::vector<uint64_t> filled_tokens;  // token at each prefilled position
   uint64_t n_ctx = 0;
+  // The device prefill segment this session was sized for, chosen by the
+  // memory-budget planner when the set was allocated (0 = the configuration's
+  // default policy) and kept for the session's lifetime. It is the grid the
+  // segment boundaries and the state checkpoints are laid on: arithmetic is
+  // segmentation-relative at the bit level (a batched matmul's rows depend on
+  // the batch width), so a later request reuses a prefix exactly only at a
+  // checkpoint this grid laid. Token streams do not move with it.
+  uint64_t prefill_chunk = 0;
   // Positions the global (non-windowed) layers can address. n_ctx, or less
   // when the set was allocated in 256-token pages (storage pruning) and grows
   // at a request boundary; 0 when the session holds no set. Bounds memory

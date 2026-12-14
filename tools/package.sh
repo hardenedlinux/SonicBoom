@@ -269,7 +269,7 @@ build_tools() {
   local rpath=()
   [ "$mode" = tarball ] && rpath=("-Wl,-rpath,\$ORIGIN/../lib")
 
-  local inc_base="-I$ROOT/core/include -I$ROOT/core/compiler/include"
+  local inc_base="-I$ROOT/core/include -I$ROOT/core/compiler/include -I$ROOT/capi/include"
   # rpath-link lets the linker resolve libsonicboom.so's CUDA NEEDED entries
   # without baking a toolkit path into the tool binaries.
   local cuda_link="-L$CUDA_LIB -lcudart -L$CUDA_STUB -lcuda -Wl,-rpath-link,$CUDA_LIB"

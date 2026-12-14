@@ -507,12 +507,15 @@ constexpr KnobRow kKnobRows[] = {
      "pipeline, ahead of the verify's own fetch",
      "uploads are advisory: a slot's contents never change a result, and an "
      "unused prefetch only leaves the pool as it was", 0, 0},
-    {"prefill.chunk-moe", "SONICBOOM_PREFILL_CHUNK_MOE", "512 (default)",
+    {"prefill.chunk-moe", "SONICBOOM_PREFILL_CHUNK_MOE", "planned",
      "positive token count",
      "device prefill segment for a window-less mixture-of-experts model: it "
      "sizes the prefill graph's token buffer and the prompt tokens one batched "
-     "segment carries, on the first-2048-token prefill measurements",
-     "none (measurement lever: an unset value keeps the default segment)",
+     "segment carries. Unset, the memory plan picks the largest of "
+     "4096/2048/1024/512 whose workspace fits after the non-expert weights, "
+     "the KV set and one expert block; a named value replaces that choice",
+     "none (the segment only groups tokens: existing identity tests show the "
+     "token stream does not move with the chunk size)",
      0, 0},
     {"debug.dump-nodes", "SONICBOOM_DUMP_NODES", "off", "prefix[,prefix...]",
      "write the first output of every matching node, per graph execution",

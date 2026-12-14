@@ -47,6 +47,8 @@
 #include "planner/mlir_autotune.h"
 #include "planner/reduce_mode.h"
 
+#include <sonicboom/capi.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -179,7 +181,15 @@ int usage() {
          "measured on.\n"
          "import writes it back into this process's cache locations; it\n"
          "refuses a table from another build or device, and refuses to\n"
-         "overwrite a non-empty table unless --replace is given.\n";
+         "overwrite a non-empty table unless --replace is given.\n"
+         "\n"
+         "       sb-tune plan --model FILE [--n-ctx N] [--free-mib M]\n"
+         "\n"
+         "plan prints the memory-budget plan the runtime would make for a\n"
+         "device with M MiB free (the live device when --free-mib is\n"
+         "absent), one [mem-plan] line per tier: non-expert weights plus\n"
+         "the safety margin, KV for N tokens, the prefill chunk workspace,\n"
+         "and the expert pool (residency when the device fits the model).\n";
   return 0;
 }
 
@@ -386,12 +396,80 @@ int cmd_import(const std::string& in_path, bool replace) {
   return 0;
 }
 
+void print_error(const char* what, boom_error* err) {
+  std::cerr << "sb-tune: " << what << ": "
+            << (err != nullptr ? boom_error_message(err) : "unknown error")
+            << "\n";
+  if (err != nullptr) boom_error_free(err);
+}
+
+// The memory-budget plan the runtime would make for this model, printed as
+// the [mem-plan] lines the load path logs. The model is loaded the way a
+// session loads it (weights only; the pool is planned, not allocated), so the
+// answer is the runtime's own decision, not a reimplementation.
+int cmd_plan(const std::string& model_path, uint64_t n_ctx, bool free_known,
+             uint64_t free_bytes) {
+  boom_error* err = nullptr;
+  boom_llm_model* model = nullptr;
+  boom_status st = boom_llm_model_load(model_path.c_str(), &model, &err);
+  if (st != BOOM_OK) {
+    print_error(model_path.c_str(), err);
+    return 2;
+  }
+  size_t need = 0;
+  st = boom_llm_model_memory_plan(model, n_ctx, free_known ? 1 : 0, free_bytes,
+                                  nullptr, 0, &need, &err);
+  if (st != BOOM_ERR_BINDING) {
+    print_error("memory plan", err);
+    boom_llm_model_free(model);
+    return 2;
+  }
+  std::string text(need, '\0');
+  const boom_status st2 =
+      boom_llm_model_memory_plan(model, n_ctx, free_known ? 1 : 0, free_bytes,
+                                 text.data(), text.size(), &need, &err);
+  boom_llm_model_free(model);
+  if (st2 != BOOM_OK) {
+    print_error("memory plan", err);
+    return 2;
+  }
+  std::fputs(text.c_str(), stdout);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 2) return usage();
   const std::string_view cmd = argv[1];
   if (cmd == "-h" || cmd == "--help") return usage();
+  if (cmd == "plan") {
+    std::string model_path;
+    uint64_t n_ctx = 0;
+    bool free_known = false;
+    uint64_t free_bytes = 0;
+    for (int i = 2; i < argc; ++i) {
+      const std::string_view a = argv[i];
+      if ((a == "--model" || a == "-m") && i + 1 < argc) {
+        model_path = argv[++i];
+      } else if (a == "--n-ctx" && i + 1 < argc) {
+        n_ctx = std::strtoull(argv[++i], nullptr, 10);
+      } else if (a == "--free-mib" && i + 1 < argc) {
+        free_known = true;
+        free_bytes = std::strtoull(argv[++i], nullptr, 10) << 20;
+      } else if (a == "-h" || a == "--help") {
+        return usage();
+      } else {
+        std::cerr << "sb-tune: unknown option " << a << "\n";
+        return 2;
+      }
+    }
+    if (model_path.empty()) {
+      std::cerr << "sb-tune: plan needs --model FILE\n";
+      return 2;
+    }
+    return cmd_plan(model_path, n_ctx, free_known, free_bytes);
+  }
   if (cmd != "export" && cmd != "import") {
     std::cerr << "sb-tune: unknown command " << cmd << "\n";
     return 2;

@@ -288,6 +288,10 @@ PyTorch: none"
                (boom_device_memory_info
                 . ,(foreign-proc "boom_device_memory_info" int
                                  (list '* '* '*)))
+               (boom_train_kept_blocks
+                . ,(foreign-proc "boom_train_kept_blocks" int
+                                 (list int uint64 int uint64 uint64 uint64
+                                       uint64 uint64 uint32 '* '* '* '*)))
                (boom_executable_pin_input
                 . ,(foreign-proc "boom_executable_pin_input" int
                                  (list '* size_t '*)))

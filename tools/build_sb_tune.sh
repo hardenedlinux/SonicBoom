@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT="${SONICBOOM_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 LIB="$ROOT/build/core"
-INC="-I$ROOT/core/include -I$ROOT/core/compiler/include -I$ROOT/core/src"
+INC="-I$ROOT/core/include -I$ROOT/core/compiler/include -I$ROOT/core/src -I$ROOT/capi/include"
 
 CXX="${CXX:-g++-13}"
 CXXFLAGS="-std=c++23 -O2 $INC"

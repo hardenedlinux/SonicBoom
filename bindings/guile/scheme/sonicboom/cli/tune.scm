@@ -22,6 +22,10 @@ Usage: boom tune ARG...
 
 Run `sb-tune' (found on PATH, normally beside `boom') with the given arguments
 unchanged.  `sb-tune --help' lists the autotune options.
+
+  boom tune --plan --model FILE [--n-ctx N] [--free-mib M]
+Print the runtime's memory-budget plan for FILE on a device with M MiB free
+(the live device when --free-mib is absent): one [mem-plan] line per tier.
 ")
   (newline))
 
@@ -39,7 +43,10 @@ PyTorch: none"
     (exit 0))
   (catch 'system-error
     (lambda ()
-      (apply execlp "sb-tune" "sb-tune" argv))
+      ;; `boom tune --plan ...' is the memorable spelling of `sb-tune plan ...'.
+      (if (and (pair? argv) (string=? (car argv) "--plan"))
+          (apply execlp "sb-tune" "sb-tune" "plan" (cdr argv))
+          (apply execlp "sb-tune" "sb-tune" argv)))
     (lambda (key . args)
       (die "cannot run sb-tune (is it installed beside boom?): ~a"
            (if (pair? args) (car args) key)))))
