@@ -84,14 +84,22 @@ constexpr int kRegistryVersion = 5;
 // compile path (AOT cubin / NVRTC), the NVRTC version when the JIT is used, the
 // device-source hash and the candidate registry version. The workload
 // component is the head dim, GQA, KV dtype, mask kind (sliding window or
-// global) and a power-of-two bucket of the KV span a call can read. The query
-// count is not in any component: one kernel per shape class (run rule R1).
+// global), a power-of-two bucket of the KV span a call can read and a
+// power-of-two bucket of the query count. The query count is in the key
+// because the candidates' ordering depends on how many query tiles are live:
+// a decode step of one row and a prefill chunk of 512 rows are different
+// parallelism regimes, and a measurement made for one must not decide the
+// other. Splitting the class cannot change numerics -- every selectable
+// candidate is bit-identical to the reference (the neutrality test checks it)
+// -- so the bucket only costs one extra measurement per class.
 //
 // SONICBOOM_FATTN_FP_SIMULATE="capability=..;software=..;workload=.." replaces a
 // component in the key and the report only. Legality checks, compilation and
 // timing always use the real device and the real build, so the switch can
 // prove cache isolation but can never run a kernel the device cannot run.
-constexpr int kFingerprintVersion = 1;
+//
+// Version 2 added the query bucket to the workload component.
+constexpr int kFingerprintVersion = 2;
 
 // True when this head width / GQA has a candidate set.
 bool supported(int head_dim, int gqa);

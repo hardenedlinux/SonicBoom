@@ -527,11 +527,21 @@ unsigned span_bucket(uint64_t v) {
   return b;
 }
 
+// The query-count bucket. A prefill chunk is at most 4096 rows (larger prompts
+// are chunked by the caller), so the bucket saturates there and the class
+// count stays bounded. The bucket exists because the candidates' ordering
+// depends on how many query tiles run concurrently: one decode row and a
+// 512-row chunk are different regimes and must not share a measurement.
+unsigned query_bucket(int n) {
+  const unsigned b = span_bucket(n > 0 ? uint64_t(n) : 1);
+  return b > 4096u ? 4096u : b;
+}
+
 std::string workload_fingerprint(const Call& c) {
   char buf[96];
-  std::snprintf(buf, sizeof(buf), "hd%d-gqa%d-f16-%s-kv%u", c.head_dim, c.gqa,
-                c.window > 0 ? "swa" : "global",
-                span_bucket(kv_span_bound(c)));
+  std::snprintf(buf, sizeof(buf), "hd%d-gqa%d-f16-%s-kv%u-q%u", c.head_dim,
+                c.gqa, c.window > 0 ? "swa" : "global",
+                span_bucket(kv_span_bound(c)), query_bucket(c.n));
   std::string w = buf;
   // The schedule family is part of the workload: a record measured for the
   // row-owning kernel names one of its candidates and must never be read by a
@@ -767,6 +777,12 @@ bool append_file(const std::string& path, const std::string& text) {
 }
 
 std::string cache_root_dir() {
+  // A tune snapshot overrides the root, so a gate or a test that points
+  // SONICBOOM_TUNE_DIR at a snapshot also receives the fattn reports there
+  // instead of in the user's cache. (The candidate selection itself lives in
+  // the shared planner cache; see docs/fattn-autotune.md.)
+  if (const char* e = env("SONICBOOM_TUNE_DIR"); e != nullptr)
+    return std::string(e);
   if (const char* e = env("XDG_CACHE_HOME"); e != nullptr)
     return std::string(e) + "/sonicboom";
   if (const char* h = env("HOME"); h != nullptr)
