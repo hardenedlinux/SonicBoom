@@ -86,6 +86,15 @@ file(GLOB_RECURSE SONICBOOM_VOCAB_SOURCES CONFIGURE_DEPENDS
 file(GLOB_RECURSE SONICBOOM_QUANT_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/quant/*.cpp)
 
+# q8_1_cpu.cpp is the CPU mirror of the CUDA q8_1 gemv (mixed expert compute).
+# It must stay bit-identical to the device kernel, whose contractions are
+# written there as explicit std::fmaf calls; disabling fast-math and the host
+# compiler's contraction keeps any accidental plain `a*b+c` from fusing or
+# reordering behind our back.
+set_source_files_properties(
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/quant/q8_1_cpu.cpp
+  PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+
 # Transformer operator primitives (core/src/nn/). Pure C++23 float32 reference
 # kernels (RMSNorm, SiLU/GELU, RoPE, attention, …) for the native inference
 # path. No ggml, llama.cpp, MLIR, or device backend.

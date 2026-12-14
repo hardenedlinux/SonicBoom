@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +40,9 @@
 #include <vector>
 
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace sonicboom::planner::device {
 
@@ -49,6 +53,17 @@ constexpr uint64_t kAlignment = 256;
 uint64_t align_up(uint64_t n) {
   const uint64_t rem = n % kAlignment;
   return rem == 0 ? n : n + (kAlignment - rem);
+}
+
+// The host page size, for the page advice and the pinning spans. Used by both
+// the device and the host-only builds (file-mapped expert pages are advised
+// whether or not this process has a GPU).
+uintptr_t page_size() {
+  static const uintptr_t page = [] {
+    const long v = ::sysconf(_SC_PAGESIZE);
+    return v > 0 ? uintptr_t(v) : uintptr_t(4096);
+  }();
+  return page;
 }
 
 #ifdef SONICBOOM_USE_CUDA
@@ -271,14 +286,6 @@ struct HostRange {
 };
 std::map<uintptr_t, HostRange> g_host_ranges;  // keyed by begin, disjoint
 std::mutex g_host_mutex;
-
-uintptr_t page_size() {
-  static const uintptr_t page = [] {
-    const long v = ::sysconf(_SC_PAGESIZE);
-    return v > 0 ? uintptr_t(v) : uintptr_t(4096);
-  }();
-  return page;
-}
 
 // The pages a registration of [p, p + bytes) may claim: the data's outward
 // page rounding, clipped to the pages wholly inside the owning extent. False
@@ -712,6 +719,40 @@ void host_unregister_pages(const void* p, uint64_t bytes, const void* extent,
   }
 #else
   (void)p; (void)bytes; (void)extent; (void)extent_bytes;
+#endif
+}
+
+// The entirely-covered pages of [p, p + bytes): the outward edge pages are
+// excluded because they may belong to a neighbouring allocation.
+bool interior_page_span(const void* p, uint64_t bytes, uintptr_t& begin,
+                        uintptr_t& end) {
+  if (!p || bytes == 0) return false;
+  const uintptr_t pg = page_size();
+  const uintptr_t b = reinterpret_cast<uintptr_t>(p);
+  begin = (b + pg - 1) & ~(pg - 1);
+  end = (b + bytes) & ~(pg - 1);
+  return end > begin;
+}
+
+bool preload_mapped_pages(const void* p, uint64_t bytes) noexcept {
+#if defined(__linux__)
+  uintptr_t b = 0, e = 0;
+  if (!interior_page_span(p, bytes, b, e)) return false;
+  return ::madvise(std::bit_cast<void*>(b), e - b, MADV_WILLNEED) == 0;
+#else
+  (void)p; (void)bytes;
+  return false;
+#endif
+}
+
+bool release_mapped_pages(const void* p, uint64_t bytes) noexcept {
+#if defined(__linux__)
+  uintptr_t b = 0, e = 0;
+  if (!interior_page_span(p, bytes, b, e)) return false;
+  return ::madvise(std::bit_cast<void*>(b), e - b, MADV_DONTNEED) == 0;
+#else
+  (void)p; (void)bytes;
+  return false;
 #endif
 }
 

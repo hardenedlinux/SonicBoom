@@ -135,6 +135,35 @@ bool moe_experts_dev(const float* x, const int64_t* ids_host,
                      void* stream = nullptr,
                      const uint64_t* entry_events = nullptr);
 
+// --- split decode form (CPU/GPU bit-exact expert compute) -------------------
+//
+// The decode PerRow path is these two calls with every entry's slot >= 0:
+// moe_experts_decode runs the entries the pool placed on the device into the
+// per-entry buffer ([rows, k, d], entry idx = r*k+j), and moe_weighted_sum_dev
+// then applies the j-ascending weighted sum over all of them. A caller that
+// computes an entry on the host fills that entry's d floats in the same buffer
+// before the weighted sum (its kernel launches and host math then overlap, and
+// the result joins in the same ascending-j order as a device entry). Entries
+// with slot < 0 are skipped here and left untouched.
+// The activation step alone: h = act(gate) * up over n elements. A caller that
+// computed an entry's gate/up projections on the host (SONICBOOM_EXPERT_CPU)
+// runs this kernel on them, because the host cannot reproduce the device's expf
+// bit for bit; it then continues with the down projection on the host.
+bool moe_act_mul_dev(const float* gate, const float* up, float* h, uint64_t n,
+                     MoeActivation activation, void* stream = nullptr);
+
+float* moe_decode_out(uint64_t rows, uint64_t k, uint64_t d);
+bool moe_experts_decode(const float* x, const int64_t* ids_host,
+                        const int32_t* slots_host,
+                        const MoeExpertWeights& experts,
+                        MoeActivation activation, float* out, uint64_t rows,
+                        uint64_t k, uint64_t d, const MoeExpertPool& pool,
+                        void* stream = nullptr,
+                        const uint64_t* entry_events = nullptr);
+bool moe_weighted_sum_dev(const float* out, const float* weights_dev, float* y,
+                          uint64_t rows, uint64_t k, uint64_t d,
+                          void* stream = nullptr);
+
 // Drop the MoE kernel scratch buffers (live slots and any retired because a CUDA
 // graph capture had their pointers baked in). A no-op while a capture is live;
 // called when the last model goes away.

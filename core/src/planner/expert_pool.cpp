@@ -17,6 +17,7 @@
 #include "expert_pool.h"
 
 #include "device_pool.h"
+#include "memory_budget.h"
 
 #ifdef SONICBOOM_USE_CUDA
 #include "../nn/cuda_stream.h"
@@ -34,6 +35,7 @@
 #include <string_view>
 #include <utility>
 
+#include <sys/resource.h>
 #include <unistd.h>
 
 namespace sonicboom::planner {
@@ -48,6 +50,111 @@ uint64_t align_up(uint64_t n) {
   const uint64_t rem = n % kSlotAlignment;
   return rem == 0 ? n : n + (kSlotAlignment - rem);
 }
+
+// Round 31 Part 4: a small deterministic max-flow, used by the placement
+// solver's graph cut. One block's graph has one node per expert plus a source
+// and a sink; the capacities are the unary device/host costs and the Potts
+// join penalties. Edge insertion order is the expert key order, so the chosen
+// cut is a function of the statistics alone.
+class MaxFlow {
+ public:
+  explicit MaxFlow(size_t n) : n_(n), g_(n) {}
+
+  void add_edge(int u, int v, double c) {
+    add(u, v, c);
+    add(v, u, 0.0);
+  }
+  // A Potts term: cut in either direction, so both residual halves start with
+  // the capacity.
+  void add_pair(int u, int v, double c) {
+    add(u, v, c);
+    add(v, u, c);
+  }
+
+  double run(int s, int t) {
+    double flow = 0.0;
+    for (;;) {
+      level_.assign(n_, -1);
+      std::vector<int> q;
+      q.push_back(s);
+      level_[size_t(s)] = 0;
+      for (size_t h = 0; h < q.size(); ++h) {
+        const int u = q[h];
+        for (int id : g_[size_t(u)]) {
+          const Edge& e = edges_[size_t(id)];
+          if (e.cap > kEps && level_[size_t(e.to)] < 0) {
+            level_[size_t(e.to)] = level_[size_t(u)] + 1;
+            q.push_back(e.to);
+          }
+        }
+      }
+      if (level_[size_t(t)] < 0) break;
+      it_.assign(n_, 0);
+      for (;;) {
+        const double f = dfs(s, t, 1.0e300);
+        if (f <= kEps) break;
+        flow += f;
+      }
+    }
+    return flow;
+  }
+
+  // The source side of the minimum cut: nodes reachable from `s` over edges
+  // with residual capacity.
+  std::vector<char> source_side(int s) const {
+    std::vector<char> seen(n_, 0);
+    std::vector<int> q;
+    q.push_back(s);
+    seen[size_t(s)] = 1;
+    for (size_t h = 0; h < q.size(); ++h) {
+      const int u = q[h];
+      for (int id : g_[size_t(u)]) {
+        const Edge& e = edges_[size_t(id)];
+        if (e.cap > kEps && !seen[size_t(e.to)]) {
+          seen[size_t(e.to)] = 1;
+          q.push_back(e.to);
+        }
+      }
+    }
+    return seen;
+  }
+
+ private:
+  struct Edge {
+    int to;
+    double cap;
+  };
+  static constexpr double kEps = 1.0e-12;
+
+  void add(int u, int v, double c) {
+    g_[size_t(u)].push_back(int(edges_.size()));
+    edges_.push_back({v, c});
+  }
+
+  double dfs(int u, int t, double f) {
+    if (u == t) return f;
+    int& i = it_[size_t(u)];
+    for (; i < int(g_[size_t(u)].size()); ++i) {
+      const int id = g_[size_t(u)][size_t(i)];
+      Edge& e = edges_[size_t(id)];
+      if (e.cap <= kEps || level_[size_t(e.to)] != level_[size_t(u)] + 1)
+        continue;
+      const double d = dfs(e.to, t, std::min(f, e.cap));
+      if (d > kEps) {
+        e.cap -= d;
+        edges_[size_t(id) ^ 1].cap += d;
+        return d;
+      }
+    }
+    return 0.0;
+  }
+
+  size_t n_;
+  std::vector<std::vector<int>> g_;
+  std::vector<Edge> edges_;
+  std::vector<int> level_;
+  std::vector<int> it_;
+};
 
 // The expert views of one block are the three stacked tensors split per
 // expert; they must agree on the expert count and each be a usable quantized
@@ -65,57 +172,23 @@ uint32_t block_experts(const model::BlockWeights& block, uint32_t layer) {
   return n > UINT32_MAX ? 0 : uint32_t(n);
 }
 
-uint64_t span_bytes(std::span<const float> s) {
-  return uint64_t(s.size()) * sizeof(float);
-}
-
-uint64_t span_bytes(std::span<const uint16_t> s) {
-  return uint64_t(s.size()) * sizeof(uint16_t);
-}
-
-uint64_t tensor_bytes(const quant::QuantizedTensor& t) {
-  return t.valid() ? t.byte_size() : 0;
-}
-
-// Bytes of every weight the model keeps outside the routed experts. The
-// device copy of a non-expert weight is paid lazily on top of the pool, so it
-// is reserved up front (design §9).
-uint64_t non_expert_bytes(const model::Gemma4Weights& weights) {
-  uint64_t n = tensor_bytes(weights.token_embd) +
-               tensor_bytes(weights.per_layer_token_embd) +
-               tensor_bytes(weights.output) +
-               span_bytes(weights.per_layer_proj_norm) +
-               span_bytes(weights.per_layer_model_proj) +
-               span_bytes(weights.output_norm) +
-               span_bytes(weights.rope_freqs);
-  for (const model::BlockWeights& b : weights.blocks) {
-    n += span_bytes(b.attn_norm) + span_bytes(b.ffn_norm) +
-         span_bytes(b.attn_q_norm) + span_bytes(b.attn_k_norm) +
-         span_bytes(b.post_attention_norm) + span_bytes(b.post_ffw_norm) +
-         span_bytes(b.post_norm) + span_bytes(b.attn_q_bias) +
-         span_bytes(b.attn_k_bias) + span_bytes(b.attn_v_bias) +
-         span_bytes(b.attn_output_bias) + span_bytes(b.inp_gate) +
-         span_bytes(b.proj) + span_bytes(b.layer_output_scale) +
-         span_bytes(b.expert_router_f32) + span_bytes(b.shared_gate_in) +
-         span_bytes(b.gdn_qkv_f32) + span_bytes(b.gdn_gate_f32) +
-         span_bytes(b.gdn_beta_f32) + span_bytes(b.gdn_alpha_f32) +
-         span_bytes(b.gdn_out_f32) + span_bytes(b.gdn_conv) +
-         span_bytes(b.gdn_dt) + span_bytes(b.gdn_a) + span_bytes(b.gdn_norm);
-    n += tensor_bytes(b.attn_q) + tensor_bytes(b.attn_k) +
-         tensor_bytes(b.attn_v) + tensor_bytes(b.attn_output) +
-         tensor_bytes(b.ffn_gate) + tensor_bytes(b.ffn_up) +
-         tensor_bytes(b.ffn_down) + tensor_bytes(b.expert_router) +
-         tensor_bytes(b.shared_gate) + tensor_bytes(b.shared_up) +
-         tensor_bytes(b.shared_down) + tensor_bytes(b.gdn_qkv) +
-         tensor_bytes(b.gdn_gate) + tensor_bytes(b.gdn_beta) +
-         tensor_bytes(b.gdn_alpha) + tensor_bytes(b.gdn_out);
-  }
-  return n;
-}
-
 bool stats_enabled() {
   const char* env = std::getenv("SONICBOOM_EXPERT_STATS");
   return env && *env && std::strcmp(env, "0") != 0;
+}
+
+// Host page faults at pool creation, so the at-exit report can say how many
+// the streaming model's host reads cost. Major faults are the ones that went
+// to storage; a file-mapped model that fits the page cache should show none
+// after the first pass.
+uint64_t g_majflt_at_start = 0;
+uint64_t g_minflt_at_start = 0;
+
+void note_host_faults_at_start() {
+  struct rusage ru {};
+  if (::getrusage(RUSAGE_SELF, &ru) != 0) return;
+  g_majflt_at_start = uint64_t(ru.ru_majflt);
+  g_minflt_at_start = uint64_t(ru.ru_minflt);
 }
 
 // SONICBOOM_MOE_PREFETCH=on gives the pool a second staging pipeline and makes
@@ -141,6 +214,53 @@ bool overlap_on() {
   const char* env = std::getenv("SONICBOOM_EXPERT_OVERLAP");
   if (!env || !*env) return true;
   return std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0;
+}
+
+// Host pinning mode (SONICBOOM_EXPERT_PIN). "ring" (default) keeps the routed
+// experts in the loader's storage -- for a memory-mapped GGUF, unpinned
+// read-only file pages -- and streams every miss through the staging ring;
+// "full" pins them in place for direct DMA (the pre-round-31 behaviour).
+// Returns an error for any other value.
+std::expected<ExpertPool::HostPin, std::string> host_pin_mode() {
+  const char* env = std::getenv("SONICBOOM_EXPERT_PIN");
+  if (!env || !*env || std::strcmp(env, "ring") == 0)
+    return ExpertPool::HostPin::Ring;
+  if (std::strcmp(env, "full") == 0) return ExpertPool::HostPin::Full;
+  return std::unexpected(
+      std::string("expert pool: SONICBOOM_EXPERT_PIN is not \"ring\" or "
+                  "\"full\": ") +
+      env);
+}
+
+// The staging ring's size. SONICBOOM_STAGE_RING_MB names it in MiB; the older
+// SONICBOOM_EXPERT_STAGE_KB test/tuning hook still overrides. The default is
+// 128 MiB in ring mode (a pinned ring large enough to hold several nodes'
+// misses); full mode keeps the pre-round-31 16 MiB, which only serves ranges
+// the driver refused to pin.
+std::expected<uint64_t, std::string> staging_bytes(ExpertPool::HostPin pin) {
+  if (const char* kb_env = std::getenv("SONICBOOM_EXPERT_STAGE_KB");
+      kb_env && *kb_env) {
+    char* end = nullptr;
+    const unsigned long long kb = std::strtoull(kb_env, &end, 10);
+    if (end == kb_env || *end != '\0' || kb == 0)
+      return std::unexpected(
+          std::string("expert pool: SONICBOOM_EXPERT_STAGE_KB is not a "
+                      "positive size in KiB: ") +
+          kb_env);
+    return uint64_t(kb) * 1024ull;
+  }
+  if (const char* mb_env = std::getenv("SONICBOOM_STAGE_RING_MB");
+      mb_env && *mb_env) {
+    char* end = nullptr;
+    const unsigned long long mb = std::strtoull(mb_env, &end, 10);
+    if (end == mb_env || *end != '\0' || mb == 0)
+      return std::unexpected(
+          std::string("expert pool: SONICBOOM_STAGE_RING_MB is not a "
+                      "positive size in MiB: ") +
+          mb_env);
+    return uint64_t(mb) << 20;
+  }
+  return pin == ExpertPool::HostPin::Ring ? (128ull << 20) : (16ull << 20);
 }
 
 // The pinned-region share (SONICBOOM_EXPERT_PIN_FRAC), a fraction in [0, 1);
@@ -314,12 +434,29 @@ void print_stats_at_exit() {
                  static_cast<unsigned long long>(s.pin_calls),
                  static_cast<unsigned long long>(snap.pinned),
                  static_cast<unsigned long long>(s.pin_bytes));
+  if (s.placed_resident + s.placed_upload + s.placed_cpu != 0)
+    std::fprintf(stderr,
+                 "expert placement: resident=%llu upload=%llu cpu=%llu "
+                 "solve_us=%llu\n",
+                 static_cast<unsigned long long>(s.placed_resident),
+                 static_cast<unsigned long long>(s.placed_upload),
+                 static_cast<unsigned long long>(s.placed_cpu),
+                 static_cast<unsigned long long>(s.solve_us));
   std::fprintf(stderr,
                "expert stats: select=%.6f s experts=%.6f s route=%.6f s "
                "fetch_nodes=%llu fetch_expected=%.6f s\n",
                t.select_s, t.experts_s, t.route_s,
                static_cast<unsigned long long>(t.fetch_nodes),
                t.fetch_expected_s);
+  struct rusage ru {};
+  if (::getrusage(RUSAGE_SELF, &ru) == 0)
+    std::fprintf(stderr,
+                 "expert host faults since pool creation: major=%llu "
+                 "minor=%llu\n",
+                 static_cast<unsigned long long>(
+                     uint64_t(ru.ru_majflt) - g_majflt_at_start),
+                 static_cast<unsigned long long>(
+                     uint64_t(ru.ru_minflt) - g_minflt_at_start));
 }
 
 } // namespace
@@ -434,28 +571,24 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
     if (!device::free_bytes(&free_mem))
       return std::unexpected(
           std::string("expert pool: cannot read the free device memory"));
-    const uint64_t reserved = 1024ull * 1024ull * 1024ull;
-    non_expert = non_expert_bytes(weights);
-    pool_bytes =
-        free_mem > reserved + non_expert ? free_mem - reserved - non_expert : 0;
-    // The default must cover every expert one block can select at once: when
-    // the free memory beyond the margin does not reach that floor, the floor
-    // comes out of the margin. What one block needs is not a preference.
-    pool_bytes = std::max(pool_bytes, slot_bytes * max_experts);
-    // The spec verify runtime is built lazily for a routed-expert model (the
-    // recipe cannot be warmed at load) and takes its device memory after the
-    // pool is sized. Left unreserved, a spec-off process provisioned a larger
-    // pool than a spec-auto one -- the two arms then ran different caches
-    // (the r27 codeedit cell: 1856 slots against 1792). Reserve one 64-slot
-    // block for it up front, whether or not spec runs, so both arms size the
-    // default pool from the same figure. An explicit SONICBOOM_EXPERT_POOL_MB
-    // names the size and takes no reserve.
-    constexpr uint64_t kVerifyReserveSlots = 64;
-    const uint64_t verify_reserve = slot_bytes * kVerifyReserveSlots;
-    if (pool_bytes > verify_reserve) pool_bytes -= verify_reserve;
-    // The reserve comes out of the margin first; on a card too small for that,
-    // the floor still wins (the reserve is a best-effort, the floor is not).
-    pool_bytes = std::max(pool_bytes, slot_bytes * max_experts);
+    non_expert = non_expert_weight_bytes(weights);
+    // One planner owns the budget (memory_budget.h): tier 1 is the non-expert
+    // weights plus the margin, tier 2 reserves one 64-slot verify block (so a
+    // spec-off and a spec-auto process size the pool alike), and the pool gets
+    // the rest. An explicit SONICBOOM_EXPERT_POOL_MB names its size instead and
+    // takes no reserve. The KV set and the prefill chunk are reserved when a
+    // session opens; this is the plan as it stands at load.
+    LlmMemoryInputs budget;
+    budget.free_bytes = free_mem;
+    budget.non_expert_bytes = non_expert;
+    budget.verify_bytes = slot_bytes * kExpertPoolBlockSlots;
+    budget.slot_bytes = slot_bytes;
+    budget.max_experts_per_block = max_experts;
+    budget.total_expert_keys = pool->total_keys_;
+    budget.chunk_pref = 0;  // no session yet: tier 3 is reserved at open
+    const LlmMemoryPlan plan = plan_llm_memory(budget);
+    pool_bytes = plan.tier4_bytes;
+    std::fputs(plan.text.c_str(), stderr);
   }
 
   // Whole-model residency: when the budget the card can spare beyond the
@@ -562,6 +695,18 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   pool->slot_of_.assign(pool->total_keys_, -1);
   pool->uses_.assign(pool->total_keys_, 0);
   pool->prefetched_.assign(pool->total_keys_, 0);
+  // Round 31 Part 4: the placement solver follows SONICBOOM_EXPERT_CPU=auto
+  // (the backend's host-compute switch). Its statistics and labels exist only
+  // then. A fully resident pool never streams, so it needs no placement.
+  if (!pool->resident_) {
+    if (const char* cpu_env = std::getenv("SONICBOOM_EXPERT_CPU");
+        cpu_env && std::strcmp(cpu_env, "auto") == 0) {
+      pool->placement_enabled_ = true;
+      pool->label_.assign(pool->total_keys_, 0);  // all Upload
+      pool->act_count_.assign(pool->total_keys_, 0);
+      pool->act_rate_.assign(pool->total_keys_, 0.0);
+    }
+  }
   device::PurposeScope purpose("expert-pool");
   pool->handles_[kGate] = device::acquire(pool->n_slots_ * pool->stride_[kGate]);
   pool->handles_[kUp] = device::acquire(pool->n_slots_ * pool->stride_[kUp]);
@@ -583,21 +728,16 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
             std::string("expert pool: cannot zero the pool arrays"));
     }
 
-  // The pinned staging pipeline. A failed creation is not fatal: select()
-  // falls back to the synchronous pageable copy.
-  uint64_t stage_bytes = 16ull << 20;
-  if (const char* kb_env = std::getenv("SONICBOOM_EXPERT_STAGE_KB");
-      kb_env && *kb_env) {
-    char* end = nullptr;
-    const unsigned long long kb = std::strtoull(kb_env, &end, 10);
-    if (end == kb_env || *end != '\0' || kb == 0)
-      return std::unexpected(
-          std::string("expert pool: SONICBOOM_EXPERT_STAGE_KB is not a "
-                      "positive size in KiB: ") +
-          kb_env);
-    stage_bytes = uint64_t(kb) * 1024ull;
-  }
-  pool->staging_ = device::staging_create(stage_bytes);
+  // Where the host bytes live (SONICBOOM_EXPERT_PIN) and the size of the
+  // staging ring. Both are resolved once, at creation, so no request boundary
+  // allocates. A failed staging creation is not fatal: select() falls back to
+  // the synchronous pageable copy.
+  auto pin_mode = host_pin_mode();
+  if (!pin_mode) return std::unexpected(pin_mode.error());
+  pool->host_pin_ = *pin_mode;
+  auto stage_bytes = staging_bytes(pool->host_pin_);
+  if (!stage_bytes) return std::unexpected(stage_bytes.error());
+  pool->staging_ = device::staging_create(*stage_bytes);
   if (!pool->staging_ && stats_enabled())
     std::fprintf(stderr,
                  "expert pool: pinned staging unavailable, uploads stay "
@@ -630,10 +770,15 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   }
 
   if (stats_enabled())
-    std::fprintf(stderr, "expert pool: %llu slots x %llu bytes, %llu MiB\n",
+    std::fprintf(stderr,
+                 "expert pool: %llu slots x %llu bytes, %llu MiB; host pin %s, "
+                 "staging ring %llu MiB\n",
                  static_cast<unsigned long long>(pool->n_slots_),
                  static_cast<unsigned long long>(slot_bytes),
-                 static_cast<unsigned long long>(pool_bytes >> 20));
+                 static_cast<unsigned long long>(pool_bytes >> 20),
+                 pool->host_pin_ == HostPin::Full ? "full" : "ring",
+                 static_cast<unsigned long long>(*stage_bytes >> 20));
+  note_host_faults_at_start();
   pool->register_host_experts();
   // A resident pool is complete before it is handed out: every block that
   // selects its experts finds them in their own slot, so select() issues no
@@ -665,10 +810,13 @@ std::expected<void, std::string> ExpertPool::preload_all() {
         const quant::QuantizedTensor& t = *role_tensors[role];
         const uint64_t bytes = t.byte_size();
         const uint64_t base = handles_[role] + uint64_t(key) * stride_[role];
+        const bool advise = t.file_backed() && host_pin_ == HostPin::Ring;
+        if (advise) (void)device::preload_mapped_pages(t.data().data(), bytes);
         if (!put(t.data().data(), base, bytes))
           return std::unexpected(
               std::string("expert pool: cannot copy an expert into the "
                           "resident pool"));
+        if (advise) (void)device::release_mapped_pages(t.data().data(), bytes);
         const uint64_t tail = stride_[role] - bytes;
         if (tail > 0 && !put(zeros, base + bytes, tail))
           return std::unexpected(
@@ -690,6 +838,9 @@ std::expected<void, std::string> ExpertPool::preload_all() {
 }
 
 void ExpertPool::register_host_experts() {
+  // The ring is the default: the experts stay unpinned in the loader's
+  // storage (a mapped file's read-only pages), so there is nothing to register.
+  if (host_pin_ != HostPin::Full) return;
   // Off with SONICBOOM_EXPERT_DIRECT_DMA=0; the staged path is unchanged.
   const char* env = std::getenv("SONICBOOM_EXPERT_DIRECT_DMA");
   if (env && *env &&
@@ -836,6 +987,231 @@ void ExpertPool::note_routing(BlockInfo& b, std::span<const int64_t> ids,
   }
 }
 
+void ExpertPool::note_placement(uint32_t block, std::span<const int64_t> ids,
+                                uint32_t rows) {
+  const BlockInfo& info =
+      block < blocks_.size() ? blocks_[size_t(block)] : BlockInfo{};
+  if (info.experts == 0 || rows == 0 || rows > 64) return;
+  if (ids.size() % rows != 0 || ids.empty()) return;
+  const size_t used = ids.size() / rows;
+  ++placement_nodes_;
+  std::vector<int64_t> row_ids;
+  row_ids.reserve(used);
+  for (uint32_t r = 0; r < rows; ++r) {
+    row_ids.clear();
+    for (size_t j = 0; j < used; ++j) {
+      const int64_t id = ids[size_t(r) * used + j];
+      if (id < 0 || uint64_t(id) >= info.experts) continue;
+      if (std::find(row_ids.begin(), row_ids.end(), id) == row_ids.end())
+        row_ids.push_back(id);
+    }
+    for (int64_t id : row_ids)
+      ++act_count_[size_t(info.key_base) + size_t(id)];
+    // The pairwise co-activation of one node: every unordered pair of distinct
+    // experts the node selected. Recorded per node, so a hot pair's weight is
+    // the fraction of nodes that selected both.
+    for (size_t a = 0; a < row_ids.size(); ++a) {
+      for (size_t b = a + 1; b < row_ids.size(); ++b) {
+        const int64_t lo = std::min(row_ids[a], row_ids[b]);
+        const int64_t hi = std::max(row_ids[a], row_ids[b]);
+        const uint64_t key = ((uint64_t(info.key_base) + uint64_t(lo)) << 32) |
+                             (uint64_t(info.key_base) + uint64_t(hi));
+        ++pair_count_[key];
+      }
+    }
+  }
+}
+
+void ExpertPool::solve_placement() {
+  if (!placement_enabled_ || blocks_.empty()) return;
+  if (placement_nodes_ == 0 && pair_rate_.empty()) return;
+  const auto t0 = std::chrono::steady_clock::now();
+
+  // Fold this request's counts into the two EWMAs (alpha 0.25 per boundary).
+  // Unobserved keys and pairs decay; the update of one entry never depends on
+  // another, so the maps' iteration order cannot change a value.
+  constexpr double kAlpha = 0.25;
+  const double n = double(std::max<uint64_t>(1, placement_nodes_));
+  for (size_t key = 0; key < act_rate_.size(); ++key) {
+    act_rate_[key] *= 1.0 - kAlpha;
+    if (act_count_[key] > 0)
+      act_rate_[key] += kAlpha * double(act_count_[key]) / n;
+    act_count_[key] = 0;
+  }
+  for (auto& entry : pair_rate_) entry.second *= 1.0 - kAlpha;
+  for (const auto& entry : pair_count_)
+    pair_rate_[entry.first] += kAlpha * double(entry.second) / n;
+  pair_count_.clear();
+  placement_nodes_ = 0;
+  // A pair unselected for ~40 boundaries is noise; drop it so the map (and the
+  // solver's edge list) stays bounded by the routes actually seen.
+  for (auto it = pair_rate_.begin(); it != pair_rate_.end();) {
+    if (it->second < 1.0e-5)
+      it = pair_rate_.erase(it);
+    else
+      ++it;
+  }
+
+  // Fixed tier constants: the link and host-RAM effective bandwidths and the
+  // per-copy latency. They are machine properties, not measurements of this
+  // run, so the same routing history labels the same way; no runtime timing
+  // enters the solve (its duration is reported, never read).
+  constexpr double kLinkBytesPerS = 12.0e9;
+  constexpr double kHostBytesPerS = 20.0e9;
+  constexpr double kLinkLatencyS = 20.0e-6;
+  constexpr double kHostLatencyS = 15.0e-6;
+  constexpr double kJoinPenaltyS = 15.0e-6;
+  // Cache miss rate excluding the entries a host label itself left out (those
+  // are misses the CPU label caused, not evidence of a too-small pool).
+  uint64_t pool_misses =
+      stats_.misses > stats_.cpu_misses ? stats_.misses - stats_.cpu_misses : 0;
+  const uint64_t pool_entries = stats_.hits + pool_misses;
+  const double miss_rate =
+      pool_entries == 0 ? 1.0
+                        : double(pool_misses) / double(pool_entries);
+  const double slot_bytes = double(total_slot_bytes());
+
+  // Pair edges, in ascending key order (deterministic construction order).
+  std::vector<std::pair<uint64_t, double>> pairs;
+  pairs.reserve(pair_rate_.size());
+  for (const auto& entry : pair_rate_) pairs.push_back(entry);
+  std::sort(pairs.begin(), pairs.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  // The block a global key belongs to. The blocks' key bases ascend with the
+  // block index, so the upper bound finds it.
+  auto block_of = [this](uint64_t key) -> const BlockInfo* {
+    size_t lo = 0, hi = blocks_.size();
+    while (lo < hi) {
+      const size_t mid = (lo + hi) / 2;
+      if (uint64_t(blocks_[mid].key_base) <= key)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    if (lo == 0) return nullptr;
+    const BlockInfo& info = blocks_[lo - 1];
+    if (key >= uint64_t(info.key_base) + info.experts) return nullptr;
+    return &info;
+  };
+
+  std::vector<uint8_t> next(total_keys_, uint8_t(Placement::Upload));
+  const double gpu_per_activation =
+      miss_rate * (slot_bytes / kLinkBytesPerS + kLinkLatencyS);
+  const double cpu_per_activation =
+      slot_bytes / kHostBytesPerS + kHostLatencyS;
+  // The graph cut is per block: the join penalty only exists between experts
+  // of the same routed block (one node selects all of them).
+  size_t pair_i = 0;
+  for (uint32_t b = 0; b < blocks_.size(); ++b) {
+    const BlockInfo& info = blocks_[b];
+    if (info.experts == 0) continue;
+    const int experts = int(info.experts);
+    const int source = experts;
+    const int sink = experts + 1;
+    MaxFlow flow(size_t(experts) + 2);
+    for (int e = 0; e < experts; ++e) {
+      const size_t key = size_t(info.key_base) + size_t(e);
+      const double a = act_rate_[key];
+      // Source side is the device, sink side the host. The edge cut when the
+      // node sits on the host is the host cost; the edge cut when it sits on
+      // the device is the on-demand upload cost.
+      flow.add_edge(source, e, a * cpu_per_activation);
+      flow.add_edge(e, sink, a * gpu_per_activation);
+    }
+    // Pairs of this block are contiguous in the sorted list.
+    size_t j = pair_i;
+    while (j < pairs.size()) {
+      const BlockInfo* pb = block_of(pairs[j].first >> 32);
+      if (pb == nullptr) {
+        ++j;
+        continue;
+      }
+      if (pb != &info) {
+        if (pb > &info) break;
+        ++j;
+        continue;
+      }
+      const int lo = int((pairs[j].first >> 32) - info.key_base);
+      const int hi = int((pairs[j].first & 0xffffffffu) - info.key_base);
+      if (lo >= 0 && lo < experts && hi >= 0 && hi < experts && lo != hi)
+        flow.add_pair(lo, hi, pairs[j].second * kJoinPenaltyS);
+      ++j;
+    }
+    pair_i = j;
+    flow.run(source, sink);
+    const std::vector<char> side = flow.source_side(source);
+    for (int e = 0; e < experts; ++e) {
+      if (!side[size_t(e)])
+        next[size_t(info.key_base) + size_t(e)] = uint8_t(Placement::Cpu);
+    }
+  }
+
+  // Resident promotion: of the device-labelled experts, the ones whose
+  // activations save the most bytes become the pinned set, up to the reserved
+  // capacity (the cache region still holds a whole block's selection).
+  const uint64_t cap =
+      n_slots_ > max_experts_ ? n_slots_ - max_experts_ : 0;
+  std::vector<std::pair<double, uint64_t>> ranked;
+  ranked.reserve(total_keys_);
+  for (uint64_t key = 0; key < total_keys_; ++key)
+    if (next[size_t(key)] != uint8_t(Placement::Cpu) && act_rate_[size_t(key)] > 0.0)
+      ranked.push_back({act_rate_[size_t(key)], key});
+  std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+    return a.first != b.first ? a.first > b.first : a.second < b.second;
+  });
+  uint64_t resident = 0;
+  for (const auto& r : ranked) {
+    if (resident >= cap) break;
+    next[size_t(r.second)] = uint8_t(Placement::Resident);
+    ++resident;
+  }
+  const uint64_t old_pin = pin_slots_;
+  pin_slots_ = resident;
+  if (pin_slots_ < old_pin)
+    for (uint64_t s = pin_slots_; s < old_pin && s < pinned_.size(); ++s)
+      pinned_[size_t(s)] = 0;
+
+  label_ = std::move(next);
+  stats_.placed_resident = resident;
+  stats_.placed_upload = 0;
+  stats_.placed_cpu = 0;
+  for (uint8_t v : label_) {
+    if (v == uint8_t(Placement::Cpu)) ++stats_.placed_cpu;
+    else if (v == uint8_t(Placement::Upload)) ++stats_.placed_upload;
+  }
+  const auto dt = std::chrono::duration<double>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+  stats_.solve_us = uint64_t(dt * 1.0e6);
+  if (stats_enabled())
+    std::fprintf(stderr,
+                 "placement: resident=%llu upload=%llu cpu=%llu miss_rate=%.3f "
+                 "solve=%.1fms\n",
+                 static_cast<unsigned long long>(stats_.placed_resident),
+                 static_cast<unsigned long long>(stats_.placed_upload),
+                 static_cast<unsigned long long>(stats_.placed_cpu), miss_rate,
+                 dt * 1.0e3);
+}
+
+void ExpertPool::cpu_mask(uint32_t block, std::span<const int64_t> ids,
+                          std::vector<uint8_t>& mask) const {
+  mask.clear();
+  if (!placement_enabled_ || ids.empty()) return;
+  std::lock_guard<std::mutex> lk(mutex_);
+  const BlockInfo& info =
+      block < blocks_.size() ? blocks_[size_t(block)] : BlockInfo{};
+  if (info.experts == 0 || label_.empty()) return;
+  int64_t max_id = -1;
+  for (int64_t id : ids) max_id = std::max(max_id, id);
+  if (max_id < 0) return;
+  mask.assign(size_t(max_id) + 1, 0);
+  for (int64_t id : ids) {
+    if (id < 0 || uint64_t(id) >= info.experts) continue;
+    if (label_[size_t(info.key_base) + size_t(id)] == uint8_t(Placement::Cpu))
+      mask[size_t(id)] = 1;
+  }
+}
+
 ExpertPool::Routing ExpertPool::routing() const {
   std::lock_guard<std::mutex> lk(mutex_);
   Routing out;
@@ -888,7 +1264,7 @@ void ExpertPool::collect_upload_samples() {
 
 std::expected<void, std::string> ExpertPool::select(
     uint32_t block, std::span<const int64_t> ids, bool upload_misses,
-    bool defer_wait, uint32_t rows) {
+    bool defer_wait, uint32_t rows, std::span<const uint8_t> cpu_experts) {
   std::lock_guard<std::mutex> lk(mutex_);
   // Read any completion-timed sample an earlier node left; this is the lazy
   // read that turns its event span into a bandwidth sample.
@@ -1014,6 +1390,14 @@ std::expected<void, std::string> ExpertPool::select(
   uint32_t node_hits = 0;
   for (size_t j = 0; j < ids.size(); ++j) {
     const int64_t key = int64_t(info.key_base) + ids[j];
+    // A placement label of host compute: no slot, no copy, no eviction.
+    if (ids[j] < int64_t(cpu_experts.size()) && cpu_experts[size_t(ids[j])]) {
+      sel_host_[j] = -1;
+      ++stats_.misses;
+      ++stats_.cpu_misses;
+      ++misses_since_boundary_;
+      continue;
+    }
     int32_t slot = slot_of_[key];
     if (slot >= 0) {
       ++stats_.hits;
@@ -1069,11 +1453,19 @@ std::expected<void, std::string> ExpertPool::select(
         const quant::QuantizedTensor& t = *role_tensors[role];
         const uint64_t bytes = t.byte_size();
         const uint64_t base = handles_[role] + uint64_t(victim) * stride_[role];
+        // A mapped expert's bytes are read through the ring and then dropped:
+        // the resident set is the pool's working set, not the whole file. A
+        // mapped page fault would do this anyway; preload lets the kernel read
+        // ahead, and release keeps later nodes from paying for the copies a
+        // previous one made.
+        const bool advise = t.file_backed() && host_pin_ == HostPin::Ring;
+        if (advise) (void)device::preload_mapped_pages(t.data().data(), bytes);
         if (!put(t.data().data(), base, bytes)) {
           owner_[victim] = -1;
           return std::unexpected(
               "expert pool: cannot copy an expert matrix to the device");
         }
+        if (advise) (void)device::release_mapped_pages(t.data().data(), bytes);
         // Keep the kernel's read-ahead tail zero.
         const uint64_t tail = stride_[role] - bytes;
         if (tail > 0) {
@@ -1137,6 +1529,7 @@ std::expected<void, std::string> ExpertPool::select(
   // The gate's routing summary: this node's experts and how many of its
   // entries found theirs resident. Bookkeeping only; residency is unchanged.
   note_routing(blocks_[block], ids, node_hits, rows);
+  if (placement_enabled_) note_placement(block, ids, rows);
   // Upload throughput, for the gate's byte term: only calls that moved bytes
   // are samples (a fully resident node says nothing about bandwidth). The bytes
   // go to the node's completion-timed sample, booked when a later select() sees
@@ -1256,9 +1649,14 @@ std::expected<void, std::string> ExpertPool::prefetch(
       const quant::QuantizedTensor& t = *role_tensors[role];
       const uint64_t bytes = t.byte_size();
       const uint64_t base = handles_[role] + uint64_t(slot) * stride_[role];
+      // Read the mapped bytes ahead (this is the layer that predicts them) and
+      // drop them again once the ring has them.
+      const bool advise = t.file_backed() && host_pin_ == HostPin::Ring;
+      if (advise) (void)device::preload_mapped_pages(t.data().data(), bytes);
       if (!device::staging_upload(prefetch_staging_, t.data().data(), base,
                                   bytes))
         return fail("cannot copy a predicted expert to the device");
+      if (advise) (void)device::release_mapped_pages(t.data().data(), bytes);
       const uint64_t tail = stride_[role] - bytes;
       if (tail > 0) {
         static const std::byte zeros[kSlotAlignment] = {};
@@ -1274,6 +1672,12 @@ std::expected<void, std::string> ExpertPool::prefetch(
     stamp_[slot] = stats_.nodes;
     prefetched_[size_t(key)] = 1;
     ++stats_.prefetch_uploads;
+    // A prefetched key is a key the working set needed brought in, whether the
+    // copy happens here or in a later select(). The boundary growth test must
+    // see it: with prefetch on, select() finds the slot resident, so a
+    // misses-only signal stays under the growth threshold and the pool is
+    // left at the floor while the prefetch pipeline thrashes it.
+    ++misses_since_boundary_;
   }
 
   // Record the batch's completion on the copy stream; select() waits for it.
@@ -1397,34 +1801,44 @@ std::expected<void, std::string> ExpertPool::rebalance(uint64_t kv_reserve_bytes
   }
   entries_since_boundary_ = 0;
   misses_since_boundary_ = 0;
+  if (placement_enabled_) solve_placement();
   if (pin_slots_ == 0) return {};
 
-  // The pinned set: each block's hottest experts by aging use, up to that
-  // block's share of the reserved slots (the remainder goes to the lowest
-  // blocks, so the split is a fixed function of the pool shape). An expert
-  // never selected is not a candidate, and ties go to the lower id.
+  // The pinned set. With the placement solver on, its Resident labels are the
+  // set (the solver also set pin_slots_ to their count). Otherwise: each
+  // block's hottest experts by aging use, up to that block's share of the
+  // reserved slots (the remainder goes to the lowest blocks, so the split is
+  // a fixed function of the pool shape). An expert never selected is not a
+  // candidate, and ties go to the lower id.
   std::vector<int64_t> target;
   target.reserve(size_t(pin_slots_));
-  const size_t nb = blocks_.size();
-  const uint64_t share = pin_slots_ / nb;
-  const uint64_t extra = pin_slots_ % nb;
-  for (size_t b = 0; b < nb; ++b) {
-    const BlockInfo& info = blocks_[b];
-    if (info.experts == 0) continue;
-    uint64_t quota = share + (b < extra ? 1 : 0);
-    if (quota == 0) continue;
-    std::vector<int64_t> ids(size_t(info.experts));
-    for (uint32_t e = 0; e < info.experts; ++e) ids[e] = e;
-    std::sort(ids.begin(), ids.end(), [&](int64_t x, int64_t y) {
-      const uint32_t ux = uses_[size_t(info.key_base + x)];
-      const uint32_t uy = uses_[size_t(info.key_base + y)];
-      return ux != uy ? ux > uy : x < y;
-    });
-    for (int64_t id : ids) {
-      if (quota == 0) break;
-      if (uses_[size_t(info.key_base + id)] == 0) break;
-      target.push_back(int64_t(info.key_base) + id);
-      --quota;
+  if (placement_enabled_) {
+    for (uint64_t key = 0; key < label_.size(); ++key)
+      if (label_[size_t(key)] == uint8_t(Placement::Resident))
+        target.push_back(int64_t(key));
+    if (target.size() > pin_slots_) target.resize(size_t(pin_slots_));
+  } else {
+    const size_t nb = blocks_.size();
+    const uint64_t share = pin_slots_ / nb;
+    const uint64_t extra = pin_slots_ % nb;
+    for (size_t b = 0; b < nb; ++b) {
+      const BlockInfo& info = blocks_[b];
+      if (info.experts == 0) continue;
+      uint64_t quota = share + (b < extra ? 1 : 0);
+      if (quota == 0) continue;
+      std::vector<int64_t> ids(size_t(info.experts));
+      for (uint32_t e = 0; e < info.experts; ++e) ids[e] = e;
+      std::sort(ids.begin(), ids.end(), [&](int64_t x, int64_t y) {
+        const uint32_t ux = uses_[size_t(info.key_base + x)];
+        const uint32_t uy = uses_[size_t(info.key_base + y)];
+        return ux != uy ? ux > uy : x < y;
+      });
+      for (int64_t id : ids) {
+        if (quota == 0) break;
+        if (uses_[size_t(info.key_base + id)] == 0) break;
+        target.push_back(int64_t(info.key_base) + id);
+        --quota;
+      }
     }
   }
   std::vector<int64_t> lookup = target;

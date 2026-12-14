@@ -134,7 +134,7 @@ std::expected<std::vector<quant::QuantizedTensor>, std::string>
 expert_views(uint32_t ggml_type, const std::vector<uint64_t>& dims,
              std::span<const std::byte> data, uint64_t n_expert,
              const std::vector<uint64_t>& per_expert_dims, const void* extent,
-             uint64_t extent_bytes) {
+             uint64_t extent_bytes, bool file_backed) {
   const auto type = quant::quant_type_from_ggml(ggml_type);
   if (!type)
     return std::unexpected(
@@ -166,6 +166,7 @@ expert_views(uint32_t ggml_type, const std::vector<uint64_t>& dims,
     quant::QuantizedTensor view(*type, per_expert_dims,
                                 data.subspan(e * per_bytes, per_bytes), extent,
                                 extent_bytes);
+    view.set_file_backed(file_backed);
     if (!view.valid())
       return std::unexpected(std::string("expert ") + std::to_string(e) +
                              " is not a valid view");
@@ -178,7 +179,7 @@ std::expected<ExpertGateUpViews, std::string>
 expert_gate_up_views(uint32_t ggml_type, const std::vector<uint64_t>& dims,
                      std::span<const std::byte> data, uint64_t n_expert,
                      uint64_t n_embd, uint64_t ff, const void* extent,
-                     uint64_t extent_bytes) {
+                     uint64_t extent_bytes, bool file_backed) {
   const auto type = quant::quant_type_from_ggml(ggml_type);
   if (!type)
     return std::unexpected(
@@ -213,6 +214,8 @@ expert_gate_up_views(uint32_t ggml_type, const std::vector<uint64_t>& dims,
     quant::QuantizedTensor u(*type, half_dims,
                              data.subspan(base + half_bytes, half_bytes), extent,
                              extent_bytes);
+    g.set_file_backed(file_backed);
+    u.set_file_backed(file_backed);
     if (!g.valid() || !u.valid())
       return std::unexpected(std::string("expert ") + std::to_string(e) +
                              " has no valid gate/up view");

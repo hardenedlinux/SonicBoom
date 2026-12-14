@@ -552,6 +552,108 @@ bool moe_experts(std::span<const float> x, std::span<const int64_t> ids,
   return true;
 }
 
+bool moe_act_mul_dev(const float* gate, const float* up, float* h, uint64_t n,
+                     MoeActivation activation, void* stream) {
+  if (!gate || !up || !h || n == 0 || n > uint64_t(INT64_MAX)) return false;
+  const cudaStream_t s =
+      stream ? static_cast<cudaStream_t>(stream)
+             : sonicboom::cuda::boom_current_stream();
+  moe_act_mul_kernel<<<moe_grid(int64_t(n)), 256, 0, s>>>(
+      gate, up, h, int64_t(n),
+      activation == MoeActivation::GeluFp16 ? 1 : 0);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+float* moe_decode_out(uint64_t rows, uint64_t k, uint64_t d) {
+  if (rows == 0 || k == 0 || d == 0) return nullptr;
+  return static_cast<float*>(scratch(kDecodeOut, rows * k * d * sizeof(float)));
+}
+
+bool moe_experts_decode(const float* x, const int64_t* ids_host,
+                        const int32_t* slots_host,
+                        const MoeExpertWeights& experts,
+                        MoeActivation activation, float* out, uint64_t rows,
+                        uint64_t k, uint64_t d, const MoeExpertPool& pool,
+                        void* stream, const uint64_t* entry_events) {
+  if (!quant::cuda::available() || rows == 0 || k == 0 || d == 0 || !x ||
+      !ids_host || !slots_host || !out)
+    return false;
+  if (!pool.gate_bytes || !pool.up_bytes || !pool.down_bytes) return false;
+  const uint64_t e_count = experts.gate.size();
+  if (experts.up.size() != e_count || experts.down.size() != e_count ||
+      e_count == 0)
+    return false;
+  uint64_t ff_max = 0;
+  for (uint64_t e = 0; e < e_count; ++e) {
+    const quant::QuantizedTensor& gw = experts.gate[e];
+    if (!gw.valid() || gw.dims().size() != 2) return false;
+    ff_max = std::max(ff_max, gw.dims()[1]);
+  }
+  if (ff_max == 0) return false;
+  for (uint64_t i = 0; i < rows * k; ++i)
+    if (ids_host[i] < 0 || uint64_t(ids_host[i]) >= e_count) return false;
+
+  const cudaStream_t s =
+      stream ? static_cast<cudaStream_t>(stream)
+             : sonicboom::cuda::boom_current_stream();
+  sonicboom::cuda::StreamScope scope(s);
+  const int gelu = activation == MoeActivation::GeluFp16 ? 1 : 0;
+
+  float* gate = static_cast<float*>(scratch(kA, ff_max * sizeof(float)));
+  float* up = static_cast<float*>(scratch(kB, ff_max * sizeof(float)));
+  if (!gate || !up) return false;
+  for (uint64_t r = 0; r < rows; ++r) {
+    for (uint64_t j = 0; j < k; ++j) {
+      const uint64_t idx = r * k + j;
+      const int32_t slot = slots_host[idx];
+      if (slot < 0) continue;  // the caller computes this entry on the host
+      if (entry_events) {
+        const uint64_t ev = entry_events[idx];
+        if (ev && cudaStreamWaitEvent(s, reinterpret_cast<cudaEvent_t>(ev),
+                                      0) != cudaSuccess)
+          return false;
+      }
+      const uint64_t e = uint64_t(ids_host[idx]);
+      const quant::QuantizedTensor& gw = experts.gate[e];
+      const quant::QuantizedTensor& uw = experts.up[e];
+      const quant::QuantizedTensor& dw = experts.down[e];
+      if (!uw.valid() || !dw.valid()) return false;
+      const uint64_t ff = gw.dims()[1];
+      if (ff == 0 || ff > ff_max) return false;
+      const float* xr = x + r * d;
+      if (!quant::cuda::matvec_f32_dev_device_weight(
+              gw, pooled(pool.gate_bytes, pool.gate_stride, slot), xr, gate) ||
+          !quant::cuda::matvec_f32_dev_device_weight(
+              uw, pooled(pool.up_bytes, pool.up_stride, slot), xr, up))
+        return false;
+      const int ff_i = int(ff);
+      moe_act_mul_kernel<<<moe_grid(ff_i), 256, 0, s>>>(
+          gate, up, gate, ff_i, gelu);
+      if (cudaGetLastError() != cudaSuccess) return false;
+      if (!quant::cuda::matvec_f32_dev_device_weight(
+              dw, pooled(pool.down_bytes, pool.down_stride, slot), gate,
+              out + idx * d))
+        return false;
+    }
+  }
+  return true;
+}
+
+bool moe_weighted_sum_dev(const float* out, const float* weights_dev, float* y,
+                          uint64_t rows, uint64_t k, uint64_t d,
+                          void* stream) {
+  if (!quant::cuda::available() || rows == 0 || k == 0 || d == 0 || !out ||
+      !weights_dev || !y || rows * d > uint64_t(INT32_MAX))
+    return false;
+  const cudaStream_t s =
+      stream ? static_cast<cudaStream_t>(stream)
+             : sonicboom::cuda::boom_current_stream();
+  sonicboom::cuda::StreamScope scope(s);
+  moe_weighted_sum_kernel<<<moe_grid(int64_t(rows * d)), 256, 0, s>>>(
+      out, weights_dev, y, int64_t(rows), int64_t(k), int64_t(d));
+  return cudaGetLastError() == cudaSuccess;
+}
+
 bool moe_experts_dev(const float* x, const int64_t* ids_host,
                      const float* weights_dev, const int32_t* slots_dev,
                      const int32_t* slots_host,
@@ -588,61 +690,21 @@ bool moe_experts_dev(const float* x, const int64_t* ids_host,
   if (mode == MoeRows::PerRow) {
     // Decode: one (row, expert) at a time, the decode gemv per projection, the
     // activation and the multiply fused into one kernel whose per-element
-    // arithmetic is the host silu/gelu_fp16 + multiply.
-    float* out = static_cast<float*>(
-        scratch(kDecodeOut, rows * k * d * sizeof(float)));
-    float* gate =
-        static_cast<float*>(scratch(kA, ff_max * sizeof(float)));
-    float* up = static_cast<float*>(scratch(kB, ff_max * sizeof(float)));
-    if (!out || !gate || !up) return false;
-    for (uint64_t r = 0; r < rows; ++r) {
-      for (uint64_t j = 0; j < k; ++j) {
-        const uint64_t e = uint64_t(ids_host[r * k + j]);
-        const int32_t slot = slots_host[r * k + j];
-        float* out_slice = out + (r * k + j) * d;
-        if (slot < 0) {
-          // SONICBOOM_MOE_CPU_MISSES: the caller computes this expert on the
-          // host. Leave a zero here so the weighted sum contributes nothing
-          // for it; the caller adds the host result to the sum afterwards.
-          if (cudaMemsetAsync(out_slice, 0, d * sizeof(float), s) !=
-              cudaSuccess)
-            return false;
-          continue;
-        }
-        // The expert's upload, if this select issued one, must be complete
-        // before its matrices are read; residents carry no mark and start now.
-        if (entry_events) {
-          const uint64_t ev = entry_events[r * k + j];
-          if (ev && cudaStreamWaitEvent(
-                        s, reinterpret_cast<cudaEvent_t>(ev), 0) != cudaSuccess)
-            return false;
-        }
-        const quant::QuantizedTensor& gw = experts.gate[e];
-        const quant::QuantizedTensor& uw = experts.up[e];
-        const quant::QuantizedTensor& dw = experts.down[e];
-        if (!uw.valid() || !dw.valid()) return false;
-        const uint64_t ff = gw.dims()[1];
-        if (ff == 0 || ff > ff_max) return false;
-        const float* xr = x + r * d;
-        if (!quant::cuda::matvec_f32_dev_device_weight(
-                gw, pooled(pool.gate_bytes, pool.gate_stride, slot), xr, gate) ||
-            !quant::cuda::matvec_f32_dev_device_weight(
-                uw, pooled(pool.up_bytes, pool.up_stride, slot), xr, up))
-          return false;
-        const int ff_i = int(ff);
-        moe_act_mul_kernel<<<moe_grid(ff_i), 256, 0, s>>>(
-            gate, up, gate, ff_i, gelu);
-        if (cudaGetLastError() != cudaSuccess) return false;
-        if (!quant::cuda::matvec_f32_dev_device_weight(
-                dw, pooled(pool.down_bytes, pool.down_stride, slot), gate,
-                out_slice))
-          return false;
-      }
+    // arithmetic is the host silu/gelu_fp16 + multiply. The split form below is
+    // the same launches; this path additionally zeroes the entries the caller
+    // computes on the host (SONICBOOM_MOE_CPU_MISSES / SONICBOOM_EXPERT_CPU)
+    // so their weighted-sum terms contribute nothing.
+    float* out = moe_decode_out(rows, k, d);
+    if (!out) return false;
+    for (uint64_t i = 0; i < rows * k; ++i) {
+      if (slots_host[i] >= 0) continue;
+      if (cudaMemsetAsync(out + i * d, 0, d * sizeof(float), s) != cudaSuccess)
+        return false;
     }
-    if (rows * d > uint64_t(INT32_MAX)) return false;
-    moe_weighted_sum_kernel<<<moe_grid(int64_t(rows * d)), 256, 0, s>>>(
-        out, weights_dev, y, int64_t(rows), int64_t(k), int64_t(d));
-    return cudaGetLastError() == cudaSuccess;
+    if (!moe_experts_decode(x, ids_host, slots_host, experts, activation, out,
+                            rows, k, d, pool, s, entry_events))
+      return false;
+    return moe_weighted_sum_dev(out, weights_dev, y, rows, k, d, s);
   }
 
   // Grouped (prefill, or verify with the identical arithmetic): group the rows

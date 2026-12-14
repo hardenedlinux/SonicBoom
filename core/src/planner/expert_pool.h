@@ -46,15 +46,18 @@
 // result: the kernel's arithmetic, including the ascending-expert summation
 // order, is unchanged, and only where a matrix is found moves.
 //
-// The copies go through a pinned, double-buffered staging pipeline (device::
-// Staging): the host fills a pinned half, the half travels on a dedicated copy
-// stream, and events order it against the compute stream. When the pool can
-// pin the reader's expert bytes in place (register_host_experts), an upload is
-// one direct DMA from the reader buffer instead, with no host memcpy. The
-// arrays are zeroed
-// once at creation; a slot's read-ahead tail is still zeroed when it is filled,
-// because a smaller matrix may follow a larger one there. SONICBOOM_EXPERT_STAGE_KB
-// sizes the staging buffer (default 16384 KiB; the tests use 64).
+// The copies go through a bounded pinned, double-buffered staging ring
+// (device::Staging): the host fills a pinned half, the half travels on a
+// dedicated copy stream, and events order it against the compute stream.
+// SONICBOOM_EXPERT_PIN selects where the host bytes live: "ring" (the default)
+// leaves them in the loader's storage -- for a memory-mapped GGUF, unpinned
+// read-only file pages that are read on a miss and dropped again after the
+// copy -- while "full" pins every expert's bytes in place
+// (register_host_experts) for one direct DMA per upload. SONICBOOM_STAGE_RING_MB
+// sizes the staging ring (default 128 MiB); SONICBOOM_EXPERT_STAGE_KB still
+// overrides it (the tests use 64 KiB). The arrays are zeroed once at creation;
+// a slot's read-ahead tail is still zeroed when it is filled, because a
+// smaller matrix may follow a larger one there.
 //
 // The pool is internal runtime machinery (core/src/planner), not part of the
 // Layer 2 surface: no CUDA type appears here.
@@ -70,6 +73,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -104,7 +108,22 @@ class ExpertPool {
     // same bytes); reporting only, never a scheduling input.
     uint64_t pin_bytes = 0;
     uint64_t pin_calls = 0;
+    // Round 31 Part 4: the placement solver's labels at the last request
+    // boundary and how long it took. One label per (block, expert):
+    // resident, upload-on-demand, or host compute. Reporting only.
+    uint64_t placed_resident = 0;
+    uint64_t placed_upload = 0;
+    uint64_t placed_cpu = 0;
+    uint64_t solve_us = 0;
   };
+
+  // SONICBOOM_EXPERT_PIN. `Ring` (default): the experts stay in the loader's
+  // storage, unpinned, and each miss is read through the staging ring; a
+  // file-mapped range's pages are released again once the copy has consumed
+  // them. `Full`: pin them in place (register_host_experts) so each upload is
+  // one direct DMA -- the pre-round-31 behaviour, at the cost of VmLck equal
+  // to the expert bytes.
+  enum class HostPin { Ring, Full };
 
   // Size the pool from `weights` and allocate its three device arrays.
   // Returns an error naming the missing bytes when the pool cannot hold every
@@ -117,6 +136,19 @@ class ExpertPool {
 
   uint64_t slots() const noexcept { return n_slots_; }
   uint64_t slot_bytes(uint32_t role) const noexcept { return stride_[role]; }
+  // The planner's view: the full three-role stride, the device bytes the pool
+  // holds (its current arrays), the floor it may not go below, and the keys.
+  uint64_t total_slot_bytes() const noexcept {
+    return stride_[kGate] + stride_[kUp] + stride_[kDown];
+  }
+  // What the pool holds on the device now: its live slot arrays. max_slots_
+  // is the ceiling the budget plans against, not an allocation.
+  uint64_t allocated_bytes() const noexcept {
+    return n_slots_ * total_slot_bytes();
+  }
+  uint64_t floor_slots() const noexcept { return floor_slots_; }
+  uint32_t max_experts_per_block() const noexcept { return max_experts_; }
+  uint64_t total_keys() const noexcept { return total_keys_; }
   // Whole-model residency: every routed expert of every block has its own
   // slot, filled once at creation. When it fits, the pool never streams --
   // unless a KV set later needs the memory and make_room() trims it, after
@@ -133,6 +165,19 @@ class ExpertPool {
 
   // The host copy of that buffer, valid until the next select().
   const int32_t* selection_host() const noexcept { return sel_host_.data(); }
+
+  // Placement labels (round 31 Part 4). The solver runs at request boundaries
+  // (rebalance()) when SONICBOOM_EXPERT_CPU=auto and labels each (block,
+  // expert) resident (pinned), upload-on-demand (cache), or host compute.
+  // Labels are placement hints only: host compute is bit-identical to the
+  // device kernel, and residency never changes arithmetic. Before the first
+  // solve every expert is upload-on-demand.
+  enum class Placement : uint8_t { Upload = 0, Resident = 1, Cpu = 2 };
+  bool placement_enabled() const noexcept { return placement_enabled_; }
+  // Fill `mask` (indexed by expert id within `block`) with 1 at the entries
+  // the solver labelled Cpu. Empty when placement is off.
+  void cpu_mask(uint32_t block, std::span<const int64_t> ids,
+                std::vector<uint8_t>& mask) const;
 
   // Steps 2-4 of a node: bring every selected expert resident (evicting the
   // slot this node does not need whose aging use count is lowest), stamp every
@@ -159,11 +204,20 @@ class ExpertPool {
   // timing. The default, false, ends the call with the compute stream ordered
   // behind every copy it issued, which is what a caller that does not know
   // about the marks needs.
+  //
+  // `cpu_experts` (optional, indexed by expert id within the block) marks
+  // experts the caller's placement assigned to host compute: their selection
+  // entries are -1 like an unfillable miss, no copy is issued for them and no
+  // slot is evicted for them. The host computation is bit-identical to the
+  // device kernel (nn::moe_gate_up_decode_cpu / nn::moe_down_decode_cpu around
+  // the device activation), so the label is a placement hint and never changes
+  // a result.
   std::expected<void, std::string> select(uint32_t block,
                                           std::span<const int64_t> ids,
                                           bool upload_misses = true,
                                           bool defer_wait = false,
-                                          uint32_t rows = 1);
+                                          uint32_t rows = 1,
+                                          std::span<const uint8_t> cpu_experts = {});
 
   // Upload the predicted experts `ids` of `block` ahead of its selection node
   // (SONICBOOM_MOE_PREFETCH). The copies travel on a second staging pipeline
@@ -308,13 +362,26 @@ class ExpertPool {
   void note_routing(BlockInfo& b, std::span<const int64_t> ids,
                     uint32_t hits, uint32_t rows);
 
+  // Round 31 Part 4: record one node's routing into the placement statistics
+  // (activation counts per key and pairwise co-activation within the block),
+  // and solve the placement at a request boundary.
+  void note_placement(uint32_t block, std::span<const int64_t> ids,
+                      uint32_t rows);
+  // Assign every key one label (Resident / Upload / Cpu) from the statistics
+  // and set the pinned region to the Resident set. Costs are fixed machine
+  // constants (link and host bandwidth plus per-copy latency) and the
+  // co-activation EWMA; no runtime timing enters. Deterministic: the result is
+  // a function of the routing history alone.
+  void solve_placement();
+
   std::expected<void, std::string> allocate(uint64_t pool_bytes);
 
   // Pin the routed experts' host bytes in place (device::host_register_pages)
   // so their uploads are one direct DMA each instead of a host memcpy into the
   // staging half plus a DMA. Ranges the driver refuses are left pageable, and
-  // those uploads keep the staged path. SONICBOOM_EXPERT_DIRECT_DMA=0 turns
-  // the registration off; the ranges live until the pool is destroyed.
+  // those uploads keep the staged path. Only under SONICBOOM_EXPERT_PIN=full;
+  // SONICBOOM_EXPERT_DIRECT_DMA=0 also turns it off. The ranges live until the
+  // pool is destroyed.
   void register_host_experts();
 
   // The slot select()/prefetch() would evict for this node's `needed` keys:
@@ -340,6 +407,19 @@ class ExpertPool {
   // Per global key: node-uses since the count last halved. Kept across an
   // eviction, so a key that leaves and comes back returns with its history.
   std::vector<uint32_t> uses_;
+
+  // Round 31 Part 4 placement statistics (grown only when the solver is on).
+  // Per global key: activations observed since the last boundary and the EWMA
+  // (alpha 0.25) of its per-boundary activation frequency. `pair_rate_` is the
+  // EWMA of how often two keys of a block were selected in the same node,
+  // keyed by (low << 32 | high); it feeds the cross-device join penalty.
+  bool placement_enabled_ = false;
+  std::vector<uint8_t> label_;  // Placement per global key
+  std::vector<uint64_t> act_count_;
+  std::vector<double> act_rate_;
+  std::unordered_map<uint64_t, uint32_t> pair_count_;  // per boundary
+  std::unordered_map<uint64_t, double> pair_rate_;     // across boundaries
+  uint64_t placement_nodes_ = 0;  // nodes recorded since the last boundary
 
   uint64_t handles_[3] = {0, 0, 0};
   uint64_t stride_[3] = {0, 0, 0};
@@ -403,6 +483,8 @@ class ExpertPool {
     uint64_t extent_bytes;
   };
   std::vector<HostRegistration> host_registered_;
+  // SONICBOOM_EXPERT_PIN, resolved once at creation.
+  HostPin host_pin_ = HostPin::Ring;
   // Upload overlap: the policy, the per-entry mark of the last select() (0 when
   // the entry needs no wait), and the marks themselves, one reused per entry
   // index and created on first use.

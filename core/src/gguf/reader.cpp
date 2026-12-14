@@ -16,11 +16,19 @@
 
 #include <sonicboom/gguf/reader.h>
 
+#include <bit>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <string>
 #include <utility>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace sonicboom::gguf {
 
@@ -367,6 +375,93 @@ std::expected<Reader, Error> Reader::load(const std::filesystem::path& path) {
   if (!r) return std::unexpected(r.error());
   r->owned_ = std::move(buf);  // take ownership; data_ already points into buf's heap
   return r;
+}
+
+Reader::Mapping::~Mapping() {
+#if defined(__linux__)
+  if (base && bytes) ::munmap(base, size_t(bytes));
+#endif
+}
+
+std::expected<Reader, Error> Reader::map(const std::filesystem::path& path) {
+#if defined(__linux__)
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return std::unexpected(Error{ErrorCategory::Io,
+                                 "cannot open file: " + path.string(),
+                                 std::nullopt});
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+    ::close(fd);
+    return std::unexpected(Error{ErrorCategory::Io,
+                                 "cannot map file (size): " + path.string(),
+                                 std::nullopt});
+  }
+  const uint64_t size = uint64_t(st.st_size);
+  void* p = ::mmap(nullptr, size_t(size), PROT_READ, MAP_PRIVATE, fd, 0);
+  ::close(fd);  // the mapping survives the descriptor
+  if (p == MAP_FAILED)
+    return std::unexpected(Error{ErrorCategory::Io,
+                                 "cannot map file: " + path.string(),
+                                 std::nullopt});
+  auto r = parse(std::span<const std::byte>(
+      static_cast<const std::byte*>(p), size_t(size)));
+  if (!r) {
+    ::munmap(p, size_t(size));
+    return std::unexpected(r.error());
+  }
+  r->mapping_ = std::make_unique<Mapping>();
+  r->mapping_->base = p;
+  r->mapping_->bytes = size;
+  return r;
+#else
+  (void)path;
+  return std::unexpected(
+      Error{ErrorCategory::Io, "memory mapping is unsupported on this platform",
+            std::nullopt});
+#endif
+}
+
+bool Reader::advise(std::span<const std::byte> bytes, int advice) const noexcept {
+#if defined(__linux__)
+  if (!mapping_ || bytes.empty()) return false;
+  const long pg = ::sysconf(_SC_PAGESIZE);
+  if (pg <= 0) return false;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(bytes.data());
+  const uintptr_t first = base & ~(uintptr_t(pg) - 1);
+  const uintptr_t last = (base + bytes.size() + uintptr_t(pg) - 1) &
+                         ~(uintptr_t(pg) - 1);
+  if (last <= first) return false;
+  return ::madvise(std::bit_cast<void*>(first), last - first, advice) == 0;
+#else
+  (void)bytes;
+  (void)advice;
+  return false;
+#endif
+}
+
+bool Reader::preload(std::span<const std::byte> bytes) const noexcept {
+#if defined(__linux__)
+  return advise(bytes, MADV_WILLNEED);
+#else
+  return advise(bytes, 0);
+#endif
+}
+
+bool Reader::sequential(std::span<const std::byte> bytes) const noexcept {
+#if defined(__linux__)
+  return advise(bytes, MADV_SEQUENTIAL);
+#else
+  return advise(bytes, 0);
+#endif
+}
+
+bool Reader::release(std::span<const std::byte> bytes) const noexcept {
+#if defined(__linux__)
+  return advise(bytes, MADV_DONTNEED);
+#else
+  return advise(bytes, 0);
+#endif
 }
 
 std::expected<Reader, Error> Reader::from_bytes(std::span<const std::byte> data) {

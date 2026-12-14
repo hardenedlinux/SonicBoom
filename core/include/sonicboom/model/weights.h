@@ -258,11 +258,15 @@ const quant::QuantizedTensor& weight_quant(const Gemma4Weights& weights,
 // owns `data` and are recorded on every view (a view split from an aligned
 // arena still knows the arena's bounds); omitted, each view's own bytes are
 // its extent.
+// A view of a mapped file's bytes also records `file_backed`; a consumer may
+// then drop the resident pages of a range after reading it, because the bytes
+// are re-read from the file rather than zeroed.
 std::expected<std::vector<quant::QuantizedTensor>, std::string>
 expert_views(uint32_t ggml_type, const std::vector<uint64_t>& dims,
              std::span<const std::byte> data, uint64_t n_expert,
              const std::vector<uint64_t>& per_expert_dims,
-             const void* extent = nullptr, uint64_t extent_bytes = 0);
+             const void* extent = nullptr, uint64_t extent_bytes = 0,
+             bool file_backed = false);
 
 // The two views of a merged gate+up expert tensor `[n_embd, 2*ff, n_expert]`:
 // within each expert's slice the first `ff` rows are the gate projection and
@@ -278,6 +282,6 @@ std::expected<ExpertGateUpViews, std::string>
 expert_gate_up_views(uint32_t ggml_type, const std::vector<uint64_t>& dims,
                      std::span<const std::byte> data, uint64_t n_expert,
                      uint64_t n_embd, uint64_t ff, const void* extent = nullptr,
-                     uint64_t extent_bytes = 0);
+                     uint64_t extent_bytes = 0, bool file_backed = false);
 
 } // namespace sonicboom::model

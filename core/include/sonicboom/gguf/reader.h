@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -140,6 +141,15 @@ public:
   // Load a GGUF file, reading the whole file into memory.
   static std::expected<Reader, Error> load(const std::filesystem::path& path);
 
+  // Load a GGUF file through a read-only file mapping: the tensor bytes stay
+  // in the page cache and are faulted in as they are read, so a model larger
+  // than the memory a caller can afford to keep anonymous (a mixture of
+  // experts is 2-3x its working set) does not have to be resident all at once.
+  // The bytes are read-only: consumers that must write or pin+map a tensor in
+  // place (a CUDA mapped embedding table) get a copy from the loader instead.
+  // A file that cannot be mapped is an Io error; there is no silent fallback.
+  static std::expected<Reader, Error> map(const std::filesystem::path& path);
+
   // Parse an in-memory buffer. The buffer is borrowed: it must outlive the
   // Reader (spans returned by tensor_data() point into it).
   static std::expected<Reader, Error> from_bytes(std::span<const std::byte> data);
@@ -184,14 +194,38 @@ public:
   // when it must not claim a page the mapping does not own.
   std::span<const std::byte> storage() const noexcept { return data_; }
 
+  // True when the bytes come from a read-only file mapping (map()) rather than
+  // a heap buffer. Such bytes must not be written or pinned+mapped in place.
+  bool is_mapped() const noexcept { return mapping_ != nullptr; }
+
+  // Page advice on a range of a mapped file. Each returns false when the
+  // reader is not mapped or the advice was refused; an advisory failure is
+  // never fatal. preload() starts read-ahead (MADV_WILLNEED), sequential()
+  // marks the range for forward-only access (MADV_SEQUENTIAL), and release()
+  // drops the resident pages of the range again (MADV_DONTNEED) -- the bytes
+  // stay correct (they are file-backed), only the resident set shrinks.
+  bool preload(std::span<const std::byte> bytes) const noexcept;
+  bool sequential(std::span<const std::byte> bytes) const noexcept;
+  bool release(std::span<const std::byte> bytes) const noexcept;
+
 private:
   Reader() = default;
 
   // Shared parse entry point used by both load (file) and from_bytes (memory).
   static std::expected<Reader, Error> parse(std::span<const std::byte> data);
 
+  // The mapping that owns data_ on the map() path; null otherwise. A small
+  // owner so the defaulted move leaves exactly one Reader holding it.
+  struct Mapping {
+    void* base = nullptr;
+    uint64_t bytes = 0;
+    ~Mapping();
+  };
+  bool advise(std::span<const std::byte> bytes, int advice) const noexcept;
+
   std::vector<std::byte> owned_;        // file-backed storage (load path)
-  std::span<const std::byte> data_;     // view into owned_ or the caller buffer
+  std::unique_ptr<Mapping> mapping_;    // file's read-only mapping (map path)
+  std::span<const std::byte> data_;     // view into owned_, mapping_, or caller buffer
   uint64_t data_section_offset_ = 0;    // where tensor data begins (aligned)
   uint64_t alignment_ = 32;
   uint32_t version_ = 0;

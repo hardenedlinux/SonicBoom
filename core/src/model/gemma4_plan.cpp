@@ -47,6 +47,7 @@
 #include "../planner/mlir_autotune.h"    // V2 spec probe ratio cache (Q1 file)
 #include "../planner/reduce_mode.h"      // the per-device reduction mode
 #include "../planner/expert_pool.h"       // the live gate's routing summary
+#include "../planner/memory_budget.h"      // the one device-memory budget planner
 #include "mlir/IR/BuiltinTypes.h"
 
 #ifdef SONICBOOM_USE_CUDA
@@ -163,6 +164,34 @@ uint64_t prefill_chunk_for(const Gemma4Config& cfg) {
   return kDefaultPrefillChunk;
 }
 
+// The segment a session actually runs: an explicit SONICBOOM_PREFILL_CHUNK_MOE
+// still wins (it is the manual lever), then the size the memory-budget planner
+// chose when the set was allocated, then the configuration default.
+uint64_t prefill_chunk_for_session(const Gemma4Config& cfg,
+                                   const planner::KvCacheSession* session) {
+  if (cfg.sliding_window > 0) return cfg.sliding_window;
+  if (cfg.n_expert > 0) {
+    const uint64_t o = moe_prefill_chunk_override();
+    if (o) return o;
+  }
+  if (session && session->prefill_chunk != 0) return session->prefill_chunk;
+  return kDefaultPrefillChunk;
+}
+
+// The positions the recurrent-state checkpoints are written at, and the grid
+// the reuse rule resolves a continuation on: the sliding window, or the
+// default segment size. It is deliberately not the session's segment size.
+// The memory-budget planner may raise a session's prefill segment to 4096
+// tokens when the device has room, and a memory decision must not change which
+// positions a later request can resume from — the grid accepted_reuse_len and
+// the checkpoint fallback already resolve on this figure, so a checkpoint
+// saved anywhere else would only be rejected on restore. A segment that ends
+// off this grid (a short tail) is still skipped; one that ends on it is a
+// position a replay can resume from.
+uint64_t reuse_checkpoint_grid(const Gemma4Config& cfg) {
+  return cfg.sliding_window > 0 ? cfg.sliding_window : kDefaultPrefillChunk;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -173,13 +202,18 @@ uint64_t prefill_chunk_for(const Gemma4Config& cfg) {
 // spec alone.
 // ---------------------------------------------------------------------------
 planner::KvCacheSpec kv_cache_spec(const Gemma4Config& cfg) {
+  return kv_cache_spec(cfg, 0);
+}
+
+planner::KvCacheSpec kv_cache_spec(const Gemma4Config& cfg, uint64_t chunk) {
   planner::KvCacheSpec spec;
   spec.n_layers = cfg.n_layer_kv();
   // Max prefill segment. A windowed model uses the ring size (so a segment never
-  // wraps the ring); a window-less model has no ring constraint, so it gets the
-  // fixed default segment instead of 0 — the backend sizes its prefill token
-  // buffer from this and rejects a segment larger than it.
-  spec.chunk = prefill_chunk_for(cfg);
+  // wraps the ring); a window-less model has no ring constraint, so it takes
+  // the session's planned chunk (round 31: the memory-budget planner's tier 3)
+  // or the fixed default — the backend sizes its prefill token buffer from
+  // this and rejects a segment larger than it.
+  spec.chunk = chunk != 0 && cfg.sliding_window == 0 ? chunk : prefill_chunk_for(cfg);
   spec.layers.reserve(spec.n_layers);
   for (uint32_t l = 0; l < spec.n_layers; ++l) {
     const LayerConfig& lc = cfg.layer_config(l);
@@ -1450,6 +1484,96 @@ void set_repro_continue_replay(bool on) {
   if (on) g_repro_continue_replay.store(true, std::memory_order_relaxed);
 }
 
+// Storage pruning: the bytes a KV set of `capacity` positions allocates, with
+// the storage dtype the numerics profile selects. Windowed layers are rings
+// and do not grow with the capacity, so only the global layers' share changes
+// with it. CPU arithmetic, so it lives outside the CUDA-only section.
+static uint64_t kv_set_bytes(const planner::KvCacheSpec& spec,
+                             uint64_t capacity) {
+  const KvStorage storage = numerics_kv_storage();
+  const planner::KvDtype dtype =
+      storage == KvStorage::F32   ? planner::KvDtype::F32
+      : storage == KvStorage::Q8  ? planner::KvDtype::Q8
+                                  : planner::KvDtype::F16;
+  uint64_t bytes = 0;
+  for (const planner::KvCacheSpec::Layer& l : spec.layers) {
+    const uint64_t slots =
+        l.window > 0 ? l.window + uint64_t(planner::kMaxVerifyRows) : capacity;
+    bytes += 2 * slots * l.kv_heads * planner::kv_row_bytes(dtype, l.head_dim);
+  }
+  return bytes;
+}
+
+// The device-memory plan as text (round 31, part 1). Every figure comes from
+// the model and the planner, so it lives outside the CUDA-only section and the
+// C ABI can answer in every build; without a device it answers only when the
+// caller supplies a free-VRAM figure.
+std::string memory_plan_text(const Gemma4Model& m, uint64_t n_ctx,
+                             bool free_bytes_known, uint64_t free_bytes) {
+  if (n_ctx == 0) n_ctx = m.config.context_length;
+  planner::LlmMemoryInputs in;
+  if (free_bytes_known) {
+    in.free_bytes = free_bytes;
+  } else {
+    uint64_t f = 0;
+    if (!planner::device::free_bytes(&f)) return std::string();  // no device
+    in.free_bytes = f;
+  }
+  in.non_expert_bytes = planner::non_expert_weight_bytes(m.weights);
+  const planner::KvCacheSpec spec = kv_cache_spec(m.config);
+  in.kv_bytes = kv_set_bytes(spec, n_ctx);
+
+  // The pool's shape, computed the way ExpertPool::create derives it (a
+  // slot is the gate/up/down triple, each stride aligned to the kernels'
+  // 256-byte read-ahead), without allocating anything.
+  auto align256 = [](uint64_t n) { return (n + 255) / 256 * 256; };
+  uint64_t stride_g = 0, stride_u = 0, stride_d = 0, keys = 0;
+  uint64_t max_experts = 0;
+  for (const model::BlockWeights& b : m.weights.blocks) {
+    const size_t n = b.expert_gate.size();
+    if (n == 0 || b.expert_up.size() != n || b.expert_down.size() != n) continue;
+    bool valid = true;
+    for (size_t e = 0; e < n; ++e) {
+      if (!b.expert_gate[e].valid() || !b.expert_up[e].valid() ||
+          !b.expert_down[e].valid()) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) continue;
+    for (size_t e = 0; e < n; ++e) {
+      stride_g = std::max(stride_g, align256(b.expert_gate[e].byte_size()));
+      stride_u = std::max(stride_u, align256(b.expert_up[e].byte_size()));
+      stride_d = std::max(stride_d, align256(b.expert_down[e].byte_size()));
+    }
+    keys += n;
+    max_experts = std::max<uint64_t>(max_experts, n);
+  }
+  in.slot_bytes = stride_g + stride_u + stride_d;
+  in.max_experts_per_block = max_experts;
+  in.total_expert_keys = keys;
+  in.hidden = m.config.embedding_length;
+  in.ffn = std::max<uint64_t>(
+      m.config.feed_forward_length,
+      uint64_t(m.config.expert_ff) + uint64_t(m.config.shared_expert_ff));
+  in.has_experts = keys != 0;
+  in.verify_bytes = in.slot_bytes * planner::kExpertPoolBlockSlots;
+  if (in.has_experts && m.config.sliding_window == 0) {
+    const uint64_t o = moe_prefill_chunk_override();
+    in.chunk_pref = o != 0 ? o : planner::kPrefillChunkSizes[0];
+  } else {
+    in.chunk_pref = 0;  // windowed (ring) or dense: tier 3 does not apply
+  }
+  const planner::LlmMemoryPlan plan = planner::plan_llm_memory(in);
+  char head[128];
+  std::snprintf(head, sizeof head,
+                "[mem-plan] query n_ctx=%llu free=%llu MiB%s\n",
+                (unsigned long long)n_ctx,
+                (unsigned long long)(in.free_bytes >> 20),
+                free_bytes_known ? " (given)" : " (live)");
+  return std::string(head) + plan.text;
+}
+
 #ifdef SONICBOOM_USE_CUDA
 
 // ---------------------------------------------------------------------------
@@ -1799,26 +1923,6 @@ static bool layer_major_enabled() {
     return !(e && *e && std::strcmp(e, "0") == 0);
   }();
   return v;
-}
-
-// Storage pruning: the bytes a KV set of `capacity` positions allocates, with
-// the storage dtype the numerics profile selects. Windowed layers are rings
-// and do not grow with the capacity, so only the global layers' share changes
-// with it.
-static uint64_t kv_set_bytes(const planner::KvCacheSpec& spec,
-                             uint64_t capacity) {
-  const KvStorage storage = numerics_kv_storage();
-  const planner::KvDtype dtype =
-      storage == KvStorage::F32   ? planner::KvDtype::F32
-      : storage == KvStorage::Q8  ? planner::KvDtype::Q8
-                                  : planner::KvDtype::F16;
-  uint64_t bytes = 0;
-  for (const planner::KvCacheSpec::Layer& l : spec.layers) {
-    const uint64_t slots =
-        l.window > 0 ? l.window + uint64_t(planner::kMaxVerifyRows) : capacity;
-    bytes += 2 * slots * l.kv_heads * planner::kv_row_bytes(dtype, l.head_dim);
-  }
-  return bytes;
 }
 
 // Storage pruning: the KV bytes the next turn could add. A request may reach
@@ -6581,22 +6685,97 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
   if (capacity == 0 || capacity > n_ctx) capacity = n_ctx;
   // Allocate first, assign only on success: a failure must not leave the
   // session with a cleared cache (or a new id pointing at nothing).
-  const planner::KvCacheSpec spec = kv_cache_spec(m.config);
-  // Storage pruning (2b): when the device cannot hold the set, the expert
-  // pool yields its coldest whole blocks first. Parked blocks count as
-  // available — acquire() hands them out, and returns them to the driver when
-  // a larger request does not fit — so only a true shortfall asks the pool to
-  // give up slots.
-  if (model_has_routed_experts(m)) {
-    // The session's current set stays live until the new one is allocated
-    // (allocate first, assign on success), so only the growth over it is
-    // short. A fresh session asks for the whole set.
-    const uint64_t want = kv_set_bytes(spec, capacity);
-    const uint64_t held = session.caches ? kv_set_bytes(spec, session.capacity)
-                                         : 0;
-    planner::expert_pool_make_room(m.weights,
-                                   want > held ? want - held : 0);
+  // The set's geometry (slots per position) does not depend on the prefill
+  // segment, so the default spec prices the set before tier 3 picks a segment.
+  const planner::KvCacheSpec base_spec = kv_cache_spec(m.config);
+  const uint64_t kv_want = kv_set_bytes(base_spec, capacity);
+  // The session's current set stays live until the new one is allocated
+  // (allocate first, assign on success), so only the growth over it is short.
+  // A fresh session asks for the whole set.
+  const uint64_t kv_held =
+      session.caches ? kv_set_bytes(base_spec, session.capacity) : 0;
+  const uint64_t kv_growth = kv_want > kv_held ? kv_want - kv_held : 0;
+  uint64_t chunk = prefill_chunk_for_session(m.config, &session);
+
+  // Memory-budget plan (round 31, part 1). Tiers 1-2 are the resident
+  // non-expert weights and the set about to be allocated; tier 3 chooses the
+  // largest prefill segment (4096 down to 512) whose workspace the rest can
+  // hold; tier 4 is the expert pool, which yields whole 64-slot blocks now so
+  // both fit. The math is advisory to the result — only where bytes live moves.
+  if (model_has_routed_experts(m) && m.config.sliding_window == 0) {
+    uint64_t free_now = 0;
+    if (planner::device::free_bytes(&free_now)) {
+      uint64_t pool_held = 0;
+      uint64_t slot_bytes = 0;
+      uint64_t max_experts = 0;
+      uint64_t total_keys = 0;
+      if (auto pool = planner::expert_pool_for(m.weights); pool && *pool) {
+        pool_held = (*pool)->allocated_bytes();
+        slot_bytes = (*pool)->total_slot_bytes();
+        max_experts = (*pool)->max_experts_per_block();
+        total_keys = (*pool)->total_keys();
+      }
+      const uint64_t hidden = m.config.embedding_length;
+      const uint64_t ffn = std::max<uint64_t>(
+          m.config.feed_forward_length,
+          uint64_t(m.config.expert_ff) + uint64_t(m.config.shared_expert_ff));
+      const uint64_t manual = moe_prefill_chunk_override();
+      const uint64_t non_expert = planner::non_expert_weight_bytes(m.weights);
+      if (manual != 0) {
+        chunk = manual;
+        const uint64_t chunk_bytes =
+            planner::prefill_chunk_bytes(chunk, hidden, ffn);
+        std::fprintf(stderr,
+                     "[mem-plan] session n_ctx=%llu chunk=%llu (manual), "
+                     "kv %llu MiB + workspace %llu MiB\n",
+                     (unsigned long long)n_ctx, (unsigned long long)chunk,
+                     (unsigned long long)(kv_want >> 20),
+                     (unsigned long long)(chunk_bytes >> 20));
+        planner::expert_pool_make_room(m.weights, kv_growth + chunk_bytes);
+      } else {
+        planner::LlmMemoryInputs in;
+        in.free_bytes = free_now;
+        // The live allocations free_now excludes but the plan may redistribute
+        // (the pool's slot arrays) or is about to re-reserve (the session's
+        // current KV set, which the new one replaces). The non-expert weights
+        // are not counted: they are uploaded lazily, so free_now has not paid
+        // for them yet and tier 1 reserves their space from it.
+        in.held_bytes = pool_held + kv_held;
+        in.non_expert_bytes = non_expert;
+        in.kv_bytes = kv_want;
+        in.verify_bytes = slot_bytes * planner::kExpertPoolBlockSlots;
+        in.hidden = hidden;
+        in.ffn = ffn;
+        in.chunk_pref = planner::kPrefillChunkSizes[0];
+        in.has_experts = slot_bytes != 0;
+        in.slot_bytes = slot_bytes;
+        in.max_experts_per_block = max_experts;
+        in.total_expert_keys = total_keys;
+        const planner::LlmMemoryPlan plan = planner::plan_llm_memory(in);
+        std::fputs(plan.text.c_str(), stderr);
+        // A session keeps the segment grid it was allocated with: the segment
+        // boundaries, and the state checkpoints saved on them, are relative to
+        // it, so re-choosing the chunk at a later boundary would re-segment
+        // the next request (and change its bits). Only a fresh allocation
+        // takes the plan's choice; a boundary re-plans the pool, which is a
+        // placement budget only.
+        if (session.prefill_chunk == 0)
+          chunk = plan.chunk_tokens != 0
+                      ? plan.chunk_tokens
+                      : planner::kPrefillChunkSizes[3];
+        std::fprintf(stderr,
+                     "[mem-plan] session n_ctx=%llu capacity=%llu chunk=%llu "
+                     "%s\n",
+                     (unsigned long long)n_ctx,
+                     (unsigned long long)capacity, (unsigned long long)chunk,
+                     plan.fits ? "" : "(tight)");
+        const uint64_t chunk_bytes =
+            planner::prefill_chunk_bytes(chunk, hidden, ffn);
+        planner::expert_pool_make_room(m.weights, kv_growth + chunk_bytes);
+      }
+    }
   }
+  const planner::KvCacheSpec spec = kv_cache_spec(m.config, chunk);
   auto caches = planner::SonicCudaBackend::allocate_cache_set(spec, n_ctx,
                                                               capacity);
   if (!caches) return false;
@@ -6629,6 +6808,8 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
   session.caches = std::move(caches);
   session.cache_id = planner::next_kv_cache_id();
   session.n_ctx = n_ctx;
+  // The segment the plan sized this set for (a windowed model keeps its ring).
+  session.prefill_chunk = m.config.sliding_window == 0 ? chunk : 0;
   // What the set can actually address: the smallest global layer's slot count.
   // A model whose layers are all windowed has no positional bound of its own.
   uint64_t reach = n_ctx;
@@ -8604,7 +8785,7 @@ static uint64_t prefill_decode_cuda_impl(
     // Segment size == the KV spec's chunk (see kv_cache_spec): the ring size
     // where the model has a window, the MoE override for a window-less mixture
     // of experts, else the fixed default segment.
-    const uint64_t chunk = prefill_chunk_for(m.config);
+    const uint64_t chunk = prefill_chunk_for_session(m.config, session);
 
     // One symbolic plan per shape class (the full chunk; the final segment is
     // usually shorter but stays in the chunk's class and binds its own length
@@ -8767,8 +8948,8 @@ static uint64_t prefill_decode_cuda_impl(
         return nullptr;
       }
       seg->cuda = std::make_unique<planner::SonicCudaBackend>(
-          kv_cache_spec(m.config), seg->graph, n_ctx, std::move(seg_caches),
-          rt->cuda->cache_id());
+          kv_cache_spec(m.config, chunk), seg->graph, n_ctx,
+          std::move(seg_caches), rt->cuda->cache_id());
       // A segment is one more backend of the sequence: it shares the decode
       // runtime's cache set and its recurrent state set, so the scans it
       // commits are the positions the decode steps continue from. The state
@@ -8864,9 +9045,11 @@ static uint64_t prefill_decode_cuda_impl(
       for (uint64_t l = 0; l < n_layers; ++l)
         if (const auto* g = std::get_if<GatedDeltaNet>(&recipe.blocks[l].mixer))
           gdn_state[l] = int(g->state);
-      // Checkpoints at chunk boundaries. A checkpoint is one consistent state
-      // of every recurrent block at one position; the sweep visits layers one
-      // at a time, so no single moment during it has that, but each block's
+      // Checkpoints at the absolute chunk-grid ends (the positions the reuse
+      // rule resumes at; a short tail end is skipped, as in the chunk-major
+      // path). A checkpoint is one consistent state of every recurrent block
+      // at one position; the sweep visits layers one at a time, so no single
+      // moment during it has that, but each block's
       // state at a boundary is final as soon as that block's last chunk
       // before the boundary has run. Save it then and assemble the boundary
       // once every block has contributed. Without this a layer-major prefill
@@ -8929,8 +9112,12 @@ static uint64_t prefill_decode_cuda_impl(
             break;
           }
           const uint64_t end_pos = start_pos + ch.off + ch.nseg;
+          // Grid positions only, the same rule as the chunk-major path: the
+          // reuse rule resumes on the window-or-default grid, not on the
+          // session's planner-chosen segment size, and a short tail end is
+          // not a boundary it resumes at.
           if (state_checkpoints && state_set && gdn_state[l] >= 0 &&
-              end_pos % chunk == 0) {
+              end_pos % reuse_checkpoint_grid(m.config) == 0) {
             auto& slots = boundary_states[end_pos];
             if (slots.empty()) slots.resize(recipe.states);
             auto& slot = slots[size_t(gdn_state[l])];
@@ -9084,15 +9271,15 @@ static uint64_t prefill_decode_cuda_impl(
     }
 
     const auto t_pf0 = std::chrono::steady_clock::now();
-    // Section 11: a checkpoint of the recurrent state after every segment that
-    // ends on an absolute multiple of the segment size — the boundaries this
-    // prefill already lays (a short final segment's end usually is not one).
-    // The state lives in the decode runtime's set, which every segment shares,
-    // so the copy is the sequence's own; it is kept in the session's store so
-    // it outlives the runtime. The synchronous host copy orders after the
-    // segment's kernels: they run on a blocking stream, which a synchronous
-    // cudaMemcpy on the legacy stream waits for. A model with no recurrent
-    // state has no store and takes this path unchanged.
+    // Section 11: a checkpoint of the recurrent state after a segment that
+    // ends on the reuse grid (the positions a later request's replay can
+    // resume at — see reuse_checkpoint_grid). The state lives in the decode
+    // runtime's set, which every segment shares, so the copy is the sequence's
+    // own; it is kept in the session's store so it outlives the runtime. The
+    // synchronous host copy orders after the segment's kernels: they run on a
+    // blocking stream, which a synchronous cudaMemcpy on the legacy stream
+    // waits for. A model with no recurrent state has no store and takes this
+    // path unchanged.
     planner::StateCheckpointStoreDev* state_checkpoints = nullptr;
     if (model_has_recurrent_state(m) && session) {
       if (!session->state_checkpoints)
@@ -9101,8 +9288,21 @@ static uint64_t prefill_decode_cuda_impl(
       state_checkpoints = static_cast<planner::StateCheckpointStoreDev*>(
           session->state_checkpoints.get());
     }
+    // A checkpoint is taken at a position on the reuse grid only: that is
+    // where accepted_reuse_len and the checkpoint fallback resolve a
+    // continuation, so a checkpoint saved anywhere else would only be rejected
+    // on restore. The grid is the window or the default segment size, not the
+    // session's segment size; the memory-budget planner chooses the latter
+    // from free memory, and a memory decision must not move the positions a
+    // later request can resume from (it would change reuse, and with it the
+    // KV bits, across two pool sizes). A segment that ends off the grid — a
+    // short tail — is skipped: a seed that ended mid-segment is recomputed
+    // from its segment's start, because a tail position's KV rows and state
+    // carry the tail batch's bits, not a prefill's from the same position in
+    // a full segment.
+    const uint64_t ckpt_grid = reuse_checkpoint_grid(m.config);
     auto checkpoint_segment = [&](uint64_t end_pos) {
-      if (!state_checkpoints || end_pos % chunk != 0) return;
+      if (!state_checkpoints || end_pos % ckpt_grid != 0) return;
       const std::shared_ptr<planner::StateSetDev>& st = rt->cuda->states();
       if (st) state_checkpoints->checkpoint(*st, end_pos);
     };
@@ -9830,9 +10030,7 @@ uint64_t accepted_reuse_len(const Gemma4Model& m,
   if (prompt_size == 0) return 0;
   uint64_t prefix_len = candidate;
 
-  const uint64_t chunk = (m.config.sliding_window > 0)
-                             ? m.config.sliding_window
-                             : kDefaultPrefillChunk;
+  const uint64_t chunk = reuse_checkpoint_grid(m.config);
   const uint64_t mmq_min_n = std::max<uint64_t>(
       uint64_t(quant::cuda::mmq_min_n()), 1);
 
@@ -10008,9 +10206,7 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
     // A checkpoint above the common prefix belongs to the abandoned
     // continuation and cannot describe this request.
     checkpoints->drop_checkpoints_above(common);
-    const uint64_t chunk = (m.config.sliding_window > 0)
-                               ? m.config.sliding_window
-                               : kDefaultPrefillChunk;
+    const uint64_t chunk = reuse_checkpoint_grid(m.config);
     // An empty prefix is not a continuation: a session cleared to no history
     // must restart its recurrent state, not resume whatever position the old
     // continuation left behind.

@@ -31,6 +31,8 @@
 #include <string_view>
 #include <vector>
 
+#include <unistd.h>
+
 namespace sbgguf = sonicboom::gguf;
 
 namespace {
@@ -152,6 +154,47 @@ int main() {
       for (int i = 0; i < 8; ++i)
         check(got[i] == float(i + 1), "tensor_data: byte contents match");
     }
+  }
+
+  // --- memory-mapped read ---------------------------------------------------
+  {
+    Writer w;
+    write_header(w, 3, 1, 1);
+    w.str("general.alignment"); w.u32(4); w.u32(32);
+    w.str("w"); w.u32(2); w.u64(4); w.u64(2); w.u32(0 /*f32*/); w.u64(0);
+    w.pad_to(32);
+    auto fbytes = floats({1, 2, 3, 4, 5, 6, 7, 8});
+    for (auto b : fbytes) w.b.push_back(b);
+
+    const fs::path path = fs::temp_directory_path() /
+        ("sb-gguf-map-" + std::to_string(::getpid()) + ".gguf");
+    {
+      std::ofstream f(path, std::ios::binary | std::ios::trunc);
+      f.write(reinterpret_cast<const char*>(w.b.data()),
+              std::streamsize(w.b.size()));
+    }
+    auto mapped = sbgguf::Reader::map(path);
+    check(mapped.has_value(), "map: parses a file");
+    if (mapped) {
+      check(mapped->is_mapped(), "map: is_mapped");
+      auto data = mapped->tensor_data("w");
+      check(data.has_value() && data->size() == 32,
+            "map: tensor_data 32 bytes");
+      if (data) {
+        std::vector<float> got(8);
+        std::memcpy(got.data(), data->data(), 32);
+        for (int i = 0; i < 8; ++i)
+          check(got[i] == float(i + 1), "map: byte contents match");
+        // Advice is advisory: asking must succeed for a mapped range.
+        check(mapped->preload(*data), "map: preload advised");
+        check(mapped->sequential(*data), "map: sequential advised");
+        check(mapped->release(*data), "map: release advised");
+      }
+    }
+    std::error_code ec;
+    fs::remove(path, ec);
+    auto missing = sbgguf::Reader::map(path);
+    check(!missing.has_value(), "map: missing file errors");
   }
 
   // --- every metadata value type --------------------------------------------

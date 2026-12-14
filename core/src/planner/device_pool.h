@@ -97,6 +97,18 @@ bool host_is_registered(const void* p, uint64_t bytes) noexcept;
 void host_unregister_pages(const void* p, uint64_t bytes, const void* extent,
                            uint64_t extent_bytes);
 
+// Page advice for expert bytes that live in a read-only file mapping (the
+// loader's map() path): preload() starts read-ahead (MADV_WILLNEED) so a miss
+// that is known ahead of the copy does not wait for every page fault, and
+// release() drops the resident pages of the range again (MADV_DONTNEED) once a
+// copy has consumed them, so a model larger than the available memory keeps
+// only its working set resident. Both act on whole pages only: the edge pages
+// of a range are left alone so a neighbouring allocation's page is never
+// touched. Returns false when the advice was refused or the platform has none;
+// an advisory failure is never fatal.
+bool preload_mapped_pages(const void* p, uint64_t bytes) noexcept;
+bool release_mapped_pages(const void* p, uint64_t bytes) noexcept;
+
 // Zero-fill a device buffer. Runs on the current stream (see
 // core/src/nn/cuda_stream.h), so it is capturable into a CUDA Graph. On the
 // legacy default stream this is synchronous, matching the old cudaMemset.

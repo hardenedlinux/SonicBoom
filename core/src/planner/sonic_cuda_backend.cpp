@@ -31,6 +31,7 @@
 #include <sonicboom/planner/plan_record.h>
 #include <sonicboom/quant/quantized_matmul_cuda.h>
 #include <sonicboom/quant/quantized_tensor.h>
+#include <sonicboom/runtime_features.h>
 
 #include "../nn/cuda_graph.h"
 #include "../nn/cuda_resident.h"
@@ -330,6 +331,20 @@ void SonicCudaBackend::bind_segment_extent(uint64_t extent) {
   if (dump_) dump_->begin_graph();
 }
 
+std::vector<uint8_t>
+SonicCudaBackend::expert_cpu_mask(std::span<const int64_t> ids) const {
+  std::vector<uint8_t> mask;
+  if (moe_expert_cpu_ != 1 || ids.empty()) return mask;
+  int64_t max_id = -1;
+  for (int64_t id : ids) max_id = std::max(max_id, id);
+  if (max_id < 0) return mask;
+  mask.assign(size_t(max_id + 1), 0);
+  // "all": every selected expert of the node computes on the host. The "auto"
+  // mask comes from the pool's placement labels at the call site.
+  std::fill(mask.begin(), mask.end(), 1);
+  return mask;
+}
+
 void SonicCudaBackend::init_staging() {
   dump_ = NodeDump::create();
   // Round 17 D: predicted-expert prefetch. The pool's prefetch pipeline exists
@@ -351,6 +366,15 @@ void SonicCudaBackend::init_staging() {
       env && *env && std::strcmp(env, "0") != 0 &&
       std::strcmp(env, "off") != 0)
     moe_cpu_misses_ = true;
+  // Round 31 Part 5: SONICBOOM_EXPERT_CPU=off|all|auto. "all" computes every
+  // selected expert of a decode node on the host, "auto" follows the placement
+  // solver's labels, "off" (the default) keeps every expert in the pool.
+  if (const char* env = std::getenv("SONICBOOM_EXPERT_CPU"); env && *env) {
+    if (std::strcmp(env, "all") == 0 || std::strcmp(env, "on") == 0)
+      moe_expert_cpu_ = 1;
+    else if (std::strcmp(env, "auto") == 0)
+      moe_expert_cpu_ = 2;
+  }
   // Persistent current-token slot; sized for the verify step's widest row set
   // (k+1 <= kMaxVerifyRows) so one Argmax node's row indices land contiguously
   // for a single D2H read. Decode reads element 0 only.
@@ -373,7 +397,15 @@ void SonicCudaBackend::prefetch_after_residual(std::string_view name,
                                                uint64_t x, uint64_t bytes) {
   if (!model_) return;
   const uint32_t d = model_->config.embedding_length;
-  if (bytes != uint64_t(d) * sizeof(float)) return;  // decode rows only
+  // A decode residual is one row of [d] floats; a prefill or verify residual is
+  // [rows, d] in the same row-major layout every batched node uses. Prefill
+  // knows the whole set: its routing is the union over the chunk's rows, so
+  // the prediction can hand the pool every expert the next layer will select.
+  const uint64_t row_bytes = uint64_t(d) * sizeof(float);
+  if (row_bytes == 0 || bytes == 0 || bytes % row_bytes != 0) return;
+  const uint64_t rows64 = bytes / row_bytes;
+  if (rows64 > 8192) return;  // wider than any prefill chunk
+  const uint32_t rows = uint32_t(rows64);
   // The emitter's block residual is "x2<N>" (the standard decoder block) or
   // "x3<N>" (a per-layer gate adds its projection after it, Gemma 4).
   if (name.size() < 3 || name[0] != 'x' || (name[1] != '2' && name[1] != '3'))
@@ -399,43 +431,98 @@ void SonicCudaBackend::prefetch_after_residual(std::string_view name,
     return;
   }
 
-  if (!pred_norm_) {
-    pred_norm_ = g_alloc.allocate(uint64_t(d) * sizeof(float));
-    pred_ids_ = g_alloc.allocate(uint64_t(k) * sizeof(int64_t));
-    pred_w_ = g_alloc.allocate(uint64_t(k) * sizeof(float));
-    if (!pred_norm_ || !pred_ids_ || !pred_w_) {
-      if (pred_norm_) g_alloc.deallocate(pred_norm_);
-      if (pred_ids_) g_alloc.deallocate(pred_ids_);
-      if (pred_w_) g_alloc.deallocate(pred_w_);
-      pred_norm_ = {};
-      pred_ids_ = {};
-      pred_w_ = {};
+  // The scratch holds the widest prediction seen so far: a decode step's one
+  // row or a prefill's whole chunk, at this layer's k. Grown once, never
+  // allocated per layer.
+  if (rows > pred_rows_ || k > pred_k_) {
+    const uint32_t cap_rows = std::max(rows, pred_rows_);
+    const uint32_t cap_k = std::max(k, pred_k_);
+    hal::Buffer norm = g_alloc.allocate(uint64_t(cap_rows) * d * sizeof(float));
+    hal::Buffer ids = g_alloc.allocate(uint64_t(cap_rows) * cap_k *
+                                       sizeof(int64_t));
+    hal::Buffer wts = g_alloc.allocate(uint64_t(cap_rows) * cap_k *
+                                       sizeof(float));
+    if (!norm || !ids || !wts) {
+      if (norm) g_alloc.deallocate(norm);
+      if (ids) g_alloc.deallocate(ids);
+      if (wts) g_alloc.deallocate(wts);
       moe_prefetch_ = false;
       return;
     }
-    pred_host_.resize(k);
+    if (pred_norm_) g_alloc.deallocate(pred_norm_);
+    if (pred_ids_) g_alloc.deallocate(pred_ids_);
+    if (pred_w_) g_alloc.deallocate(pred_w_);
+    pred_norm_ = norm;
+    pred_ids_ = ids;
+    pred_w_ = wts;
+    pred_rows_ = cap_rows;
+    pred_k_ = cap_k;
+    pred_host_.resize(uint64_t(cap_rows) * cap_k);
   }
 
   // Block L+1's router sees rms_norm(h_L, ffn_norm_{L+1}); then the device
   // route writes the top-k ids, which are what the pool should upload. The
   // arithmetic is the route node's own, so the prediction follows the same
-  // ties and selection order.
+  // ties and selection order. A multi-row residual runs the block norm's own
+  // batched form (one row per head), so a prefill's prediction reads the same
+  // layout the layer will.
   const quant::QuantizedTensor& router = next.expert_router;
   const quant::QuantizedTensor* router_q = router.valid() ? &router : nullptr;
   if (!router_q && next.expert_router_f32.empty()) return;
-  if (!nn::cuda::rms_norm_dev(next.ffn_norm, dev_mut(x),
-                              model_->config.rms_epsilon, dev_mut(pred_norm_.id),
-                              int(d)))
-    return;
+  const bool ok_norm =
+      rows == 1
+          ? nn::cuda::rms_norm_dev(next.ffn_norm, dev_mut(x),
+                                   model_->config.rms_epsilon,
+                                   dev_mut(pred_norm_.id), int(d))
+          : nn::cuda::rms_norm_heads_dev(next.ffn_norm, dev_mut(x),
+                                         model_->config.rms_epsilon,
+                                         dev_mut(pred_norm_.id), int(d),
+                                         int(rows));
+  if (!ok_norm) return;
   if (!nn::cuda::moe_route_dev(dev_mut(pred_norm_.id), router_q,
                                next.expert_router_f32, experts, k, 1.0f,
                                reinterpret_cast<int64_t*>(pred_ids_.id),
-                               reinterpret_cast<float*>(pred_w_.id), 1))
+                               reinterpret_cast<float*>(pred_w_.id), rows))
     return;
+  const uint64_t n_ids = uint64_t(rows) * k;
   if (!device::download(pred_ids_.id, pred_host_.data(),
-                        uint64_t(k) * sizeof(int64_t)))
+                        n_ids * sizeof(int64_t)))
     return;
-  if (auto r = (*pool)->prefetch(block + 1, pred_host_); !r) {
+  // Decode hands its one row over as is. A prefill's rows select a union:
+  // order it hottest-first (count over rows, ties to the lower id) so a pool
+  // that cannot hold the whole layer keeps the experts the chunk uses most.
+  std::vector<int64_t> distinct;
+  if (rows == 1) {
+    distinct.assign(pred_host_.data(), pred_host_.data() + k);
+  } else {
+    std::vector<uint32_t> hits(experts, 0);
+    for (uint64_t i = 0; i < n_ids; ++i) {
+      const int64_t id = pred_host_[size_t(i)];
+      if (id >= 0 && uint64_t(id) < experts) ++hits[size_t(id)];
+    }
+    std::vector<std::pair<uint32_t, int64_t>> counted;
+    for (uint32_t id = 0; id < experts; ++id)
+      if (hits[id] > 0) counted.emplace_back(hits[id], int64_t(id));
+    std::stable_sort(counted.begin(), counted.end(),
+                     [](const auto& a, const auto& b) {
+                       return a.first > b.first;
+                     });
+    distinct.reserve(counted.size());
+    for (const auto& c : counted) distinct.push_back(c.second);
+  }
+  if (distinct.empty()) return;
+  // A prefill's union can be a whole layer. The prediction stays bounded to a
+  // staging half's worth of expert bytes: the host fills the prefetch ring
+  // before it can launch the next layer's nodes, so an unbounded set would
+  // stall the prefill instead of overlapping it. The survivors are the hottest
+  // (the ordering above); the rest stream at the layer's select().
+  const uint64_t ring_budget = 32u << 20;
+  const uint64_t slot_bytes =
+      std::max<uint64_t>((*pool)->total_slot_bytes(), 1);
+  const size_t cap = size_t(std::max<uint64_t>(
+      uint64_t(k) * 2, std::max<uint64_t>(ring_budget / slot_bytes, 1)));
+  if (distinct.size() > cap) distinct.resize(cap);
+  if (auto r = (*pool)->prefetch(block + 1, distinct); !r) {
     std::fprintf(stderr, "expert prefetch disabled: %s\n", r.error().c_str());
     moe_prefetch_ = false;
   }
@@ -499,7 +586,6 @@ SonicCudaBackend::~SonicCudaBackend() {
   if (pred_norm_) g_alloc.deallocate(pred_norm_);
   if (pred_ids_) g_alloc.deallocate(pred_ids_);
   if (pred_w_) g_alloc.deallocate(pred_w_);
-  if (cpu_partial_) g_alloc.deallocate(cpu_partial_);
   if (sample_host_) cudaFreeHost(sample_host_);
 }
 
@@ -2987,16 +3073,26 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       }
       auto pool = expert_pool_for(model_->weights);
       if (!pool) return std::unexpected(fail(pool.error()));
-      // SONICBOOM_MOE_CPU_MISSES applies to decode only (verify and prefill
-      // keep uploading every miss).
-      const bool cpu_path = moe_cpu_misses_ && !prefill_f && !verify_f &&
-                            rows_f == 1 &&
-                            !sonicboom::cuda::boom_capturing();
+      // SONICBOOM_MOE_CPU_MISSES and SONICBOOM_EXPERT_CPU apply to decode only
+      // (verify and prefill keep uploading every miss). The host path is also
+      // not graph-capturable, and it mirrors the q8_1 gemv, so it is off when
+      // the fp32 gemv dispatch is selected.
+      const bool cpu_eligible =
+          !prefill_f && !verify_f && rows_f == 1 &&
+          !sonicboom::cuda::boom_capturing() &&
+          runtime::feature_enabled(runtime::Feature::Q8_1Dispatch);
+      const bool cpu_path = moe_cpu_misses_ && cpu_eligible;
+      std::vector<uint8_t> cpu_mask;
+      if (cpu_eligible) {
+        cpu_mask = expert_cpu_mask(ids);
+        if (moe_expert_cpu_ == 2)
+          (*pool)->cpu_mask(weight_layer, ids, cpu_mask);
+      }
       {
         ExpertStageTimer select_timer(ExpertStageTimer::kSelect);
         if (auto selected = (*pool)->select(weight_layer, ids, !cpu_path,
                                             /*defer_wait=*/true,
-                                            uint32_t(rows_f));
+                                            uint32_t(rows_f), cpu_mask);
             !selected) {
           return std::unexpected(fail(selected.error()));
         }
@@ -3004,7 +3100,6 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       moe_fetch_ids_ = std::move(ids);
       moe_fetch_layer_ = int64_t(weight_layer);
       moe_fetch_rows_ = rows_f * k;
-      moe_fetch_cpu_ = cpu_path;
       moe_fetch_ready_ = true;
       // Under SONICBOOM_EXPERT_STATS the fetch prices itself: rows x used
       // entries times one expert's slot bytes, less the pool's recorded hit
@@ -3180,39 +3275,39 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       auto pool = expert_pool_for(model_->weights);
       if (!pool) return std::unexpected(fail(pool.error()));
       std::vector<int64_t> ids;
-      bool cpu_path = false;
       const bool fetched =
           moe_fetch_ready_ && moe_fetch_layer_ == int64_t(weight_layer) &&
           moe_fetch_rows_ == rows * k;
       moe_fetch_ready_ = false;
       if (fetched) {
         ids = std::move(moe_fetch_ids_);
-        cpu_path = moe_fetch_cpu_;
       } else {
         ids.resize(size_t(rows * k));
         if (!device::download(in[1].device.handle, ids.data(), ib)) {
           ok = false;
           break;
         }
-        // SONICBOOM_MOE_CPU_MISSES applies to decode only (verify and prefill
-        // keep uploading every miss).
-        cpu_path = moe_cpu_misses_ && !prefill && !verify && rows == 1 &&
-                   !sonicboom::cuda::boom_capturing();
+        // SONICBOOM_MOE_CPU_MISSES and SONICBOOM_EXPERT_CPU apply to decode
+        // only (verify and prefill keep uploading every miss), and only with
+        // the q8_1 gemv the host mirror reproduces.
+        const bool cpu_eligible =
+            !prefill && !verify && rows == 1 &&
+            !sonicboom::cuda::boom_capturing() &&
+            runtime::feature_enabled(runtime::Feature::Q8_1Dispatch);
+        const bool cpu_path = moe_cpu_misses_ && cpu_eligible;
+        std::vector<uint8_t> cpu_mask;
+        if (cpu_eligible) {
+          cpu_mask = expert_cpu_mask(ids);
+          if (moe_expert_cpu_ == 2)
+            (*pool)->cpu_mask(weight_layer, ids, cpu_mask);
+        }
         ExpertStageTimer select_timer(ExpertStageTimer::kSelect);
         if (auto selected = (*pool)->select(weight_layer, ids, !cpu_path,
                                             /*defer_wait=*/true,
-                                            uint32_t(rows));
+                                            uint32_t(rows), cpu_mask);
             !selected) {
           return std::unexpected(fail(selected.error()));
         }
-      }
-      // The host computes the entries the pool left without a slot (a -1 in
-      // its selection); its partial-sum buffer is taken before the readbacks.
-      if (cpu_path && !cpu_partial_)
-        cpu_partial_ = g_alloc.allocate(dim * sizeof(float));
-      if (cpu_path && !cpu_partial_) {
-        ok = false;
-        break;
       }
       // The 3 x experts views and the roles they bind are a property of the
       // layer (and its up/down slots): build them once per layer and reuse
@@ -3249,28 +3344,15 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       }
       const nn::MoeExpertWeights& views = views_it->second.weights;
       // The selection itself ran at the expert_fetch above (or in the fallback
-      // path), so only the host entries and the kernel remain here.
-      // The selection entries the pool left to the host (slot -1). They are in
-      // ascending expert order, as the route wrote the ids.
-      std::vector<uint32_t> cpu_miss;
-      if (cpu_path)
-        for (uint64_t j = 0; j < k; ++j)
-          if ((*pool)->selection_host()[j] < 0) cpu_miss.push_back(uint32_t(j));
-      if (!cpu_miss.empty()) {
-        // Read back what the host computation needs while the stream is still
-        // idle at this node (the ids download above already ordered it), then
-        // launch the device kernel and compute the misses while it runs.
-        cpu_x_.resize(size_t(dim));
-        cpu_w_.resize(size_t(k));
-        cpu_y_.assign(size_t(dim), 0.0f);
-        if (!device::download(in[0].device.handle, cpu_x_.data(),
-                              dim * sizeof(float)) ||
-            !device::download(in[2].device.handle, cpu_w_.data(),
-                              k * sizeof(float))) {
-          ok = false;
-          break;
-        }
-      }
+      // path), so only the host entries and the kernel remain here. Every entry
+      // the pool left without a slot (-1: a SONICBOOM_MOE_CPU_MISSES miss or a
+      // SONICBOOM_EXPERT_CPU label) is computed on the host, in the device
+      // decode gemv's arithmetic, and fills its own slice of the per-entry
+      // buffer before the weighted sum, so the entry's value is the device
+      // entry's bit for bit.
+      std::vector<uint32_t> cpu_entries;
+      for (uint64_t j = 0; j < k; ++j)
+        if ((*pool)->selection_host()[j] < 0) cpu_entries.push_back(uint32_t(j));
       const nn::cuda::MoeExpertPool pooled{
           (*pool)->data(ExpertPool::kGate), (*pool)->data(ExpertPool::kUp),
           (*pool)->data(ExpertPool::kDown),
@@ -3278,9 +3360,29 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
           (*pool)->slot_bytes(ExpertPool::kUp),
           (*pool)->slot_bytes(ExpertPool::kDown),
           static_cast<const int32_t*>((*pool)->selection())};
+      // The grouped (prefill/verify) path scatters every expert's weighted
+      // columns into the output with y[o] += w*D, so the output must start at
+      // zero; the per-row path overwrites each element with its weighted sum,
+      // so this costs it one memset. The pre-round-31 backend zeroed it here
+      // too, and dropping it let a prefill accumulate onto stale graph bytes.
       if (!device::memset_device(out_handle, 0, rows * dim * sizeof(float))) {
         ok = false;
         break;
+      }
+      if (!cpu_entries.empty() && moe_rows != nn::cuda::MoeRows::PerRow) {
+        ok = false;  // host entries exist only on the per-row decode path
+        break;
+      }
+      if (!cpu_entries.empty()) {
+        // Read back the activation while the stream is still idle at this node
+        // (the ids download above already ordered it), then launch the device
+        // entries and compute the host entries while they run.
+        cpu_x_.resize(size_t(dim));
+        if (!device::download(in[0].device.handle, cpu_x_.data(),
+                              dim * sizeof(float))) {
+          ok = false;
+          break;
+        }
       }
       // Upload overlap: each selection entry's completion mark, so the kernel
       // can start a resident expert without waiting for the node's last copy.
@@ -3291,42 +3393,93 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         for (size_t j = 0; j < entry_events.size(); ++j)
           entry_events[j] = (*pool)->entry_event(j);
       }
-      {
-        ExpertStageTimer experts_timer(ExpertStageTimer::kExperts);
+      ExpertStageTimer experts_timer(ExpertStageTimer::kExperts);
+      if (cpu_entries.empty()) {
         ok = nn::cuda::moe_experts_dev(
             dev(in[0]), ids.data(), dev(in[2]),
             static_cast<const int32_t*>((*pool)->selection()),
             (*pool)->selection_host(), views, act, dev_mut(out_handle), rows, k,
             dim, moe_rows, pooled, nullptr,
             entry_events.empty() ? nullptr : entry_events.data());
+        break;
       }
-      if (ok && !cpu_miss.empty()) {
-        // The device kernel left a zero for every host entry, so the host sum
-        // is their whole contribution. It runs here, after the launch: the
-        // device kernel is already in flight on the stream.
-        std::vector<quant::QuantizedTensor> mg(cpu_miss.size());
-        std::vector<quant::QuantizedTensor> mu(cpu_miss.size());
-        std::vector<quant::QuantizedTensor> md(cpu_miss.size());
-        std::vector<int64_t> mids(cpu_miss.size());
-        std::vector<float> mw(cpu_miss.size());
-        for (size_t m = 0; m < cpu_miss.size(); ++m) {
-          const uint64_t e = uint64_t(ids[cpu_miss[m]]);
-          mg[m] = views.gate[e];
-          mu[m] = views.up[e];
-          md[m] = views.down[e];
-          mids[m] = int64_t(m);
-          mw[m] = cpu_w_[size_t(cpu_miss[m])];
+      // Mixed CPU/GPU decode: the split form of the same kernel. The device
+      // entries run into their per-entry slices while the host computes its
+      // entries' gate/up projections; the activation between the projections
+      // must be the device kernel's (the host expf is not that function), so it
+      // runs on the uploaded gate/up and the host continues with the down
+      // projection. Every entry then holds the device entry's bits at its own
+      // ascending-j position, and one weighted sum joins them.
+      float* mout = nn::cuda::moe_decode_out(rows, k, dim);
+      if (!mout) {
+        ok = false;
+        break;
+      }
+      uint64_t ff = 0;
+      {
+        const int64_t e = ids[cpu_entries.front()];
+        const quant::QuantizedTensor& g = views.gate[size_t(e)];
+        if (g.valid() && g.dims().size() == 2) ff = g.dims()[1];
+      }
+      const uint64_t hn = uint64_t(cpu_entries.size()) * ff;
+      if (ff == 0 || ff % 256 != 0) {
+        ok = false;
+        break;
+      }
+      if (cpu_entry_cap_ < hn) {
+        if (cpu_gate_dev_) g_alloc.deallocate(cpu_gate_dev_);
+        if (cpu_up_dev_) g_alloc.deallocate(cpu_up_dev_);
+        if (cpu_hidden_dev_) g_alloc.deallocate(cpu_hidden_dev_);
+        cpu_entry_cap_ = 0;
+        cpu_gate_dev_ = g_alloc.allocate(hn * sizeof(float));
+        cpu_up_dev_ = g_alloc.allocate(hn * sizeof(float));
+        cpu_hidden_dev_ = g_alloc.allocate(hn * sizeof(float));
+        if (!cpu_gate_dev_ || !cpu_up_dev_ || !cpu_hidden_dev_) {
+          ok = false;
+          break;
         }
-        const nn::MoeExpertWeights sub{
-            std::span<const quant::QuantizedTensor>(mg.data(), mg.size()),
-            std::span<const quant::QuantizedTensor>(mu.data(), mu.size()),
-            std::span<const quant::QuantizedTensor>(md.data(), md.size())};
-        std::fill(cpu_y_.begin(), cpu_y_.end(), 0.0f);
-        ok = nn::moe_experts(cpu_x_, mids, mw, sub, act, cpu_y_) &&
-             device::upload(cpu_y_.data(), cpu_partial_.id,
-                            dim * sizeof(float)) &&
-             nn::cuda::add_dev(dev_mut(cpu_partial_.id), out, out, int(dim));
+        cpu_entry_cap_ = hn;
       }
+      ok = nn::cuda::moe_experts_decode(
+          dev(in[0]), ids.data(), (*pool)->selection_host(), views, act,
+          mout, rows, k, dim, pooled, nullptr,
+          entry_events.empty() ? nullptr : entry_events.data());
+      if (ok) {
+        cpu_gate_.resize(size_t(hn));
+        cpu_up_.resize(size_t(hn));
+        ok = nn::moe_gate_up_decode_cpu(cpu_x_, ids, cpu_entries, views,
+                                        cpu_gate_, cpu_up_);
+      }
+      if (ok)
+        ok = device::upload(cpu_gate_.data(), cpu_gate_dev_.id,
+                            hn * sizeof(float)) &&
+             device::upload(cpu_up_.data(), cpu_up_dev_.id,
+                            hn * sizeof(float));
+      if (ok)
+        ok = nn::cuda::moe_act_mul_dev(
+            reinterpret_cast<const float*>(cpu_gate_dev_.id),
+            reinterpret_cast<const float*>(cpu_up_dev_.id),
+            reinterpret_cast<float*>(cpu_hidden_dev_.id), hn, act);
+      if (ok) {
+        cpu_hidden_.resize(size_t(hn));
+        ok = device::download(cpu_hidden_dev_.id, cpu_hidden_.data(),
+                              hn * sizeof(float));
+      }
+      if (ok) {
+        cpu_y_.resize(size_t(cpu_entries.size()) * dim);
+        ok = nn::moe_down_decode_cpu(cpu_hidden_, ids, cpu_entries, views,
+                                     cpu_y_);
+      }
+      if (ok)
+        for (size_t m = 0; m < cpu_entries.size(); ++m)
+          ok = ok && device::upload(
+                         cpu_y_.data() + m * dim,
+                         reinterpret_cast<uint64_t>(
+                             mout + size_t(cpu_entries[m]) * dim),
+                         dim * sizeof(float));
+      if (ok)
+        ok = nn::cuda::moe_weighted_sum_dev(mout, dev(in[2]),
+                                            dev_mut(out_handle), rows, k, dim);
       break;
     }
     case OpKind::GdnScan: {

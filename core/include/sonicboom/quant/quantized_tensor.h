@@ -121,6 +121,15 @@ class QuantizedTensor {
   const void* extent() const noexcept { return extent_base_; }
   uint64_t extent_bytes() const noexcept { return extent_size_; }
 
+  // True when data() lies in a read-only file mapping. Only then is it safe to
+  // drop the resident pages of a range (madvise(MADV_DONTNEED)): the bytes are
+  // re-read from the file, whereas an anonymous mapping's pages would be
+  // zero-filled. The loader marks expert views of a mapped GGUF.
+  bool file_backed() const noexcept { return file_backed_; }
+  void set_file_backed(bool file_backed) noexcept {
+    file_backed_ = file_backed;
+  }
+
   // True when the type is supported, the contiguous dim is a whole number of
   // blocks (dims()[0] % block_size() == 0), and the serialized byte count equals
   // num_blocks() * bytes_per_block() (neither truncated nor oversized).
@@ -134,6 +143,7 @@ class QuantizedTensor {
   std::span<const std::byte> data_;
   const void* extent_base_ = nullptr;
   uint64_t extent_size_ = 0;
+  bool file_backed_ = false;
 };
 
 // Build a QuantizedTensor from a GGUF tensor's type id, dims and raw data span.

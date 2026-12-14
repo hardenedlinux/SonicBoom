@@ -475,35 +475,57 @@ private:
   };
   std::map<uint32_t, MoeLayerViews> moe_views_;
 
-  // Round 17 D: predicted-expert prefetch (SONICBOOM_MOE_PREFETCH). At a decode
+  // Round 17 D: predicted-expert prefetch (SONICBOOM_MOE_PREFETCH). At a
   // block's output residual the next block's router runs on the device over the
   // normalized residual; the ids come back and the pool starts uploading the
-  // absent ones under the block's remaining nodes. pred_norm_/pred_ids_/
-  // pred_w_ are the device scratch the prediction uses, allocated on its first
-  // call. A prediction failure disables the feature for the rest of the run.
+  // absent ones under the block's remaining nodes. A decode residual is one row
+  // and predicts that row's top-k; a prefill residual is the whole chunk and
+  // predicts every expert the chunk's rows select (the union, hottest first).
+  // pred_norm_/pred_ids_/pred_w_ are the device scratch the prediction uses,
+  // grown to the widest [rows, *] seen and allocated once. A prediction failure
+  // disables the feature for the rest of the run.
   bool moe_prefetch_ = false;
   uint32_t moe_prefetch_k_ = 8;
-  hal::Buffer pred_norm_;   // [embedding_length] floats
-  hal::Buffer pred_ids_;    // [moe_prefetch_k_] int64
-  hal::Buffer pred_w_;      // [moe_prefetch_k_] floats (route's weight result)
+  uint32_t pred_rows_ = 0;  // rows the scratch holds
+  uint32_t pred_k_ = 0;     // top-k the scratch holds
+  hal::Buffer pred_norm_;   // [pred_rows_, embedding_length] floats
+  hal::Buffer pred_ids_;    // [pred_rows_, pred_k_] int64
+  hal::Buffer pred_w_;      // [pred_rows_, pred_k_] floats (route's weights)
   std::vector<int64_t> pred_host_;
   // Predict block L+1's experts from block L's residual `x` (the first output
   // of the residual node) and start uploading them. Advisory: a block that is
-  // dense, a name that is not a block residual, or a non-decode row count
-  // makes it a no-op.
+  // dense, or a name that is not a block residual, makes it a no-op.
   void prefetch_after_residual(std::string_view name, uint64_t x, uint64_t bytes);
 
   // Round 17 E: host-computed pool misses (SONICBOOM_MOE_CPU_MISSES). With the
   // setting on, a decode node's miss that finds no empty pool slot is not
-  // uploaded; the device kernel leaves a zero for it and the host computes it
-  // from the downloaded activation, adding the result to the node's output.
-  // Opt-in: the host path quantizes the activation q8_K where the device path
-  // uses q8_1, so an output is not bit-identical to an all-device run.
+  // uploaded and the host computes it. The projections are the CUDA q8_1 gemv's
+  // arithmetic reproduced exactly (nn::moe_gate_up_decode_cpu and
+  // nn::moe_down_decode_cpu); the activation between them runs the device
+  // kernel on the uploaded gate/up, because the host cannot reproduce the
+  // device expf bit for bit. The entry's result fills its slice of the node's
+  // per-entry buffer, so it joins the device weighted sum at its own ascending-j
+  // position: the entry is bit-identical to a device slot's.
   bool moe_cpu_misses_ = false;
-  hal::Buffer cpu_partial_;    // [embedding_length] floats: missed experts' sum
-  std::vector<float> cpu_x_;   // host copy of the node's one-row activation
-  std::vector<float> cpu_w_;   // host copy of the node's route weights
-  std::vector<float> cpu_y_;   // host sum of the missed experts
+  std::vector<float> cpu_x_;    // host copy of the node's one-row activation
+  std::vector<float> cpu_gate_;  // host gate projections, [host entries, ff]
+  std::vector<float> cpu_up_;    // host up projections, [host entries, ff]
+  std::vector<float> cpu_hidden_;  // device act kernel's output, same layout
+  std::vector<float> cpu_y_;       // host down projections, [host entries, dim]
+  hal::Buffer cpu_gate_dev_;       // the three buffers above, on the device
+  hal::Buffer cpu_up_dev_;
+  hal::Buffer cpu_hidden_dev_;
+  uint64_t cpu_entry_cap_ = 0;     // floats each device buffer holds
+
+  // SONICBOOM_EXPERT_CPU=off|all|auto (default off): which experts of a decode
+  // node compute on the host. "all" labels every selected expert of the node,
+  // "auto" follows the placement solver's labels (none until the solver
+  // assigns them), "off" leaves every expert to the pool. The mask is a
+  // placement hint: a host entry's value is the device entry's bit for bit.
+  // Graph capture keeps every expert on the device (the host path is not
+  // capturable).
+  int moe_expert_cpu_ = 0;
+  std::vector<uint8_t> expert_cpu_mask(std::span<const int64_t> ids) const;
 
   // Round 20 2c: the movement an expert_fetch node did for the moe_experts node
   // that consumes its token — the route ids (so the experts node does not read
@@ -514,7 +536,6 @@ private:
   std::vector<int64_t> moe_fetch_ids_;
   int64_t moe_fetch_layer_ = -1;
   uint64_t moe_fetch_rows_ = 0;  // ids entries the fetch selected
-  bool moe_fetch_cpu_ = false;
   bool moe_fetch_ready_ = false;
 
   // The device address of the position / token a kernel reads or writes for the

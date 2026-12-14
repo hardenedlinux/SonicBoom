@@ -69,4 +69,39 @@ bool moe_route(std::span<const float> x, const quant::QuantizedTensor* router,
                uint32_t used, float weight_scale, std::span<int64_t> ids,
                std::span<float> weights);
 
+// Bit-exact host mirrors of the device decode entry's projections
+// (SONICBOOM_EXPERT_CPU). The arithmetic is the CUDA q8_1 warp-per-row gemv's,
+// reproduced operation for operation (q8_1 activation quantization, the integer
+// dot products, the per-lane slice index and block stride, the shuffle-tree
+// reduction), so a projection computed here and the same projection computed in
+// a device slot hold bit-identical floats. Placement between CPU and GPU can
+// then never change a token.
+//
+// The activation between the two projections is NOT computed here: the host
+// cannot reproduce the device's expf bit for bit, so the caller runs
+// cuda::moe_act_mul_dev on the uploaded gate/up vectors and continues with
+// moe_down_decode_cpu. Everything else of one entry is on the host.
+//
+// `js` are positions into the node's `ids` (a decode node's [used] ids): the
+// arrays are laid out in js order. Unsupported weight types (anything but
+// Q3_K/Q4_K/Q5_K/Q6_K) and a contiguous dimension that is not a multiple of 256
+// fail rather than approximate.
+//
+// gate_up: gate[m*ff, (m+1)*ff) and up[m*ff, (m+1)*ff) are entry js[m]'s two
+// projections (ff from the selected gate tensors; every entry must share it).
+bool moe_gate_up_decode_cpu(std::span<const float> x,
+                            std::span<const int64_t> ids,
+                            std::span<const uint32_t> js,
+                            const MoeExpertWeights& experts,
+                            std::span<float> gate, std::span<float> up,
+                            int threads = 0);
+
+// down: hidden[m*ff, (m+1)*ff) is entry js[m]'s act(gate)*up vector (the device
+// act kernel's output); out[m*d, (m+1)*d) receives its down projection.
+bool moe_down_decode_cpu(std::span<const float> hidden,
+                         std::span<const int64_t> ids,
+                         std::span<const uint32_t> js,
+                         const MoeExpertWeights& experts,
+                         std::span<float> out, int threads = 0);
+
 } // namespace sonicboom::nn

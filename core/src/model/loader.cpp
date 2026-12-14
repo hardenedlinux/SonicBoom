@@ -26,6 +26,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <numbers>
 #include <string>
@@ -398,6 +400,81 @@ std::optional<quant::QuantizedTensor> bind_quant(
   return qt;
 }
 
+// bind_quant, but the bytes are copied into `owned` first. Used for the one
+// table the zero-copy gather path pins+maps in place (per_layer_token_embd):
+// cudaHostRegisterMapped refuses a read-only file mapping, so that table must
+// live in writable memory even when the rest of the model is mapped.
+std::optional<quant::QuantizedTensor> bind_quant_copy(
+    const gguf::Reader& r, std::string_view name,
+    std::initializer_list<uint32_t> expect_types,
+    std::initializer_list<uint64_t> dims, std::string& errs,
+    std::vector<std::vector<uint8_t>>& owned) {
+  const gguf::TensorInfo* t = r.tensor(name);
+  if (!t) {
+    errs += "missing tensor: ";
+    errs += name;
+    errs += "\n";
+    return std::nullopt;
+  }
+  bool type_ok = false;
+  for (uint32_t et : expect_types)
+    if (t->type == et) type_ok = true;
+  const bool shape_ok = dims_match(t->dims, dims);
+  const bool native_quant_ok = quant::quant_type_from_ggml(t->type).has_value();
+  // Same acceptance as bind_quant: a native quant type is usable as-is even
+  // when it is not the expected one (a Q5_K_M file stores this table as
+  // Q5_K), and F16/Q4_0 is converted to Q5_K below.
+  const bool foreign_ok = !quant::quant_type_from_ggml(t->type) &&
+      (t->type == kF16 || t->type == kQ4_0) &&
+      !t->dims.empty() && t->dims[0] % 256 == 0;
+  if ((!type_ok && !native_quant_ok && !foreign_ok) || !shape_ok) {
+    errs += "tensor type/shape mismatch: ";
+    errs += name; errs += " (ggml type "; errs += std::to_string(t->type);
+    errs += ", dims "; errs += dims_string(t->dims); errs += ")";
+    errs += "\n";
+    return std::nullopt;
+  }
+  auto data = r.tensor_data(*t);
+  if (!data) {
+    errs += "tensor data unresolvable: ";
+    errs += name;
+    errs += "\n";
+    return std::nullopt;
+  }
+  std::optional<quant::QuantizedTensor> qt;
+  if (native_quant_ok) {
+    const auto* first = reinterpret_cast<const uint8_t*>(data->data());
+    owned.emplace_back(first, first + data->size());
+    auto& buffer = owned.back();
+    qt = quant::quantized_tensor_from_gguf(
+        t->type, t->dims,
+        std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(buffer.data()), buffer.size()));
+  } else {
+    // Foreign types are converted to the Q5_K geometry, as bind_quant does.
+    auto f32 = quant::dequant_foreign_to_f32(t->type,
+        reinterpret_cast<const uint8_t*>(data->data()), t->n_elements);
+    if (!f32) {
+      errs += "cannot convert tensor "; errs += name;
+      errs += ": "; errs += f32.error(); errs += "\n";
+      return std::nullopt;
+    }
+    auto bytes = quant::quantize_f32_to_q5_k(f32->data(), f32->size());
+    owned.push_back(std::move(bytes));
+    auto& buffer = owned.back();
+    qt.emplace(quant::QuantType::Q5_K, t->dims,
+        std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(buffer.data()), buffer.size()));
+  }
+  if (!qt || !qt->valid()) {
+    errs += "quantized tensor invalid: ";
+    errs += name;
+    errs += "\n";
+    return std::nullopt;
+  }
+  return qt;
+}
+
 std::optional<std::span<const float>> bind_f32(const gguf::Reader& r,
                                                std::string_view name,
                                                uint64_t n, std::string& errs) {
@@ -529,6 +606,22 @@ std::optional<std::span<const uint16_t>> bind_bf16(const gguf::Reader& r,
                                    n);
 }
 
+// Optional page advice for a mapped file's routed-expert tensor
+// (SONICBOOM_EXPERT_MAP_SEQUENTIAL=1). MADV_SEQUENTIAL makes the kernel read
+// ahead more aggressively and drop pages behind, which suits a pool that reads
+// each expert slice once per upload; it is off by default because the access
+// order over experts is routing-driven, not sequential. An advisory failure is
+// ignored: the bytes stay correct either way.
+void adopt_expert_stream_advice(const gguf::Reader& r,
+                                std::span<const std::byte> bytes) {
+  static const bool sequential = [] {
+    const char* env = std::getenv("SONICBOOM_EXPERT_MAP_SEQUENTIAL");
+    return env && *env && std::strcmp(env, "0") != 0 &&
+           std::strcmp(env, "off") != 0;
+  }();
+  if (sequential) (void)r.sequential(bytes);
+}
+
 // One 2-D view per expert over a stacked quantized tensor
 // `[per_expert_dims..., n_expert]` (GGUF order, expert last). The slicing and
 // its validation live in weights.cpp (expert_views); this resolves the tensor
@@ -552,9 +645,12 @@ std::vector<quant::QuantizedTensor> bind_experts(
     return {};
   }
   const std::span<const std::byte> storage = r.storage();
+  // A mapped file's expert bytes are the "cold" storage: the pool reads them
+  // on a miss and may drop the resident pages again after the copy.
+  if (r.is_mapped()) adopt_expert_stream_advice(r, *data);
   auto views = expert_views(t->type, t->dims, *data, n_expert,
                             std::vector<uint64_t>(per_expert_dims),
-                            storage.data(), storage.size());
+                            storage.data(), storage.size(), r.is_mapped());
   if (!views) {
     errs += "cannot bind expert tensor ";
     errs += name;
@@ -588,8 +684,10 @@ bool bind_expert_gate_up(const gguf::Reader& r, std::string_view name,
     return false;
   }
   const std::span<const std::byte> storage = r.storage();
+  if (r.is_mapped()) adopt_expert_stream_advice(r, *data);
   auto views = expert_gate_up_views(t->type, t->dims, *data, n_expert, n_embd,
-                                    ff, storage.data(), storage.size());
+                                    ff, storage.data(), storage.size(),
+                                    r.is_mapped());
   if (!views) {
     errs += "cannot bind expert tensor ";
     errs += name;
@@ -1503,9 +1601,19 @@ static std::expected<Gemma4Model, std::string> load_gemma4_arch(
   std::map<uint32_t,uint64_t> converted;
   if (auto q = bind_quant(r, "token_embd.weight", {kQ3K}, {d, c.vocab_size}, errs, m.owned_quant_buffers, converted))
     w.token_embd = *q;
-  if (auto q = bind_quant(r, "per_layer_token_embd.weight", {kQ4K},
-                          {per_layer_dim, c.vocab_size}, errs, m.owned_quant_buffers, converted))
+  // The per-layer table is gathered zero-copy from pin+mapped host bytes, and
+  // a read-only file mapping cannot be pinned in place. A mapped model thus
+  // keeps this one table in writable memory; every other tensor stays mapped.
+  if (r.is_mapped()) {
+    if (auto q = bind_quant_copy(r, "per_layer_token_embd.weight", {kQ4K},
+                                 {per_layer_dim, c.vocab_size}, errs,
+                                 m.owned_quant_buffers))
+      w.per_layer_token_embd = *q;
+  } else if (auto q = bind_quant(r, "per_layer_token_embd.weight", {kQ4K},
+                                 {per_layer_dim, c.vocab_size}, errs,
+                                 m.owned_quant_buffers, converted)) {
     w.per_layer_token_embd = *q;
+  }
   if (auto s = bind_f32(r, "per_layer_proj_norm.weight", c.per_layer_input, errs))
     w.per_layer_proj_norm = *s;
   if (auto s = bind_bf16(r, "per_layer_model_proj.weight", {d, per_layer_dim},
