@@ -824,6 +824,55 @@ struct DeviceGraph::Impl {
   std::vector<DeviceTensorInfo> input_info;
   std::vector<DeviceTensorInfo> output_info;
 
+  // The planner's slot each tensor belongs to (the compile-time index, not a
+  // position in slot_buffers; -1 when the tensor has no slot), and the bytes
+  // each slot was planned with. An input's slot is planned but not allocated:
+  // its buffer arrives with the bind, or on the first run when the caller
+  // uploads instead. A frozen base is why: the compile-time float32 copy of a
+  // 1.5B model's weights would double peak memory until the bind frees it.
+  std::vector<std::int64_t> tensor_slot;
+  std::vector<std::uint64_t> slot_plan_bytes;
+  std::vector<bool> slot_deferred;
+
+  // The dtype each tensor's device buffer holds. Float32 throughout except a
+  // frozen operand bound in its stored bfloat16 form; the matmul/gemm B and
+  // embedding-table loaders widen it on read, which is exact, so the arithmetic
+  // is the one the float32 buffer would give. Bound per tensor id.
+  std::vector<sx::DType> storage;
+  // By input index: the compiled graph reads this input only where a bf16
+  // buffer can be widened in the kernel.
+  std::vector<bool> input_bf16_ok;
+
+  // Allocate any deferred input slots no bind claimed. Called at the start of
+  // a run, before the uploads that address them.
+  bool ensure_input_buffers(std::string* error) {
+#ifdef SONICBOOM_USE_CUDA
+    for (std::size_t six = 0; six < slot_deferred.size(); ++six) {
+      if (!slot_deferred[six]) continue;
+      const std::uint64_t bytes = slot_plan_bytes[six];
+      const std::uint64_t b = detail::dev_alloc(bytes);
+      if (b == 0) {
+        if (error)
+          *error = "cannot allocate " + std::to_string(bytes) +
+                   " bytes for a graph input";
+        return false;
+      }
+      slot_deferred[six] = false;
+      slot_buffers.push_back(b);
+      slot_sizes.push_back(bytes);
+      slot_in_arena.push_back(false);
+      slot_arena_offset.push_back(0);
+      for (std::size_t t = 0; t < tensor_slot.size(); ++t)
+        if (tensor_slot[t] == static_cast<std::int64_t>(six))
+          buffers[t] = b;
+    }
+    return true;
+#else
+    (void)error;
+    return true;
+#endif
+  }
+
   // Inference weights: the external tensors the document leaves to a store,
   // and the tensor id each buffer feeds. A bound weight's buffer is owned by
   // the store, so it is not in slot_buffers.
@@ -854,6 +903,9 @@ struct DeviceGraph::Impl {
   // store's, registered before the first run. They are never uploaded, and the
   // slot allocation compile made for them is gone.
   std::vector<bool> bound_input;
+  // The storage dtype of each bound input's buffer, by input index; float32
+  // unless the caller kept a frozen operand in its stored bfloat16 form.
+  std::vector<sx::DType> bound_storage;
   std::uint64_t bound_input_bytes = 0;
   bool state_uploaded = false;
 
@@ -957,8 +1009,17 @@ bool DeviceGraph::input_is_bound(std::size_t index) const noexcept {
   return index < impl_->bound_input.size() && impl_->bound_input[index];
 }
 
+bool DeviceGraph::input_supports_storage_bf16(std::size_t index) const noexcept {
+  return index < impl_->input_bf16_ok.size() && impl_->input_bf16_ok[index];
+}
+
 bool DeviceGraph::bind_input(std::size_t index, std::uint64_t device_buffer,
                              std::string* error) {
+  return bind_input(index, device_buffer, sx::DType::Float32, error);
+}
+
+bool DeviceGraph::bind_input(std::size_t index, std::uint64_t device_buffer,
+                             sx::DType storage_dtype, std::string* error) {
   Impl& s = *impl_;
   if (index >= s.input_ids.size()) {
     if (error)
@@ -968,6 +1029,22 @@ bool DeviceGraph::bind_input(std::size_t index, std::uint64_t device_buffer,
     return false;
   }
   const std::string& name = s.input_info[index].name;
+  if (storage_dtype != sx::DType::Float32 &&
+      storage_dtype != sx::DType::BFloat16) {
+    if (error)
+      *error = "bind_input: input " + std::to_string(index) + " ('" + name +
+               "') cannot be supplied as " + sx::dtype_name(storage_dtype) +
+               " (float32 or bfloat16 storage)";
+    return false;
+  }
+  if (storage_dtype == sx::DType::BFloat16 &&
+      (index >= s.input_bf16_ok.size() || !s.input_bf16_ok[index])) {
+    if (error)
+      *error = "bind_input: input " + std::to_string(index) + " ('" + name +
+               "') is read where a bfloat16 buffer cannot be widened in the "
+               "kernel (only a matmul/gemm B operand or an embedding table)";
+    return false;
+  }
   if (s.state_uploaded) {
     if (error)
       *error = "bind_input: bind input " + std::to_string(index) + " ('" +
@@ -990,13 +1067,32 @@ bool DeviceGraph::bind_input(std::size_t index, std::uint64_t device_buffer,
 #endif
   const TensorId id = s.input_ids[index];
   const std::uint64_t old = s.buffers[id.value];
+  auto stored_bytes = [&](sx::DType d) {
+    return (s.input_info[index].num_bytes / sizeof(float)) * sx::dtype_size(d);
+  };
   s.bound_input.resize(s.input_ids.size(), false);
+  s.bound_storage.resize(s.input_ids.size(), sx::DType::Float32);
   if (s.bound_input[index])
-    s.bound_input_bytes -= s.input_info[index].num_bytes;
+    s.bound_input_bytes -= stored_bytes(s.bound_storage[index]);
   s.bound_input[index] = true;
-  s.bound_input_bytes += s.input_info[index].num_bytes;
+  s.bound_storage[index] = storage_dtype;
+  s.bound_input_bytes += stored_bytes(storage_dtype);
   if (index < s.pinned_input.size()) s.pinned_input[index] = false;
   s.buffers[id.value] = device_buffer;
+  s.storage[id.value] = storage_dtype;
+  // A deferred slot (see compile) has no allocation yet: the bound buffer is
+  // the slot now, and every tensor the planner put in it addresses it. For a
+  // frozen weight that is the weight alone, since an input's slot is private.
+  const std::int64_t six =
+      id.value < s.tensor_slot.size() ? s.tensor_slot[id.value] : -1;
+  if (six >= 0 && static_cast<std::size_t>(six) < s.slot_deferred.size() &&
+      s.slot_deferred[static_cast<std::size_t>(six)]) {
+    s.slot_deferred[static_cast<std::size_t>(six)] = false;
+    s.activation_bytes -= s.slot_plan_bytes[static_cast<std::size_t>(six)];
+    for (std::size_t t = 0; t < s.buffers.size(); ++t)
+      if (t != id.value && s.tensor_slot[t] == six)
+        s.buffers[t] = device_buffer;
+  }
   // A resident input's slot is aliased by the in-place results the graph
   // writes through it (the AdamW carry, the accumulator update). They must
   // address the bound buffer too, exactly as the input does, so the graph's
@@ -1073,6 +1169,9 @@ namespace {
 struct NodeContext {
   const Graph& graph;
   const std::vector<std::uint64_t>& buffers;
+  // The dtype each tensor's buffer holds, by tensor id: float32 except a
+  // frozen operand bound in its stored bf16 form (see bind_input).
+  const std::vector<sx::DType>& storage;
   std::uint64_t ce_scratch = 0;
   bool inference = false;
   // The contraction ops may use the TF32 tensor-core kernels. Inference: the
@@ -1126,6 +1225,13 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
   auto is_f32 = [&](TensorId id) {
     return tensor(id).dtype == sx::DType::Float32;
   };
+  // A frozen weight bound in its storage dtype (float32 or bfloat16); only the
+  // B operand of a matmul/gemm and an embedding table can be stored bf16, and
+  // their loaders widen it exactly.
+  auto b_bf16 = [&](TensorId id) {
+    return id.value < s.storage.size() &&
+           s.storage[id.value] == sx::DType::BFloat16;
+  };
 
   try {
     switch (n.op) {
@@ -1143,9 +1249,10 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
               ? detail::graph_gemm(buf(n.outputs[0]), buf(n.inputs[0]),
                                    buf(n.inputs[1]), 0, a[0], a[1], b[1],
                                    /*trans_a=*/false, /*trans_b=*/false, 1.0f,
-                                   1.0f, false, true)
+                                   1.0f, false, true, b_bf16(n.inputs[1]))
               : detail::graph_matmul(buf(n.outputs[0]), buf(n.inputs[0]),
-                                     buf(n.inputs[1]), a[0], a[1], b[1]);
+                                     buf(n.inputs[1]), a[0], a[1], b[1],
+                                     b_bf16(n.inputs[1]));
       if (!ok) return fail("kernel launch failed");
       return true;
     }
@@ -1215,7 +1322,7 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
                               buf(n.inputs[1]), bias, M, K, N, trans_a,
                               trans_b, float_attr(n, "alpha", 1.0f),
                               float_attr(n, "beta", 1.0f), bias_full,
-                              s.tf32))
+                              s.tf32, b_bf16(n.inputs[1])))
         return fail("kernel launch failed");
       return true;
     }
@@ -1227,7 +1334,7 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       if (table.size() != 2) return fail("expects a [rows, dim] table");
       if (!detail::graph_embedding(buf(n.outputs[0]), buf(n.inputs[0]),
                                    buf(n.inputs[1]), numel(n.inputs[0]),
-                                   table[1]))
+                                   table[1], b_bf16(n.inputs[1])))
         return fail("kernel launch failed");
       return true;
     }
@@ -1263,13 +1370,15 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
         return fail("expects a [rows, dim] table and 1-D indices");
       if (tensor(n.inputs[1]).dtype != sx::DType::Int32)
         return fail("indices must be int32");
-      if (detail::aten_direct_enabled("index_select") &&
+      const bool table_bf16 = b_bf16(n.inputs[0]);
+      if (!table_bf16 && detail::aten_direct_enabled("index_select") &&
           detail::aten_direct_index_select(buf(n.outputs[0]), buf(n.inputs[0]),
                                    buf(n.inputs[1]), ids[0], table[0],
                                    table[1], detail::dev_stream_current()))
         return true;
       if (!detail::graph_index_select(buf(n.outputs[0]), buf(n.inputs[0]),
-                                      buf(n.inputs[1]), ids[0], table[1]))
+                                      buf(n.inputs[1]), ids[0], table[1],
+                                      table_bf16))
         return fail("kernel launch failed");
       return true;
     }
@@ -2519,11 +2628,12 @@ std::string launch_config_key(bool training_tf32) {
 
 bool execute_nodes(const Graph& graph,
                    const std::vector<std::uint64_t>& buffers,
+                   const std::vector<sx::DType>& storage,
                    std::uint64_t ce_scratch, bool capture_enabled,
                    bool inference, bool training_tf32, bool* capture_failed,
                    void** graph_exec, std::string* captured_key,
                    std::string* error) {
-  const NodeContext ctx{graph, buffers, ce_scratch, inference,
+  const NodeContext ctx{graph, buffers, storage, ce_scratch, inference,
                         inference ? tf32_fidelity() : training_tf32};
   auto launch_all = [&]() {
     for (const GraphNodeDesc& n : graph.nodes) {
@@ -2856,36 +2966,59 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
   // previous one's plan ended.
   std::vector<int64_t> slot_remap(slot_bytes.size(), -1);
   s.buffers.assign(g.tensors.size(), 0);
+  s.tensor_slot.assign(g.tensors.size(), -1);
   s.tensor_arena_offset.assign(g.tensors.size(), Impl::kNoArena);
+  s.slot_plan_bytes.assign(slot_bytes.size(), 0);
+  s.slot_deferred.assign(slot_bytes.size(), false);
+  // An input's slot is planned at compile but allocated on first use: binding
+  // an input replaces the slot with an external buffer anyway, and uploading
+  // needs storage only when the run arrives. Deferring it keeps a frozen
+  // base's float32 slot from ever coexisting with the bf16 buffer that
+  // replaces it (the bind would otherwise free it a moment later).
+  for (std::size_t t = 0; t < g.tensors.size(); ++t)
+    if (!external[t] && slot_of[t] >= 0 && input_pos[t] >= 0)
+      s.slot_deferred[static_cast<std::size_t>(slot_of[t])] = true;
+  std::vector<bool> slot_seen(slot_bytes.size(), false);
   std::uint64_t arena_need = 0;
   for (std::size_t t = 0; t < g.tensors.size(); ++t) {
     if (external[t]) continue;
     const int64_t sl = slot_of[t];
     if (sl < 0) continue;  // left without storage by the rewrite
     const std::size_t six = static_cast<std::size_t>(sl);
-    if (slot_remap[six] < 0) {
-      const bool in_arena = s.arena != nullptr && !persistent_slot[six];
-      std::uint64_t b = 0;
-      std::uint64_t offset = 0;
-      if (in_arena) {
-        arena_need = (arena_need + 255) & ~std::uint64_t{255};
-        offset = arena_need;
-        arena_need += slot_bytes[six];
+    s.tensor_slot[t] = sl;
+    if (!slot_seen[six]) {
+      slot_seen[six] = true;
+      s.slot_plan_bytes[six] = slot_bytes[six];
+      if (s.slot_deferred[six]) {
+        // No allocation here; bind_input() or the first run supplies the
+        // buffer. The bytes stay counted (sized but deferred) until then.
+        slot_remap[six] = -2;
+        s.activation_bytes += slot_bytes[six];
       } else {
-        b = detail::dev_alloc(slot_bytes[six]);
-        if (b == 0)
-          return std::unexpected("cannot allocate " +
-                                 std::to_string(slot_bytes[six]) +
-                                 " bytes for tensor '" + g.tensors[t].name +
-                                 "'");
+        const bool in_arena = s.arena != nullptr && !persistent_slot[six];
+        std::uint64_t b = 0;
+        std::uint64_t offset = 0;
+        if (in_arena) {
+          arena_need = (arena_need + 255) & ~std::uint64_t{255};
+          offset = arena_need;
+          arena_need += slot_bytes[six];
+        } else {
+          b = detail::dev_alloc(slot_bytes[six]);
+          if (b == 0)
+            return std::unexpected("cannot allocate " +
+                                   std::to_string(slot_bytes[six]) +
+                                   " bytes for tensor '" + g.tensors[t].name +
+                                   "'");
+        }
+        slot_remap[six] = int64_t(s.slot_buffers.size());
+        s.slot_buffers.push_back(b);
+        s.slot_sizes.push_back(slot_bytes[six]);
+        s.slot_in_arena.push_back(in_arena);
+        s.slot_arena_offset.push_back(offset);
+        s.activation_bytes += slot_bytes[six];
       }
-      slot_remap[six] = int64_t(s.slot_buffers.size());
-      s.slot_buffers.push_back(b);
-      s.slot_sizes.push_back(slot_bytes[six]);
-      s.slot_in_arena.push_back(in_arena);
-      s.slot_arena_offset.push_back(offset);
-      s.activation_bytes += slot_bytes[six];
     }
+    if (slot_remap[six] < 0) continue;  // deferred: no buffer yet
     const std::size_t k = static_cast<std::size_t>(slot_remap[six]);
     s.buffers[t] = s.slot_buffers[k];
     if (s.slot_in_arena[k])
@@ -3002,6 +3135,48 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
   for (TensorId id : g.inputs) s.input_info.push_back(info_of(id));
   for (TensorId id : g.outputs) s.output_info.push_back(info_of(id));
 
+  // Which inputs the graph reads only where a bf16 storage buffer can be
+  // widened in the kernel. The case is a frozen base: the forward transposed
+  // weight (a matmul/gemm B operand) and the embedding table are exactly the
+  // uses a LoRA/adaptor graph leaves to the base, and every one of them reads
+  // the operand as bf16-or-f32 without changing the arithmetic.
+  s.storage.assign(g.tensors.size(), sx::DType::Float32);
+  s.input_bf16_ok.assign(s.input_ids.size(), false);
+  {
+    std::vector<int> uses(g.tensors.size(), 0);
+    std::vector<int> bad(g.tensors.size(), 0);
+    std::vector<int> written(g.tensors.size(), 0);
+    for (const GraphNodeDesc& n : g.nodes) {
+      for (std::size_t p = 0; p < n.inputs.size(); ++p) {
+        const std::size_t ti = n.inputs[p].value;
+        if (ti >= uses.size()) continue;
+        ++uses[ti];
+        bool reader_ok = false;
+        if (!n.outputs.empty() &&
+            g.tensors[n.outputs[0].value].dtype == sx::DType::Float32) {
+          // B of a contraction; the table of a gather (Embedding takes ids
+          // first, index-select takes them second).
+          if (p == 1 && (n.op == OpKind::Matmul || n.op == OpKind::Gemm ||
+                         n.op == OpKind::Embedding))
+            reader_ok = true;
+          else if (p == 0 && n.op == OpKind::IndexSelect &&
+                   int_attr(n, "axis", 0) == 0)
+            reader_ok = true;
+        }
+        if (!reader_ok) ++bad[ti];
+      }
+      for (TensorId out : n.outputs)
+        if (out.value < written.size()) ++written[out.value];
+    }
+    for (std::size_t i = 0; i < s.input_ids.size(); ++i) {
+      const TensorId id = s.input_ids[i];
+      s.input_bf16_ok[i] =
+          g.tensors[id.value].dtype == sx::DType::Float32 &&
+          uses[id.value] > 0 && bad[id.value] == 0 && written[id.value] == 0 &&
+          !(i < s.resident_input.size() && s.resident_input[i]);
+    }
+  }
+
   // The graph is lowered; its nodes must be ones this executor runs, with the
   // dtypes their kernels read. Checked once here so a step never fails for a
   // reason that is a property of the graph.
@@ -3047,6 +3222,7 @@ bool DeviceGraph::run(const std::byte* const* input_data,
       return false;
     }
   }
+  if (!s.ensure_input_buffers(error)) return false;
 
   for (std::size_t i = 0; i < s.input_ids.size(); ++i) {
     const std::uint64_t want = s.input_info[i].num_bytes;
@@ -3083,8 +3259,8 @@ bool DeviceGraph::run(const std::byte* const* input_data,
     }
   }
 
-  if (!execute_nodes(s.graph, s.buffers, s.ce_scratch, s.capture_enabled,
-                     s.mode == Mode::Inference,
+  if (!execute_nodes(s.graph, s.buffers, s.storage, s.ce_scratch,
+                     s.capture_enabled, s.mode == Mode::Inference,
                      s.precision == Precision::Tf32, &s.capture_failed,
                      &s.graph_exec, &s.captured_key, error))
     return false;
@@ -3194,6 +3370,7 @@ bool DeviceGraph::run_resident(
       return false;
     }
   }
+  if (!s.ensure_input_buffers(error)) return false;
   for (std::size_t j = 0; j < num_download; ++j) {
     if (download[j] >= s.output_ids.size()) {
       if (error)
@@ -3243,8 +3420,8 @@ bool DeviceGraph::run_resident(
     }
   }
 
-  if (!execute_nodes(s.graph, s.buffers, s.ce_scratch, s.capture_enabled,
-                     s.mode == Mode::Inference,
+  if (!execute_nodes(s.graph, s.buffers, s.storage, s.ce_scratch,
+                     s.capture_enabled, s.mode == Mode::Inference,
                      s.precision == Precision::Tf32, &s.capture_failed,
                      &s.graph_exec, &s.captured_key, error))
     return false;

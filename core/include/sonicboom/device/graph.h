@@ -191,6 +191,24 @@ public:
   // undersized one.
   bool bind_input(std::size_t index, std::uint64_t device_buffer,
                   std::string* error);
+
+  // The storage-dtype form of `bind_input`: STORAGE is the dtype the buffer
+  // actually holds. Float32 is the declared input dtype and the normal case;
+  // BFloat16 keeps a frozen operand in its stored bf16 form, which the
+  // matmul/gemm B and embedding-table loaders widen on read — the values are
+  // exactly the float32 form, so the arithmetic and the result are unchanged
+  // while the buffer costs half the memory. BFloat16 is accepted only where
+  // `input_supports_storage_bf16` is true: every use of the input is a
+  // matmul/gemm B operand or an embedding table. Returns false otherwise.
+  bool bind_input(std::size_t index, std::uint64_t device_buffer,
+                  sx::DType storage_dtype, std::string* error);
+
+  // True when the compiled graph reads input INDEX only where a bf16 storage
+  // buffer can be widened in the kernel (a matmul or gemm B operand, or an
+  // embedding table). A weight bound this way must be supplied to the store in
+  // its storage dtype.
+  bool input_supports_storage_bf16(std::size_t index) const noexcept;
+
   bool input_is_bound(std::size_t index) const noexcept;
 
   // Run one step with the resident state left on the device. The graph's

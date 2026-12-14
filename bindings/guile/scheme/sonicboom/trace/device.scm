@@ -34,7 +34,7 @@
   #:use-module (system foreign)
   #:use-module (sonicboom ffi)
   #:use-module (sonicboom trace tensor)
-  #:export (device-available? device-memory-info device-executor
+  #:export (device-available? device-memory-info train-kept-blocks device-executor
             run-device-executable
             make-activation-arena activation-arena-info free-activation-arena
             make-state-store state-store? state-store-add! state-store-write!
@@ -322,6 +322,41 @@ PyTorch: none"
       (if (sb-status-ok? st)
           (cons (u64-ref free) (u64-ref total))
           (cons #f #f)))))
+
+(define (train-kept-blocks free override weights persistent boundaries
+                           per-block n-layers)
+  "The planner's kept-block decision for a training activation budget.
+
+One call to the planner every device-memory plan uses (C ABI
+boom_train_kept_blocks), so `boom train --checkpoint auto' and the inference
+pool cannot disagree about what a device holds.
+
+Args:
+  free: live free device bytes, or #f when unavailable.
+  override: SONICBOOM_TRAIN_MEM_MB in bytes, or #f when unset.
+  weights: the frozen base weights in bytes.
+  persistent: the persistent state in bytes (adapter, accumulator, moments).
+  boundaries: the per-segment boundary bytes.
+  per-block: one block's saved activation bytes.
+  n-layers: the number of blocks.
+Returns: (values KEEP ALL BUDGET-BYTES); KEEP trailing blocks keep their
+activations, ALL is #t when no budget figure exists (recompute everything).
+PyTorch: none"
+  (let ((keep (make-bytevector 4 0))
+        (all (make-bytevector 4 0))
+        (budget (make-bytevector 8 0))
+        (err-slot (make-slot)))
+    (let ((st ((proc 'boom_train_kept_blocks)
+               (if free 1 0) (or free 0)
+               (if override 1 0) (or override 0)
+               weights persistent boundaries per-block n-layers
+               (bytevector->pointer keep) (bytevector->pointer all)
+               (bytevector->pointer budget) (slot-ptr err-slot))))
+      (unless (sb-status-ok? st)
+        (fail "sonicboom-device: training memory plan failed" err-slot))
+      (values (bytevector-u32-native-ref keep 0)
+              (not (zero? (bytevector-s32-native-ref all 0)))
+              (bytevector-ieee-double-native-ref budget 0)))))
 
 (define (activation-arena-info arena)
   "The arena's (capacity . peak-need) in bytes, or (#f . #f) without one.

@@ -185,6 +185,10 @@ WeightStore::~WeightStore() {
     (void)name;
     training::detail::dev_free(handle);
   }
+  for (const auto& [name, handle] : device_bf16_) {
+    (void)name;
+    training::detail::dev_free(handle);
+  }
 #endif
 }
 
@@ -234,11 +238,60 @@ std::uint64_t WeightStore::device_buffer(
                "' but the graph expects " + join_shape(want_shape);
     return 0;
   }
+  const std::uint64_t n = numel_of(want_shape);
+  if (want_dtype == sx::DType::BFloat16) {
+    // The storage-dtype form: the file's own bf16 bytes, exactly the values
+    // the float32 conversion would produce, at half the device memory.
+    auto cached = device_bf16_.find(name);
+    if (cached != device_bf16_.end()) return cached->second;
+    if (!e.dtype || *e.dtype != sx::DType::BFloat16) {
+      if (error)
+        *error = "weight '" + std::string(name) + "' is stored as " +
+                 e.type_name +
+                 "; the store supplies bfloat16 only for an entry stored "
+                 "bfloat16";
+      return 0;
+    }
+    const std::uint64_t bytes = n * sx::dtype_size(sx::DType::BFloat16);
+    if (e.num_bytes != bytes) {
+      if (error)
+        *error = "weight '" + std::string(name) + "' holds " +
+                 std::to_string(e.num_bytes) + " bytes but " +
+                 std::to_string(n) + " bfloat16 values need " +
+                 std::to_string(bytes);
+      return 0;
+    }
+#ifndef SONICBOOM_USE_CUDA
+    if (error)
+      *error = "SonicBoom was built without CUDA; the weight store uploads to "
+               "a device buffer";
+    return 0;
+#else
+    const std::uint64_t buf = training::detail::dev_alloc(bytes);
+    if (buf == 0) {
+      if (error)
+        *error = "cannot allocate " + std::to_string(bytes) +
+                 " device bytes for weight '" + std::string(name) + "'";
+      return 0;
+    }
+    if (!training::detail::dev_upload(buf, e.data, bytes) ||
+        !training::detail::dev_sync()) {
+      training::detail::dev_free(buf);
+      if (error)
+        *error = "cannot upload weight '" + std::string(name) +
+                 "' to the device";
+      return 0;
+    }
+    device_bf16_.emplace(std::string(name), buf);
+    resident_bytes_ += bytes;
+    return buf;
+#endif
+  }
   if (want_dtype != sx::DType::Float32) {
     if (error)
       *error = "weight '" + std::string(name) + "' is requested as " +
                sx::dtype_name(want_dtype) +
-               "; the store supplies float32";
+               "; the store supplies float32 or bfloat16 (storage dtype)";
     return 0;
   }
   auto cached = device_.find(name);
@@ -250,7 +303,6 @@ std::uint64_t WeightStore::device_buffer(
                ", which the float32 weight store cannot supply";
     return 0;
   }
-  const std::uint64_t n = numel_of(want_shape);
   std::vector<float> scratch;
   std::vector<float>* convert_into = &scratch;
   bool cached_convert = false;

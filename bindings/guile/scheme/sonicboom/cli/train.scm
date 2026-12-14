@@ -182,6 +182,32 @@ Options:
                          (ctensor-shape (if (leaf? x) (leaf-value x) x)))))
                  tensors)))
 
+(define (base-device-bytes c base precision)
+  "The device bytes the frozen base occupies once every graph binds it.
+
+A weight stored bf16 stays bf16 on the device when the fast profile folds its
+transpose into the contraction and the kernels widen it on read (exactly), so
+it costs two bytes an element; the strict profile keeps every weight float32
+and the stand-in zero biases are float32 either way. This is the figure the
+kept-block planner must subtract from the device budget, not the float32 host
+conversion's size.
+Args:
+  c: a model configuration.
+  base: the base ctensors, in base-names order.
+  precision: the training arithmetic profile, 'tf32 or 'strict.
+Returns: a byte count, exact for the projections the fold covers."
+  (let ((header (mcfg-header c))
+        (folded (eq? precision 'tf32)))
+    (fold + 0
+          (map (lambda (name x)
+                 (let* ((entry (assoc name header))
+                        (bf16 (and folded entry
+                                   (string=? "BF16" (cadr entry)))))
+                   (* (if bf16 2 4)
+                      (shape-numel
+                       (ctensor-shape (if (leaf? x) (leaf-value x) x))))))
+               (base-names c) base))))
+
 (define (per-block-activation-bytes c t)
   "The float32 bytes one block keeps for its backward.
 
@@ -202,7 +228,7 @@ figure -- the run logs the arena's measured peak beside it."
           ((opt-value opts "no-checkpoint") 'none)
           (else 'auto))))
 
-(define (plan-kept-blocks c t mode base ad)
+(define (plan-kept-blocks c t mode base ad precision)
   "Decide which blocks keep their forward activation for the backward.
 
 Blocks are homogeneous, so 'bytes saved per recomputed FLOP' ranks them
@@ -214,15 +240,11 @@ KEEP is a vector of booleans, MODE the effective step ('none, 'all or
   (let* ((n (mcfg-layers c))
          (per-block (per-block-activation-bytes c t))
          (boundaries (* 4 (+ n 1) t (mcfg-hidden c)))
-         (weights (tensor-bytes base))
+         (weights (base-device-bytes c base precision))
          (persistent (* 3 (tensor-bytes ad)))
          (override (getenv "SONICBOOM_TRAIN_MEM_MB"))
          (dev (device-memory-info))
-         (free (car dev))
-         (budget (cond (override
-                        (* 1024 1024 (string->number override)))
-                       (free (* free 0.95))
-                       (else #f))))
+         (free (car dev)))
     (case mode
       ((none)
        (values (make-vector n #t) 'none
@@ -235,25 +257,29 @@ KEEP is a vector of booleans, MODE the effective step ('none, 'all or
                (format #f "all: every block recomputed (~,1f MiB each)"
                        (/ per-block 1048576.0))))
       (else
-       (if (not budget)
-           (values (make-vector n #f) 'all
-                   "auto: no free-memory figure; every block recomputed")
-           (let* ((avail (- budget weights persistent boundaries))
-                  ;; One working set is needed for the recomputed blocks.
-                  (k (max 0 (min n (- (inexact->exact
-                                       (floor (/ (max 0 avail) per-block)))
-                                      1))))
-                  (keep (let ((v (make-vector n #f)))
-                          (do ((i (- n k) (+ i 1))) ((>= i n) v)
-                            (vector-set! v i #t)))))
-             (values keep
-                     (cond ((= k 0) 'all)
-                           ((= k n) 'none)
-                           (else 'planned))
-                     (format #f "auto: keep ~a/~a blocks (budget ~,1f MiB, weights ~,1f MiB, block ~,1f MiB, free ~,1f MiB)"
-                             k n (/ budget 1048576.0) (/ weights 1048576.0)
-                             (/ per-block 1048576.0)
-                             (/ free 1048576.0)))))))))
+       ;; The budget and the kept-block decision are the planner's
+       ;; (boom_train_kept_blocks), the same one the inference pool uses.
+       (call-with-values
+        (lambda ()
+          (train-kept-blocks free
+                             (and override
+                                  (* 1024 1024 (string->number override)))
+                             weights persistent boundaries per-block n))
+        (lambda (k all budget)
+          (if all
+              (values (make-vector n #f) 'all
+                      "auto: no free-memory figure; every block recomputed")
+              (let ((keep (let ((v (make-vector n #f)))
+                            (do ((i (- n k) (+ i 1))) ((>= i n) v)
+                              (vector-set! v i #t)))))
+                (values keep
+                        (cond ((= k 0) 'all)
+                              ((= k n) 'none)
+                              (else 'planned))
+                        (format #f "auto: keep ~a/~a blocks (budget ~,1f MiB, weights ~,1f MiB, block ~,1f MiB, free ~,1f MiB)"
+                                k n (/ budget 1048576.0) (/ weights 1048576.0)
+                                (/ per-block 1048576.0)
+                                (/ free 1048576.0)))))))))))
 
 ;; Device-resident training state. The step and validation graphs take
 ;; (base ad acc ...): ad is arg1, acc arg2. The optimizer takes
@@ -338,7 +364,7 @@ KEEP is a vector of booleans, MODE the effective step ('none, 'all or
                                               #:state state
                                               #:state-name optimizer-state-name))
   (define-values (keep step-mode plan-text)
-    (plan-kept-blocks c t checkpoint-mode base ad))
+    (plan-kept-blocks c t checkpoint-mode base ad precision))
   (define micro
     (trace-function
      (case step-mode

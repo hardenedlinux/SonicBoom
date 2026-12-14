@@ -70,11 +70,15 @@ void dev_graph_free(void* exec);
 
 // --- forward ----------------------------------------------------------------
 
-// out[r, :] = table[ids[r], :]; ids is int32, rows == number of ids.
+// out[r, :] = table[ids[r], :]; ids is int32, rows == number of ids. With
+// `table_bf16`, the table is bfloat16 storage (a frozen embedding table bound
+// in its storage dtype) and is widened on load, exactly.
 bool graph_index_select(DevBuf out, DevBuf table, DevBuf ids, std::int64_t rows,
-                        std::int64_t dim);
+                        std::int64_t dim, bool table_bf16 = false);
+// With `b_bf16`, B is bfloat16 storage (a frozen weight bound in its storage
+// dtype) and is widened on load; the values are exactly the float32 form.
 bool graph_matmul(DevBuf c, DevBuf a, DevBuf b, std::int64_t m,
-                  std::int64_t k, std::int64_t n);
+                  std::int64_t k, std::int64_t n, bool b_bf16 = false);
 bool graph_bmm(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
                std::int64_t m, std::int64_t k, std::int64_t n);
 // Forward-mode GEMM/BMM: f32 accumulation in ascending k order (independent of
@@ -82,10 +86,14 @@ bool graph_bmm(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
 // otherwise `bias_full` selects a [m, n] bias over a per-column [n] bias.
 // `use_tf32` selects the TF32 tensor-core GEMM for the A-row-major /
 // B-transposed form; every other transposition, and the strict fidelity
-// profile, stays on the FP32 tiled kernel.
+// profile, stays on the FP32 tiled kernel. `b_bf16` marks B as bfloat16
+// storage (a frozen weight bound in its storage dtype); both the tensor-core
+// and tiled kernels widen it on load, and the widened values are exactly the
+// float32 form, so the product is unchanged.
 bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
                 std::int64_t k, std::int64_t n, bool trans_a, bool trans_b,
-                float alpha, float beta, bool bias_full, bool use_tf32);
+                float alpha, float beta, bool bias_full, bool use_tf32,
+                bool b_bf16 = false);
 
 // One-time kernel setup that must not run inside a stream capture (the
 // shared-memory opt-in of the tensor-core tiles). The graph compiler calls
@@ -95,8 +103,9 @@ bool graph_bmm_f32(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
                    std::int64_t m, std::int64_t k, std::int64_t n,
                    bool trans_b);
 // out[r, :] = table[ids[r], :] with int32 ids (the forward Embedding node).
+// With `table_bf16`, the table is bfloat16 storage and is widened on load.
 bool graph_embedding(DevBuf out, DevBuf ids, DevBuf table, std::int64_t rows,
-                     std::int64_t dim);
+                     std::int64_t dim, bool table_bf16 = false);
 // `src_strides[d]` is the source's stride along output axis d; out_dims is
 // the output shape (rank entries).
 bool graph_permute(DevBuf out, DevBuf in, const std::int64_t* src_strides,

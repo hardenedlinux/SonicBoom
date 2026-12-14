@@ -25,10 +25,14 @@
 // long as any executable references it, so a caller that frees its store
 // handle first cannot dangle one.
 //
-// Dtype: a graph reads float32 weights. A file entry may be stored f32 (used
-// as is) or f16/bf16/f64, which `convert_to_f32` converts on the host at
-// upload. Quantized GGUF entries are not converted here — the kernels read f32
-// — and are reported by name and type.
+// Dtype: a graph reads float32 weights by default. A file entry may be stored
+// f32 (used as is) or f16/bf16/f64, which `convert_to_f32` converts on the host
+// at upload. A caller may also ask for a bf16 entry in its storage dtype: the
+// file's own bytes are uploaded unchanged and the kernels widen each value on
+// load, so a frozen operand costs half the device memory and is exactly the
+// float32 value the conversion would have produced. Quantized GGUF entries are
+// not converted here — the kernels read f32 or bf16 — and are reported by name
+// and type.
 
 #include <sonicboom/gguf/reader.h>
 #include <sonicboom/safetensors/reader.h>
@@ -84,9 +88,11 @@ public:
   std::optional<EntryInfo> entry_info(std::string_view name) const;
 
   // The device buffer holding NAME as float32 of WANT_SHAPE, uploaded (and
-  // converted, when enabled) once. The buffer stays owned by this store.
-  // Returns 0 with a diagnostic when the name is absent, the shape differs
-  // (naming both), or the dtype cannot be supplied.
+  // converted, when enabled) once. With WANT_DTYPE BFloat16 the entry must be
+  // stored bf16; its own bytes are uploaded unchanged, no conversion and no
+  // host cache copy. The buffer stays owned by this store and is cached per
+  // (name, requested dtype). Returns 0 with a diagnostic when the name is
+  // absent, the shape differs (naming both), or the dtype cannot be supplied.
   std::uint64_t device_buffer(std::string_view name, sx::DType want_dtype,
                               const std::vector<std::int64_t>& want_shape,
                               std::string* error);
@@ -98,7 +104,9 @@ public:
   bool host_f32(std::string_view name, const void** data, std::uint64_t* bytes,
                 std::string* error);
 
-  std::size_t resident_count() const noexcept { return device_.size(); }
+  std::size_t resident_count() const noexcept {
+    return device_.size() + device_bf16_.size();
+  }
   std::uint64_t resident_bytes() const noexcept { return resident_bytes_; }
   const std::filesystem::path& path() const noexcept { return path_; }
   WeightFormat format() const noexcept { return format_; }
@@ -131,6 +139,9 @@ private:
   std::optional<gguf::Reader> gguf_;
   std::map<std::string, Entry, std::less<>> entries_;
   std::map<std::string, std::uint64_t, std::less<>> device_;
+  // bf16 uploads, kept apart from the float32 map: a caller may want the same
+  // entry in either form.
+  std::map<std::string, std::uint64_t, std::less<>> device_bf16_;
   // Converted host copies, one per entry asked for as float32 (host_f32 or a
   // converting device upload); f32 entries are not copied.
   std::map<std::string, std::vector<float>, std::less<>> f32_cache_;

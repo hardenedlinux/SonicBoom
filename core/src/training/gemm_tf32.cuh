@@ -55,6 +55,7 @@
 
 #pragma once
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -118,12 +119,21 @@ __device__ __forceinline__ int tile_off_k(int krow, int col) {
 }
 
 // WARPS_M = BM / WARP_M, WARPS_N * WARPS_M == 8.
+// BF16B stages the B operand (a frozen weight bound in its storage dtype)
+// from bfloat16 global memory, widening each value while it is copied into the
+// shared tile. The widened value is exactly the float32 the store's conversion
+// would produce, so the product is unchanged; only the load path differs
+// (plain loads with a convert instead of cp.async).
 template <int BM, int BN, int WARP_M, int WARP_N, int WARPS_N, bool TA,
-          bool TB>
+          bool TB, bool BF16B>
 __global__ __launch_bounds__(256) void gemm_kernel(
     float* __restrict__ c, const float* __restrict__ a,
-    const float* __restrict__ b, const float* __restrict__ bias, int m, int k,
+    const void* __restrict__ b, const float* __restrict__ bias, int m, int k,
     int n, float alpha, float beta, int bias_full) {
+  const float* __restrict__ b_f32 =
+      BF16B ? nullptr : static_cast<const float*>(b);
+  const __nv_bfloat16* __restrict__ b_bf16 =
+      BF16B ? static_cast<const __nv_bfloat16*>(b) : nullptr;
   static_assert(BM % WARP_M == 0 && BN == WARPS_N * WARP_N, "warp tile");
   static_assert((BM / WARP_M) * WARPS_N == 8, "eight warps");
   static_assert(WARP_M % 16 == 0 && WARP_N % 8 == 0, "mma shape");
@@ -165,7 +175,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(
       }
     }
     if constexpr (TB) {
-      // B: BN rows (the N dimension) x BK columns, 4 floats per copy along K.
+      // B: BN rows (the N dimension) x BK columns, 4 values per copy along K.
       for (int idx = threadIdx.x; idx < BN * kBK / 4; idx += 256) {
         const int e = idx * 4;
         const int r = e / kBK;
@@ -173,11 +183,22 @@ __global__ __launch_bounds__(256) void gemm_kernel(
         const int gn = col0 + r;
         const int gk = k0 + cc;
         const bool ok = gn < n && gk + 3 < k;
-        const float* src = ok ? b + gn * k + gk : b;
-        cp_async16(&bs[tile_off(r, cc)], src, ok ? 16 : 0);
+        float* dst = &bs[tile_off(r, cc)];
+        if constexpr (BF16B) {
+          const __nv_bfloat16* src = ok ? b_bf16 + gn * k + gk : b_bf16;
+          float4 v = ok ? make_float4(__bfloat162float(src[0]),
+                                      __bfloat162float(src[1]),
+                                      __bfloat162float(src[2]),
+                                      __bfloat162float(src[3]))
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          *reinterpret_cast<float4*>(dst) = v;
+        } else {
+          const float* src = ok ? b_f32 + gn * k + gk : b_f32;
+          cp_async16(dst, src, ok ? 16 : 0);
+        }
       }
     } else {
-      // B: BK rows (K) x BN columns (N), 4 contiguous floats along N.
+      // B: BK rows (K) x BN columns (N), 4 contiguous values along N.
       constexpr int kPer = BN / 4;
       for (int idx = threadIdx.x; idx < BN * kBK / 4; idx += 256) {
         const int kk = idx / kPer;
@@ -185,8 +206,19 @@ __global__ __launch_bounds__(256) void gemm_kernel(
         const int gk = k0 + kk;
         const int gn = col0 + c;
         const bool ok = gk < k && gn + 3 < n;
-        const float* src = ok ? b + gk * n + gn : b;
-        cp_async16(&bs[tile_off_k<BN>(kk, c)], src, ok ? 16 : 0);
+        float* dst = &bs[tile_off_k<BN>(kk, c)];
+        if constexpr (BF16B) {
+          const __nv_bfloat16* src = ok ? b_bf16 + gk * n + gn : b_bf16;
+          float4 v = ok ? make_float4(__bfloat162float(src[0]),
+                                      __bfloat162float(src[1]),
+                                      __bfloat162float(src[2]),
+                                      __bfloat162float(src[3]))
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          *reinterpret_cast<float4*>(dst) = v;
+        } else {
+          const float* src = ok ? b_f32 + gk * n + gn : b_f32;
+          cp_async16(dst, src, ok ? 16 : 0);
+        }
       }
     }
   };
@@ -288,13 +320,13 @@ __global__ __launch_bounds__(256) void gemm_kernel(
 // stream is capturing, so the graph compiler calls init_default() before the
 // first execute; `launch` still configures lazily for standalone callers.
 template <int BM, int BN, int WARP_M, int WARP_N, int WARPS_N, bool TA,
-          bool TB>
+          bool TB, bool BF16B = false>
 inline bool configure() {
   static const bool ok = [] {
     constexpr int kBytes = 2 * (BM + BN) * kBK * sizeof(float);
     if (kBytes <= 48 * 1024) return true;
     return cudaFuncSetAttribute(
-               gemm_kernel<BM, BN, WARP_M, WARP_N, WARPS_N, TA, TB>,
+               gemm_kernel<BM, BN, WARP_M, WARP_N, WARPS_N, TA, TB, BF16B>,
                cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes) ==
            cudaSuccess;
   }();
@@ -310,19 +342,26 @@ inline void init_gemm_tiles() {
   (void)configure<128, 128, 32, 64, 2, true, false>();
   (void)configure<16, 128, 16, 16, 8, true, true>();
   (void)configure<128, 128, 32, 64, 2, true, true>();
+  // The storage-dtype B forms a folded weight GEMM takes.
+  (void)configure<16, 128, 16, 16, 8, false, true, true>();
+  (void)configure<128, 128, 32, 64, 2, false, true, true>();
+  (void)configure<16, 128, 16, 16, 8, false, false, true>();
+  (void)configure<128, 128, 32, 64, 2, false, false, true>();
 }
 
 // Launch one shape on `stream`. Both tiles stay under the 48 KiB static
-// limit except the 128x128 one, which asks for its 64 KiB.
+// limit except the 128x128 one, which asks for its 64 KiB. With BF16B, B
+// points at bfloat16 storage and is widened into the shared tile.
 template <int BM, int BN, int WARP_M, int WARP_N, int WARPS_N, bool TA,
-          bool TB>
-inline bool launch(float* c, const float* a, const float* b, const float* bias,
+          bool TB, bool BF16B = false>
+inline bool launch(float* c, const float* a, const void* b, const float* bias,
                    int m, int k, int n, float alpha, float beta,
                    int bias_full, cudaStream_t stream) {
   constexpr int kBytes = 2 * (BM + BN) * kBK * sizeof(float);
-  if (!configure<BM, BN, WARP_M, WARP_N, WARPS_N, TA, TB>()) return false;
+  if (!configure<BM, BN, WARP_M, WARP_N, WARPS_N, TA, TB, BF16B>())
+    return false;
   const dim3 grid((n + BN - 1) / BN, (m + BM - 1) / BM);
-  gemm_kernel<BM, BN, WARP_M, WARP_N, WARPS_N, TA, TB>
+  gemm_kernel<BM, BN, WARP_M, WARP_N, WARPS_N, TA, TB, BF16B>
       <<<grid, 256, kBytes, stream>>>(c, a, b, bias, m, k, n, alpha, beta,
                                       bias_full);
   return cudaGetLastError() == cudaSuccess;
@@ -331,15 +370,15 @@ inline bool launch(float* c, const float* a, const float* b, const float* bias,
 // The two tuned geometries: a full 128x128 tile for sequence-length rows and
 // a 16-row tile for the adaLN / time-embedding projections (M = 2), whose
 // cost is K*N and which a 128-row tile would launch almost idle.
-template <bool TA, bool TB>
-inline bool launch_default(float* c, const float* a, const float* b,
+template <bool TA, bool TB, bool BF16B = false>
+inline bool launch_default(float* c, const float* a, const void* b,
                            const float* bias, int m, int k, int n, float alpha,
                            float beta, int bias_full, cudaStream_t stream) {
   if (m <= 16)
-    return launch<16, 128, 16, 16, 8, TA, TB>(c, a, b, bias, m, k, n, alpha,
-                                              beta, bias_full, stream);
-  return launch<128, 128, 32, 64, 2, TA, TB>(c, a, b, bias, m, k, n, alpha,
-                                             beta, bias_full, stream);
+    return launch<16, 128, 16, 16, 8, TA, TB, BF16B>(
+        c, a, b, bias, m, k, n, alpha, beta, bias_full, stream);
+  return launch<128, 128, 32, 64, 2, TA, TB, BF16B>(
+      c, a, b, bias, m, k, n, alpha, beta, bias_full, stream);
 }
 
 }  // namespace sonicboom::training::detail::tf32

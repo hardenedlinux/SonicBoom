@@ -64,6 +64,7 @@
 #include "gemm_tf32.cuh"
 #include "../nn/cuda_stream.h"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -170,6 +171,31 @@ __global__ void matmul_kernel(float* __restrict__ c,
   }
 }
 
+// The reference matmul with B held in its storage dtype (a frozen weight bound
+// as bf16). Widening is exact, so the double-accumulated sum is bit for bit
+// the float32-weight product -- the storage dtype changes the bytes read, not
+// the arithmetic.
+__global__ void matmul_bf16_kernel(float* __restrict__ c,
+                                   const float* __restrict__ a,
+                                   const __nv_bfloat16* __restrict__ b,
+                                   std::int64_t m, std::int64_t k,
+                                   std::int64_t n) {
+  const std::int64_t total = m * n;
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < total; i += stride) {
+    const std::int64_t r = i / n;
+    const std::int64_t col = i % n;
+    double s = 0.0;
+    det_mma_k_ascending<1>(k, [&](std::int64_t j) {
+      s += static_cast<double>(a[r * k + j]) *
+           static_cast<double>(__bfloat162float(b[j * n + col]));
+    });
+    c[i] = static_cast<float>(s);
+  }
+}
+
 __global__ void bmm_kernel(float* __restrict__ c, const float* __restrict__ a,
                            const float* __restrict__ b, std::int64_t batch,
                            std::int64_t m, std::int64_t k, std::int64_t n) {
@@ -209,12 +235,20 @@ constexpr int kGemmBK = 16;
 constexpr int kGemmTM = 8;
 constexpr int kGemmTN = 8;
 
-template <bool TA, bool TB>
+// BF16B loads B (a frozen weight bound in its storage dtype) from bfloat16
+// global memory and widens it in the staging copy; the widened values are
+// exactly the float32 the store's conversion would produce, so the f32 FMA
+// order and the result are unchanged.
+template <bool TA, bool TB, bool BF16B = false>
 __device__ __forceinline__ void gemm_tile_body(
     float* __restrict__ c, const float* __restrict__ a,
-    const float* __restrict__ b, const float* __restrict__ bias,
+    const void* __restrict__ b, const float* __restrict__ bias,
     std::int64_t m, std::int64_t k, std::int64_t n, float alpha, float beta,
     int bias_full) {
+  const float* __restrict__ b_f32 =
+      BF16B ? nullptr : static_cast<const float*>(b);
+  const __nv_bfloat16* __restrict__ b_bf16 =
+      BF16B ? static_cast<const __nv_bfloat16*>(b) : nullptr;
   __shared__ float as[kGemmBM * kGemmBK];
   __shared__ float bs[kGemmBK * kGemmBN];
   const int tx = threadIdx.x & 15;
@@ -242,7 +276,12 @@ __device__ __forceinline__ void gemm_tile_body(
       const std::int64_t gk = k0 + kk;
       const std::int64_t gc = col0 + cc;
       float v = 0.0f;
-      if (gk < k && gc < n) v = TB ? b[gc * k + gk] : b[gk * n + gc];
+      if (gk < k && gc < n) {
+        if constexpr (BF16B)
+          v = __bfloat162float(TB ? b_bf16[gc * k + gk] : b_bf16[gk * n + gc]);
+        else
+          v = TB ? b_f32[gc * k + gk] : b_f32[gk * n + gc];
+      }
       bs[idx] = v;
     }
     __syncthreads();
@@ -277,14 +316,14 @@ __device__ __forceinline__ void gemm_tile_body(
   }
 }
 
-template <bool TA, bool TB>
+template <bool TA, bool TB, bool BF16B = false>
 __global__ void gemm_tiled_kernel(float* __restrict__ c,
                                   const float* __restrict__ a,
-                                  const float* __restrict__ b,
+                                  const void* __restrict__ b,
                                   const float* __restrict__ bias,
                                   std::int64_t m, std::int64_t k, std::int64_t n,
                                   float alpha, float beta, int bias_full) {
-  gemm_tile_body<TA, TB>(c, a, b, bias, m, k, n, alpha, beta, bias_full);
+  gemm_tile_body<TA, TB, BF16B>(c, a, b, bias, m, k, n, alpha, beta, bias_full);
 }
 
 template <bool TB>
@@ -310,6 +349,22 @@ __global__ void embedding_kernel(float* __restrict__ out,
     const std::int64_t r = i / dim;
     const std::int64_t col = i % dim;
     out[i] = table[static_cast<std::int64_t>(ids[r]) * dim + col];
+  }
+}
+
+__global__ void embedding_bf16_kernel(float* __restrict__ out,
+                                      const int32_t* __restrict__ ids,
+                                      const __nv_bfloat16* __restrict__ table,
+                                      std::int64_t rows, std::int64_t dim) {
+  const std::int64_t total = rows * dim;
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < total; i += stride) {
+    const std::int64_t r = i / dim;
+    const std::int64_t col = i % dim;
+    out[i] =
+        __bfloat162float(table[static_cast<std::int64_t>(ids[r]) * dim + col]);
   }
 }
 
@@ -1222,19 +1277,29 @@ void dev_graph_free(void* exec) {
 // --- forward ----------------------------------------------------------------
 
 bool graph_index_select(DevBuf out, DevBuf table, DevBuf ids, std::int64_t rows,
-                        std::int64_t dim) {
+                        std::int64_t dim, bool table_bf16) {
   if (rows <= 0 || dim <= 0) return rows == 0 || dim == 0;
-  index_select_kernel<<<grid_for(rows * dim), kThreads, 0, cur_stream()>>>(
-      ptr<float>(out), ptr<const float>(table), ptr<const int32_t>(ids), rows,
-      dim);
+  if (table_bf16)
+    embedding_bf16_kernel<<<grid_for(rows * dim), kThreads, 0, cur_stream()>>>(
+        ptr<float>(out), ptr<const int32_t>(ids),
+        ptr<const __nv_bfloat16>(table), rows, dim);
+  else
+    index_select_kernel<<<grid_for(rows * dim), kThreads, 0, cur_stream()>>>(
+        ptr<float>(out), ptr<const float>(table), ptr<const int32_t>(ids), rows,
+        dim);
   return ok();
 }
 
 bool graph_matmul(DevBuf c, DevBuf a, DevBuf b, std::int64_t m,
-                  std::int64_t k, std::int64_t n) {
+                  std::int64_t k, std::int64_t n, bool b_bf16) {
   if (m <= 0 || k <= 0 || n <= 0) return false;
-  matmul_kernel<<<grid_for(m * n), kThreads, 0, cur_stream()>>>(
-      ptr<float>(c), ptr<const float>(a), ptr<const float>(b), m, k, n);
+  if (b_bf16)
+    matmul_bf16_kernel<<<grid_for(m * n), kThreads, 0, cur_stream()>>>(
+        ptr<float>(c), ptr<const float>(a), ptr<const __nv_bfloat16>(b), m, k,
+        n);
+  else
+    matmul_kernel<<<grid_for(m * n), kThreads, 0, cur_stream()>>>(
+        ptr<float>(c), ptr<const float>(a), ptr<const float>(b), m, k, n);
   return ok();
 }
 
@@ -1252,13 +1317,13 @@ dim3 gemm_grid(std::int64_t m, std::int64_t n) {
               static_cast<unsigned>((m + kGemmBM - 1) / kGemmBM), 1);
 }
 
-template <bool TA, bool TB>
+template <bool TA, bool TB, bool BF16B = false>
 bool launch_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
                  std::int64_t k, std::int64_t n, float alpha, float beta,
                  int bias_full) {
   if (m <= 0 || k <= 0 || n <= 0) return false;
-  gemm_tiled_kernel<TA, TB><<<gemm_grid(m, n), 256, 0, cur_stream()>>>(
-      ptr<float>(c), ptr<const float>(a), ptr<const float>(b),
+  gemm_tiled_kernel<TA, TB, BF16B><<<gemm_grid(m, n), 256, 0, cur_stream()>>>(
+      ptr<float>(c), ptr<const float>(a), ptr<const void>(b),
       bias == 0 ? nullptr : ptr<const float>(bias), m, k, n, alpha, beta,
       bias_full);
   return ok();
@@ -1273,7 +1338,8 @@ void graph_forward_init() {
 
 bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
                 std::int64_t k, std::int64_t n, bool trans_a, bool trans_b,
-                float alpha, float beta, bool bias_full, bool use_tf32) {
+                float alpha, float beta, bool bias_full, bool use_tf32,
+                bool b_bf16) {
   const int bf = bias_full ? 1 : 0;
   // The TF32 tile stages each operand in its canonical orientation: A as
   // M x K, B as N x K, reading a transposed operand K-major. A row-major
@@ -1291,27 +1357,56 @@ bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
   if (tf32_shape) {
     float* cc = ptr<float>(c);
     const float* aa = ptr<const float>(a);
-    const float* bb = ptr<const float>(b);
+    const void* bb = ptr<const void>(b);
     const float* bp = bias == 0 ? nullptr : ptr<const float>(bias);
     const int mi = static_cast<int>(m), ki = static_cast<int>(k),
               ni = static_cast<int>(n);
-    const bool ok = !trans_a && trans_b
-                        ? tf32::launch_default<false, true>(cc, aa, bb, bp, mi,
-                                                            ki, ni, alpha, beta,
-                                                            bf, cur_stream())
-                    : !trans_a
-                        ? tf32::launch_default<false, false>(cc, aa, bb, bp,
-                                                             mi, ki, ni, alpha,
-                                                             beta, bf,
-                                                             cur_stream())
-                    : !trans_b
-                        ? tf32::launch_default<true, false>(cc, aa, bb, bp, mi,
-                                                            ki, ni, alpha, beta,
-                                                            bf, cur_stream())
-                        : tf32::launch_default<true, true>(cc, aa, bb, bp, mi,
-                                                           ki, ni, alpha, beta,
-                                                           bf, cur_stream());
+    const bool ok =
+        b_bf16
+            ? (!trans_a && trans_b
+                   ? tf32::launch_default<false, true, true>(
+                         cc, aa, bb, bp, mi, ki, ni, alpha, beta, bf,
+                         cur_stream())
+                   : !trans_a
+                         ? tf32::launch_default<false, false, true>(
+                               cc, aa, bb, bp, mi, ki, ni, alpha, beta, bf,
+                               cur_stream())
+                         : !trans_b
+                               ? tf32::launch_default<true, false, true>(
+                                     cc, aa, bb, bp, mi, ki, ni, alpha, beta,
+                                     bf, cur_stream())
+                               : tf32::launch_default<true, true, true>(
+                                     cc, aa, bb, bp, mi, ki, ni, alpha, beta,
+                                     bf, cur_stream()))
+            : (!trans_a && trans_b
+                   ? tf32::launch_default<false, true>(cc, aa, bb, bp, mi,
+                                                       ki, ni, alpha, beta, bf,
+                                                       cur_stream())
+                   : !trans_a
+                         ? tf32::launch_default<false, false>(
+                               cc, aa, bb, bp, mi, ki, ni, alpha, beta, bf,
+                               cur_stream())
+                         : !trans_b
+                               ? tf32::launch_default<true, false>(
+                                     cc, aa, bb, bp, mi, ki, ni, alpha, beta,
+                                     bf, cur_stream())
+                               : tf32::launch_default<true, true>(
+                                     cc, aa, bb, bp, mi, ki, ni, alpha, beta,
+                                     bf, cur_stream()));
     if (ok) return true;
+  }
+  if (b_bf16) {
+    if (trans_a && trans_b)
+      return launch_gemm<true, true, true>(c, a, b, bias, m, k, n, alpha, beta,
+                                           bf);
+    if (trans_a)
+      return launch_gemm<true, false, true>(c, a, b, bias, m, k, n, alpha,
+                                            beta, bf);
+    if (trans_b)
+      return launch_gemm<false, true, true>(c, a, b, bias, m, k, n, alpha,
+                                            beta, bf);
+    return launch_gemm<false, false, true>(c, a, b, bias, m, k, n, alpha, beta,
+                                           bf);
   }
   if (trans_a && trans_b)
     return launch_gemm<true, true>(c, a, b, bias, m, k, n, alpha, beta, bf);
@@ -1338,11 +1433,16 @@ bool graph_bmm_f32(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
 }
 
 bool graph_embedding(DevBuf out, DevBuf ids, DevBuf table, std::int64_t rows,
-                     std::int64_t dim) {
+                     std::int64_t dim, bool table_bf16) {
   if (rows <= 0 || dim <= 0) return rows == 0 || dim == 0;
-  embedding_kernel<<<grid_for(rows * dim), kThreads, 0, cur_stream()>>>(
-      ptr<float>(out), ptr<const int32_t>(ids), ptr<const float>(table), rows,
-      dim);
+  if (table_bf16)
+    embedding_bf16_kernel<<<grid_for(rows * dim), kThreads, 0, cur_stream()>>>(
+        ptr<float>(out), ptr<const int32_t>(ids),
+        ptr<const __nv_bfloat16>(table), rows, dim);
+  else
+    embedding_kernel<<<grid_for(rows * dim), kThreads, 0, cur_stream()>>>(
+        ptr<float>(out), ptr<const int32_t>(ids), ptr<const float>(table), rows,
+        dim);
   return ok();
 }
 
