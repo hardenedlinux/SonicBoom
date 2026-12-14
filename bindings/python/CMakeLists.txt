@@ -25,6 +25,7 @@ if(Python3_Interpreter_FOUND AND GUILE_EXECUTABLE)
             --scheme-dir ${CMAKE_SOURCE_DIR}/bindings/guile/scheme)
   set_tests_properties(test_python_poc PROPERTIES
     LABELS quick RESOURCE_LOCK gpu_vram TIMEOUT 300)
+  boom_mark_gpu(test_python_poc)
 else()
   message(STATUS "bindings/python: test_python_poc skipped (needs Python 3 and Guile)")
 endif()

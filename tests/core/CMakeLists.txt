@@ -68,9 +68,28 @@ function(boom_add_cpp_test name)
   add_test(NAME ${name} COMMAND $<TARGET_FILE:${name}>)
   # Cost label, one per test (docs/testing.md): quick = no large model,
   # model = loads a test model, long = over five minutes. The model and long
-  # suites override this below.
+  # suites override this below. Every test also carries the execution label
+  # `cpu` by default; a suite that creates a CUDA context is moved to `gpu`
+  # with boom_mark_gpu(). The closing gate runs all non-model/non-long `cpu`
+  # tests in parallel and every `gpu` test serially.
   set_tests_properties(${name} PROPERTIES
-    ENVIRONMENT "LD_LIBRARY_PATH=${_boom_test_ld}" LABELS quick)
+    ENVIRONMENT "LD_LIBRARY_PATH=${_boom_test_ld}" LABELS "quick;cpu")
+endfunction()
+
+# Move suites to the `gpu` execution label. Call it after the suite's cost
+# label is final (LABELS replaces a test's whole label list, so the mark is
+# appended instead of set). Every test that holds RESOURCE_LOCK gpu_vram is a
+# gpu test by construction; a device suite that cannot take the lock keys its
+# serialization on this label instead.
+function(boom_mark_gpu)
+  foreach(t IN LISTS ARGN)
+    if(TEST ${t})
+      set_property(TEST ${t} APPEND PROPERTY LABELS gpu)
+      get_property(_l TEST ${t} PROPERTY LABELS)
+      list(REMOVE_ITEM _l cpu)
+      set_property(TEST ${t} PROPERTY LABELS "${_l}")
+    endif()
+  endforeach()
 endfunction()
 
 foreach(test_name IN ITEMS test_schema test_value test_operator test_backend test_tensor test_s_expr test_s_expr_exec test_native_ops test_autograd test_gguf test_dequant test_nn test_gemma4 test_qwen2_config test_vocab test_clip_grad_norm test_safetensors test_grammar test_sampling test_png test_tune_fingerprint test_gated_attention test_gguf_quant)
@@ -440,3 +459,11 @@ set_tests_properties(test_boom_conversion_smoke PROPERTIES
 if(SONICBOOM_PRIVATE_TESTS_DIR)
   add_subdirectory("${SONICBOOM_PRIVATE_TESTS_DIR}" private_tests)
 endif()
+
+# Device suites registered here. The list is the RESOURCE_LOCK gpu_vram set:
+# the `gpu` execution label is what the closing gate keys its serial phase on.
+boom_mark_gpu(
+  test_nn test_clip_grad_norm test_backward_ops test_fattn_poison
+  test_capi_sampling test_capi_token_batch test_capi_image
+  test_capi_expert_unpin test_capi_unload_lifecycle test_guarantees
+  test_prefill_large_ctx test_plan_record_smoke)

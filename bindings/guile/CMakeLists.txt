@@ -657,6 +657,13 @@ if(GUILE_EXECUTABLE)
     COMMENT "Generating the documentation site"
     VERBATIM)
 
+  # Device suites: anything that creates a CUDA context carries the `gpu`
+  # execution label, so the closing gate runs it in the serial phase.
+  boom_mark_gpu(guile-param guile-train-tiny test_adamw_lr_input
+    guile-grad-accum guile-tf32-precision guile-activation-checkpoint
+    guile-inference guile-image guile-serve-images
+    guile-serve-switch-vmlck guile-serve-bos)
+
 else()
   message(STATUS "Guile interpreter not found; skipping Guile binding tests")
 endif()
