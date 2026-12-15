@@ -25,6 +25,7 @@
 #include "mlir/Analysis/DataFlow/SparseAnalysis.h"
 #include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
@@ -329,6 +330,33 @@ bool recordStages(mlir::Operation *top) {
     }
     op->setAttr("stages",
                 mlir::DenseI64ArrayAttr::get(op->getContext(), flat));
+
+    // Semantic-neutral per-node stage facts: the latest stage among the node's
+    // result tensors, and whether the node was treated as a barrier (not
+    // declared free of memory effects, so its results depend on every source).
+    // Top-level attributes only; conversion and the fingerprint ignore them.
+    mlir::Builder builder(op->getContext());
+    for (mlir::Operation &node : body) {
+      if (!unit::isNode(&node))
+        continue;
+      auto ids = node.getAttrOfType<mlir::DenseI64ArrayAttr>("result_ids");
+      if (!ids)
+        continue;
+      int64_t stage = 0;
+      bool any = false;
+      for (int64_t id : ids.asArrayRef()) {
+        auto it = computed.find(id);
+        if (it == computed.end())
+          continue;
+        any = true;
+        stage = std::max(stage, int64_t(it->second.stage()));
+      }
+      if (any)
+        node.setAttr("stage", builder.getI64IntegerAttr(stage));
+      node.setAttr("stage_barrier",
+                   builder.getI64IntegerAttr(
+                       mlir::isMemoryEffectFree(&node) ? 0 : 1));
+    }
   });
   return true;
 }

@@ -56,6 +56,7 @@
 #pragma once
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
@@ -180,5 +181,51 @@ DemandFacts analyzeDemand(mlir::Operation *top);
 // True for the node ops the analysis treats as a matmul over a model-bound
 // weight: the result's innermost dimension indexes the weight's rows.
 bool isWeightMatmul(mlir::Operation *node);
+
+// The producer/consumer interval of one value over a unit's flat node list.
+// `producer` is the position of the node that defines it (-1 for a free
+// input); `last_consumer` is the last node position that reads it, or
+// INT64_MAX when the value is a unit output. `isOutput` records the latter
+// independently, because a value produced and never read inside the unit can
+// still be an output.
+struct LiveInterval {
+  int64_t producer = -1;
+  int64_t last_consumer = -1;
+  bool isOutput = false;
+
+  bool live() const { return producer >= 0 || last_consumer >= 0; }
+};
+
+// Liveness over one boom.graph or boom.step, shared by PruneByDemandPass and
+// BufferReusePass. `barriers` holds the nodes that are not declared free of
+// memory effects — the same nodes the stage analysis treats as depending on
+// every source.
+struct LivenessFacts {
+  bool ok = false;
+  llvm::DenseMap<mlir::Value, LiveInterval> values;
+  llvm::DenseSet<mlir::Operation *> barriers;
+
+  LiveInterval of(mlir::Value v) const;
+  bool isBarrier(mlir::Operation *node) const {
+    return barriers.contains(node);
+  }
+};
+
+// Compute the live intervals over one unit (a boom.graph or boom.step).
+// Values outside the unit's body, and a non-unit op, read as not live.
+LivenessFacts analyzeLiveness(mlir::Operation *unit);
+
+// Record the semantic-neutral demand/liveness annotations on a unit:
+//   node:  `demand_obs` (Observation 0/1/2, max over its results),
+//          `live_begin` / `live_end` (min producer / max last consumer over
+//          its result tensors; -1 when the node has no result);
+//   unit:  `live_intervals`, flattened (tensor id, producer, last consumer)
+//          triples ascending by tensor id.
+// These are top-level attributes, not node_attrs: they are facts a pass or a
+// reader may inspect, and neither conversion nor the model fingerprint reads
+// them. Demand must be the analysis run on the same unit; `live` is the
+// liveness the caller computed from the unit's current body.
+void recordDemandLiveness(mlir::Operation *unit, const DemandFacts &demand,
+                          const LivenessFacts &live);
 
 } // namespace sonicboom::compiler

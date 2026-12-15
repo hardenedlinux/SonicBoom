@@ -66,10 +66,15 @@ namespace sonicboom::planner {
 // the base position cannot express.
 //
 // Training is the pipeline for a traced forward+backward graph
-// (core/src/device/graph.cpp): the training vocabulary has none of the
-// inference folds' inputs, so the phase carries only the passes that are
-// semantic-neutral for it — today BufferReusePass, whose in-place marks the
-// device executor may honour but need not.
+// (core/src/device/graph.cpp, core/src/exec/cpu_executor.cpp): the training
+// vocabulary has none of the inference folds' inputs, so the phase carries only
+// the passes that are semantic-neutral for it — DeadNodeEliminationPass, which
+// drops effect-free/read-only nodes nothing reads and never a loss, gradient,
+// optimizer-state or other graph output, then BufferReusePass, whose in-place
+// marks the device executor may honour but need not. Both paths lower through
+// the same front half as the LLM planner: resolveConsumer (demand analysis and
+// semantic-neutral demand/liveness annotations), recordStages (stage and
+// barrier facts), the phase, finishConsumer.
 //
 // Forward is the pipeline for a traced forward-only graph (the same executor's
 // inference mode): dead-node elimination — nothing reads the node and it has no

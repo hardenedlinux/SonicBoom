@@ -33,8 +33,11 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <utility>
 
 namespace sonicboom::compiler {
 
@@ -614,6 +617,118 @@ DemandFacts analyzeDemand(mlir::Operation *top) {
   });
   facts.ok = true;
   return facts;
+}
+
+LiveInterval LivenessFacts::of(mlir::Value v) const {
+  auto it = values.find(v);
+  return it == values.end() ? LiveInterval{} : it->second;
+}
+
+LivenessFacts analyzeLiveness(mlir::Operation *unitOp) {
+  LivenessFacts facts;
+  const unit::Unit unit = unit::Unit::from(unitOp);
+  if (!unit)
+    return facts;
+
+  llvm::DenseSet<int64_t> outputs;
+  for (int64_t id : unit.outputs())
+    outputs.insert(id);
+
+  mlir::Block &body = unit.body();
+  int64_t pos = 0;
+  for (mlir::Operation &node : body) {
+    if (!mlir::isMemoryEffectFree(&node))
+      facts.barriers.insert(&node);
+    for (mlir::Value operand : node.getOperands()) {
+      LiveInterval &interval = facts.values[operand];
+      interval.last_consumer = std::max(interval.last_consumer, pos);
+      const int64_t id = unit::idOf(operand);
+      if (id >= 0 && outputs.contains(id)) {
+        interval.last_consumer = INT64_MAX;
+        interval.isOutput = true;
+      }
+    }
+    auto resultIds = node.getAttrOfType<mlir::DenseI64ArrayAttr>("result_ids");
+    for (auto [index, result] : llvm::enumerate(node.getResults())) {
+      LiveInterval &interval = facts.values[result];
+      interval.producer = pos;
+      const int64_t id = resultIds && index < resultIds.size()
+                             ? resultIds[index]
+                             : unit::idOf(result);
+      if (id >= 0 && outputs.contains(id)) {
+        interval.last_consumer = INT64_MAX;
+        interval.isOutput = true;
+      }
+    }
+    ++pos;
+  }
+
+  llvm::SmallVector<int64_t> freeIds = unit::freeIds(body, unit.tensors());
+  for (auto [index, id] : llvm::enumerate(freeIds)) {
+    if (index >= body.getNumArguments())
+      break;
+    mlir::BlockArgument arg = body.getArgument(unsigned(index));
+    LiveInterval &interval = facts.values[arg];
+    if (outputs.contains(id)) {
+      interval.last_consumer = INT64_MAX;
+      interval.isOutput = true;
+    }
+  }
+  facts.ok = true;
+  return facts;
+}
+
+void recordDemandLiveness(mlir::Operation *unitOp, const DemandFacts &demand,
+                          const LivenessFacts &live) {
+  const unit::Unit unit = unit::Unit::from(unitOp);
+  if (!unit)
+    return;
+  mlir::MLIRContext *ctx = unitOp->getContext();
+  mlir::Builder builder(ctx);
+  mlir::Block &body = unit.body();
+
+  std::map<int64_t, std::pair<int64_t, int64_t>> intervals;
+  auto noteValue = [&](mlir::Value value) {
+    const int64_t id = unit::idOf(value);
+    if (id < 0)
+      return;
+    const LiveInterval interval = live.of(value);
+    intervals[id] = {interval.producer, interval.last_consumer};
+  };
+  for (mlir::BlockArgument arg : body.getArguments())
+    noteValue(arg);
+
+  for (mlir::Operation &node : body) {
+    int64_t observation = 0;
+    int64_t begin = -1;
+    int64_t end = -1;
+    bool hasResult = false;
+    for (mlir::Value result : node.getResults()) {
+      hasResult = true;
+      const Demand demandOfResult = demand.of(result);
+      observation = std::max(observation, int64_t(demandOfResult.obs));
+      const LiveInterval interval = live.of(result);
+      if (interval.producer >= 0 && (begin < 0 || interval.producer < begin))
+        begin = interval.producer;
+      end = std::max(end, interval.last_consumer);
+      noteValue(result);
+    }
+    if (hasResult) {
+      node.setAttr("demand_obs", builder.getI64IntegerAttr(observation));
+      node.setAttr("live_begin", builder.getI64IntegerAttr(begin));
+      node.setAttr("live_end", builder.getI64IntegerAttr(end));
+    }
+  }
+
+  llvm::SmallVector<int64_t> flat;
+  flat.reserve(intervals.size() * 3);
+  for (const auto &[id, bounds] : intervals) {
+    flat.push_back(id);
+    flat.push_back(bounds.first);
+    flat.push_back(bounds.second);
+  }
+  unitOp->setAttr("live_intervals",
+                  mlir::DenseI64ArrayAttr::get(ctx, flat));
 }
 
 } // namespace sonicboom::compiler

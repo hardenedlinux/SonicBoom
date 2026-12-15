@@ -78,8 +78,12 @@ bool runBoomPasses(mlir::ModuleOp module, planner::IrPassPhase phase,
 //   * appends the argmax of an "argmax" consumer.
 //
 // A "sample_select" consumer stays declared for finishConsumer; every other
-// declaration is gone when this returns. A module with no declaration is left
-// alone, so every caller may run it. False, with a diagnostic, on failure.
+// declaration is gone when this returns. A boom.graph with no declaration (the
+// DeviceGraph and CPU executor vocabulary) is observed whole and exact: it
+// gets the same demand analysis, pruning and list narrowing as a declared
+// graph, keeps its outputs, and gains the semantic-neutral demand/liveness
+// annotations (`recordDemandLiveness`). So every caller may run it. False, with
+// a diagnostic, on failure.
 bool resolveConsumer(mlir::ModuleOp module);
 
 // Declare `consumer` on the module's one boom.graph op, for a caller that

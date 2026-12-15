@@ -2161,19 +2161,15 @@ public:
     llvm::DenseSet<int64_t> outputs;
     for (int64_t id : unit.outputs()) outputs.insert(id);
 
-    // Liveness over the flat node list: the last node position that reads a
-    // tensor (a graph output is live through the whole graph), and the position
-    // that produces each node result.
-    llvm::DenseMap<int64_t, int64_t> lastUse;
-    llvm::DenseMap<int64_t, int64_t> producedAt;
-    int64_t pos = 0;
-    for (mlir::Operation &node : view.body()) {
-      for (mlir::Value operand : node.getOperands())
-        lastUse[view.idOf(operand)] = pos;
-      for (int64_t id : GraphEditor::resultIds(node)) producedAt[id] = pos;
-      ++pos;
+    // Liveness over the flat node list, from the shared analysis: the last
+    // node position that reads a tensor (a graph output is live through the
+    // whole graph), and the position that produces each node result.
+    const LivenessFacts live = analyzeLiveness(unit.op());
+    if (!live.ok) {
+      unit.emitError() << "liveness analysis failed";
+      signalPassFailure();
+      return;
     }
-    for (int64_t id : unit.outputs()) lastUse[id] = INT64_MAX;
 
     struct BufferClass {
       uint64_t bytes = 0;
@@ -2217,7 +2213,7 @@ public:
       return !outputs.contains(GraphEditor::resultIds(node)[0]);
     };
 
-    pos = 0;
+    int64_t pos = 0;
     for (mlir::Operation &node : view.body()) {
       const bool inplace = is_inplace_candidate(node);
       if (inplace) add_attr(&node, "inplace", 1);
@@ -2257,10 +2253,12 @@ public:
       }
       tensorClass[rid] = cls;
       add_attr(&node, "buf", cls);
-      auto lu = lastUse.find(rid);
-      const int64_t live =
-          lu != lastUse.end() ? lu->second : producedAt.lookup(rid);
-      classes[cls].lastLive = std::max(classes[cls].lastLive, live);
+      const LiveInterval interval = live.of(view.value(rid));
+      const int64_t end = interval.last_consumer >= 0
+                              ? interval.last_consumer
+                              : interval.producer >= 0 ? interval.producer
+                                                       : pos;
+      classes[cls].lastLive = std::max(classes[cls].lastLive, end);
       ++pos;
     }
   }
@@ -3565,8 +3563,12 @@ void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
     // A traced training graph: the forward matmul/norm/activation vocabulary
     // plus the explicit adjoint nodes. None of the inference folds above apply
     // (no quantized weights, no KV cache, no decode/serve split), so the phase
-    // runs only what is semantic-neutral here — buffer reuse marks single-use
-    // elementwise results the device executor may write in place.
+    // runs only what is semantic-neutral here: dead-node elimination first
+    // (only effect-free/read-only nodes no one reads, never a loss, gradient,
+    // optimizer-state or other graph output), then buffer reuse, whose marks
+    // the device executor may honour but need not.
+    if (!off.dead_node_elimination)
+      pm.addPass(std::make_unique<DeadNodeEliminationPass>());
     if (!off.buffer_reuse) pm.addPass(std::make_unique<BufferReusePass>());
     return;
   case planner::IrPassPhase::Forward:
@@ -3772,18 +3774,18 @@ unsigned pruneByDemand(GraphEditor &view, const DemandFacts &facts) {
     ++removed;
   }
 
-  // Reverse order, so a chain nothing reads goes from its end.
+  // Reverse order, so a chain nothing reads goes from its end. Outputs are
+  // recognized from the shared liveness facts rather than re-listing them.
   nodes.clear();
   for (mlir::Operation &node : view.body())
     nodes.push_back(&node);
-  const llvm::ArrayRef<int64_t> outputs = view.unit().outputs();
+  const LivenessFacts live = analyzeLiveness(view.unit().op());
   for (mlir::Operation *node : llvm::reverse(nodes)) {
     if (!unit::removableWhenUnread(node) || !node->use_empty())
       continue;
     bool dead = node->getNumResults() > 0;
     for (mlir::Value result : node->getResults())
-      if (!facts.of(result).isNone() ||
-          llvm::is_contained(outputs, view.idOf(result)))
+      if (!facts.of(result).isNone() || live.of(result).isOutput)
         dead = false;
     if (!dead)
       continue;
@@ -4046,12 +4048,17 @@ bool resolveConsumer(mlir::ModuleOp module) {
 
     std::string consumer;
     bool listed = false;
+    const bool undeclaredGraph =
+        llvm::isa<boom::GraphOp>(op) &&
+        !llvm::cast<boom::GraphOp>(op).getConsumer().has_value();
     if (auto graph = llvm::dyn_cast<boom::GraphOp>(op)) {
-      const std::optional<llvm::StringRef> declared = graph.getConsumer();
-      if (!declared)
-        continue;
-      consumer = declared->str();
-      listed = graph.getConsumerList().has_value();
+      if (const std::optional<llvm::StringRef> declared = graph.getConsumer()) {
+        consumer = declared->str();
+        listed = graph.getConsumerList().has_value();
+      }
+      // An undeclared graph is a whole-graph request (the DeviceGraph and CPU
+      // executor vocabulary): its outputs are observed whole and exact, so it
+      // still gets demand pruning, list narrowing and annotations below.
     } else {
       // The loop op that reads the step is the step's declaration (§2.1). Once
       // resolution has recorded where it stands, it is not derived again.
@@ -4109,6 +4116,10 @@ bool resolveConsumer(mlir::ModuleOp module) {
     }
 
     if (auto graph = llvm::dyn_cast<boom::GraphOp>(op)) {
+      if (undeclaredGraph) {
+        recordDemandLiveness(op, facts, analyzeLiveness(op));
+        continue;
+      }
       if (effects) {
         // Nothing is appended for a graph run for its effects: the writes the
         // demand analysis found are the graph.
