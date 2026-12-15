@@ -287,14 +287,18 @@ A mixture-of-experts model keeps its routed experts on the host and streams
 the ones a node selects into a bounded device pool through a pinned,
 double-buffered staging ring. A model loaded through the C API is
 memory-mapped, not read whole: an expert's file pages are faulted in when a
-miss copies it and dropped again once the copy has consumed them, so the
-process's resident set tracks the pool's working set rather than the file size.
+miss copies it, and normal page reclaim returns them afterwards.
 
 - `SONICBOOM_EXPERT_PIN=ring` (the default) leaves the expert bytes where the
   loader found them (unpinned file pages under the mapped reader) and streams
   every miss through the ring. `full` pins every expert's host bytes in place
   for one direct DMA per upload; the locked-memory charge then grows by the
   expert bytes, which matters on a small machine.
+- `SONICBOOM_RING_ADVISE=1` makes ring mode `madvise` each mapped expert's
+  pages in before a copy and out after it, so the resident set tracks the
+  pool's working set rather than the file size. Off by default: the kernel
+  faults the pages on first read anyway and the two syscalls per matrix cost
+  more than they save on the reference machine.
 - `SONICBOOM_STAGE_RING_MB=N` sizes the staging ring in MiB (default 128). The
   ring is allocated at pool creation; nothing is allocated per request.
 

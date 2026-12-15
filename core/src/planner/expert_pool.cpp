@@ -207,6 +207,18 @@ bool prefetch_on() {
   return moe || draft_on;
 }
 
+// Per-copy mapped-page advice (SONICBOOM_RING_ADVISE). In ring mode a
+// memory-mapped expert's pages are madvise()d WILLNEED before each copy and
+// DONTNEED afterwards, so the process's resident set tracks the pool's
+// working set instead of the file, at two syscalls per matrix per copy. The
+// kernel faults the pages on first read anyway; off by default, "1"/"on"
+// restores the advice.
+bool ring_advise() {
+  const char* env = std::getenv("SONICBOOM_RING_ADVISE");
+  if (!env || !*env) return false;
+  return std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0;
+}
+
 // Expert upload overlap (SONICBOOM_EXPERT_OVERLAP): each selection entry waits
 // for its own upload instead of the node waiting for all of them, so residents
 // compute while the misses travel. On by default; "0"/"off" disables.
@@ -735,6 +747,7 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   auto pin_mode = host_pin_mode();
   if (!pin_mode) return std::unexpected(pin_mode.error());
   pool->host_pin_ = *pin_mode;
+  pool->ring_advise_ = ring_advise();
   auto stage_bytes = staging_bytes(pool->host_pin_);
   if (!stage_bytes) return std::unexpected(stage_bytes.error());
   pool->staging_ = device::staging_create(*stage_bytes);
@@ -810,7 +823,8 @@ std::expected<void, std::string> ExpertPool::preload_all() {
         const quant::QuantizedTensor& t = *role_tensors[role];
         const uint64_t bytes = t.byte_size();
         const uint64_t base = handles_[role] + uint64_t(key) * stride_[role];
-        const bool advise = t.file_backed() && host_pin_ == HostPin::Ring;
+        const bool advise =
+            ring_advise_ && t.file_backed() && host_pin_ == HostPin::Ring;
         if (advise) (void)device::preload_mapped_pages(t.data().data(), bytes);
         if (!put(t.data().data(), base, bytes))
           return std::unexpected(
@@ -1458,7 +1472,8 @@ std::expected<void, std::string> ExpertPool::select(
         // mapped page fault would do this anyway; preload lets the kernel read
         // ahead, and release keeps later nodes from paying for the copies a
         // previous one made.
-        const bool advise = t.file_backed() && host_pin_ == HostPin::Ring;
+        const bool advise =
+            ring_advise_ && t.file_backed() && host_pin_ == HostPin::Ring;
         if (advise) (void)device::preload_mapped_pages(t.data().data(), bytes);
         if (!put(t.data().data(), base, bytes)) {
           owner_[victim] = -1;
@@ -1651,7 +1666,8 @@ std::expected<void, std::string> ExpertPool::prefetch(
       const uint64_t base = handles_[role] + uint64_t(slot) * stride_[role];
       // Read the mapped bytes ahead (this is the layer that predicts them) and
       // drop them again once the ring has them.
-      const bool advise = t.file_backed() && host_pin_ == HostPin::Ring;
+      const bool advise =
+          ring_advise_ && t.file_backed() && host_pin_ == HostPin::Ring;
       if (advise) (void)device::preload_mapped_pages(t.data().data(), bytes);
       if (!device::staging_upload(prefetch_staging_, t.data().data(), base,
                                   bytes))

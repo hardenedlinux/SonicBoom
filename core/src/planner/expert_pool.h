@@ -51,9 +51,11 @@
 // dedicated copy stream, and events order it against the compute stream.
 // SONICBOOM_EXPERT_PIN selects where the host bytes live: "ring" (the default)
 // leaves them in the loader's storage -- for a memory-mapped GGUF, unpinned
-// read-only file pages that are read on a miss and dropped again after the
-// copy -- while "full" pins every expert's bytes in place
-// (register_host_experts) for one direct DMA per upload. SONICBOOM_STAGE_RING_MB
+// read-only file pages read on a miss; SONICBOOM_RING_ADVISE=1 additionally
+// asks the kernel to drop them after each copy, while the default leaves that
+// to normal page reclaim (no per-copy madvise) -- while "full" pins every
+// expert's bytes in place (register_host_experts) for one direct DMA per
+// upload. SONICBOOM_STAGE_RING_MB
 // sizes the staging ring (default 128 MiB); SONICBOOM_EXPERT_STAGE_KB still
 // overrides it (the tests use 64 KiB). The arrays are zeroed once at creation;
 // a slot's read-ahead tail is still zeroed when it is filled, because a
@@ -485,6 +487,9 @@ class ExpertPool {
   std::vector<HostRegistration> host_registered_;
   // SONICBOOM_EXPERT_PIN, resolved once at creation.
   HostPin host_pin_ = HostPin::Ring;
+  // SONICBOOM_RING_ADVISE, resolved once at creation: per-copy madvise of
+  // mapped expert pages (off by default).
+  bool ring_advise_ = false;
   // Upload overlap: the policy, the per-entry mark of the last select() (0 when
   // the entry needs no wait), and the marks themselves, one reused per entry
   // index and created on first use.
