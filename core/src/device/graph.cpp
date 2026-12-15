@@ -58,6 +58,7 @@
 #include "sonicboom/compiler/BladeToBoom.h"
 #include "sonicboom/compiler/BoomConversion.h"
 #include "sonicboom/compiler/BoomPasses.h"
+#include "sonicboom/compiler/BoomStage.h"
 #include "sonicboom/planner/ir_passes.h"
 
 #include <mlir/IR/MLIRContext.h>
@@ -2697,11 +2698,20 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
   auto module = compiler::bladeToBoom(doc, &context);
   if (!module)
     return std::unexpected("Blade -> Boom lowering failed (diagnostic above)");
+  // The same front half as the planner's lowering: resolve the consumer's
+  // demand (a DeviceGraph has no declaration, so the whole graph is observed
+  // exact), record stage facts, then run the mode's phase passes.
+  if (!compiler::resolveConsumer(*module))
+    return std::unexpected("Boom IR consumer resolution failed (diagnostic "
+                           "above)");
+  (void)compiler::recordStages(*module);
   if (!compiler::runBoomPasses(*module, inference ? planner::IrPassPhase::Forward
                                                   : planner::IrPassPhase::Training))
     return std::unexpected("Boom IR " +
                            std::string(inference ? "Forward" : "Training") +
                            " passes failed (diagnostic above)");
+  if (!compiler::finishConsumer(*module))
+    return std::unexpected("Boom IR consumer finish failed (diagnostic above)");
   auto lowered = compiler::boomToGraph(*module);
   if (!lowered)
     return std::unexpected("Boom IR -> graph lowering failed (diagnostic above)");

@@ -41,6 +41,7 @@
 #include "sonicboom/compiler/BladeToBoom.h"
 #include "sonicboom/compiler/BoomConversion.h"
 #include "sonicboom/compiler/BoomPasses.h"
+#include "sonicboom/compiler/BoomStage.h"
 #include "sonicboom/nn/activation.h"
 #include "sonicboom/nn/elementwise.h"
 #include "sonicboom/nn/norm.h"
@@ -2288,8 +2289,16 @@ std::expected<std::unique_ptr<Executable>, ExecError> Executable::compile(
 
   auto module = compiler::bladeToBoom(doc, &context);
   if (!module) return compile_error("Blade -> Boom lowering failed");
+  // The planner's front half: demand-driven consumer resolution (no declared
+  // consumer, so the whole graph is observed exact), stage facts, then the
+  // training phase passes, then finish any declared consumer.
+  if (!compiler::resolveConsumer(*module))
+    return compile_error("Boom IR consumer resolution failed");
+  (void)compiler::recordStages(*module);
   if (!compiler::runBoomPasses(*module, planner::IrPassPhase::Training))
     return compile_error("Boom IR passes failed");
+  if (!compiler::finishConsumer(*module))
+    return compile_error("Boom IR consumer finish failed");
   auto lowered = compiler::boomToGraph(*module);
   if (!lowered) return compile_error("Boom IR -> graph lowering failed");
 
