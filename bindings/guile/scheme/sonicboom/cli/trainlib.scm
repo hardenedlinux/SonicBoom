@@ -18,6 +18,7 @@
   #:use-module (ice-9 binary-ports)
   #:use-module (ice-9 iconv)
   #:use-module (ice-9 format)
+  #:use-module (ice-9 regex)
   #:use-module (ice-9 optargs)
   #:use-module (sonicboom cli common)
   #:use-module (sonicboom cli gguf)
@@ -34,6 +35,8 @@
   #:use-module (sonicboom trace device)
   #:use-module (sonicboom checkpoint)
   #:export (per-layer-base per-layer-adapter projection-weight-offsets
+            projection-weight-indices base-tail-index layer-base-offset
+            layer-adapter-offset adapter-count
             adapter-specs make-adapters make-moments make-step step-ref
             fresh-leaves zero-tensor make-causal make-block
             make-masked-forward make-checkpointed-micro-step
@@ -57,26 +60,121 @@
 ;; The order matches the adapter's: q, k, v, o, gate, up, down.
 (define projection-weight-offsets '(1 3 5 7 9 10 11))
 
+(define (projection-weight-indices c i)
+  "Return the base-entry indices of layer I's LoRA projection weights.
+
+A projection weight is any tensor whose name contains \"proj\" and ends in
+\".weight\"; the order is the layer's base-tensor order. For the Qwen2/Llama
+layer this is q, k, v, o, gate, up, down; for a Qwen3.5 linear-attention layer
+it is qkv, z, b, a, out, gate, up, down, and for the full-attention layer
+q, k, v, o, gate, up, down.
+Args:
+  c: a model configuration.
+  i: the zero-based layer index.
+Returns: a list of base-entry indices.
+PyTorch: none"
+  (let loop ((names (layer-base-names c i)) (k 0) (acc '()))
+    (if (null? names)
+        (reverse acc)
+        (loop (cdr names) (+ k 1)
+              (if (and (string-contains (car names) "proj")
+                       (string-suffix? ".weight" (car names)))
+                  (cons k acc)
+                  acc)))))
+
+(define (layer-base-offset c i)
+  "Return the base-list index of layer I's first tensor.
+
+Entry 0 is the token embedding, so layer 0 starts at 1 and each earlier
+layer contributes its base-name count.
+Args:
+  c: a model configuration.
+  i: the zero-based layer index.
+Returns: an exact integer.
+PyTorch: none"
+  (let loop ((j 0) (off 1))
+    (if (= j i)
+        off
+        (loop (+ j 1) (+ off (length (layer-base-names c j)))))))
+
+(define (layer-adapter-offset c i)
+  "Return the adapter-list index of layer I's first factor.
+
+Each earlier layer contributes two factors per adapted projection.
+Args:
+  c: a model configuration.
+  i: the zero-based layer index.
+Returns: an exact integer.
+PyTorch: none"
+  (let loop ((j 0) (off 0))
+    (if (= j i)
+        off
+        (loop (+ j 1)
+              (+ off (* 2 (length (projection-weight-indices c j))))))))
+
+(define (adapter-count c)
+  "Return the total number of adapter factors of configuration C.
+Args:
+  c: a model configuration.
+Returns: an exact integer.
+PyTorch: none"
+  (+ (layer-adapter-offset c (mcfg-layers c)) 0))
+
+(define (base-tail-index c)
+  "Return the base-list index of the final norm tensor.
+Args:
+  c: a model configuration.
+Returns: an exact integer.
+PyTorch: none"
+  (- (length (base-names c)) 1))
+
+(define (make-layout c)
+  "Return the per-layer base/adapter offsets and projection indices.
+
+Returns five values: a vector of layer base offsets, a vector of layer adapter
+offsets, a vector of per-layer projection-index lists, the base-list index of
+the final norm, and the total adapter-factor count.
+Args:
+  c: a model configuration.
+Returns: five values (see above).
+PyTorch: none"
+  (let* ((n (mcfg-layers c))
+         (pinds (map (lambda (i) (projection-weight-indices c i)) (iota n)))
+         (boffs (make-vector n))
+         (aoffs (make-vector n)))
+    (let loop ((i 0) (bo 1) (ao 0))
+      (if (= i n)
+          (values boffs aoffs (list->vector pinds) bo ao)
+          (begin
+            (vector-set! boffs i bo)
+            (vector-set! aoffs i ao)
+            (loop (+ i 1)
+                  (+ bo (length (layer-base-names c i)))
+                  (+ ao (* 2 (length (list-ref pinds i))))))))))
+
 (define (adapter-specs c r)
   "Return the adapter shapes as (rows cols) pairs, two per projection per layer.
 
+The projection list and output widths come from the safetensors header, so the
+same rule covers the Qwen2/Llama projections and the Qwen3.5 linear-attention
+and full-attention projections.
 Args:
   c: a model configuration.
   r: the LoRA rank.
 Returns: a list of (rows cols) shapes in layer order.
 PyTorch: none"
-  (append-map
-   (lambda (_)
-     (let ((h (mcfg-hidden c)) (o (mcfg-q-width c))
-           (k (mcfg-kv-width c)) (f (mcfg-ff c)))
-       (append (list (list h r) (list r o))
-               (list (list h r) (list r k))
-               (list (list h r) (list r k))
-               (list (list h r) (list r h))
-               (list (list h r) (list r f))
-               (list (list h r) (list r f))
-               (list (list f r) (list r h)))))
-   (iota (mcfg-layers c))))
+  (let ((header (mcfg-header c)))
+    (append-map
+     (lambda (i)
+       (append-map
+        (lambda (k)
+          (let* ((name (list-ref (layer-base-names c i) k))
+                 (shape (or (tensor-shape header name)
+                            (die "adapter: no tensor ~a in the header" name)))
+                 (out (car shape)) (in (cadr shape)))
+            (list (list in r) (list r out))))
+        (projection-weight-indices c i)))
+     (iota (mcfg-layers c)))))
 
 ;;; --- deterministic initialisation -------------------------------------------
 
@@ -110,14 +208,16 @@ Args:
 Returns: a list of float32 ctensors in adapter-specs order.
 PyTorch: none"
   (let ((rnd (make-lcg 777)) (specs (adapter-specs c r)))
-    (let loop ((specs specs) (acc '()))
+    (let loop ((specs specs) (k 0) (acc '()))
       (if (null? specs)
           (reverse acc)
           (let* ((shape (car specs))
-                 (t (if (= (cadr shape) r)
+                 ;; Even entries are the down factors A (random), odd entries
+                 ;; the up factors B (zero), so the adapter starts at identity.
+                 (t (if (even? k)
                         (rand-tensor rnd shape 0.01)
                         (zero-tensor shape))))
-            (loop (cdr specs) (cons t acc)))))))
+            (loop (cdr specs) (+ k 1) (cons t acc)))))))
 
 (define (make-moments ts)
   "Return zero moments with the same shapes as TS.
@@ -172,8 +272,8 @@ PyTorch: none"
                               (map (lambda (j) (if (<= j i) 0.0 -1e9)) (iota t)))
                             (iota t))))
 
-(define (make-block c t)
-  "Return the LoRA-adapted transformer block for T token positions.
+(define (make-qwen2-block c t)
+  "Return the LoRA-adapted Qwen2/Llama transformer block for T positions.
 
 Args:
   c: a model configuration.
@@ -223,6 +323,193 @@ PyTorch: none"
            (x2 (add x1 (lora-linear act wd da db scale))))
       x2)))
 
+(define (make-qwen35-block c t)
+  "Return the LoRA-adapted Qwen3.5 block for T positions.
+
+The layer type comes from the model configuration: a linear-attention layer
+runs the causal depthwise convolution, gated delta-rule recurrence and gated
+head norm; a full-attention layer runs the gated query projection, per-head
+q/k norm, partial RoPE and causal softmax.
+Args:
+  c: a model configuration.
+  t: the number of token positions in the sequence.
+Returns: a procedure (base ad scale causal i x) returning the block output.
+PyTorch: none"
+  (call-with-values
+      (lambda () (make-layout c))
+    (lambda (boffs aoffs pinds tail total-adapters)
+      (define hd (mcfg-hd c))
+      (define eps (mcfg-eps c))
+      (define theta (mcfg-theta c))
+      (define rot (mcfg-rot-dims c))
+      (define qh (mcfg-qh c))
+      (define kvh (mcfg-kvh c))
+      (define q-width (* qh hd))
+      (define kv-width (* kvh hd))
+      (define group (quotient qh kvh))
+      (define lkh (mcfg-linear-key-heads c))
+      (define lvh (mcfg-linear-value-heads c))
+      (define lkd (mcfg-linear-key-dim c))
+      (define lvd (mcfg-linear-value-dim c))
+      (define ck (mcfg-linear-conv-kernel c))
+      (define key-dim (* lkh lkd))
+      (define val-dim (* lvh lvd))
+      (define qkv-dim (+ (* 2 key-dim) val-dim))
+      (define attn-gate? (mcfg-attn-gate? c))
+      (define (one-plus w) (add w 1.0))
+      (define (mlp x1 n2 wg wu wd ga gb ua ub da db scale)
+        (let* ((m (fused-rms-norm x1 (one-plus n2) #:eps eps))
+               (act (fused-silu-mul (lora-linear m wg ga gb scale)
+                                    (lora-linear m wu ua ub scale))))
+          (add x1 (lora-linear act wd da db scale))))
+      (lambda (base ad scale causal i x)
+        (let* ((lt (vector-ref (mcfg-layer-types c) i))
+               (o (vector-ref boffs i))
+               (p (vector-ref pinds i))
+               (d (vector-ref aoffs i))
+               (n1 (list-ref base o))
+               (h (fused-rms-norm x (one-plus n1) #:eps eps)))
+          (define (fa j) (list-ref ad (+ d (* 2 j))))
+          (define (fb j) (list-ref ad (+ d (* 2 j) 1)))
+          (case lt
+            ((linear)
+             (let* ((wqkv (list-ref base (+ o (list-ref p 0))))
+                    (wz (list-ref base (+ o (list-ref p 1))))
+                    (wb (list-ref base (+ o (list-ref p 2))))
+                    (wa (list-ref base (+ o (list-ref p 3))))
+                    (wconv (list-ref base (+ o 5)))
+                    (alog (list-ref base (+ o 6)))
+                    (dtb (list-ref base (+ o 7)))
+                    (gn (list-ref base (+ o 8)))
+                    (wout (list-ref base (+ o (list-ref p 4))))
+                    (n2 (list-ref base (+ o 10)))
+                    (wg (list-ref base (+ o (list-ref p 5))))
+                    (wu (list-ref base (+ o (list-ref p 6))))
+                    (wd (list-ref base (+ o (list-ref p 7))))
+                    (qkv-raw (lora-linear h wqkv (fa 0) (fb 0) scale))
+                    (z (lora-linear h wz (fa 1) (fb 1) scale))
+                    (br (lora-linear h wb (fa 2) (fb 2) scale))
+                    (ar (lora-linear h wa (fa 3) (fb 3) scale))
+                    (xconv (reshape (transpose qkv-raw)
+                                    (list 1 qkv-dim t)))
+                    (conv-y (conv1d xconv wconv
+                                    #:padding (- ck 1)
+                                    #:groups qkv-dim))
+                    (sliced (slice conv-y 2 0 t))
+                    (mixed (silu (transpose (reshape sliced
+                                                     (list qkv-dim t)))))
+                    (qraw (slice mixed 1 0 key-dim))
+                    (kraw (slice mixed 1 key-dim (* 2 key-dim)))
+                    (vraw (slice mixed 1 (* 2 key-dim) qkv-dim))
+                    (qn (reshape (l2-normalize (reshape qraw
+                                                        (list t lkh lkd))
+                                               #:axis -1 #:epsilon 1e-6)
+                                 (list t key-dim)))
+                    (kn (reshape (l2-normalize (reshape kraw
+                                                        (list t lkh lkd))
+                                               #:axis -1 #:epsilon 1e-6)
+                                 (list t key-dim)))
+                    (gdn (gdn-recurrence qn kn vraw br ar alog dtb
+                                         #:key-heads lkh
+                                         #:value-heads lvh
+                                         #:key-dim lkd
+                                         #:value-dim lvd))
+                    (attn-n (fused-rms-norm (reshape gdn (list t lvh lvd))
+                                            gn #:eps eps))
+                    (gated (mul (reshape attn-n (list t val-dim))
+                                (silu z)))
+                    (mix (lora-linear gated wout (fa 4) (fb 4) scale))
+                    (x1 (add x mix)))
+               (mlp x1 n2 wg wu wd
+                    (fa 5) (fb 5) (fa 6) (fb 6) (fa 7) (fb 7)
+                    scale)))
+            ((full)
+             (let* ((wq (list-ref base (+ o (list-ref p 0))))
+                    (wk (list-ref base (+ o (list-ref p 1))))
+                    (wv (list-ref base (+ o (list-ref p 2))))
+                    (wqn (list-ref base (+ o 4)))
+                    (wkn (list-ref base (+ o 5)))
+                    (wo (list-ref base (+ o (list-ref p 3))))
+                    (n2 (list-ref base (+ o 7)))
+                    (wg (list-ref base (+ o (list-ref p 4))))
+                    (wu (list-ref base (+ o (list-ref p 5))))
+                    (wd (list-ref base (+ o (list-ref p 6))))
+                    (qg (lora-linear h wq (fa 0) (fb 0) scale))
+                    (qg4 (reshape qg (list t qh 2 hd)))
+                    (qflat (if attn-gate?
+                               (reshape (slice qg4 2 0 1) (list t q-width))
+                               (reshape qg (list t q-width))))
+                    (gateflat (and attn-gate?
+                                   (reshape (slice qg4 2 1 2)
+                                            (list t q-width))))
+                    (q-normed (fused-rms-norm (reshape qflat (list t qh hd))
+                                              (one-plus wqn)
+                                              #:eps eps))
+                    (qrot (fused-rope (reshape q-normed (list t q-width))
+                                      #:head-dim hd
+                                      #:theta-base theta
+                                      #:rot-dims rot))
+                    (q (permute (reshape qrot (list t qh hd))
+                                (list 1 0 2)))
+                    (kflat (lora-linear h wk (fa 1) (fb 1) scale))
+                    (k-normed (fused-rms-norm (reshape kflat (list t kvh hd))
+                                              (one-plus wkn)
+                                              #:eps eps))
+                    (krot (fused-rope (reshape k-normed (list t kv-width))
+                                      #:head-dim hd
+                                      #:theta-base theta
+                                      #:rot-dims rot))
+                    (k (permute (reshape krot (list t kvh hd))
+                                (list 1 0 2)))
+                    (v (permute (reshape (lora-linear h wv
+                                                       (fa 2) (fb 2) scale)
+                                         (list t kvh hd))
+                                (list 1 0 2)))
+                    (kr (repeat-interleave k group 0))
+                    (vr (repeat-interleave v group 0))
+                    (scores (mul (bmm q (transpose kr))
+                                 (/ 1.0 (sqrt hd))))
+                    (attn-o (bmm (fused-softmax (add scores causal)) vr))
+                    (o-flat (reshape (permute attn-o (list 1 0 2))
+                                     (list t q-width)))
+                    (o-gated (if attn-gate?
+                                 (mul o-flat (sigmoid gateflat))
+                                 o-flat))
+                    (mix (lora-linear o-gated wo (fa 3) (fb 3) scale))
+                    (x1 (add x mix)))
+               (mlp x1 n2 wg wu wd
+                    (fa 4) (fb 4) (fa 5) (fb 5) (fa 6) (fb 6)
+                    scale)))
+            (else (die "unknown layer type ~a" lt))))))))
+
+(define (make-block c t)
+  "Return the LoRA-adapted transformer block for T token positions.
+
+Dispatches on the model architecture: the Qwen2/Llama block or the Qwen3.5
+hybrid linear/full-attention block.
+Args:
+  c: a model configuration.
+  t: the number of token positions in the sequence.
+Returns: a procedure (base ad scale causal i x) returning the block output.
+PyTorch: none"
+  (if (eq? (mcfg-kind c) 'qwen3_5)
+      (make-qwen35-block c t)
+      (make-qwen2-block c t)))
+
+(define (final-rms-norm c x w)
+  "Apply the model's final RMS norm to X with frozen weight W.
+
+Qwen3.5 stores its norms as deltas from one and applies (1 + w).
+Args:
+  c: a model configuration.
+  x: the hidden states.
+  w: the final norm weight.
+Returns: the normalised hidden states.
+PyTorch: none"
+  (if (eq? (mcfg-kind c) 'qwen3_5)
+      (fused-rms-norm x (add w 1.0) #:eps (mcfg-eps c))
+      (fused-rms-norm x w #:eps (mcfg-eps c))))
+
 (define (make-masked-forward c t)
   "Return the forward pass that ends in the assistant-only masked loss.
 
@@ -235,11 +522,11 @@ PyTorch: none"
   (let ((block (make-block c t)))
     (lambda (base ad scale causal x-ids row-ids row-labels)
       (let* ((emb (list-ref base 0))
-             (tail (list-ref base (+ 1 (* per-layer-base (mcfg-layers c)))))
+             (tail (list-ref base (base-tail-index c)))
              (x0 (index-select emb 0 x-ids)))
         (let loop ((i 0) (x x0))
           (if (= i (mcfg-layers c))
-              (masked-lm-head-loss-emb (fused-rms-norm x tail #:eps (mcfg-eps c))
+              (masked-lm-head-loss-emb (final-rms-norm c x tail)
                                        emb row-ids row-labels)
               (loop (+ i 1) (block base ad scale causal i x))))))))
 
@@ -258,7 +545,7 @@ PyTorch: none"
     (lambda (base ad acc scale causal x-ids row-ids row-labels weight)
       (let* ((n (mcfg-layers c))
              (emb (list-ref base 0))
-             (tail (list-ref base (+ 1 (* per-layer-base n))))
+             (tail (list-ref base (base-tail-index c)))
              (h0 (index-select emb 0 x-ids))
              (hs (let loop ((i 0) (x h0) (out (list h0)))
                    (if (= i n)
@@ -267,7 +554,7 @@ PyTorch: none"
                          (loop (+ i 1) nx (cons nx out))))))
              (h-last (list-ref hs n))
              (loss (masked-lm-head-loss-emb
-                    (fused-rms-norm h-last tail #:eps (mcfg-eps c))
+                    (final-rms-norm c h-last tail)
                     emb row-ids row-labels))
              (dh (car (backward! loss #:stops (list h-last)))))
         (let loop ((i (- n 1)) (dh dh))
@@ -300,7 +587,7 @@ PyTorch: none"
     (lambda (base ad acc scale causal x-ids row-ids row-labels weight)
       (let* ((n (mcfg-layers c))
              (emb (list-ref base 0))
-             (tail (list-ref base (+ 1 (* per-layer-base n))))
+             (tail (list-ref base (base-tail-index c)))
              (h0 (index-select emb 0 x-ids))
              (hs (let loop ((i 0) (x h0) (out (list h0)))
                    (if (= i n)
@@ -309,7 +596,7 @@ PyTorch: none"
                          (loop (+ i 1) nx (cons nx out))))))
              (h-last (list-ref hs n))
              (loss (masked-lm-head-loss-emb
-                    (fused-rms-norm h-last tail #:eps (mcfg-eps c))
+                    (final-rms-norm c h-last tail)
                     emb row-ids row-labels))
              (dh (car (backward! loss #:stops (list h-last)))))
         (let loop ((i (- n 1)) (dh dh))
@@ -580,42 +867,70 @@ PyTorch: none"
       (map (lambda (e) (list (car e) (cadr e) (f32->bf16 (caddr e)))) entries)
       entries))
 
+(define (strip-weight-suffix name)
+  "Return NAME without a trailing \".weight\"."
+  (if (string-suffix? ".weight" name)
+      (substring name 0 (- (string-length name) (string-length ".weight")))
+      name))
+
+(define (projection-module-names c)
+  "Return the unique projection module names (last dotted component)."
+  (call-with-values
+      (lambda () (make-layout c))
+    (lambda (boffs aoffs pinds tail total)
+      (delete-duplicates
+       (append-map
+        (lambda (i)
+          (map (lambda (k)
+                 (let* ((name (strip-weight-suffix
+                               (list-ref (layer-base-names c i) k)))
+                        (dot (string-rindex name #\.)))
+                   (if dot (substring name (+ dot 1) (string-length name))
+                       name)))
+               (vector-ref pinds i)))
+        (iota (mcfg-layers c)))))))
+
 (define (adapter-export-entries c r ad)
   "Return the adapter tensors under their PEFT names.
 
-The names are model.layers.I.{self_attn|mlp}.P.lora_{A,B}.weight.
-
+Each projection's base weight name (without \".weight\") gets the \".lora_A.weight\"
+and \".lora_B.weight\" suffix, so Qwen2/Llama and Qwen3.5 projections follow
+the same naming rule.
 Args:
   c: a model configuration.
   r: the LoRA rank.
   ad: the adapter leaves.
 Returns: a list of (name shape bytes) F32 entries.
 PyTorch: none"
-  (let ((projs '(("q_proj" . "self_attn") ("k_proj" . "self_attn")
-                 ("v_proj" . "self_attn") ("o_proj" . "self_attn")
-                 ("gate_proj" . "mlp") ("up_proj" . "mlp")
-                 ("down_proj" . "mlp"))))
-    (append-map
-     (lambda (i)
-       (let ((base (* i per-layer-adapter)))
-         (append-map
-          (lambda (proj j)
-            (let* ((a (leaf-value (list-ref ad (+ base (* 2 j)))))
-                   (b (leaf-value (list-ref ad (+ base (* 2 j) 1))))
-                   (ashape (ctensor-shape a))
-                   (bshape (ctensor-shape b))
-                   (prefix (format #f "model.layers.~a.~a.~a.lora_"
-                                   i (cdr proj) (car proj))))
-              (unless (and (= r (cadr ashape)) (= r (car bshape)))
-                (error "export: adapter factors disagree with the rank" ashape bshape))
-              (list (list (string-append prefix "A.weight")
-                          (list r (car ashape))
-                          (f32-transpose (ctensor-data a) (car ashape) r))
-                    (list (string-append prefix "B.weight")
-                          (list (cadr bshape) r)
-                          (f32-transpose (ctensor-data b) r (cadr bshape))))))
-          projs (iota (length projs)))))
-     (iota (mcfg-layers c)))))
+  (call-with-values
+      (lambda () (make-layout c))
+    (lambda (boffs aoffs pinds tail total)
+      (append-map
+       (lambda (i)
+         (let ((base-off (vector-ref boffs i))
+               (ad-off (vector-ref aoffs i))
+               (names (layer-base-names c i))
+               (p (vector-ref pinds i)))
+           (append-map
+            (lambda (k j)
+              (let* ((prefix (string-append
+                              (strip-weight-suffix (list-ref names k))
+                              ".lora_"))
+                     (a (leaf-value (list-ref ad (+ ad-off (* 2 j)))))
+                     (b (leaf-value (list-ref ad (+ ad-off (* 2 j) 1))))
+                     (ashape (ctensor-shape a))
+                     (bshape (ctensor-shape b)))
+                (unless (and (= r (cadr ashape)) (= r (car bshape)))
+                  (error "export: adapter factors disagree with the rank"
+                         ashape bshape))
+                (list (list (string-append prefix "A.weight")
+                            (list r (car ashape))
+                            (f32-transpose (ctensor-data a) (car ashape) r))
+                      (list (string-append prefix "B.weight")
+                            (list (cadr bshape) r)
+                            (f32-transpose (ctensor-data b) r (cadr bshape))))))
+            p (iota (length p)))))
+       (iota (mcfg-layers c))))))
 
 (define (write-adapter! c ad rank alpha dir)
   "Write the PEFT adapter files for AD into DIR.
@@ -631,11 +946,15 @@ PyTorch: none"
   (ensure-dir! dir)
   (let ((path (string-append dir "/adapter_model.safetensors")))
     (save-safetensors! path (adapter-export-entries c rank ad))
-    (write-text-file
-     (string-append dir "/adapter_config.json")
-     (format #f
-             "{\"peft_type\":\"LORA\",\"r\":~a,\"lora_alpha\":~a,\"lora_dropout\":0.0,\"target_modules\":[\"q_proj\",\"k_proj\",\"v_proj\",\"o_proj\",\"gate_proj\",\"up_proj\",\"down_proj\"],\"task_type\":\"CAUSAL_LM\",\"base_model_name_or_path\":~s}~%"
-             rank alpha (path-basename (mcfg-model-dir c))))
+    (let ((targets (string-join
+                    (map (lambda (n) (format #f "\"~a\"" n))
+                         (projection-module-names c))
+                    ",")))
+      (write-text-file
+       (string-append dir "/adapter_config.json")
+       (format #f
+               "{\"peft_type\":\"LORA\",\"r\":~a,\"lora_alpha\":~a,\"lora_dropout\":0.0,\"target_modules\":[~a],\"task_type\":\"CAUSAL_LM\",\"base_model_name_or_path\":~s}~%"
+               rank alpha targets (path-basename (mcfg-model-dir c)))))
     (format #t "wrote adapter to ~a~%" path)))
 
 ;;; --- merged weights ---------------------------------------------------------
@@ -663,6 +982,8 @@ PyTorch: none"
 (define (merged-base-tensors c base ad scale)
   "Return the merged model as (name ctensor) in base-name order.
 
+Every projection indexed by the generic layer layout has its LoRA update
+merged into the base weight; all other frozen tensors pass through.
 Args:
   c: a model configuration.
   base: the base ctensors.
@@ -670,30 +991,36 @@ Args:
   scale: the LoRA scale (alpha / r).
 Returns: a list of (name ctensor) pairs.
 PyTorch: none"
-  (let* ((n (mcfg-layers c))
-         (emb (list-ref base 0))
-         (tail (list-ref base (+ 1 (* per-layer-base n))))
-         (offs projection-weight-offsets))
-    (set! merge-scale scale)
-    (cons
-     (list "model.embed_tokens.weight" emb)
-     (append
-      (append-map
-       (lambda (i)
-         (let* ((o (+ 1 (* per-layer-base i)))
-                (d (* per-layer-adapter i))
-                (names (layer-base-names i)))
-           (map (lambda (k name)
-                  (let ((t (list-ref base (+ o k))))
-                    (if (memv k offs)
-                        (let* ((j (list-index (lambda (x) (= x k)) offs))
-                               (a (leaf-value (list-ref ad (+ d (* 2 j)))))
-                               (b (leaf-value (list-ref ad (+ d (* 2 j) 1)))))
-                          (list name (merge-one t a b)))
-                        (list name t))))
-                (iota per-layer-base) names)))
-       (iota n))
-      (list (list "model.norm.weight" tail))))))
+  (call-with-values
+      (lambda () (make-layout c))
+    (lambda (boffs aoffs pinds tail total)
+      (set! merge-scale scale)
+      (let* ((n (mcfg-layers c))
+             (emb (list-ref base 0))
+             (tail-t (list-ref base tail))
+             (prefix (mcfg-prefix c)))
+        (cons
+         (list (string-append prefix "embed_tokens.weight") emb)
+         (append
+          (append-map
+           (lambda (i)
+             (let* ((o (vector-ref boffs i))
+                    (d (vector-ref aoffs i))
+                    (names (layer-base-names c i))
+                    (p (vector-ref pinds i)))
+               (map (lambda (k name)
+                      (let ((t (list-ref base (+ o k))))
+                        (if (memv k p)
+                            (let* ((j (list-index (lambda (x) (= x k)) p))
+                                   (a (leaf-value
+                                       (list-ref ad (+ d (* 2 j)))))
+                                   (b (leaf-value
+                                       (list-ref ad (+ d (* 2 j) 1)))))
+                              (list name (merge-one t a b)))
+                            (list name t))))
+                    (iota (length names)) names)))
+           (iota n))
+          (list (list (string-append prefix "norm.weight") tail-t))))))))
 
 (define (max-abs-diff a b)
   "Return the largest absolute element difference between A and B.
@@ -714,14 +1041,15 @@ PyTorch: none"
                                (bytevector-ieee-single-native-ref bb (* 4 i))))))))))
 
 (define (make-full-forward c t)
+  "Return the full-sequence forward returning logits [t vocab]."
   (let ((block (make-block c t)))
     (lambda (base ad scale causal x-ids)
       (let* ((emb (list-ref base 0))
              (x (index-select emb 0 x-ids)))
         (let loop ((i 0) (x x))
           (if (= i (mcfg-layers c))
-              (let* ((tail (list-ref base (+ 1 (* per-layer-base (mcfg-layers c)))))
-                     (h (fused-rms-norm x tail #:eps (mcfg-eps c))))
+              (let* ((tail (list-ref base (base-tail-index c)))
+                     (h (final-rms-norm c x tail)))
                 (transpose (matmul emb (transpose h))))
               (loop (+ i 1) (block base ad scale causal i x))))))))
 
@@ -798,32 +1126,58 @@ PyTorch: none"
 
 ;;; --- merged directory -------------------------------------------------------
 
+(define (cfg-eos-ids c)
+  (let* ((cfg (mcfg-cfg-json c))
+         (tc (and cfg (or (assoc-ref cfg "text_config") cfg))))
+    (let ((v (or (and tc (assoc-ref tc "eos_token_id"))
+                 (and cfg (assoc-ref cfg "eos_token_id")))))
+      (cond ((number? v) (list v))
+            ((and (list? v) (pair? v) (number? (car v))) (list (car v)))
+            (else #f)))))
+
 (define (mcfg-eos-ids c)
   (let* ((meta (mcfg-meta c))
-         (v (and meta (gguf-ref meta "tokenizer.ggml.eos_token_id" #f))))
+         (v (and meta (gguf-ref meta "tokenizer.ggml.eos_token_id" #f)))
+         (cv (cfg-eos-ids c)))
     (cond ((number? v) (list v))
           ((and (list? v) (pair? v) (number? (car v))) v)
+          (cv cv)
           ((string=? (mcfg-arch c) "qwen2") (list 151645))
           (else (list 2)))))
 
 (define (mcfg-bos-ids c)
   (let* ((meta (mcfg-meta c))
-         (v (and meta (gguf-ref meta "tokenizer.ggml.bos_token_id" #f))))
+         (v (and meta (gguf-ref meta "tokenizer.ggml.bos_token_id" #f)))
+         (cfg (mcfg-cfg-json c))
+         (tc (and cfg (or (assoc-ref cfg "text_config") cfg)))
+         (bv (or (and tc (assoc-ref tc "bos_token_id"))
+                 (and cfg (assoc-ref cfg "bos_token_id")))))
     (cond ((number? v) (list v))
           ((and (list? v) (pair? v) (number? (car v))) v)
+          ((number? bv) (list bv))
           (else (mcfg-eos-ids c)))))
 
 (define* (write-config-json c dir #:key (dtype 'f32))
-  (let* ((archs (if (string=? (mcfg-arch c) "qwen2")
-                    "Qwen2ForCausalLM"
-                    "LlamaForCausalLM"))
-         (model-type (if (string=? (mcfg-arch c) "qwen2") "qwen2" "llama"))
-         (eos (mcfg-eos-ids c))
-         (bos (mcfg-bos-ids c))
-         (torch-dtype (if (eq? dtype 'bf16) "bfloat16" "float32")))
-    (write-text-file
-     (string-append dir "/config.json")
-     (format #f "{
+  (if (eq? (mcfg-kind c) 'qwen3_5)
+      ;; The merged Qwen3.5 directory keeps the source config.json structure
+      ;; (nested text_config and rope_parameters); update the stored dtype.
+      (let* ((src (string-append (mcfg-model-dir c) "/config.json"))
+             (text (read-text-file src))
+             (torch-dtype (if (eq? dtype 'bf16) "bfloat16" "float32"))
+             (patched (regexp-substitute/global
+                       #f "\"torch_dtype\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+                       text 'pre "\"torch_dtype\": \"" torch-dtype "\"" 'post)))
+        (write-text-file (string-append dir "/config.json") patched))
+      (let* ((archs (if (string=? (mcfg-arch c) "qwen2")
+                        "Qwen2ForCausalLM"
+                        "LlamaForCausalLM"))
+             (model-type (if (string=? (mcfg-arch c) "qwen2") "qwen2" "llama"))
+             (eos (mcfg-eos-ids c))
+             (bos (mcfg-bos-ids c))
+             (torch-dtype (if (eq? dtype 'bf16) "bfloat16" "float32")))
+        (write-text-file
+         (string-append dir "/config.json")
+         (format #f "{
   \"architectures\": [~s],
   \"attention_dropout\": 0.0,
   \"bos_token_id\": ~a,
@@ -845,10 +1199,10 @@ PyTorch: none"
   \"vocab_size\": ~a
 }
 "
-             archs (car bos) (car eos) (mcfg-hd c)
-             (mcfg-hidden c) (mcfg-ff c) model-type
-             (mcfg-qh c) (mcfg-layers c) (mcfg-kvh c)
-             (mcfg-eps c) (mcfg-theta c) torch-dtype (mcfg-vocab c)))))
+                 archs (car bos) (car eos) (mcfg-hd c)
+                 (mcfg-hidden c) (mcfg-ff c) model-type
+                 (mcfg-qh c) (mcfg-layers c) (mcfg-kvh c)
+                 (mcfg-eps c) (mcfg-theta c) torch-dtype (mcfg-vocab c))))))
 
 ;; The merged directory keeps the source model's tokenizer files when it has
 ;; them; Qwen2 models also get the ChatML template description this CLI trained

@@ -29,7 +29,11 @@
             load-mcfg mcfg? mcfg-arch mcfg-hidden mcfg-ff mcfg-layers
             mcfg-qh mcfg-kvh mcfg-hd mcfg-vocab mcfg-eps mcfg-theta
             mcfg-q-width mcfg-kv-width mcfg-model-path mcfg-model-dir
-            mcfg-safetensors mcfg-header mcfg-meta mcfg-storage-dtype
+            mcfg-safetensors mcfg-header mcfg-meta mcfg-cfg-json mcfg-storage-dtype
+            mcfg-kind mcfg-prefix mcfg-layer-types mcfg-rot-dims
+            mcfg-attn-gate? mcfg-linear-conv-kernel
+            mcfg-linear-key-heads mcfg-linear-value-heads
+            mcfg-linear-key-dim mcfg-linear-value-dim
             layer-base-names base-names tensor-shape tensor-present?
             open-base base-weight-name weight-zero))
 
@@ -44,10 +48,23 @@
 ;; query and key/value projection widths.
 ;; PyTorch: none
 (define-record-type <mcfg>
-  (make-mcfg arch hidden ff layers qh kvh hd vocab eps theta
+  (make-mcfg arch kind prefix layer-types rot-dims attn-gate?
+             linear-conv-kernel linear-key-heads linear-value-heads
+             linear-key-dim linear-value-dim
+             hidden ff layers qh kvh hd vocab eps theta
              model-path model-dir safetensors header meta cfg-json)
   mcfg?
   (arch mcfg-arch)
+  (kind mcfg-kind)
+  (prefix mcfg-prefix)
+  (layer-types mcfg-layer-types)
+  (rot-dims mcfg-rot-dims)
+  (attn-gate? mcfg-attn-gate?)
+  (linear-conv-kernel mcfg-linear-conv-kernel)
+  (linear-key-heads mcfg-linear-key-heads)
+  (linear-value-heads mcfg-linear-value-heads)
+  (linear-key-dim mcfg-linear-key-dim)
+  (linear-value-dim mcfg-linear-value-dim)
   (hidden mcfg-hidden)
   (ff mcfg-ff)
   (layers mcfg-layers)
@@ -162,7 +179,18 @@ PyTorch: none"
         (b (string-append dir "/merged.safetensors")))
     (cond ((file-exists? a) a)
           ((file-exists? b) b)
-          (else #f))))
+          (else
+           (let ((shards (filter
+                          (lambda (n)
+                            (and (string-prefix? "model.safetensors-" n)
+                                 (ends-with? n ".safetensors")))
+                          (scandir dir))))
+             (cond ((= 1 (length shards))
+                    (string-append dir "/" (car shards)))
+                   ((> (length shards) 1)
+                    (die "~a: multi-shard safetensors checkpoints are not \
+supported (~a shards)" dir (length shards)))
+                   (else #f)))))))
 
 ;; A merged export records the GGUF that supplied its tokenizer; a base model
 ;; normally has that GGUF beside it.
@@ -321,7 +349,60 @@ was found (pass --gguf)" key))))
         (if v v default))
       default))
 
+;;; --- config.json helpers ----------------------------------------------------
+
+(define (text-config cfg)
+  (and cfg (or (assoc-ref cfg "text_config") cfg)))
+
+(define (text-value cfg key default)
+  (let* ((tc (text-config cfg))
+         (a (or (and tc (assoc key tc))
+                (and cfg (assoc key cfg)))))
+    (if a (cdr a) default)))
+
+(define (text-bool cfg key default)
+  (let* ((tc (text-config cfg))
+         (a (or (and tc (assoc key tc))
+                (and cfg (assoc key cfg)))))
+    (if a (and (cdr a) #t) default)))
+
+(define (rope-param cfg key default)
+  (let* ((tc (text-config cfg))
+         (rp (and tc (assoc-ref tc "rope_parameters"))))
+    (if (and rp (assoc key rp))
+        (cdr (assoc key rp))
+        (text-value cfg key default))))
+
 ;;; --- resolution -------------------------------------------------------------
+
+(define (qwen35-arch? arch)
+  (or (string=? arch "qwen3_5") (string=? arch "qwen3_5_text")
+      (string=? arch "qwen35")))
+
+(define (header-has-prefix? header prefix)
+  (any (lambda (e) (string-prefix? prefix (car e))) header))
+
+(define (linear-layer-tensor? header prefix i)
+  (tensor-present? header
+                   (format #f "~alayers.~a.linear_attn.A_log" prefix i)))
+
+(define (qwen35-layer-types cfg header prefix n)
+  (let ((lt (text-value cfg "layer_types" #f)))
+    (if lt
+        (begin
+          (unless (and (list? lt) (= (length lt) n))
+            (die "config layer_types has ~a entries, expected ~a"
+                 (if (list? lt) (length lt) lt) n))
+          (list->vector
+           (map (lambda (s)
+                  (cond ((string=? s "linear_attention") 'linear)
+                        ((string=? s "full_attention") 'full)
+                        (else (die "unknown layer_types entry: ~a" s))))
+                lt)))
+        (list->vector
+         (map (lambda (i)
+                (if (linear-layer-tensor? header prefix i) 'linear 'full))
+              (iota n))))))
 
 (define* (load-mcfg path #:key (gguf-path #f) (def-path #f))
   "Describe the model at PATH (a safetensors file or a model directory).
@@ -354,26 +435,30 @@ PyTorch: none"
            (arch (cond ((and gguf (gguf-ref gguf "general.architecture" #f)))
                        ((and cfg (assoc-ref cfg "model_type")))
                        (else "qwen2")))
+           (has-text-config (and cfg (assoc "text_config" cfg) #t))
+           (prefix (if (header-has-prefix? header "model.language_model.")
+                       "model.language_model."
+                       "model."))
+           (kind (if (or (qwen35-arch? arch) has-text-config
+                         (header-has-prefix? header "model.language_model."))
+                     'qwen3_5
+                     'qwen2))
            (def (and def-path (def-config def-path header gguf)))
-           (emb (or (tensor-shape header "model.embed_tokens.weight")
-                    (die "~a: no model.embed_tokens.weight" safetensors)))
+           (emb (or (tensor-shape header (string-append prefix "embed_tokens.weight"))
+                    (die "~a: no ~aembed_tokens.weight" safetensors prefix)))
            (vocab (car emb))
            (hidden (cadr emb))
-           (layers (count-layers header))
-           (gate (or (tensor-shape header "model.layers.0.mlp.gate_proj.weight")
-                     (die "~a: no gate_proj weight (Qwen2/Llama layout expected)"
-                          safetensors)))
+           (layers (count-layers header prefix))
+           (gate (or (tensor-shape header
+                                   (string-append prefix
+                                                  "layers.0.mlp.gate_proj.weight"))
+                     (die "~a: no gate_proj weight (Qwen2/Llama or Qwen3.5 layout \
+expected)" safetensors)))
            (ff (car gate))
-           (qdim (car (or (tensor-shape header
-                                        "model.layers.0.self_attn.q_proj.weight")
-                          (die "~a: no q_proj weight" safetensors))))
-           (kdim (car (or (tensor-shape header
-                                        "model.layers.0.self_attn.k_proj.weight")
-                          (die "~a: no k_proj weight" safetensors))))
            (qh0 (or (and gguf (gguf-ref gguf
                                         (string-append arch ".attention.head_count")
                                         #f))
-                    (cfg-json-value cfg "num_attention_heads" #f)
+                    (text-value cfg "num_attention_heads" #f)
                     (and def (assoc-ref def 'heads-q))
                     (die "cannot determine the query head count: no GGUF \
 metadata and no config.json beside ~a" safetensors)))
@@ -382,28 +467,56 @@ metadata and no config.json beside ~a" safetensors)))
                                           (string-append
                                            arch ".attention.head_count_kv")
                                           #f)))
-                     (cfg-json-value cfg "num_key_value_heads" #f)
+                     (text-value cfg "num_key_value_heads" #f)
                      (and def (assoc-ref def 'heads-kv))
                      (die "cannot determine the key/value head count")))
            (hd0 (or (and gguf (gguf-ref gguf
                                         (string-append arch ".attention.key_length")
                                         #f))
-                    (cfg-json-value cfg "head_dim" #f)
+                    (text-value cfg "head_dim" #f)
                     (and (zero? (modulo hidden qh0)) (quotient hidden qh0))
                     (die "cannot determine the head dimension")))
            (eps (or (and gguf (gguf-ref gguf
                                         (string-append
                                          arch ".attention.layer_norm_rms_epsilon")
                                         #f))
-                    (cfg-json-value cfg "rms_norm_eps" #f)
-                    (and (string=? arch "qwen2") 1e-6)
+                    (text-value cfg "rms_norm_eps" #f)
+                    (and (eq? kind 'qwen2) 1e-6)
                     (die "cannot determine the RMS epsilon (no GGUF/config.json)")))
            (theta (or (and gguf (gguf-ref gguf
                                           (string-append arch ".rope.freq_base")
                                           #f))
-                      (cfg-json-value cfg "rope_theta" #f)
-                      (and (string=? arch "qwen2") 1e6)
+                      (if (eq? kind 'qwen3_5)
+                          (or (rope-param cfg "rope_theta" #f) 1e6)
+                          (or (text-value cfg "rope_theta" #f) 1e6))
                       (die "cannot determine the RoPE base (no GGUF/config.json)")))
+           (attn-gate? (and (eq? kind 'qwen3_5)
+                            (text-bool cfg "attn_output_gate" #f)))
+           (rot-dims
+            (if (eq? kind 'qwen3_5)
+                (let* ((prf (rope-param cfg "partial_rotary_factor" #f))
+                       (rd (and prf (inexact->exact (round (* hd0 prf))))))
+                  (or rd hd0))
+                hd0))
+           (linear-conv-kernel
+            (if (eq? kind 'qwen3_5)
+                (text-value cfg "linear_conv_kernel_dim" 4) 0))
+           (linear-key-heads
+            (if (eq? kind 'qwen3_5)
+                (text-value cfg "linear_num_key_heads" qh0) 0))
+           (linear-value-heads
+            (if (eq? kind 'qwen3_5)
+                (text-value cfg "linear_num_value_heads" kvh0) 0))
+           (linear-key-dim
+            (if (eq? kind 'qwen3_5)
+                (text-value cfg "linear_key_head_dim" hd0) 0))
+           (linear-value-dim
+            (if (eq? kind 'qwen3_5)
+                (text-value cfg "linear_value_head_dim" hd0) 0))
+           (layer-types
+            (if (eq? kind 'qwen3_5)
+                (qwen35-layer-types cfg header prefix layers)
+                (make-vector layers 'qwen2)))
            (def-hidden (and def (assoc-ref def 'width)))
            (def-ff (and def (assoc-ref def 'feed-forward-length)))
            (def-vocab (and def (assoc-ref def 'vocab)))
@@ -411,27 +524,105 @@ metadata and no config.json beside ~a" safetensors)))
            (def-qh (and def (assoc-ref def 'heads-q)))
            (def-kvh (and def (assoc-ref def 'heads-kv)))
            (def-hd (and def (assoc-ref def 'head-dim)))
-           (c (make-mcfg arch
+           (c (make-mcfg arch kind prefix layer-types rot-dims attn-gate?
+                         linear-conv-kernel linear-key-heads linear-value-heads
+                         linear-key-dim linear-value-dim
                          (or def-hidden hidden) (or def-ff ff)
                          (or def-layers layers)
                          (or def-qh qh0) (or def-kvh kvh0) (or def-hd hd0)
                          (or def-vocab vocab) eps theta
                          path dir safetensors header gguf cfg)))
-      (when (tensor-present? header "model.layers.0.self_attn.q_norm.weight")
+      (when (and (eq? kind 'qwen2)
+                 (tensor-present?
+                  header (string-append prefix "layers.0.self_attn.q_norm.weight")))
         (die "~a looks like a Qwen3-style block (q_norm/k_norm); only the \
-Qwen2/Llama block is supported" safetensors))
-      (when (tensor-present? header "lm_head.weight")
+Qwen2/Llama block is supported for that layout" safetensors))
+      (when (tensor-present? header (string-append prefix "lm_head.weight"))
         (die "~a has a separate lm_head; only tied-embedding models are \
 supported" safetensors))
-      (unless (= (mcfg-q-width c) qdim)
-        (die "q_proj width ~a does not equal ~a heads x ~a (from GGUF/config)"
-             qdim (mcfg-qh c) (mcfg-hd c)))
-      (unless (= (mcfg-kv-width c) kdim)
-        (die "k_proj width ~a does not equal ~a heads x ~a"
-             kdim (mcfg-kvh c) (mcfg-hd c)))
       (unless (zero? (modulo (mcfg-qh c) (mcfg-kvh c)))
         (die "query heads (~a) are not a multiple of key/value heads (~a)"
              (mcfg-qh c) (mcfg-kvh c)))
+      (case kind
+        ((qwen2)
+         (let ((qdim (car (or (tensor-shape
+                               header (string-append
+                                       prefix "layers.0.self_attn.q_proj.weight"))
+                              (die "~a: no q_proj weight" safetensors))))
+               (kdim (car (or (tensor-shape
+                               header (string-append
+                                       prefix "layers.0.self_attn.k_proj.weight"))
+                              (die "~a: no k_proj weight" safetensors)))))
+           (unless (= (mcfg-q-width c) qdim)
+             (die "q_proj width ~a does not equal ~a heads x ~a (from GGUF/config)"
+                  qdim (mcfg-qh c) (mcfg-hd c)))
+           (unless (= (mcfg-kv-width c) kdim)
+             (die "k_proj width ~a does not equal ~a heads x ~a"
+                  kdim (mcfg-kvh c) (mcfg-hd c)))))
+        ((qwen3_5)
+         (let* ((key-dim (* (mcfg-linear-key-heads c)
+                            (mcfg-linear-key-dim c)))
+                (val-dim (* (mcfg-linear-value-heads c)
+                            (mcfg-linear-value-dim c)))
+                (qkv-dim (+ (* 2 key-dim) val-dim))
+                (qexp (* (mcfg-q-width c) (if attn-gate? 2 1)))
+                (seen-full #f))
+           (let loop ((i 0))
+             (when (< i layers)
+               (let* ((p (format #f "~alayers.~a." prefix i))
+                      (lt (vector-ref layer-types i)))
+                 (if (eq? lt 'linear)
+                     (let ((qkv (tensor-shape header
+                                              (string-append
+                                               p "linear_attn.in_proj_qkv.weight")))
+                           (z (tensor-shape header
+                                            (string-append
+                                             p "linear_attn.in_proj_z.weight")))
+                           (b (tensor-shape header
+                                            (string-append
+                                             p "linear_attn.in_proj_b.weight")))
+                           (a (tensor-shape header
+                                            (string-append
+                                             p "linear_attn.in_proj_a.weight")))
+                           (cv (tensor-shape header
+                                             (string-append
+                                              p "linear_attn.conv1d.weight")))
+                           (op (tensor-shape header
+                                             (string-append
+                                              p "linear_attn.out_proj.weight"))))
+                       (unless (and qkv z b a cv op)
+                         (die "~a: incomplete linear_attention layer ~a" safetensors i))
+                       (unless (and (= (car qkv) qkv-dim)
+                                    (= (car z) val-dim)
+                                    (= (car b) (mcfg-linear-value-heads c))
+                                    (= (car a) (mcfg-linear-value-heads c))
+                                    (= (cadr op) val-dim)
+                                    (= (cadr cv) 1)
+                                    (= (caddr cv) linear-conv-kernel))
+                         (die "~a: layer ~a GDN tensor shapes disagree with config"
+                              safetensors i)))
+                     (begin
+                       (set! seen-full #t)
+                       (let ((qp (tensor-shape
+                                  header (string-append p "self_attn.q_proj.weight")))
+                             (kp (tensor-shape
+                                  header (string-append p "self_attn.k_proj.weight")))
+                             (vp (tensor-shape
+                                  header (string-append p "self_attn.v_proj.weight")))
+                             (op (tensor-shape
+                                  header (string-append p "self_attn.o_proj.weight"))))
+                         (unless (and qp kp vp op)
+                           (die "~a: incomplete full_attention layer ~a" safetensors i))
+                         (unless (and (= (car qp) qexp)
+                                      (= (car kp) (mcfg-kv-width c))
+                                      (= (car vp) (mcfg-kv-width c))
+                                      (= (cadr op) (mcfg-q-width c)))
+                           (die "~a: layer ~a attention tensor shapes disagree with config"
+                                safetensors i))))))
+               (loop (+ i 1))))
+           (unless seen-full
+             (die "~a: qwen3_5 config has no full_attention layer" safetensors))))
+        (else (die "unsupported model kind ~a" kind)))
       c)))
 
 (define (mcfg-storage-dtype c)
@@ -441,54 +632,93 @@ The safetensors header names it per tensor; a merged export defaults to the
 same dtype, so the written file matches the source model's size and the
 weights are rounded once, not stored as a widened copy.
 PyTorch: none"
-  (let ((header (mcfg-header c)))
-    (if (and (pair? header)
-             (string=? "BF16" (cadr (car header))))
-        'bf16
-        'f32)))
+  (let* ((header (mcfg-header c))
+         (entry (or (assoc (string-append (mcfg-prefix c) "embed_tokens.weight")
+                           header)
+                    (car header))))
+    (if (and entry (string=? "BF16" (cadr entry))) 'bf16 'f32)))
 
 (define (first-scalar v)
   (cond ((number? v) v)
         ((and (list? v) (pair? v) (number? (car v))) (car v))
         (else #f)))
 
-(define (count-layers header)
-  (let ((nums (filter-map
-               (lambda (e)
-                 (let ((n (car e)))
-                   (and (string-prefix? "model.layers." n)
-                        (let* ((rest (substring n 13 (string-length n)))
-                               (dot (string-index rest #\.)))
-                          (and dot (string->number (substring rest 0 dot)))))))
-               header)))
+(define (count-layers header prefix)
+  (let* ((base (string-append prefix "layers."))
+         (blen (string-length base))
+         (nums (filter-map
+                (lambda (e)
+                  (let ((n (car e)))
+                    (and (string-prefix? base n)
+                         (let* ((rest (substring n blen (string-length n)))
+                                (dot (string-index rest #\.)))
+                           (and dot (string->number (substring rest 0 dot)))))))
+                header)))
     (unless (pair? nums)
-      (die "the safetensors header has no model.layers.* tensors"))
+      (die "the safetensors header has no ~alayers.* tensors" prefix))
     (+ 1 (apply max nums))))
 
 ;;; --- base tensor layout -----------------------------------------------------
 
-(define (layer-base-names i)
+(define (layer-base-names c i)
   "Return the base tensor names of decoder layer I, in forward order.
 
-The order is the input norm, the query, key, value and output projections with
-their biases, then the post-attention norm and the three MLP weights.
+Qwen2/Llama layers hold the input norm, the query/key/value projections with
+their biases and the output projection, then the post-attention norm and the
+three MLP weights (twelve entries).  A Qwen3.5 layer depends on its type: the
+GDN layer holds the input norm, the four GDN projections, the convolution,
+A_log, dt_bias, the GDN norm and out_proj, the post-attention norm and the
+three MLP weights (fourteen entries); the full-attention layer holds the input
+norm, q/k/v projections, q/k norms and o_proj, the post-attention norm and the
+three MLP weights (eleven entries).
 Args:
+  c: a model configuration.
   i: the zero-based layer index.
-Returns: a list of twelve tensor names.
+Returns: a list of tensor names.
 PyTorch: none"
-  (let ((p (format #f "model.layers.~a." i)))
-    (list (string-append p "input_layernorm.weight")
-          (string-append p "self_attn.q_proj.weight")
-          (string-append p "self_attn.q_proj.bias")
-          (string-append p "self_attn.k_proj.weight")
-          (string-append p "self_attn.k_proj.bias")
-          (string-append p "self_attn.v_proj.weight")
-          (string-append p "self_attn.v_proj.bias")
-          (string-append p "self_attn.o_proj.weight")
-          (string-append p "post_attention_layernorm.weight")
-          (string-append p "mlp.gate_proj.weight")
-          (string-append p "mlp.up_proj.weight")
-          (string-append p "mlp.down_proj.weight"))))
+  (let ((p (format #f "~alayers.~a." (mcfg-prefix c) i)))
+    (if (eq? (mcfg-kind c) 'qwen3_5)
+        (case (vector-ref (mcfg-layer-types c) i)
+          ((linear)
+           (list (string-append p "input_layernorm.weight")
+                 (string-append p "linear_attn.in_proj_qkv.weight")
+                 (string-append p "linear_attn.in_proj_z.weight")
+                 (string-append p "linear_attn.in_proj_b.weight")
+                 (string-append p "linear_attn.in_proj_a.weight")
+                 (string-append p "linear_attn.conv1d.weight")
+                 (string-append p "linear_attn.A_log")
+                 (string-append p "linear_attn.dt_bias")
+                 (string-append p "linear_attn.norm.weight")
+                 (string-append p "linear_attn.out_proj.weight")
+                 (string-append p "post_attention_layernorm.weight")
+                 (string-append p "mlp.gate_proj.weight")
+                 (string-append p "mlp.up_proj.weight")
+                 (string-append p "mlp.down_proj.weight")))
+          ((full)
+           (list (string-append p "input_layernorm.weight")
+                 (string-append p "self_attn.q_proj.weight")
+                 (string-append p "self_attn.k_proj.weight")
+                 (string-append p "self_attn.v_proj.weight")
+                 (string-append p "self_attn.q_norm.weight")
+                 (string-append p "self_attn.k_norm.weight")
+                 (string-append p "self_attn.o_proj.weight")
+                 (string-append p "post_attention_layernorm.weight")
+                 (string-append p "mlp.gate_proj.weight")
+                 (string-append p "mlp.up_proj.weight")
+                 (string-append p "mlp.down_proj.weight")))
+          (else (die "unknown layer type" (mcfg-layer-types c) i)))
+        (list (string-append p "input_layernorm.weight")
+              (string-append p "self_attn.q_proj.weight")
+              (string-append p "self_attn.q_proj.bias")
+              (string-append p "self_attn.k_proj.weight")
+              (string-append p "self_attn.k_proj.bias")
+              (string-append p "self_attn.v_proj.weight")
+              (string-append p "self_attn.v_proj.bias")
+              (string-append p "self_attn.o_proj.weight")
+              (string-append p "post_attention_layernorm.weight")
+              (string-append p "mlp.gate_proj.weight")
+              (string-append p "mlp.up_proj.weight")
+              (string-append p "mlp.down_proj.weight")))))
 
 (define (base-names c)
   "Return every frozen weight name of configuration C, in load order.
@@ -498,9 +728,10 @@ Args:
   c: a model configuration.
 Returns: a list of tensor names.
 PyTorch: none"
-  (append (list "model.embed_tokens.weight")
-          (append-map layer-base-names (iota (mcfg-layers c)))
-          (list "model.norm.weight")))
+  (append (list (string-append (mcfg-prefix c) "embed_tokens.weight"))
+          (append-map (lambda (i) (layer-base-names c i))
+                      (iota (mcfg-layers c)))
+          (list (string-append (mcfg-prefix c) "norm.weight"))))
 
 (define (weight-zero shape)
   "Return a float32 zero tensor of SHAPE.

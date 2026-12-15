@@ -221,8 +221,18 @@ per block against 103.5 MiB for the unscaled term). It remains an estimator
 for planning, not the arena's exact figure -- the run logs the arena's
 measured peak beside it."
   (let ((d (mcfg-hidden c)) (f (mcfg-ff c)) (qh (mcfg-qh c)))
-    ;; 2.5 * 4 = 10, exact integer arithmetic; no intermediate rounding.
-    (* 10 (+ (* 10 t d) (* 2 t f) (* 2 qh t t)))))
+    (if (eq? (mcfg-kind c) 'qwen3_5)
+        ;; A Qwen3.5 linear-attention block widens to the GDN projections
+        ;; (qkv, z, gate, up, down) and keeps the causal-conv and gated-delta
+        ;; intermediates; the full-attention layers add the qh * t * t scores.
+        ;; Charge both terms for every block so the planner stays conservative.
+        (let* ((key (* 2 (mcfg-linear-key-heads c) (mcfg-linear-key-dim c)))
+               (val (* (mcfg-linear-value-heads c) (mcfg-linear-value-dim c)))
+               (qkv (+ (* 2 key) val)))
+          (* 10 (+ (* 10 t d) (* 4 t qkv) (* 4 t val)
+                   (* 2 t f) (* 2 qh t t))))
+        ;; 2.5 * 4 = 10, exact integer arithmetic; no intermediate rounding.
+        (* 10 (+ (* 10 t d) (* 2 t f) (* 2 qh t t))))))
 
 (define (parse-checkpoint-mode opts)
   (let ((v (opt-value opts "checkpoint")))
