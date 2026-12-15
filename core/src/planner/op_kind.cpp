@@ -189,6 +189,10 @@ std::optional<OpKind> op_kind_from_name(std::string_view name) noexcept {
     return OpKind::Sub;
   if (name == "div")
     return OpKind::Div;
+  if (name == "lm_head_loss")
+    return OpKind::LmHeadLoss;
+  if (name == "lm_head_loss_bwd")
+    return OpKind::LmHeadLossBwd;
   return std::nullopt;
 }
 
@@ -280,6 +284,8 @@ const char* op_kind_name(OpKind k) noexcept {
     case OpKind::Clamp: return "clamp";
     case OpKind::Sub: return "sub";
     case OpKind::Div: return "div";
+    case OpKind::LmHeadLoss: return "lm_head_loss";
+    case OpKind::LmHeadLossBwd: return "lm_head_loss_bwd";
   }
   return "?";
 }

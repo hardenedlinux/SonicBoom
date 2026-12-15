@@ -213,10 +213,16 @@ Returns: a byte count, exact for the projections the fold covers."
 
 Float32 because every graph intermediate is stored in one dtype; the
 estimate covers the boundary and the projections, the two attention matrices
-and the MLP pair. It is an estimator for planning, not the arena's exact
-figure -- the run logs the arena's measured peak beside it."
+and the MLP pair. The plan keeps a block's forward activations alive while
+the backward also materializes its intermediate gradients, so the per-block
+dtype-4 term is scaled by 2.5: that factor was calibrated against the arena's
+measured peak on Qwen2.5-1.5B (monolithic 6744.2 MiB / 28 blocks = 240.9 MiB
+per block against 103.5 MiB for the unscaled term). It remains an estimator
+for planning, not the arena's exact figure -- the run logs the arena's
+measured peak beside it."
   (let ((d (mcfg-hidden c)) (f (mcfg-ff c)) (qh (mcfg-qh c)))
-    (* 4 (+ (* 10 t d) (* 2 t f) (* 2 qh t t)))))
+    ;; 2.5 * 4 = 10, exact integer arithmetic; no intermediate rounding.
+    (* 10 (+ (* 10 t d) (* 2 t f) (* 2 qh t t)))))
 
 (define (parse-checkpoint-mode opts)
   (let ((v (opt-value opts "checkpoint")))

@@ -25,6 +25,7 @@
             make-accumulators
             gradient-accumulate!
             masked-lm-head-loss
+            masked-lm-head-loss-emb
             apply-accumulated-grads!))
 
 (define (valid-token-count labels)
@@ -132,6 +133,32 @@ truncated projection still yields the full hidden-state gradient."
   (let* ((sel (index-select hidden 0 row-ids))
          (logits (matmul sel wout)))
     (fused-cross-entropy logits row-labels)))
+
+(define (ce-chunk-t)
+  "The row-chunk size of the chunked LM-head loss: SONICBOOM_CE_CHUNK_T,
+default 64. A chunk bounds the temporary logits table to [chunk, vocab]."
+  (let* ((raw (getenv "SONICBOOM_CE_CHUNK_T"))
+         (n (and raw (string->number raw))))
+    (if (and (exact-integer? n) (> n 0)) n 64)))
+
+(define (masked-lm-head-loss-emb hidden emb row-ids row-labels)
+  "The masked LM-head loss projecting directly against the embedding table.
+
+EMB is [vocab, hidden] (the tied embedding table), not its transpose, so the
+caller never materializes an [hidden, vocab] copy. Fused into chunked
+`lm_head_loss' and its `lm_head_loss_bwd' adjoint, the projection is computed
+CHUNK_T rows at a time and the full [rows, vocab] logits table is never held.
+
+Args:
+  hidden: the final hidden states, [rows, hidden].
+  emb: the vocabulary projection table, [vocab, hidden].
+  row-ids: an int tensor of row indices to gather.
+  row-labels: the token ids of those rows, with -100 where padded.
+Returns: the rank-0 mean cross-entropy over the labelled rows."
+  (let* ((sel (index-select hidden 0 row-ids))
+         (loss (apply-op 'lm_head_loss (list sel emb row-labels)
+                         `((chunk_t (int ,(ce-chunk-t)))))))
+    loss))
 
 (define* (apply-accumulated-grads! params accums m1s v1s step inv
                                    #:key (lr 1e-3) (beta1 0.9) (beta2 0.999)

@@ -740,5 +740,14 @@ def Boom_SiluMulOp : Boom_Op<"silu_mul",
     "silu(gate) * up (SwiGLU)">;
 def Boom_CrossEntropyOp : Boom_Op<"cross_entropy",
     "mean cross-entropy loss; operands [logits, targets]">;
+// Chunked fused language-model head loss: operands [hidden [R,H], emb [V,H],
+// targets [R] int32]; result the mean negative log-likelihood over labelled
+// rows. The logits of one row chunk at a time never leave the kernel; the
+// `chunk_t` attribute caps the chunk rows.
+def Boom_LmHeadLossOp : Boom_Op<"lm_head_loss",
+    "chunked LM-head projection and masked cross-entropy">;
+// Its adjoint: operands [hidden, emb, targets, seed]; result d_hidden [R,H].
+def Boom_LmHeadLossBwdOp : Boom_Op<"lm_head_loss_bwd",
+    "adjoint of the chunked LM-head loss">;
 
 #endif // SONICBOOM_COMPILER_BOOMOPS_TD

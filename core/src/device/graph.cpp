@@ -410,7 +410,16 @@ void fold_gemm_transposes(Graph& g) {
       continue;
     p2.op = OpKind::Gemm;
     p2.inputs = {x, w};
-    p2.attributes.clear();
+    {
+      // The output tensor and its buffer-reuse marks stay; the permute's
+      // semantic attributes do not apply to the fused GEMM.
+      std::vector<sx::Attribute> kept;
+      for (sx::Attribute& a : p2.attributes)
+        if (a.name == "buf" || a.name.rfind("buf_", 0) == 0 ||
+            a.name == "inplace")
+          kept.push_back(std::move(a));
+      p2.attributes = std::move(kept);
+    }
     set_int_attr(p2, "transB", 1);
     drop[m] = 1;
     drop[p] = 1;
@@ -893,7 +902,7 @@ struct DeviceGraph::Impl {
   MemoryStats stats() const {
     MemoryStats m;
     m.activation_bytes = activation_bytes;
-    m.scratch_bytes = ce_bytes;
+    m.scratch_bytes = ce_bytes + lm_bytes;
     m.weight_bytes = bound_input_bytes;
     for (const DeviceWeightInfo& w : weight_info)
       if (w.bound) m.weight_bytes += w.num_bytes;
@@ -927,6 +936,12 @@ struct DeviceGraph::Impl {
   // allocated here would make the step uncapturable.
   std::uint64_t ce_scratch = 0;
   std::uint64_t ce_bytes = 0;
+  // Chunked LM-head loss scratch: [valid_count int32, pad][row_loss floats]
+  // [chunk logits] laid out once at compile for the largest LM-head node.
+  std::uint64_t lm_scratch = 0;
+  std::uint64_t lm_bytes = 0;
+  std::uint64_t lm_row_loss_off = 16;
+  std::uint64_t lm_logits_off = 16;
 
   // CUDA-graph capture of the node launches (SONICBOOM_TRAIN_GRAPH).
   bool capture_enabled = false;
@@ -948,6 +963,7 @@ struct DeviceGraph::Impl {
       if (slot_buffers[k] != 0 && !slot_in_arena[k])
         detail::dev_free(slot_buffers[k]);
     if (ce_scratch != 0) detail::dev_free(ce_scratch);
+    if (lm_scratch != 0) detail::dev_free(lm_scratch);
     if (stream != 0) detail::dev_stream_destroy(stream);
 #endif
   }
@@ -1183,6 +1199,9 @@ struct NodeContext {
   // frozen operand bound in its stored bf16 form (see bind_input).
   const std::vector<sx::DType>& storage;
   std::uint64_t ce_scratch = 0;
+  std::uint64_t lm_scratch = 0;
+  std::uint64_t lm_row_loss_off = 16;
+  std::uint64_t lm_logits_off = 16;
   bool inference = false;
   // The contraction ops may use the TF32 tensor-core kernels. Inference: the
   // default fidelity profile (SONICBOOM_FIDELITY=strict turns it off).
@@ -1515,6 +1534,49 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       if (!detail::graph_cross_entropy(buf(n.outputs[0]), buf(n.inputs[0]),
                                        buf(n.inputs[1]), logits[0], logits[1],
                                        s.ce_scratch))
+        return fail("kernel launch failed");
+      return true;
+    }
+
+    case OpKind::LmHeadLoss: {
+      if (!arity(3, 1)) return false;
+      const auto hidden = shape(n.inputs[0]);
+      const auto emb = shape(n.inputs[1]);
+      if (hidden.size() != 2 || emb.size() != 2)
+        return fail("expects [rows, hidden] hidden and [vocab, hidden] emb");
+      if (hidden[1] != emb[1]) return fail("hidden and emb differ in width");
+      if (tensor(n.inputs[2]).dtype != sx::DType::Int32)
+        return fail("targets must be int32");
+      if (numel(n.inputs[2]) != hidden[0])
+        return fail("targets must have one entry per hidden row");
+      const std::int64_t chunk_t = int_attr(n, "chunk_t", 64);
+      if (!detail::graph_lm_head_loss(
+              buf(n.outputs[0]), buf(n.inputs[0]), buf(n.inputs[1]),
+              buf(n.inputs[2]), hidden[0], hidden[1], emb[0], chunk_t,
+              s.lm_scratch, s.lm_row_loss_off, s.lm_logits_off,
+              s.tf32 && !s.inference, b_bf16(n.inputs[1])))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::LmHeadLossBwd: {
+      if (!arity(4, 1)) return false;
+      const auto hidden = shape(n.inputs[0]);
+      const auto emb = shape(n.inputs[1]);
+      if (hidden.size() != 2 || emb.size() != 2)
+        return fail("expects [rows, hidden] hidden and [vocab, hidden] emb");
+      if (hidden[1] != emb[1]) return fail("hidden and emb differ in width");
+      if (tensor(n.inputs[2]).dtype != sx::DType::Int32)
+        return fail("targets must be int32");
+      if (numel(n.inputs[2]) != hidden[0])
+        return fail("targets must have one entry per hidden row");
+      if (numel(n.inputs[3]) != 1 || !is_f32(n.inputs[3]))
+        return fail("seed must be a one-element float32 tensor");
+      const std::int64_t chunk_t = int_attr(n, "chunk_t", 64);
+      if (!detail::graph_lm_head_loss_bwd(
+              buf(n.outputs[0]), buf(n.inputs[0]), buf(n.inputs[1]),
+              buf(n.inputs[2]), buf(n.inputs[3]), hidden[0], hidden[1],
+              emb[0], chunk_t, s.lm_scratch, s.lm_logits_off,
+              s.tf32 && !s.inference, b_bf16(n.inputs[1])))
         return fail("kernel launch failed");
       return true;
     }
@@ -2241,6 +2303,23 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
       return fail("targets must be int32");
     return true;
   }
+  case OpKind::LmHeadLoss:
+  case OpKind::LmHeadLossBwd: {
+    if (!arity(n.op == OpKind::LmHeadLoss ? 3 : 4, 1)) return false;
+    const auto hidden = shape(n.inputs[0]);
+    const auto emb = shape(n.inputs[1]);
+    if (hidden.size() != 2 || emb.size() != 2)
+      return fail("expects [rows, hidden] hidden and [vocab, hidden] emb");
+    if (hidden[1] != emb[1]) return fail("hidden and emb differ in width");
+    if (dtype(n.inputs[2]) != sx::DType::Int32)
+      return fail("targets must be int32");
+    if (numel(n.inputs[2]) != hidden[0])
+      return fail("targets must have one entry per hidden row");
+    if (n.op == OpKind::LmHeadLossBwd &&
+        (numel(n.inputs[3]) != 1 || dtype(n.inputs[3]) != sx::DType::Float32))
+      return fail("seed must be a one-element float32 tensor");
+    return true;
+  }
   case OpKind::SoftmaxBwd:
     return arity(2, 1) && (!shape(n.inputs[0]).empty()
                                ? true
@@ -2852,11 +2931,14 @@ std::string launch_config_key(bool training_tf32) {
 bool execute_nodes(const Graph& graph,
                    const std::vector<std::uint64_t>& buffers,
                    const std::vector<sx::DType>& storage,
-                   std::uint64_t ce_scratch, bool capture_enabled,
+                   std::uint64_t ce_scratch, std::uint64_t lm_scratch,
+                   std::uint64_t lm_row_loss_off,
+                   std::uint64_t lm_logits_off, bool capture_enabled,
                    bool inference, bool training_tf32, bool* capture_failed,
                    void** graph_exec, std::string* captured_key,
                    std::string* error) {
-  const NodeContext ctx{graph, buffers, storage, ce_scratch, inference,
+  const NodeContext ctx{graph, buffers, storage, ce_scratch, lm_scratch,
+                        lm_row_loss_off, lm_logits_off, inference,
                         inference ? tf32_fidelity() : training_tf32};
   auto launch_all = [&]() {
     for (const GraphNodeDesc& n : graph.nodes) {
@@ -3076,7 +3158,8 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
     slot_live_until.push_back(-1);
     return static_cast<int64_t>(slot_bytes.size()) - 1;
   };
-  std::map<int64_t, int64_t> class_slot;
+  std::map<int64_t, std::vector<int64_t>> class_slots;
+  std::map<std::uint64_t, std::vector<int64_t>> unmarked_slots;
 
   std::vector<int64_t> last_use(g.tensors.size(), -1);
   for (std::size_t i = 0; i < g.nodes.size(); ++i)
@@ -3108,25 +3191,33 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
           slot_of[n.inputs[0].value] >= 0 &&
           slot_live_until[slot_of[n.inputs[0].value]] <= here)
         slot = slot_of[n.inputs[0].value];
+      auto take_free = [&](std::vector<int64_t>& pool) -> int64_t {
+        for (int64_t sl : pool)
+          if (slot_live_until[sl] < here) return sl;
+        const int64_t sl = new_slot(bytes);
+        pool.push_back(sl);
+        return sl;
+      };
       if (slot < 0) {
         const int64_t cls =
             r == 0 ? int_attr(n, "buf", -1)
                    : int_attr(n, "buf_" + std::to_string(r), -1);
         if (cls >= 0) {
-          auto it = class_slot.find(cls);
-          if (it != class_slot.end() && slot_live_until[it->second] > here) {
-            slot = new_slot(bytes);  // the class slot still holds a live tensor
-          } else {
-            if (it == class_slot.end())
-              it = class_slot.emplace(cls, new_slot(bytes)).first;
-            slot = it->second;
-          }
+          slot = take_free(class_slots[cls]);
+        } else if (!is_output[rid.value] &&
+                   !g.tensors[rid.value].is_constant) {
+          // A lowered result the planner left unmarked (a multi-result
+          // backward output, or a result whose mark a graph rewrite did not
+          // carry) still shares a device buffer with any earlier same-size
+          // result whose live range has ended.
+          slot = take_free(unmarked_slots[bytes]);
         }
       }
       if (slot < 0) slot = new_slot(bytes);
       slot_of[rid.value] = slot;
       slot_bytes[slot] = std::max(slot_bytes[slot], bytes);
-      slot_live_until[slot] = std::max(slot_live_until[slot], live_until(rid));
+      const int64_t end = std::max(live_until(rid), here);
+      slot_live_until[slot] = std::max(slot_live_until[slot], end);
     }
   }
   // A rewrite can leave a tensor with no producer and no consumer (the fused
@@ -3326,6 +3417,39 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
     if (s.ce_scratch == 0)
       return std::unexpected("cannot allocate the cross-entropy scratch");
   }
+  // Chunked LM-head loss scratch, sized for the largest such node: a 16-byte
+  // header (valid-row count plus alignment), one row loss per row, then the
+  // largest single-chunk logits buffer. Fixed at compile so a captured step
+  // allocates nothing.
+  std::int64_t lm_rows = 0;
+  std::int64_t lm_chunk_elems = 0;
+  for (const GraphNodeDesc& n : g.nodes) {
+    if ((n.op != OpKind::LmHeadLoss && n.op != OpKind::LmHeadLossBwd) ||
+        n.inputs.size() < 2)
+      continue;
+    const auto& hs = g.tensors[n.inputs[0].value].shape;
+    const auto& es = g.tensors[n.inputs[1].value].shape;
+    if (hs.size() != 2 || es.size() != 2) continue;
+    const std::int64_t rows = hs[0];
+    std::int64_t chunk = int_attr(n, "chunk_t", 64);
+    if (chunk < 1) chunk = 1;
+    chunk = std::min(rows, chunk);
+    lm_rows = std::max(lm_rows, rows);
+    lm_chunk_elems = std::max(lm_chunk_elems, chunk * es[0]);
+  }
+  if (lm_rows > 0 && lm_chunk_elems > 0) {
+    s.lm_row_loss_off = 16;
+    std::uint64_t off = s.lm_row_loss_off +
+                        static_cast<std::uint64_t>(lm_rows) * sizeof(float);
+    off = (off + 15) & ~std::uint64_t{15};
+    s.lm_logits_off = off;
+    const std::uint64_t logits_bytes =
+        static_cast<std::uint64_t>(lm_chunk_elems) * sizeof(float);
+    s.lm_bytes = off + logits_bytes;
+    s.lm_scratch = detail::dev_alloc(s.lm_bytes);
+    if (s.lm_scratch == 0)
+      return std::unexpected("cannot allocate the LM-head loss scratch");
+  }
   // A few backward kernels take row scratch from the planner's device pool,
   // whose first acquire for a size is a cudaMalloc. A captured step may not
   // allocate, so every size those kernels will ask for is warmed here (the
@@ -3429,7 +3553,9 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
           // B of a contraction; the table of a gather (Embedding takes ids
           // first, index-select takes them second).
           if (p == 1 && (n.op == OpKind::Matmul || n.op == OpKind::Gemm ||
-                         n.op == OpKind::Embedding))
+                         n.op == OpKind::Embedding ||
+                         n.op == OpKind::LmHeadLoss ||
+                         n.op == OpKind::LmHeadLossBwd))
             reader_ok = true;
           else if (p == 0 && n.op == OpKind::IndexSelect &&
                    int_attr(n, "axis", 0) == 0)
@@ -3532,6 +3658,7 @@ bool DeviceGraph::run(const std::byte* const* input_data,
   }
 
   if (!execute_nodes(s.graph, s.buffers, s.storage, s.ce_scratch,
+                     s.lm_scratch, s.lm_row_loss_off, s.lm_logits_off,
                      s.capture_enabled, s.mode == Mode::Inference,
                      s.precision == Precision::Tf32, &s.capture_failed,
                      &s.graph_exec, &s.captured_key, error))
@@ -3693,6 +3820,7 @@ bool DeviceGraph::run_resident(
   }
 
   if (!execute_nodes(s.graph, s.buffers, s.storage, s.ce_scratch,
+                     s.lm_scratch, s.lm_row_loss_off, s.lm_logits_off,
                      s.capture_enabled, s.mode == Mode::Inference,
                      s.precision == Precision::Tf32, &s.capture_failed,
                      &s.graph_exec, &s.captured_key, error))

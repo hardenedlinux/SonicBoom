@@ -239,8 +239,8 @@ PyTorch: none"
              (x0 (index-select emb 0 x-ids)))
         (let loop ((i 0) (x x0))
           (if (= i (mcfg-layers c))
-              (masked-lm-head-loss (fused-rms-norm x tail #:eps (mcfg-eps c))
-                                   (transpose emb) row-ids row-labels)
+              (masked-lm-head-loss-emb (fused-rms-norm x tail #:eps (mcfg-eps c))
+                                       emb row-ids row-labels)
               (loop (+ i 1) (block base ad scale causal i x))))))))
 
 (define (make-checkpointed-micro-step c t)
@@ -266,9 +266,9 @@ PyTorch: none"
                        (let ((nx (block base ad scale causal i x)))
                          (loop (+ i 1) nx (cons nx out))))))
              (h-last (list-ref hs n))
-             (loss (masked-lm-head-loss
+             (loss (masked-lm-head-loss-emb
                     (fused-rms-norm h-last tail #:eps (mcfg-eps c))
-                    (transpose emb) row-ids row-labels))
+                    emb row-ids row-labels))
              (dh (car (backward! loss #:stops (list h-last)))))
         (let loop ((i (- n 1)) (dh dh))
           (when (>= i 0)
@@ -308,9 +308,9 @@ PyTorch: none"
                        (let ((nx (block base ad scale causal i x)))
                          (loop (+ i 1) nx (cons nx out))))))
              (h-last (list-ref hs n))
-             (loss (masked-lm-head-loss
+             (loss (masked-lm-head-loss-emb
                     (fused-rms-norm h-last tail #:eps (mcfg-eps c))
-                    (transpose emb) row-ids row-labels))
+                    emb row-ids row-labels))
              (dh (car (backward! loss #:stops (list h-last)))))
         (let loop ((i (- n 1)) (dh dh))
           (when (>= i 0)

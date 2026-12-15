@@ -199,6 +199,135 @@ __global__ void matmul_bf16_kernel(float* __restrict__ c,
   }
 }
 
+// c[m, n] = a[m, k] @ b[n, k]^T, the LM-head projection with the embedding
+// table stored row-major [n, k]. Double accumulation in ascending k (the
+// strict reference order); BF16B widens a frozen bf16 table exactly.
+template <bool BF16B = false>
+__global__ void matmul_nt_kernel(float* __restrict__ c,
+                                 const float* __restrict__ a,
+                                 const void* __restrict__ b, std::int64_t m,
+                                 std::int64_t k, std::int64_t n) {
+  const float* __restrict__ b_f32 =
+      BF16B ? nullptr : static_cast<const float*>(b);
+  const __nv_bfloat16* __restrict__ b_bf16 =
+      BF16B ? static_cast<const __nv_bfloat16*>(b) : nullptr;
+  const std::int64_t total = m * n;
+  const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < total; i += stride) {
+    const std::int64_t r = i / n;
+    const std::int64_t col = i % n;
+    double s = 0.0;
+    det_mma_k_ascending<1>(k, [&](std::int64_t j) {
+      const double bv =
+          BF16B ? static_cast<double>(__bfloat162float(b_bf16[col * k + j]))
+                : static_cast<double>(b_f32[col * k + j]);
+      s += static_cast<double>(a[r * k + j]) * bv;
+    });
+    c[i] = static_cast<float>(s);
+  }
+}
+
+// One block per row of a chunk: the row's NLL goes to `row_loss`; a target
+// outside [0, cols) (including the -100 ignore convention) contributes zero
+// and is excluded from the mean's denominator.
+__global__ void lm_ce_row_kernel(const float* __restrict__ logits,
+                                 const int32_t* __restrict__ targets,
+                                 float* __restrict__ row_loss,
+                                 std::int64_t cols) {
+  __shared__ double sh_max[kThreads];
+  __shared__ double sh_sum[kThreads];
+  const std::int64_t r = blockIdx.x;
+  const float* x = logits + r * cols;
+  const int32_t t = targets[r];
+  if (t < 0 || t >= cols) {
+    if (threadIdx.x == 0) row_loss[r] = 0.0f;
+    return;
+  }
+  double m = -INFINITY;
+  for (std::int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+    m = fmax(m, static_cast<double>(x[c]));
+  m = block_reduce(m, sh_max, MaxOp{});
+  __syncthreads();
+  double s = 0.0;
+  for (std::int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+    s += exp(static_cast<double>(x[c]) - m);
+  const double sum = block_reduce(s, sh_sum, AddOp{});
+  if (threadIdx.x == 0)
+    row_loss[r] = static_cast<float>(m + log(sum) - static_cast<double>(x[t]));
+}
+
+__global__ void lm_ce_count_kernel(const int32_t* __restrict__ targets,
+                                   int32_t* __restrict__ out,
+                                   std::int64_t rows, std::int64_t cols) {
+  __shared__ double sh[kThreads];
+  double c = 0.0;
+  for (std::int64_t r = threadIdx.x; r < rows; r += blockDim.x) {
+    const int32_t t = targets[r];
+    c += (t >= 0 && t < cols) ? 1.0 : 0.0;
+  }
+  const double valid = block_reduce(c, sh, AddOp{});
+  if (threadIdx.x == 0) out[0] = static_cast<int32_t>(valid);
+}
+
+__global__ void lm_ce_mean_kernel(const float* __restrict__ row_loss,
+                                  const int32_t* __restrict__ targets,
+                                  float* __restrict__ loss, std::int64_t rows,
+                                  std::int64_t cols) {
+  __shared__ double sh[kThreads];
+  __shared__ double sh_count[kThreads];
+  double s = 0.0;
+  double count = 0.0;
+  for (std::int64_t r = threadIdx.x; r < rows; r += blockDim.x) {
+    s += static_cast<double>(row_loss[r]);
+    const int32_t t = targets[r];
+    count += (t >= 0 && t < cols) ? 1.0 : 0.0;
+  }
+  const double total = block_reduce(s, sh, AddOp{});
+  const double valid = block_reduce(count, sh_count, AddOp{});
+  if (threadIdx.x == 0) {
+    const double denom = valid > 0.0 ? valid : 1.0;
+    loss[0] = static_cast<float>(total / denom);
+  }
+}
+
+// In-place CE backward for one chunk: logits[r, c] becomes
+// (softmax(logits)[r, c] - onehot(target)) * seed / max(valid, 1).
+__global__ void lm_ce_bwd_kernel(float* __restrict__ logits,
+                                 const int32_t* __restrict__ targets,
+                                 const int32_t* __restrict__ valid_count,
+                                 const float* __restrict__ seed,
+                                 std::int64_t cols) {
+  __shared__ double sh_max[kThreads];
+  __shared__ double sh_sum[kThreads];
+  const std::int64_t r = blockIdx.x;
+  float* x = logits + r * cols;
+  const int32_t t = targets[r];
+  if (t < 0 || t >= cols) {
+    for (std::int64_t c = threadIdx.x; c < cols; c += blockDim.x) x[c] = 0.0f;
+    return;
+  }
+  double m = -INFINITY;
+  for (std::int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+    m = fmax(m, static_cast<double>(x[c]));
+  m = block_reduce(m, sh_max, MaxOp{});
+  __syncthreads();
+  double s = 0.0;
+  for (std::int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+    s += exp(static_cast<double>(x[c]) - m);
+  const double sum = block_reduce(s, sh_sum, AddOp{});
+  __syncthreads();
+  const int32_t valid = *valid_count;
+  const double scale = static_cast<double>(*seed) /
+                       static_cast<double>(valid > 0 ? valid : 1);
+  for (std::int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+    double p = exp(static_cast<double>(x[c]) - m) / sum;
+    if (c == t) p -= 1.0;
+    x[c] = static_cast<float>(p * scale);
+  }
+}
+
 __global__ void bmm_kernel(float* __restrict__ c, const float* __restrict__ a,
                            const float* __restrict__ b, std::int64_t batch,
                            std::int64_t m, std::int64_t k, std::int64_t n) {
@@ -1478,6 +1607,18 @@ bool graph_matmul(DevBuf c, DevBuf a, DevBuf b, std::int64_t m,
   return ok();
 }
 
+bool graph_matmul_nt(DevBuf c, DevBuf a, DevBuf b, std::int64_t m,
+                     std::int64_t k, std::int64_t n, bool b_bf16) {
+  if (m <= 0 || k <= 0 || n <= 0) return false;
+  if (b_bf16)
+    matmul_nt_kernel<true><<<grid_for(m * n), kThreads, 0, cur_stream()>>>(
+        ptr<float>(c), ptr<const float>(a), ptr<const void>(b), m, k, n);
+  else
+    matmul_nt_kernel<false><<<grid_for(m * n), kThreads, 0, cur_stream()>>>(
+        ptr<float>(c), ptr<const float>(a), ptr<const void>(b), m, k, n);
+  return ok();
+}
+
 bool graph_bmm(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
                std::int64_t m, std::int64_t k, std::int64_t n) {
   if (batch <= 0 || m <= 0 || k <= 0 || n <= 0) return false;
@@ -1684,6 +1825,89 @@ bool graph_cross_entropy(DevBuf loss, DevBuf logits, DevBuf targets,
       ptr<const float>(scratch), ptr<const int32_t>(targets), ptr<float>(loss),
       rows);
   return ok();
+}
+
+bool graph_lm_head_loss(DevBuf loss, DevBuf hidden, DevBuf emb, DevBuf targets,
+                        std::int64_t rows, std::int64_t hidden_dim,
+                        std::int64_t vocab, std::int64_t chunk_t,
+                        DevBuf scratch, std::uint64_t row_loss_off,
+                        std::uint64_t logits_off, bool use_tf32,
+                        bool emb_bf16) {
+  if (rows <= 0 || hidden_dim <= 0 || vocab <= 0 || loss == 0 ||
+      hidden == 0 || emb == 0 || targets == 0 || scratch == 0)
+    return false;
+  if (chunk_t < 1) chunk_t = 1;
+  const std::uint64_t logits_buf = scratch + logits_off;
+  const std::uint64_t row_loss_buf = scratch + row_loss_off;
+  for (std::int64_t r0 = 0; r0 < rows; r0 += chunk_t) {
+    const std::int64_t rc = std::min(chunk_t, rows - r0);
+    const DevBuf h_chunk =
+        hidden + static_cast<std::uint64_t>(r0) * hidden_dim * sizeof(float);
+    const DevBuf t_chunk =
+        targets + static_cast<std::uint64_t>(r0) * sizeof(std::int32_t);
+    const DevBuf rl_chunk =
+        row_loss_buf + static_cast<std::uint64_t>(r0) * sizeof(float);
+    const bool gemm_ok =
+        use_tf32
+            ? graph_gemm(logits_buf, h_chunk, emb, 0, rc, hidden_dim, vocab,
+                         /*trans_a=*/false, /*trans_b=*/true, 1.0f, 0.0f,
+                         false, true, emb_bf16)
+            : graph_matmul_nt(logits_buf, h_chunk, emb, rc, hidden_dim, vocab,
+                              emb_bf16);
+    if (!gemm_ok) return false;
+    lm_ce_row_kernel<<<static_cast<unsigned>(rc), kThreads, 0, cur_stream()>>>(
+        ptr<const float>(logits_buf), ptr<const int32_t>(t_chunk),
+        ptr<float>(rl_chunk), vocab);
+    if (!ok()) return false;
+  }
+  lm_ce_mean_kernel<<<1, kThreads, 0, cur_stream()>>>(
+      ptr<const float>(row_loss_buf), ptr<const int32_t>(targets),
+      ptr<float>(loss), rows, vocab);
+  return ok();
+}
+
+bool graph_lm_head_loss_bwd(DevBuf d_hidden, DevBuf hidden, DevBuf emb,
+                            DevBuf targets, DevBuf seed, std::int64_t rows,
+                            std::int64_t hidden_dim, std::int64_t vocab,
+                            std::int64_t chunk_t, DevBuf scratch,
+                            std::uint64_t logits_off, bool use_tf32,
+                            bool emb_bf16) {
+  if (rows <= 0 || hidden_dim <= 0 || vocab <= 0 || d_hidden == 0 ||
+      hidden == 0 || emb == 0 || targets == 0 || seed == 0 || scratch == 0)
+    return false;
+  if (chunk_t < 1) chunk_t = 1;
+  const DevBuf valid_dev = scratch;
+  lm_ce_count_kernel<<<1, kThreads, 0, cur_stream()>>>(
+      ptr<const int32_t>(targets), ptr<int32_t>(valid_dev), rows, vocab);
+  const std::uint64_t logits_buf = scratch + logits_off;
+  for (std::int64_t r0 = 0; r0 < rows; r0 += chunk_t) {
+    const std::int64_t rc = std::min(chunk_t, rows - r0);
+    const DevBuf h_chunk =
+        hidden + static_cast<std::uint64_t>(r0) * hidden_dim * sizeof(float);
+    const DevBuf t_chunk =
+        targets + static_cast<std::uint64_t>(r0) * sizeof(std::int32_t);
+    const DevBuf dh_chunk =
+        d_hidden + static_cast<std::uint64_t>(r0) * hidden_dim * sizeof(float);
+    const bool gemm_ok =
+        use_tf32
+            ? graph_gemm(logits_buf, h_chunk, emb, 0, rc, hidden_dim, vocab,
+                         false, true, 1.0f, 0.0f, false, true, emb_bf16)
+            : graph_matmul_nt(logits_buf, h_chunk, emb, rc, hidden_dim, vocab,
+                              emb_bf16);
+    if (!gemm_ok) return false;
+    lm_ce_bwd_kernel<<<static_cast<unsigned>(rc), kThreads, 0, cur_stream()>>>(
+        ptr<float>(logits_buf), ptr<const int32_t>(t_chunk),
+        ptr<const int32_t>(valid_dev), ptr<const float>(seed), vocab);
+    if (!ok()) return false;
+    const bool ok2 =
+        use_tf32
+            ? graph_gemm(dh_chunk, logits_buf, emb, 0, rc, vocab, hidden_dim,
+                         false, false, 1.0f, 0.0f, false, true, emb_bf16)
+            : graph_matmul(dh_chunk, logits_buf, emb, rc, vocab, hidden_dim,
+                           emb_bf16);
+    if (!ok2) return false;
+  }
+  return true;
 }
 
 bool graph_add(DevBuf out, DevBuf a, DevBuf b, const std::int64_t* a_strides,

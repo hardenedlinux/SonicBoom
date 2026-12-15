@@ -79,6 +79,9 @@ bool graph_index_select(DevBuf out, DevBuf table, DevBuf ids, std::int64_t rows,
 // dtype) and is widened on load; the values are exactly the float32 form.
 bool graph_matmul(DevBuf c, DevBuf a, DevBuf b, std::int64_t m,
                   std::int64_t k, std::int64_t n, bool b_bf16 = false);
+// c[m, n] = a[m, k] @ b[n, k]^T (B row-major [n, k]); b_bf16 widens the table.
+bool graph_matmul_nt(DevBuf c, DevBuf a, DevBuf b, std::int64_t m,
+                     std::int64_t k, std::int64_t n, bool b_bf16 = false);
 bool graph_bmm(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
                std::int64_t m, std::int64_t k, std::int64_t n);
 // Forward-mode GEMM/BMM: f32 accumulation in ascending k order (independent of
@@ -130,6 +133,29 @@ bool graph_relu(DevBuf out, DevBuf in, std::int64_t n);
 // a step can be captured (a per-call allocation would be illegal in a graph).
 bool graph_cross_entropy(DevBuf loss, DevBuf logits, DevBuf targets,
                          std::int64_t rows, std::int64_t cols, DevBuf scratch);
+// Chunked language-model head loss: hidden [rows, hidden_dim] @ emb^T
+// [hidden_dim, vocab] is projected `chunk_t` rows at a time into the scratch
+// logits buffer (at `logits_off`) and reduced immediately, so no [rows,
+// vocab] tensor exists. The per-row losses live at `row_loss_off` in scratch
+// (rows floats). `emb` may be bfloat16 storage. `use_tf32` selects the TF32
+// GEMM for the projection; otherwise the deterministic double-accumulation
+// NT kernel runs.
+bool graph_lm_head_loss(DevBuf loss, DevBuf hidden, DevBuf emb, DevBuf targets,
+                        std::int64_t rows, std::int64_t hidden_dim,
+                        std::int64_t vocab, std::int64_t chunk_t,
+                        DevBuf scratch, std::uint64_t row_loss_off,
+                        std::uint64_t logits_off, bool use_tf32,
+                        bool emb_bf16);
+// The adjoint of graph_lm_head_loss: d_hidden [rows, hidden_dim] written in
+// full. The seed is a one-element float32 device buffer; scratch holds the
+// valid-row count at offset 0 and the chunk logits/dlogits buffer at
+// `logits_off`. No embedding gradient is produced (the tied table is frozen).
+bool graph_lm_head_loss_bwd(DevBuf d_hidden, DevBuf hidden, DevBuf emb,
+                            DevBuf targets, DevBuf seed, std::int64_t rows,
+                            std::int64_t hidden_dim, std::int64_t vocab,
+                            std::int64_t chunk_t, DevBuf scratch,
+                            std::uint64_t logits_off, bool use_tf32,
+                            bool emb_bf16);
 
 // out = a + b and out = a * b with numpy broadcasting. `a_strides`/`b_strides`
 // are aligned to the output rank, 0 on broadcast axes.

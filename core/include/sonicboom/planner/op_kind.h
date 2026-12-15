@@ -318,6 +318,18 @@ enum class OpKind : uint8_t {
   Clamp,
   Sub,
   Div,
+
+  // Chunked language-model head loss (Round 32): the projection, masked
+  // cross-entropy and its adjoint fused so the [rows, vocab] logits never
+  // materialize for the whole row set. Operands [hidden [R,H], emb [V,H],
+  // targets [R] int32]; result the mean negative log-likelihood (rank-0 f32).
+  // `chunk_t` rides on node_attrs and caps the rows of each logits chunk.
+  // `lm_head_loss_bwd` takes the same operands plus the seed gradient
+  // (operands [hidden, emb, targets, seed]) and returns d_hidden [R,H]; the
+  // tied embedding table is frozen in LoRA training, so no table gradient is
+  // produced. Appended last to keep the numeric values above stable.
+  LmHeadLoss,
+  LmHeadLossBwd,
 };
 
 // Map a canonical operator name (e.g. "conv", "rms_norm") to its OpKind;

@@ -776,6 +776,113 @@ float cross_entropy_loss(const float* logits, const std::int32_t* targets,
   return static_cast<float>(total / static_cast<double>(valid));
 }
 
+// Chunked LM-head loss: logits for at most CHUNK_T rows exist at once, so a
+// long sequence never materializes the full [rows, vocab] table. Targets
+// outside [0, vocab) are ignored and excluded from the mean's denominator.
+void lm_head_loss_f32(const float* hidden, const float* emb,
+                      const std::int32_t* targets, std::int64_t rows,
+                      std::int64_t hidden_dim, std::int64_t vocab,
+                      std::int64_t chunk_t, float* loss_out) {
+  if (chunk_t < 1) chunk_t = 1;
+  const std::int64_t step = std::min(rows, chunk_t);
+  std::vector<float> logits(static_cast<std::size_t>(step * vocab));
+  std::int64_t valid = 0;
+  for (std::int64_t r = 0; r < rows; ++r)
+    if (targets[r] >= 0 && targets[r] < vocab) ++valid;
+  if (valid == 0) {
+    *loss_out = 0.0f;
+    return;
+  }
+  double total = 0.0;
+  for (std::int64_t r0 = 0; r0 < rows; r0 += step) {
+    const std::int64_t rc = std::min(step, rows - r0);
+    for (std::int64_t i = 0; i < rc; ++i) {
+      const float* h = hidden + (r0 + i) * hidden_dim;
+      float* out = logits.data() + i * vocab;
+      for (std::int64_t v = 0; v < vocab; ++v) {
+        const float* e = emb + v * hidden_dim;
+        double acc = 0.0;
+        for (std::int64_t k = 0; k < hidden_dim; ++k)
+          acc += static_cast<double>(h[k]) * static_cast<double>(e[k]);
+        out[v] = static_cast<float>(acc);
+      }
+    }
+    for (std::int64_t i = 0; i < rc; ++i) {
+      const std::int64_t t = targets[r0 + i];
+      if (t < 0 || t >= vocab) continue;
+      const float* x = logits.data() + i * vocab;
+      double mx = -std::numeric_limits<double>::infinity();
+      for (std::int64_t v = 0; v < vocab; ++v)
+        mx = std::max(mx, static_cast<double>(x[v]));
+      double sum = 0.0;
+      for (std::int64_t v = 0; v < vocab; ++v)
+        sum += std::exp(static_cast<double>(x[v]) - mx);
+      total += -(static_cast<double>(x[t]) - mx - std::log(sum));
+    }
+  }
+  *loss_out = static_cast<float>(total / static_cast<double>(valid));
+}
+
+void lm_head_loss_bwd_f32(const float* hidden, const float* emb,
+                          const std::int32_t* targets, const float* seed,
+                          std::int64_t rows, std::int64_t hidden_dim,
+                          std::int64_t vocab, std::int64_t chunk_t,
+                          float* d_hidden) {
+  if (chunk_t < 1) chunk_t = 1;
+  std::int64_t valid = 0;
+  for (std::int64_t r = 0; r < rows; ++r)
+    if (targets[r] >= 0 && targets[r] < vocab) ++valid;
+  const double denom = static_cast<double>(valid > 0 ? valid : 1);
+  const double scale = static_cast<double>(*seed) / denom;
+  const std::int64_t step = std::min(rows, chunk_t);
+  std::vector<double> logits(static_cast<std::size_t>(step * vocab));
+  std::vector<double> dlogits(static_cast<std::size_t>(step * vocab));
+  for (std::int64_t r0 = 0; r0 < rows; r0 += step) {
+    const std::int64_t rc = std::min(step, rows - r0);
+    for (std::int64_t i = 0; i < rc; ++i) {
+      const float* h = hidden + (r0 + i) * hidden_dim;
+      double* out = logits.data() + i * vocab;
+      for (std::int64_t v = 0; v < vocab; ++v) {
+        const float* e = emb + v * hidden_dim;
+        double acc = 0.0;
+        for (std::int64_t k = 0; k < hidden_dim; ++k)
+          acc += static_cast<double>(h[k]) * static_cast<double>(e[k]);
+        out[v] = acc;
+      }
+    }
+    for (std::int64_t i = 0; i < rc; ++i) {
+      const std::int64_t t = targets[r0 + i];
+      double* dl = dlogits.data() + i * vocab;
+      float* dh = d_hidden + (r0 + i) * hidden_dim;
+      if (t < 0 || t >= vocab) {
+        std::fill(dl, dl + vocab, 0.0);
+        std::fill(dh, dh + hidden_dim, 0.0f);
+        continue;
+      }
+      const double* x = logits.data() + i * vocab;
+      double mx = -std::numeric_limits<double>::infinity();
+      for (std::int64_t v = 0; v < vocab; ++v) mx = std::max(mx, x[v]);
+      double sum = 0.0;
+      for (std::int64_t v = 0; v < vocab; ++v)
+        sum += std::exp(x[v] - mx);
+      for (std::int64_t v = 0; v < vocab; ++v)
+        dl[v] = (std::exp(x[v] - mx) / sum - (v == t ? 1.0 : 0.0)) * scale;
+    }
+    for (std::int64_t i = 0; i < rc; ++i) {
+      const std::int64_t t = targets[r0 + i];
+      if (t < 0 || t >= vocab) continue;
+      const double* dl = dlogits.data() + i * vocab;
+      float* dh = d_hidden + (r0 + i) * hidden_dim;
+      for (std::int64_t k = 0; k < hidden_dim; ++k) {
+        double acc = 0.0;
+        for (std::int64_t v = 0; v < vocab; ++v)
+          acc += dl[v] * static_cast<double>(emb[v * hidden_dim + k]);
+        dh[k] = static_cast<float>(acc);
+      }
+    }
+  }
+}
+
 // --- node dispatch ----------------------------------------------------------
 
 // What a node launch reads: the graph (shapes, dtypes), one host buffer per
@@ -1021,6 +1128,32 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
     f32(n.outputs[0])[0] = cross_entropy_loss(f32c(n.inputs[0]),
                                               i32c(n.inputs[1]), logits[0],
                                               logits[1]);
+    return true;
+  }
+  case OpKind::LmHeadLoss: {
+    if (!arity(3, 1)) return false;
+    const auto hidden = shape(n.inputs[0]);
+    const auto emb = shape(n.inputs[1]);
+    if (hidden.size() != 2 || emb.size() != 2)
+      return fail("expects [rows, hidden] hidden and [vocab, hidden] emb");
+    if (hidden[1] != emb[1]) return fail("hidden and emb differ in width");
+    const std::int64_t chunk_t = int_attr(n, "chunk_t", 64);
+    lm_head_loss_f32(f32c(n.inputs[0]), f32c(n.inputs[1]),
+                     i32c(n.inputs[2]), hidden[0], hidden[1], emb[0],
+                     chunk_t, f32(n.outputs[0]));
+    return true;
+  }
+  case OpKind::LmHeadLossBwd: {
+    if (!arity(4, 1)) return false;
+    const auto hidden = shape(n.inputs[0]);
+    const auto emb = shape(n.inputs[1]);
+    if (hidden.size() != 2 || emb.size() != 2)
+      return fail("expects [rows, hidden] hidden and [vocab, hidden] emb");
+    if (hidden[1] != emb[1]) return fail("hidden and emb differ in width");
+    const std::int64_t chunk_t = int_attr(n, "chunk_t", 64);
+    lm_head_loss_bwd_f32(f32c(n.inputs[0]), f32c(n.inputs[1]),
+                         i32c(n.inputs[2]), f32c(n.inputs[3]), hidden[0],
+                         hidden[1], emb[0], chunk_t, f32(n.outputs[0]));
     return true;
   }
   case OpKind::AdamW: {
@@ -1808,6 +1941,24 @@ bool validate_node(const planner::Graph& g, const GraphNodeDesc& n, std::string*
     if (shape(n.inputs[0]).size() != 2) return fail("expects [rows, cols] logits");
     if (dtype(n.inputs[1]) != DType::Int32) return fail("targets must be int32");
     return true;
+  case OpKind::LmHeadLoss:
+  case OpKind::LmHeadLossBwd: {
+    if (!arity(n.op == OpKind::LmHeadLoss ? 3 : 4, 1)) return false;
+    const auto hidden = shape(n.inputs[0]);
+    const auto emb = shape(n.inputs[1]);
+    if (hidden.size() != 2 || emb.size() != 2)
+      return fail("expects [rows, hidden] hidden and [vocab, hidden] emb");
+    if (hidden[1] != emb[1]) return fail("hidden and emb differ in width");
+    if (dtype(n.inputs[2]) != DType::Int32)
+      return fail("targets must be int32");
+    if (numel_of(shape(n.inputs[2])) != hidden[0])
+      return fail("targets must have one entry per hidden row");
+    if (n.op == OpKind::LmHeadLossBwd &&
+        (numel_of(shape(n.inputs[3])) != 1 ||
+         dtype(n.inputs[3]) != DType::Float32))
+      return fail("seed must be a one-element float32 tensor");
+    return true;
+  }
   case OpKind::SoftmaxBwd:
     if (!arity(2, 1)) return false;
     if (shape(n.inputs[0]).empty()) return fail("expects a non-scalar input");

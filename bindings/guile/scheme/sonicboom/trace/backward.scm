@@ -97,6 +97,13 @@
     ((softmax)
      ;; The backward needs the forward softmax output, not the logits.
      (list (emit 'softmax_bwd (list out g) attrs)))
+    ((lm_head_loss)
+     ;; Inputs are (hidden emb targets); emb is frozen, so its gradient is
+     ;; skipped and only the hidden-state adjoint is emitted.
+     (let ((hidden (car ins)) (emb (cadr ins)) (targets (caddr ins)))
+       (if (needs? (sym-name hidden))
+           (list (emit 'lm_head_loss_bwd (list hidden emb targets g) attrs) #f #f)
+           (list #f #f #f))))
     ((cross_entropy)
      ;; Results are [loss, dlogits]; only dlogits continues backwards.
      (let ((ds (multi 'cross_entropy_bwd (list (car ins) (cadr ins)) attrs
