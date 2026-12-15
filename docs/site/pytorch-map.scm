@@ -326,13 +326,11 @@
 
    ;; --- recipes ---
    (torch "torch.sigmoid"
-     (status recipe)
-     (recipe "(ctensor->list (div 1.0 (add 1.0 (texp (neg x)))))")
-     (setup "(use-modules (sonicboom trace tensor) (sonicboom trace symbolic))\n(define x (list->ctensor '(0.5 -1.0 2.0)))"))
+     (status supported)
+     (use ((sonicboom trace symbolic) sigmoid)))
    (torch "torch.nn.functional.silu"
-     (status recipe)
-     (recipe "(ctensor->list (mul x (div 1.0 (add 1.0 (texp (neg x))))))")
-     (setup "(use-modules (sonicboom trace tensor) (sonicboom trace symbolic))\n(define x (list->ctensor '(0.5 -1.0 2.0)))"))
+     (status supported)
+     (use ((sonicboom trace symbolic) silu)))
    (torch "torch.abs"
      (status recipe)
      (recipe "(ctensor->list (where (lt x 0.0) (neg x) x))")

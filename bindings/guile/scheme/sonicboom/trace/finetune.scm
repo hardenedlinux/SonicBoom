@@ -154,7 +154,8 @@ Args:
   emb: the vocabulary projection table, [vocab, hidden].
   row-ids: an int tensor of row indices to gather.
   row-labels: the token ids of those rows, with -100 where padded.
-Returns: the rank-0 mean cross-entropy over the labelled rows."
+Returns: the rank-0 mean cross-entropy over the labelled rows.
+PyTorch: torch.nn.functional.cross_entropy"
   (let* ((sel (index-select hidden 0 row-ids))
          (loss (apply-op 'lm_head_loss (list sel emb row-labels)
                          `((chunk_t (int ,(ce-chunk-t)))))))
