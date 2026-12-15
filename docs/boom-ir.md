@@ -158,9 +158,14 @@ arity is checked with the shape/dtype/quant checks rather than fixed per op.
   `fused_region` node attribute selects the generated kernel at dispatch.
 - **Training:** `boom.adamw`, `boom.clip_grad_norm`, `boom.matmul_bwd`,
   `boom.softmax_bwd`, `boom.cross_entropy_bwd`, `boom.rmsnorm_bwd`,
-  `boom.rope_bwd`, `boom.silu_mul_bwd`, `boom.embedding_bwd`, plus the forward
-  primitives `boom.matmul`, `boom.bmm`, `boom.permute`, `boom.index_select`,
-  `boom.reduce_sum`, `boom.silu_mul`, `boom.cross_entropy`.
+  `boom.rope_bwd`, `boom.silu_mul_bwd`, `boom.embedding_bwd`, `boom.conv1d_bwd`,
+  `boom.l2norm_bwd`, `boom.gdn_recurrence_bwd`, plus the forward primitives
+  `boom.matmul`, `boom.bmm`, `boom.permute`, `boom.index_select`,
+  `boom.reduce_sum`, `boom.silu_mul`, `boom.silu`, `boom.sigmoid`,
+  `boom.conv1d`, `boom.l2_normalize`, `boom.gdn_recurrence`,
+  `boom.cross_entropy`. `boom.rope`/`boom.rope_bwd` take an optional
+  `rot_dims` denominator attribute for partial rotary embeddings (the tail
+  dimensions pass through unchanged).
 
 ### Consumers
 

@@ -51,8 +51,8 @@
             div transpose permute reshape expand apply-op
             texp tlog ttanh tsqrt gelu amax mean bmm
             index-select index-add gather scatter-add concat slice
-            tsin tcos mish conv1d pad repeat-interleave chunk
-            layer-norm-prim l2-normalize))
+            tsin tcos mish silu sigmoid conv1d pad repeat-interleave chunk
+            layer-norm-prim l2-normalize gdn-recurrence))
 
 ;;; --- symbolic tensor ------------------------------------------------------------
 
@@ -792,6 +792,53 @@ Example:
   => (0.0)
 PyTorch: torch.nn.functional.mish"
   (apply-op 'mish (list x) '()))
+(define (silu x)
+  "The elementwise SiLU activation x * sigmoid(x) of X.
+
+Args:
+  x: a tensor.
+Returns: a tensor with X's shape.
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace symbolic))
+  (ctensor->list (silu (list->ctensor '(0.0))))
+  => (0.0)
+PyTorch: torch.nn.functional.silu"
+  (apply-op 'silu (list x) '()))
+(define (sigmoid x)
+  "The elementwise logistic sigmoid 1 / (1 + exp(-x)) of X.
+
+Args:
+  x: a tensor.
+Returns: a tensor with X's shape.
+Example:
+  (use-modules (sonicboom trace tensor) (sonicboom trace symbolic))
+  (ctensor->list (sigmoid (list->ctensor '(0.0))))
+  => (0.5)
+PyTorch: torch.sigmoid"
+  (apply-op 'sigmoid (list x) '()))
+(define* (gdn-recurrence qn kn v beta-raw a-raw a-log dt-bias
+                         #:key key-heads value-heads key-dim value-dim)
+  "The Gated DeltaNet recurrence over the token axis.
+
+QN and KN are [T, key_heads * key_dim], V is [T, value_heads * value_dim],
+BETA-RAW and A-RAW are [T, value_heads], A-LOG and DT-BIAS are
+[value_heads]. Each value head maintains a [key_dim, value_dim] state that
+decays by exp(-exp(a_log) * softplus(a_raw + dt_bias)), takes the delta update
+with beta = sigmoid(beta_raw) against V, and reads out with QN scaled by
+1/sqrt(key_dim).
+
+Args:
+  qn, kn, v, beta-raw, a-raw, a-log, dt-bias: the recurrence operands.
+  key-heads, value-heads, key-dim, value-dim: head geometry (required).
+Returns: a tensor [T, value_heads * value_dim].
+PyTorch: none
+Note: fused recurrent operator of the Gated DeltaNet layers."
+  (unless (and key-heads value-heads key-dim value-dim)
+    (error "gdn-recurrence: head geometry keywords are required"))
+  (apply-op 'gdn_recurrence
+            (list qn kn v beta-raw a-raw a-log dt-bias)
+            `((key_heads (int ,key-heads)) (value_heads (int ,value-heads))
+              (key_dim (int ,key-dim)) (value_dim (int ,value-dim)))))
 (define* (conv1d x weight #:optional bias
                  #:key (stride 1) (padding 0) (dilation 1) (groups 1))
   "The 1-D convolution of X with WEIGHT, optionally adding BIAS.

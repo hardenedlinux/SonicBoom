@@ -175,6 +175,26 @@ Example:
                                             '((\"y\" float32 (2))) '())))))
   => #t
 PyTorch: none"
+  ;; A float attribute whose value came from an exact integer (for example a
+  ;; rope_theta read from config.json) must still be written as a float token:
+  ;; the S-Expr parser tags `(float <int>)` as an integer literal and rejects
+  ;; it. Normalise exact numbers inside typed float attribute values.
+  (define (normalize-typed x)
+    (if (pair? x)
+        (cond
+         ((and (eq? (car x) 'float) (= (length x) 2)
+               (number? (cadr x)) (exact? (cadr x)))
+          (list 'float (exact->inexact (cadr x))))
+         ((and (eq? (car x) 'floats)
+               (any (lambda (v) (and (number? v) (exact? v))) (cdr x)))
+          (cons 'floats
+                (map (lambda (v)
+                       (if (and (number? v) (exact? v))
+                           (exact->inexact v)
+                           v))
+                     (cdr x))))
+         (else (map normalize-typed x)))
+        x))
   (define (w x) (let ((p (open-output-string))) (write x p) (get-output-string p)))
   (define (section head items)
     (if (null? items)
@@ -184,7 +204,8 @@ PyTorch: none"
                                          items)
                                     "\n")
                        ")")))
-  (let* ((graph (caddr doc))
+  (let* ((doc (normalize-typed doc))
+         (graph (caddr doc))
          (fields (cdr graph)))
     (string-append
      "(sonicboom-s-expr\n  " (w (cadr doc)) "\n  (graph\n"

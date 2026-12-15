@@ -124,7 +124,7 @@ normalised shape."
   (apply-op 'rms_norm (list x w) `((eps (float ,eps)))))
 
 (define* (fused-rope x #:key head-dim (theta-base 10000.0) (freq-scale 1.0)
-                     (pos0 0))
+                     (pos0 0) (rot-dims 0))
   "Rotary position embedding on the last axis.
 
 Row i is rotated at position POS0 + i, with HEAD-DIM values per head.
@@ -148,7 +148,8 @@ between implementations."
             `((head_dim (int ,head-dim))
               (theta_base (float ,theta-base))
               (freq_scale (float ,freq-scale))
-              (pos0 (int ,pos0)))))
+              (pos0 (int ,pos0))
+              (rot_dims (int ,rot-dims)))))
 
 (define (fused-silu-mul gate up)
   "The SwiGLU activation silu(GATE) * UP.

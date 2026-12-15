@@ -366,6 +366,22 @@ if(GUILE_EXECUTABLE)
     LABELS quick
     RESOURCE_LOCK gpu_vram)
 
+  # guile-gdn-backward checks the Gated DeltaNet forward/backward vocabulary
+  # (conv1d, l2-normalize, silu/sigmoid, gdn-recurrence, partial RoPE) against
+  # central finite differences in the interpreter and, when CUDA is available,
+  # on the device graph.
+  add_test(
+    NAME guile-gdn-backward
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/trace/test-gdn-backward.scm)
+  set_tests_properties(guile-gdn-backward PROPERTIES
+    LABELS quick
+    RESOURCE_LOCK gpu_vram)
+
   # guile-nn-trace runs a `sequential` model through both
   # routes — the emitted-text forward pass and the traced/lowered one — and
   # checks that they agree; same shared-library dependency as guile-nn.

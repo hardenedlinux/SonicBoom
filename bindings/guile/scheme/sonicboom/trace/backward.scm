@@ -113,11 +113,39 @@
      (multi 'rmsnorm_bwd (list (car ins) (cadr ins) g) attrs
             (list (sym-type (car ins)) (sym-type (cadr ins)))))
     ((rope)
-     ;; pos0/head_dim/theta_base/freq_scale ride on the forward node.
+     ;; pos0/head_dim/theta_base/freq_scale/rot_dims ride on the forward node.
      (list (emit 'rope_bwd (list g) attrs)))
     ((silu_mul)
      (multi 'silu_mul_bwd (list (car ins) (cadr ins) g) attrs
             (list (sym-type (car ins)) (sym-type (cadr ins)))))
+    ((conv1d)
+     ;; Inputs are (x weight [bias]); weight and bias are frozen parameters.
+     (let ((x (car ins)))
+       (append (list (if (needs? (sym-name x))
+                         (emit 'conv1d_bwd (list x (cadr ins) g) attrs)
+                         #f))
+               (map (lambda (_) #f) (cdr ins)))))
+    ((l2_normalize)
+     (let ((x (car ins)))
+       (if (needs? (sym-name x))
+           (list (emit 'l2norm_bwd (list x g) attrs))
+           (list #f))))
+    ((gdn_recurrence)
+     ;; Inputs are (qn kn v beta_raw a_raw a_log dt_bias); a_log and dt_bias
+     ;; are frozen parameters. The fused adjoint returns gradients for the
+     ;; first five operands.
+     (let ((qn (car ins)) (kn (cadr ins)) (v (caddr ins))
+           (br (list-ref ins 3)) (ar (list-ref ins 4))
+           (al (list-ref ins 5)) (db (list-ref ins 6)))
+       (if (or (needs? (sym-name qn)) (needs? (sym-name kn))
+               (needs? (sym-name v)) (needs? (sym-name br))
+               (needs? (sym-name ar)))
+           (let ((ds (multi 'gdn_recurrence_bwd
+                            (list qn kn v br ar al db g) attrs
+                            (list (sym-type qn) (sym-type kn) (sym-type v)
+                                  (sym-type br) (sym-type ar)))))
+             (append ds (list #f #f)))
+           (list #f #f #f #f #f #f #f))))
     ((index_select)
      ;; A row gather is an embedding: the table's gradient is embedding_bwd's
      ;; result (the ids carry no gradient). A frozen table has none, and the
