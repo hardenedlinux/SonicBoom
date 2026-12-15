@@ -271,10 +271,23 @@ failure fails the plan — the IR is never lowered as if the phase had run.
 
 | phase | passes, in order |
 |---|---|
-| **Decode** | `QuantizeOncePass`, `RmsNormQuantizePass`, `GeluMulQuantizePass`, `SiluMulQuantizePass`, `FuseGeluMulPass`, `BiasIntoGemvPass`, `ResidualAddIntoGemvPass`, `FuseResidualEpiloguePass`, `FuseSiblingGemvPass`, `FuseGlueRegionsPass`, `FuseHeadsNormRopeCastPass`, `FuseKvAppendIntoPrepPass`, `BufferReusePass`, `AsyncPrefetchPass` |
+| **Decode** | `QuantizeOncePass`, `RmsNormQuantizePass`, `GeluMulQuantizePass`, `SiluMulQuantizePass`, `FuseGeluMulPass`, `BiasIntoGemvPass`, `ResidualAddIntoGemvPass`, `FuseResidualEpiloguePass`, `FuseSiblingGemvPass`, `FuseGlueRegionsPass`, `FuseHeadsNormRopeCastPass`, `FuseKvAppendIntoPrepPass`, `MergeExpertFetchPass`, `BufferReusePass`, `AsyncPrefetchPass` |
 | **Verify** | the decode list with `FuseKvAppendIntoPrepPass` skipped: a verify step appends one row per query position, which a single-row prep region cannot express |
-| **Prefill** | `RmsNormMmqPass`, `FuseAddRmsNormMmqPass`, `FuseRmsNormAddPass`, `FoldScaleIntoGluePass`, `GeluMulMmqPass`, `SiluMulMmqPass`, `FuseSliceScalePass`, `FuseGeluMulPass`, `FuseSiluMulPass` (standard numerics profile only), `ScaleIntoDensePass`, `FuseHeadsNormRopeCastPass`, `PrefillDispatchPass`, `DenseLayoutPropagationPass`, `BufferReusePass`, `AsyncPrefetchPass` |
-| **Training** | `BufferReusePass` only (semantic-neutral for a traced forward+backward graph) |
+| **Prefill** | `RmsNormMmqPass`, `FuseAddRmsNormMmqPass`, `FuseRmsNormAddPass`, `FoldScaleIntoGluePass`, `GeluMulMmqPass`, `SiluMulMmqPass`, `FuseSliceScalePass`, `FuseGeluMulPass`, `FuseSiluMulPass` (standard numerics profile only), `ScaleIntoDensePass`, `FuseHeadsNormRopeCastPass`, `PrefillDispatchPass`, `DenseLayoutPropagationPass`, `MergeExpertFetchPass`, `BufferReusePass`, `AsyncPrefetchPass` |
+| **Training** | `DeadNodeEliminationPass`, `BufferReusePass` (semantic-neutral for a traced forward+backward graph) |
+| **Forward** | `DeadNodeEliminationPass`, `BufferReusePass` (semantic-neutral for a traced forward-only graph) |
+
+The DeviceGraph (`core/src/device/graph.cpp`) and the CPU executor
+(`core/src/exec/cpu_executor.cpp`) lower through the same front half as the
+LLM planner: `bladeToBoom` → `resolveConsumer` (a traced graph declares no
+consumer, so its outputs are observed whole and exact) → `recordStages` →
+`runBoomPasses(Training|Forward)` → `finishConsumer` → `boomToGraph`. With no
+consumer declaration, `resolveConsumer` does not append or rewrite consumers;
+it runs the demand analysis and `PruneByDemandPass` and records the
+semantic-neutral demand/liveness annotations (`demand_obs`, `live_begin`,
+`live_end` on nodes; `live_intervals` on the unit), while `recordStages` adds
+a `stage` and `stage_barrier` fact to each node. These are top-level
+attributes: conversion, the fingerprint and the verifier do not read them.
 
 What each pass does:
 
@@ -300,9 +313,11 @@ What each pass does:
 | `FuseSliceScalePass` | strided slice + scale as one elementwise region |
 | `PrefillDispatchPass` | rewrite a batched q8 matmul to the generated int8 tensor-core kernel, per `SONICBOOM_MMQ_TC` (`off` default, `auto`, `on`) and the `SONICBOOM_MMQ_TC_MAX_MB` copy budget |
 | `DenseLayoutPropagationPass` | mark the projections with their dense layout (attribute only) |
-| `BufferReusePass` | mark single-use elementwise results the executor may write in place |
+| `MergeExpertFetchPass` | transfer CSE: merge a chunk's `expert_fetch` nodes per layer |
+| `BufferReusePass` | mark single-use elementwise results the executor may write in place; reads the shared liveness facts (`analyzeLiveness`) |
 | `AsyncPrefetchPass` | insert prefetch markers when model weights exceed `SONICBOOM_VRAM_THRESHOLD_MB` (`SONICBOOM_ASYNC_PREFETCH=on`) |
-| `PruneByDemandPass` | the optional part of `resolveConsumer`: bypass a monotone map whose result is only ranked, and remove effect-free nodes nothing reads |
+| `DeadNodeEliminationPass` | remove effect-free/read-only nodes nothing reads, keeping every graph output (loss, gradient, optimizer state) |
+| `PruneByDemandPass` | the optional part of `resolveConsumer`: bypass a monotone map whose result is only ranked, and remove effect-free nodes nothing reads; recognizes graph outputs from the shared liveness facts |
 
 ### Ablation
 
@@ -312,6 +327,10 @@ named pass ignores it; an unrecognized name is reported on stderr with the
 valid names and disables nothing. A disabled pass can also remove a later
 pass's fusion (the passes run in sequence), so a plan delta measures that pass
 and the folds it feeds together.
+
+`DeadNodeEliminationPass` is scheduled in both the Forward and Training
+phases; it never removes a node whose result is a graph output, and a node
+whose effect the IR does not declare free of memory effects is kept.
 
 `PruneByDemandPass` names the demand-driven pruning inside `resolveConsumer`.
 With it disabled an argmax consumer reads the softcapped logits; the index-list

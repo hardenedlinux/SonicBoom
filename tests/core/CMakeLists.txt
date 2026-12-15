@@ -418,6 +418,14 @@ target_link_libraries(test_boom_analysis PRIVATE sonicboom sonicboom_compiler
                                                      MLIRAsmParser)
 boom_add_cpp_test(test_boom_analysis)
 
+# Round 32 Part 1a: the unified CLO front half (demand pruning, demand/stage
+# annotations, Training dead-node elimination) on a traced DeviceGraph-shaped
+# unit, including the SONICBOOM_IR_PASS_DISABLE switch. Compiler-side, CPU-only.
+add_executable(test_boom_clo_pipeline test_boom_clo_pipeline.cpp)
+target_link_libraries(test_boom_clo_pipeline PRIVATE sonicboom sonicboom_compiler
+                                                      MLIRAsmParser)
+boom_add_cpp_test(test_boom_clo_pipeline)
+
 # Graph -> Boom IR -> graph smoke test on the six model/mode cases: the
 # emitter's graph comes back structurally identical (tensor table and every
 # node field, in order), and therefore with the same model fingerprint. The
