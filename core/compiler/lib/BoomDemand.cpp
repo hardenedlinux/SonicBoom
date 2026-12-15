@@ -652,7 +652,8 @@ LivenessFacts analyzeLiveness(mlir::Operation *unitOp) {
     for (auto [index, result] : llvm::enumerate(node.getResults())) {
       LiveInterval &interval = facts.values[result];
       interval.producer = pos;
-      const int64_t id = resultIds && index < resultIds.size()
+      const int64_t id = resultIds &&
+                              static_cast<std::size_t>(index) < resultIds.size()
                              ? resultIds[index]
                              : unit::idOf(result);
       if (id >= 0 && outputs.contains(id)) {

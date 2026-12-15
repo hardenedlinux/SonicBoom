@@ -2534,7 +2534,7 @@ public:
         rejectedRootIds.insert(GraphEditor::nodeId(*root));
         continue;
       }
-      const llvm::SmallVector<int64_t, 4> outShape = *rootShapeOpt;
+      const llvm::SmallVector<int64_t, 4>& outShape = *rootShapeOpt;
 
       llvm::SmallVector<int64_t> program;      // (opcode, lhs, rhs) triplets
       llvm::SmallVector<mlir::Value> leaves;   // operand values, leaf order

@@ -1837,7 +1837,7 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
           const float lv =
               lr >= 0 ? leaves[static_cast<std::size_t>(lr)]
                       : vals[static_cast<std::size_t>(-lr - 1)];
-          float v = lv;
+          float v;
           if (op == kOpAdd) {
             const float rv = rr >= 0 ? leaves[static_cast<std::size_t>(rr)]
                                      : vals[static_cast<std::size_t>(-rr - 1)];
@@ -2002,8 +2002,8 @@ bool validate_node(const planner::Graph& g, const GraphNodeDesc& n, std::string*
   case OpKind::LmHeadLoss:
   case OpKind::LmHeadLossBwd: {
     if (!arity(n.op == OpKind::LmHeadLoss ? 3 : 4, 1)) return false;
-    const auto hidden = shape(n.inputs[0]);
-    const auto emb = shape(n.inputs[1]);
+    const auto& hidden = shape(n.inputs[0]);
+    const auto& emb = shape(n.inputs[1]);
     if (hidden.size() != 2 || emb.size() != 2)
       return fail("expects [rows, hidden] hidden and [vocab, hidden] emb");
     if (hidden[1] != emb[1]) return fail("hidden and emb differ in width");

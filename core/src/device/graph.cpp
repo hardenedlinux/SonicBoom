@@ -2376,8 +2376,8 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
   case OpKind::LmHeadLoss:
   case OpKind::LmHeadLossBwd: {
     if (!arity(n.op == OpKind::LmHeadLoss ? 3 : 4, 1)) return false;
-    const auto hidden = shape(n.inputs[0]);
-    const auto emb = shape(n.inputs[1]);
+    const auto& hidden = shape(n.inputs[0]);
+    const auto& emb = shape(n.inputs[1]);
     if (hidden.size() != 2 || emb.size() != 2)
       return fail("expects [rows, hidden] hidden and [vocab, hidden] emb");
     if (hidden[1] != emb[1]) return fail("hidden and emb differ in width");
