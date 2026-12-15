@@ -330,6 +330,15 @@ enum class OpKind : uint8_t {
   // produced. Appended last to keep the numeric values above stable.
   LmHeadLoss,
   LmHeadLossBwd,
+
+  // Gated DeltaNet (Qwen3.5) training vocabulary (Round 32): backward of the
+  // causal depthwise conv1d, backward of l2_normalize, and the gated-delta
+  // recurrence and its adjoint. Appended last to keep the numeric values
+  // above stable.
+  Conv1dBwd,
+  L2NormBwd,
+  GdnRecurrence,
+  GdnRecurrenceBwd,
 };
 
 // Map a canonical operator name (e.g. "conv", "rms_norm") to its OpKind;

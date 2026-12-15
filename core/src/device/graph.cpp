@@ -902,7 +902,7 @@ struct DeviceGraph::Impl {
   MemoryStats stats() const {
     MemoryStats m;
     m.activation_bytes = activation_bytes;
-    m.scratch_bytes = ce_bytes + lm_bytes;
+    m.scratch_bytes = ce_bytes + lm_bytes + gdn_bytes;
     m.weight_bytes = bound_input_bytes;
     for (const DeviceWeightInfo& w : weight_info)
       if (w.bound) m.weight_bytes += w.num_bytes;
@@ -942,6 +942,10 @@ struct DeviceGraph::Impl {
   std::uint64_t lm_bytes = 0;
   std::uint64_t lm_row_loss_off = 16;
   std::uint64_t lm_logits_off = 16;
+  // Gated DeltaNet backward workspace: per-head carry [dk,dv], one chunk of
+  // saved states [16,dk,dv] and chunk checkpoints [ceil(T/16),dk,dv].
+  std::uint64_t gdn_scratch = 0;
+  std::uint64_t gdn_bytes = 0;
 
   // CUDA-graph capture of the node launches (SONICBOOM_TRAIN_GRAPH).
   bool capture_enabled = false;
@@ -964,6 +968,7 @@ struct DeviceGraph::Impl {
         detail::dev_free(slot_buffers[k]);
     if (ce_scratch != 0) detail::dev_free(ce_scratch);
     if (lm_scratch != 0) detail::dev_free(lm_scratch);
+    if (gdn_scratch != 0) detail::dev_free(gdn_scratch);
     if (stream != 0) detail::dev_stream_destroy(stream);
 #endif
   }
@@ -1202,6 +1207,7 @@ struct NodeContext {
   std::uint64_t lm_scratch = 0;
   std::uint64_t lm_row_loss_off = 16;
   std::uint64_t lm_logits_off = 16;
+  std::uint64_t gdn_scratch = 0;
   bool inference = false;
   // The contraction ops may use the TF32 tensor-core kernels. Inference: the
   // default fidelity profile (SONICBOOM_FIDELITY=strict turns it off).
@@ -1514,7 +1520,8 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
               buf(n.outputs[0]), rows, heads, head_dim,
               static_cast<std::uint64_t>(int_attr(n, "pos0", 0)),
               float_attr(n, "theta_base", 10000.0f),
-              float_attr(n, "freq_scale", 1.0f)))
+              float_attr(n, "freq_scale", 1.0f),
+              int_attr(n, "rot_dims", 0)))
         return fail("kernel launch failed");
       return true;
     }
@@ -1656,7 +1663,8 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
               buf(n.outputs[0]), buf(n.inputs[0]), rows, heads, head_dim,
               static_cast<std::uint64_t>(int_attr(n, "pos0", 0)),
               float_attr(n, "theta_base", 10000.0f),
-              float_attr(n, "freq_scale", 1.0f)))
+              float_attr(n, "freq_scale", 1.0f),
+              int_attr(n, "rot_dims", 0)))
         return fail("kernel launch failed");
       return true;
     }
@@ -1728,6 +1736,65 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
               int_attr(n, "padding", 0), int_attr(n, "dilation", 1),
               int_attr(n, "groups", 1), s.tf32,
               int_attr(n, "compensated", 0) != 0))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::Conv1dBwd: {
+      if (!arity(3, 1)) return false;
+      const auto x = shape(n.inputs[0]);
+      const auto w = shape(n.inputs[1]);
+      const auto dy = shape(n.inputs[2]);
+      if (!detail::graph_conv1d_bwd(
+              buf(n.outputs[0]), buf(n.inputs[0]), buf(n.inputs[1]),
+              buf(n.inputs[2]), x[0], x[1], x[2], w[0], w[2], dy[2],
+              int_attr(n, "stride", 1), int_attr(n, "padding", 0),
+              int_attr(n, "dilation", 1), int_attr(n, "groups", 1)))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::L2NormBwd: {
+      if (!arity(2, 1)) return false;
+      const auto in = shape(n.inputs[0]);
+      auto axis = int_attr(n, "axis", -1);
+      if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+      const std::int64_t inner =
+          row_major_strides(in)[static_cast<std::size_t>(axis)];
+      if (!detail::graph_l2norm_bwd(buf(n.outputs[0]), buf(n.inputs[0]),
+                                    buf(n.inputs[1]), numel(n.inputs[0]) /
+                                                               (in[axis] * inner),
+                                    in[axis], inner,
+                                    float_attr(n, "epsilon", 1e-12f)))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::GdnRecurrence: {
+      if (!arity(7, 1)) return false;
+      const auto qn = shape(n.inputs[0]);
+      const auto v = shape(n.inputs[2]);
+      const std::int64_t hk = int_attr(n, "key_heads", 0);
+      const std::int64_t hv = int_attr(n, "value_heads", 0);
+      const std::int64_t dk = int_attr(n, "key_dim", 0);
+      const std::int64_t dv = int_attr(n, "value_dim", 0);
+      if (!detail::graph_gdn_recurrence(
+              buf(n.outputs[0]), buf(n.inputs[0]), buf(n.inputs[1]),
+              buf(n.inputs[2]), buf(n.inputs[3]), buf(n.inputs[4]),
+              buf(n.inputs[5]), buf(n.inputs[6]), qn[0], hk, hv, dk, dv))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::GdnRecurrenceBwd: {
+      if (!arity(8, 5)) return false;
+      const auto qn = shape(n.inputs[0]);
+      const std::int64_t hk = int_attr(n, "key_heads", 0);
+      const std::int64_t hv = int_attr(n, "value_heads", 0);
+      const std::int64_t dk = int_attr(n, "key_dim", 0);
+      const std::int64_t dv = int_attr(n, "value_dim", 0);
+      if (!detail::graph_gdn_recurrence_bwd(
+              buf(n.outputs[0]), buf(n.outputs[1]), buf(n.outputs[2]),
+              buf(n.outputs[3]), buf(n.outputs[4]), buf(n.inputs[0]),
+              buf(n.inputs[1]), buf(n.inputs[2]), buf(n.inputs[3]),
+              buf(n.inputs[4]), buf(n.inputs[5]), buf(n.inputs[6]),
+              buf(n.inputs[7]), qn[0], hk, hv, dk, dv, s.gdn_scratch))
         return fail("kernel launch failed");
       return true;
     }
@@ -2161,6 +2228,9 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
     if (head_dim <= 0) return fail("`head_dim` is missing");
     if (x.empty() || x.back() % head_dim != 0)
       return fail("`head_dim` does not divide the last dimension");
+    const std::int64_t rot_dims = int_attr(n, "rot_dims", 0);
+    if (rot_dims < 0 || rot_dims > head_dim || (rot_dims != 0 && rot_dims % 2))
+      return fail("`rot_dims` must be even, non-negative and <= head_dim");
     return true;
   };
 
@@ -2729,6 +2799,119 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
                ? true
                : fail("l2_normalize operates on float32");
   }
+  case OpKind::Conv1dBwd: {
+    if (!arity(3, 1)) return false;
+    const auto& x = shape(n.inputs[0]);
+    const auto& w = shape(n.inputs[1]);
+    const auto& dy = shape(n.inputs[2]);
+    if (x.size() != 3 || w.size() != 3 || dy.size() != 3)
+      return fail("conv1d_bwd expects x/w/dY with rank 3");
+    const std::int64_t stride = int_attr(n, "stride", 1);
+    const std::int64_t padding = int_attr(n, "padding", 0);
+    const std::int64_t dilation = int_attr(n, "dilation", 1);
+    const std::int64_t groups = int_attr(n, "groups", 1);
+    if (stride <= 0 || dilation <= 0 || groups <= 0 || padding < 0)
+      return fail("conv1d_bwd stride/dilation/groups must be positive");
+    if (w[0] % groups != 0 || x[1] % groups != 0 || w[1] * groups != x[1])
+      return fail("conv1d_bwd groups do not divide the channels");
+    if (dy[0] != x[0] || dy[1] != w[0])
+      return fail("conv1d_bwd dY batch/channel mismatch");
+    if (shape(n.outputs[0]) != x)
+      return fail("conv1d_bwd result must have the input shape");
+    if (dtype(n.inputs[0]) != sx::DType::Float32 ||
+        dtype(n.inputs[1]) != sx::DType::Float32 ||
+        dtype(n.inputs[2]) != sx::DType::Float32 ||
+        dtype(n.outputs[0]) != sx::DType::Float32)
+      return fail("conv1d_bwd operates on float32");
+    return true;
+  }
+  case OpKind::L2NormBwd: {
+    if (!arity(2, 1)) return false;
+    const auto& in = shape(n.inputs[0]);
+    if (in.empty()) return fail("l2norm_bwd expects a non-scalar input");
+    auto axis = int_attr(n, "axis", -1);
+    if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+    if (axis < 0 || static_cast<std::size_t>(axis) >= in.size())
+      return fail("`axis` out of range");
+    if (shape(n.inputs[1]) != in || shape(n.outputs[0]) != in)
+      return fail("l2norm_bwd keeps the shape");
+    if (float_attr(n, "epsilon", 1e-12f) < 0.0f)
+      return fail("`epsilon` must be non-negative");
+    if (dtype(n.inputs[0]) != sx::DType::Float32 ||
+        dtype(n.inputs[1]) != sx::DType::Float32 ||
+        dtype(n.outputs[0]) != sx::DType::Float32)
+      return fail("l2norm_bwd operates on float32");
+    return true;
+  }
+  case OpKind::GdnRecurrence: {
+    if (!arity(7, 1)) return false;
+    const auto& qn = shape(n.inputs[0]);
+    const auto& kn = shape(n.inputs[1]);
+    const auto& v = shape(n.inputs[2]);
+    const auto& br = shape(n.inputs[3]);
+    const auto& ar = shape(n.inputs[4]);
+    const auto& al = shape(n.inputs[5]);
+    const auto& db = shape(n.inputs[6]);
+    const auto& out = shape(n.outputs[0]);
+    const std::int64_t hk = int_attr(n, "key_heads", 0);
+    const std::int64_t hv = int_attr(n, "value_heads", 0);
+    const std::int64_t dk = int_attr(n, "key_dim", 0);
+    const std::int64_t dv = int_attr(n, "value_dim", 0);
+    if (hk <= 0 || hv <= 0 || dk <= 0 || dv <= 0 || hv % hk != 0)
+      return fail("gdn_recurrence head attributes are invalid");
+    if (qn.size() != 2 || kn.size() != 2 || v.size() != 2 || br.size() != 2 ||
+        ar.size() != 2 || al.size() != 1 || db.size() != 1 || out.size() != 2)
+      return fail("gdn_recurrence rank mismatch");
+    const std::int64_t T = qn[0];
+    if (T <= 0 || qn[1] != hk * dk || kn[0] != T || kn[1] != hk * dk ||
+        v[0] != T || v[1] != hv * dv || br[0] != T || br[1] != hv ||
+        ar[0] != T || ar[1] != hv || al[0] != hv || db[0] != hv ||
+        out[0] != T || out[1] != hv * dv)
+      return fail("gdn_recurrence shape mismatch");
+    for (TensorId id : n.inputs)
+      if (dtype(id) != sx::DType::Float32)
+        return fail("gdn_recurrence operates on float32");
+    return dtype(n.outputs[0]) == sx::DType::Float32
+               ? true
+               : fail("gdn_recurrence operates on float32");
+  }
+  case OpKind::GdnRecurrenceBwd: {
+    if (!arity(8, 5)) return false;
+    const auto& qn = shape(n.inputs[0]);
+    const auto& kn = shape(n.inputs[1]);
+    const auto& v = shape(n.inputs[2]);
+    const auto& br = shape(n.inputs[3]);
+    const auto& ar = shape(n.inputs[4]);
+    const auto& al = shape(n.inputs[5]);
+    const auto& db = shape(n.inputs[6]);
+    const auto& dO = shape(n.inputs[7]);
+    const std::int64_t hk = int_attr(n, "key_heads", 0);
+    const std::int64_t hv = int_attr(n, "value_heads", 0);
+    const std::int64_t dk = int_attr(n, "key_dim", 0);
+    const std::int64_t dv = int_attr(n, "value_dim", 0);
+    if (hk <= 0 || hv <= 0 || dk <= 0 || dv <= 0 || hv % hk != 0)
+      return fail("gdn_recurrence_bwd head attributes are invalid");
+    if (qn.size() != 2 || kn.size() != 2 || v.size() != 2 || br.size() != 2 ||
+        ar.size() != 2 || al.size() != 1 || db.size() != 1 || dO.size() != 2)
+      return fail("gdn_recurrence_bwd rank mismatch");
+    const std::int64_t T = qn[0];
+    if (T <= 0 || qn[1] != hk * dk || kn[0] != T || kn[1] != hk * dk ||
+        v[0] != T || v[1] != hv * dv || br[0] != T || br[1] != hv ||
+        ar[0] != T || ar[1] != hv || al[0] != hv || db[0] != hv ||
+        dO[0] != T || dO[1] != hv * dv)
+      return fail("gdn_recurrence_bwd shape mismatch");
+    if (shape(n.outputs[0]) != qn || shape(n.outputs[1]) != kn ||
+        shape(n.outputs[2]) != v || shape(n.outputs[3]) != br ||
+        shape(n.outputs[4]) != ar)
+      return fail("gdn_recurrence_bwd result shape mismatch");
+    for (TensorId id : n.inputs)
+      if (dtype(id) != sx::DType::Float32)
+        return fail("gdn_recurrence_bwd operates on float32");
+    for (TensorId id : n.outputs)
+      if (dtype(id) != sx::DType::Float32)
+        return fail("gdn_recurrence_bwd operates on float32");
+    return true;
+  }
   case OpKind::Sin:
   case OpKind::Cos:
   case OpKind::Tanh:
@@ -2933,12 +3116,12 @@ bool execute_nodes(const Graph& graph,
                    const std::vector<sx::DType>& storage,
                    std::uint64_t ce_scratch, std::uint64_t lm_scratch,
                    std::uint64_t lm_row_loss_off,
-                   std::uint64_t lm_logits_off, bool capture_enabled,
-                   bool inference, bool training_tf32, bool* capture_failed,
-                   void** graph_exec, std::string* captured_key,
-                   std::string* error) {
+                   std::uint64_t lm_logits_off, std::uint64_t gdn_scratch,
+                   bool capture_enabled, bool inference, bool training_tf32,
+                   bool* capture_failed, void** graph_exec,
+                   std::string* captured_key, std::string* error) {
   const NodeContext ctx{graph, buffers, storage, ce_scratch, lm_scratch,
-                        lm_row_loss_off, lm_logits_off, inference,
+                        lm_row_loss_off, lm_logits_off, gdn_scratch, inference,
                         inference ? tf32_fidelity() : training_tf32};
   auto launch_all = [&]() {
     for (const GraphNodeDesc& n : graph.nodes) {
@@ -3450,6 +3633,32 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
     if (s.lm_scratch == 0)
       return std::unexpected("cannot allocate the LM-head loss scratch");
   }
+  // Gated DeltaNet backward workspace, sized for the largest recurrence node.
+  std::uint64_t gdn_need = 0;
+  for (const GraphNodeDesc& n : g.nodes) {
+    if (n.op != OpKind::GdnRecurrenceBwd || n.inputs.size() < 3) continue;
+    const auto& qn = g.tensors[n.inputs[0].value].shape;
+    const auto& v = g.tensors[n.inputs[2].value].shape;
+    if (qn.size() != 2 || v.size() != 2) continue;
+    const std::int64_t T = qn[0];
+    const std::int64_t hv = int_attr(n, "value_heads", 0);
+    const std::int64_t dk = int_attr(n, "key_dim", 0);
+    const std::int64_t dv = int_attr(n, "value_dim", 0);
+    if (T <= 0 || hv <= 0 || dk <= 0 || dv <= 0) continue;
+    const std::uint64_t sd = static_cast<std::uint64_t>(dk) *
+                             static_cast<std::uint64_t>(dv);
+    const std::uint64_t nchunks =
+        static_cast<std::uint64_t>((T + 15) / 16);
+    const std::uint64_t elems =
+        static_cast<std::uint64_t>(hv) * (sd + 16 * sd + nchunks * sd);
+    gdn_need = std::max(gdn_need, elems * sizeof(float));
+  }
+  if (gdn_need > 0) {
+    s.gdn_bytes = gdn_need;
+    s.gdn_scratch = detail::dev_alloc(s.gdn_bytes);
+    if (s.gdn_scratch == 0)
+      return std::unexpected("cannot allocate the Gated DeltaNet scratch");
+  }
   // A few backward kernels take row scratch from the planner's device pool,
   // whose first acquire for a size is a cudaMalloc. A captured step may not
   // allocate, so every size those kernels will ask for is warmed here (the
@@ -3659,7 +3868,8 @@ bool DeviceGraph::run(const std::byte* const* input_data,
 
   if (!execute_nodes(s.graph, s.buffers, s.storage, s.ce_scratch,
                      s.lm_scratch, s.lm_row_loss_off, s.lm_logits_off,
-                     s.capture_enabled, s.mode == Mode::Inference,
+                     s.gdn_scratch, s.capture_enabled,
+                     s.mode == Mode::Inference,
                      s.precision == Precision::Tf32, &s.capture_failed,
                      &s.graph_exec, &s.captured_key, error))
     return false;
@@ -3821,7 +4031,8 @@ bool DeviceGraph::run_resident(
 
   if (!execute_nodes(s.graph, s.buffers, s.storage, s.ce_scratch,
                      s.lm_scratch, s.lm_row_loss_off, s.lm_logits_off,
-                     s.capture_enabled, s.mode == Mode::Inference,
+                     s.gdn_scratch, s.capture_enabled,
+                     s.mode == Mode::Inference,
                      s.precision == Precision::Tf32, &s.capture_failed,
                      &s.graph_exec, &s.captured_key, error))
     return false;

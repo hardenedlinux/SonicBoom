@@ -269,28 +269,38 @@ __global__ void rmsnorm_bwd_dw_kernel(const float* __restrict__ x,
 
 // --- RoPE backward ----------------------------------------------------------
 
-// One thread per (row, head, pair).
+// One thread per (row, head, rotated pair) plus the pass-through tail when
+// rot_dims < head_dim.
 __global__ void rope_bwd_kernel(const float* __restrict__ dY,
                                 float* __restrict__ dX, int64_t rows,
                                 int64_t heads, int64_t head_dim,
                                 std::uint64_t pos0, float theta_base,
-                                float freq_scale) {
-  const int64_t half = head_dim / 2;
-  const int64_t total = rows * heads * half;
+                                float freq_scale, int64_t rot_dims) {
+  const int64_t dims = rot_dims > 0 ? rot_dims : head_dim;
+  const int64_t half = dims / 2;
+  const int64_t tail = head_dim - dims;
+  const int64_t per = half + tail;
+  const int64_t total = rows * heads * per;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
   const double log_theta = log(static_cast<double>(theta_base));
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x +
                      threadIdx.x;
        idx < total; idx += stride) {
-    const int64_t i = idx % half;
-    const int64_t h = (idx / half) % heads;
-    const int64_t r = idx / (half * heads);
+    const int64_t sub = idx % per;
+    const int64_t h = (idx / per) % heads;
+    const int64_t r = idx / (per * heads);
     const int64_t base = (r * heads + h) * head_dim;
+    if (sub >= half) {
+      const int64_t d = dims + (sub - half);
+      dX[base + d] = dY[base + d];
+      continue;
+    }
+    const int64_t i = sub;
     const double pos =
         static_cast<double>(pos0 + static_cast<std::uint64_t>(r));
     const double angle =
         pos * static_cast<double>(freq_scale) *
-        exp(-2.0 * static_cast<double>(i) / static_cast<double>(head_dim) *
+        exp(-2.0 * static_cast<double>(i) / static_cast<double>(dims) *
             log_theta);
     double sn, cs;
     sincos(angle, &sn, &cs);
@@ -446,14 +456,17 @@ bool rmsnorm_bwd_dev(std::uint64_t dX, std::uint64_t dW, std::uint64_t x,
 
 bool rope_bwd_dev(std::uint64_t dX, std::uint64_t dY, std::int64_t rows,
                   std::int64_t heads, std::int64_t head_dim,
-                  std::uint64_t pos0, float theta_base, float freq_scale) {
+                  std::uint64_t pos0, float theta_base, float freq_scale,
+                  std::int64_t rot_dims) {
+  const int64_t dims =
+      (rot_dims > 0 && rot_dims <= head_dim) ? rot_dims : head_dim;
   if (rows <= 0 || heads <= 0 || head_dim <= 0 || head_dim % 2 != 0 ||
-      theta_base <= 0.0f || dX == 0 || dY == 0)
+      dims <= 0 || dims % 2 != 0 || theta_base <= 0.0f || dX == 0 || dY == 0)
     return false;
-  const int64_t total = rows * heads * (head_dim / 2);
+  const int64_t total = rows * heads * (dims / 2 + (head_dim - dims));
   rope_bwd_kernel<<<grid_for(total), kBlock, 0, cur_stream()>>>(
       reinterpret_cast<const float*>(dY), reinterpret_cast<float*>(dX), rows,
-      heads, head_dim, pos0, theta_base, freq_scale);
+      heads, head_dim, pos0, theta_base, freq_scale, dims);
   return ok();
 }
 
@@ -646,9 +659,11 @@ bool rmsnorm_bwd(std::span<const float> x, std::span<const float> w,
 
 bool rope_bwd(std::span<const float> dY, int64_t rows, int64_t heads,
               int64_t head_dim, uint64_t pos0, float theta_base,
-              float freq_scale, std::span<float> dX) {
+              float freq_scale, std::span<float> dX, int64_t rot_dims) {
+  const int64_t dims =
+      (rot_dims > 0 && rot_dims <= head_dim) ? rot_dims : head_dim;
   if (!available() || rows <= 0 || heads <= 0 || head_dim <= 0 ||
-      head_dim % 2 != 0 || theta_base <= 0.0f)
+      head_dim % 2 != 0 || dims <= 0 || dims % 2 != 0 || theta_base <= 0.0f)
     return false;
   const auto n = static_cast<std::size_t>(rows * heads * head_dim);
   if (dY.size() != n || dX.size() != n)
@@ -662,7 +677,7 @@ bool rope_bwd(std::span<const float> dY, int64_t rows, int64_t heads,
     return false;
   if (!detail::rope_bwd_dev(reinterpret_cast<std::uint64_t>(dxb.p),
                             reinterpret_cast<std::uint64_t>(dyb.p), rows, heads,
-                            head_dim, pos0, theta_base, freq_scale))
+                            head_dim, pos0, theta_base, freq_scale, dims))
     return false;
   if (cudaStreamSynchronize(cur_stream()) != cudaSuccess)
     return false;

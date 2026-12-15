@@ -750,4 +750,25 @@ def Boom_LmHeadLossOp : Boom_Op<"lm_head_loss",
 def Boom_LmHeadLossBwdOp : Boom_Op<"lm_head_loss_bwd",
     "adjoint of the chunked LM-head loss">;
 
+// Gated DeltaNet (Qwen3.5) training vocabulary (Round 32).
+// conv1d_bwd: the input adjoint of the causal depthwise conv1d. Operands
+// [x, w, dY]; result [dX] with x's shape; stride/padding/dilation/groups ride
+// on node_attrs. The weight gradient is not produced (LoRA freezes the conv
+// weights).
+def Boom_Conv1dBwdOp : Boom_Op<"conv1d_bwd",
+    "backward of conv1d with respect to its input">;
+// l2norm_bwd: the adjoint of l2_normalize over `axis`. Operands [x, dY];
+// result [dX] with x's shape; `axis` and `epsilon` on node_attrs.
+def Boom_L2NormBwdOp : Boom_Op<"l2norm_bwd",
+    "backward of l2_normalize">;
+// gdn_recurrence: the gated-delta recurrence over a time sequence. Operands
+// [qn, kn, v, beta_raw, a_raw, a_log, dt_bias]; result [o]; key_heads,
+// value_heads, key_dim and value_dim on node_attrs.
+def Boom_GdnRecurrenceOp : Boom_Op<"gdn_recurrence",
+    "gated delta-rule recurrence">;
+// gdn_recurrence_bwd: its adjoint. Operands [qn, kn, v, beta_raw, a_raw,
+// a_log, dt_bias, dO]; results [dqn, dkn, dv, dbeta_raw, da_raw].
+def Boom_GdnRecurrenceBwdOp : Boom_Op<"gdn_recurrence_bwd",
+    "backward of the gated delta-rule recurrence">;
+
 #endif // SONICBOOM_COMPILER_BOOMOPS_TD

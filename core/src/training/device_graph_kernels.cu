@@ -1646,10 +1646,412 @@ bool launch_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
 }
 }  // namespace
 
+
+// --- Gated DeltaNet (Qwen3.5) training kernels (Round 32) --------------------
+//
+// Forward: one block per value head, thread j owns state column j of the
+// [key_dim, value_dim] state; the state lives in dynamic shared memory and no
+// block synchronization is needed because each thread touches only its own
+// column. Backward recomputes the forward trajectory chunk by chunk from
+// checkpoints stored in caller scratch, then walks each chunk backwards.
+// Reductions across the value dimension use a fixed warp-shuffle tree and a
+// fixed warp-order combine in shared memory (no atomics), so repeated runs
+// produce identical results.
+
+constexpr std::int64_t kGdnChunk = 16;
+constexpr int kGdnMaxWarps = 32;
+
+__device__ __forceinline__ double gdn_sigmoid_dev(double z) {
+  return 1.0 / (1.0 + exp(-z));
+}
+__device__ __forceinline__ double gdn_softplus_dev(double z) {
+  return z > 20.0 ? z : log1p(exp(z));
+}
+
+// Reduce nv (<=3) per-thread values across the whole block. The two parity
+// slots alternate so one __syncthreads per call suffices: a call writes the
+// other parity's slot and syncs before any thread reads it, and the next call
+// cannot overwrite a slot until every thread has passed that sync.
+__device__ __forceinline__ void gdn_block_reduce(float* vals, int nv,
+                                                  float* red, int& parity,
+                                                  int nwarps) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int base = (parity & 1) * 3 * kGdnMaxWarps;
+  for (int v = 0; v < nv; ++v) {
+    float x = vals[v];
+    x += __shfl_down_sync(0xffffffffu, x, 16);
+    x += __shfl_down_sync(0xffffffffu, x, 8);
+    x += __shfl_down_sync(0xffffffffu, x, 4);
+    x += __shfl_down_sync(0xffffffffu, x, 2);
+    x += __shfl_down_sync(0xffffffffu, x, 1);
+    if (lane == 0) red[base + v * kGdnMaxWarps + warp] = x;
+  }
+  __syncthreads();
+  for (int v = 0; v < nv; ++v) {
+    float sum = 0.0f;
+    for (int w = 0; w < nwarps; ++w) sum += red[base + v * kGdnMaxWarps + w];
+    vals[v] = sum;
+  }
+  parity ^= 1;
+}
+
+__global__ void gdn_recurrence_kernel(
+    const float* __restrict__ qn, const float* __restrict__ kn,
+    const float* __restrict__ v, const float* __restrict__ beta_raw,
+    const float* __restrict__ a_raw, const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias, float* __restrict__ o, std::int64_t T,
+    std::int64_t hk, std::int64_t hv, std::int64_t dk, std::int64_t dvals,
+    double scale) {
+  extern __shared__ float sh[];
+  const std::int64_t h = blockIdx.x;
+  const std::int64_t j = threadIdx.x;
+  if (j >= dvals) return;
+  const std::int64_t repeat = hv / hk;
+  const std::int64_t kh = h / repeat;
+  const std::int64_t kh_off = kh * dk;
+  const std::int64_t h_off = h * dvals;
+  for (std::int64_t i = 0; i < dk; ++i) sh[i * dvals + j] = 0.0f;
+  const double alog = exp(static_cast<double>(a_log[h]));
+  const double dtb = static_cast<double>(dt_bias[h]);
+  for (std::int64_t t = 0; t < T; ++t) {
+    const double beta =
+        gdn_sigmoid_dev(static_cast<double>(beta_raw[t * hv + h]));
+    const double z = static_cast<double>(a_raw[t * hv + h]) + dtb;
+    const double decay = exp(-alog * gdn_softplus_dev(z));
+    const float* qrow = qn + (t * hk * dk + kh_off);
+    const float* krow = kn + (t * hk * dk + kh_off);
+    double kv = 0.0;
+    for (std::int64_t i = 0; i < dk; ++i) {
+      const double sd =
+          static_cast<double>(sh[i * dvals + j]) * decay;
+      sh[i * dvals + j] = static_cast<float>(sd);
+      kv += sd * static_cast<double>(krow[i]);
+    }
+    const double vj =
+        static_cast<double>(v[t * hv * dvals + h_off + j]);
+    const double delta = (vj - kv) * beta;
+    double acc = 0.0;
+    for (std::int64_t i = 0; i < dk; ++i) {
+      const double sn = static_cast<double>(sh[i * dvals + j]) +
+                        static_cast<double>(krow[i]) * delta;
+      sh[i * dvals + j] = static_cast<float>(sn);
+      acc += sn * static_cast<double>(qrow[i]) * scale;
+    }
+    o[t * hv * dvals + h_off + j] = static_cast<float>(acc);
+  }
+}
+
+__global__ void gdn_recurrence_bwd_kernel(
+    const float* __restrict__ qn, const float* __restrict__ kn,
+    const float* __restrict__ v, const float* __restrict__ beta_raw,
+    const float* __restrict__ a_raw, const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias, const float* __restrict__ dO,
+    float* __restrict__ dqn, float* __restrict__ dkn,
+    float* __restrict__ dv_out, float* __restrict__ dbeta_out,
+    float* __restrict__ da_out, float* __restrict__ scratch, std::int64_t T,
+    std::int64_t hk, std::int64_t hv, std::int64_t dk, std::int64_t dvals,
+    double scale) {
+  extern __shared__ float sh[];
+  __shared__ float red[2 * 3 * kGdnMaxWarps];
+  const std::int64_t h = blockIdx.x;
+  const std::int64_t j = threadIdx.x;
+  const bool active = j < dvals;
+  const int nwarps = static_cast<int>((blockDim.x + 31) >> 5);
+  int parity = 0;
+  const std::int64_t repeat = hv / hk;
+  const std::int64_t kh = h / repeat;
+  const std::int64_t kh_off = kh * dk;
+  const std::int64_t h_off = h * dvals;
+  const std::int64_t sd = dk * dvals;
+  const std::int64_t nchunks = (T + kGdnChunk - 1) / kGdnChunk;
+  const std::int64_t carry_elems = hv * sd;
+  const std::int64_t ws_elems = hv * kGdnChunk * sd;
+  float* head_carry = scratch + h * sd;
+  float* head_ws = scratch + carry_elems + h * kGdnChunk * sd;
+  float* head_ckpt = scratch + carry_elems + ws_elems + h * nchunks * sd;
+  const double alog = exp(static_cast<double>(a_log[h]));
+  const double dtb = static_cast<double>(dt_bias[h]);
+  if (active) {
+    for (std::int64_t i = 0; i < dk; ++i) {
+      sh[i * dvals + j] = 0.0f;
+      head_carry[i * dvals + j] = 0.0f;
+    }
+  }
+  // Phase 1: forward sweep, checkpointing each chunk's starting state.
+  for (std::int64_t c = 0; c < nchunks; ++c) {
+    const std::int64_t t0 = c * kGdnChunk;
+    const std::int64_t len = (T - t0) < kGdnChunk ? (T - t0) : kGdnChunk;
+    if (active) {
+      for (std::int64_t i = 0; i < dk; ++i)
+        head_ckpt[c * sd + i * dvals + j] = sh[i * dvals + j];
+      for (std::int64_t r = 0; r < len; ++r) {
+        const std::int64_t t = t0 + r;
+        const double beta =
+            gdn_sigmoid_dev(static_cast<double>(beta_raw[t * hv + h]));
+        const double z = static_cast<double>(a_raw[t * hv + h]) + dtb;
+        const double decay = exp(-alog * gdn_softplus_dev(z));
+        const float* krow = kn + (t * hk * dk + kh_off);
+        double kv = 0.0;
+        for (std::int64_t i = 0; i < dk; ++i) {
+          const double s = static_cast<double>(sh[i * dvals + j]) * decay;
+          sh[i * dvals + j] = static_cast<float>(s);
+          kv += s * static_cast<double>(krow[i]);
+        }
+        const double vj =
+            static_cast<double>(v[t * hv * dvals + h_off + j]);
+        const double delta = (vj - kv) * beta;
+        for (std::int64_t i = 0; i < dk; ++i) {
+          const double s = static_cast<double>(sh[i * dvals + j]) +
+                           static_cast<double>(krow[i]) * delta;
+          sh[i * dvals + j] = static_cast<float>(s);
+        }
+      }
+    }
+  }
+  // Phase 2: chunks in reverse.
+  for (std::int64_t c = nchunks - 1; c >= 0; --c) {
+    const std::int64_t t0 = c * kGdnChunk;
+    const std::int64_t len = (T - t0) < kGdnChunk ? (T - t0) : kGdnChunk;
+    if (active) {
+      for (std::int64_t i = 0; i < dk; ++i)
+        sh[i * dvals + j] = head_ckpt[c * sd + i * dvals + j];
+      for (std::int64_t r = 0; r < len; ++r) {
+        const std::int64_t t = t0 + r;
+        for (std::int64_t i = 0; i < dk; ++i)
+          head_ws[r * sd + i * dvals + j] = sh[i * dvals + j];
+        const double beta =
+            gdn_sigmoid_dev(static_cast<double>(beta_raw[t * hv + h]));
+        const double z = static_cast<double>(a_raw[t * hv + h]) + dtb;
+        const double decay = exp(-alog * gdn_softplus_dev(z));
+        const float* krow = kn + (t * hk * dk + kh_off);
+        double kv = 0.0;
+        for (std::int64_t i = 0; i < dk; ++i) {
+          const double s = static_cast<double>(sh[i * dvals + j]) * decay;
+          sh[i * dvals + j] = static_cast<float>(s);
+          kv += s * static_cast<double>(krow[i]);
+        }
+        const double vj =
+            static_cast<double>(v[t * hv * dvals + h_off + j]);
+        const double delta = (vj - kv) * beta;
+        for (std::int64_t i = 0; i < dk; ++i) {
+          const double s = static_cast<double>(sh[i * dvals + j]) +
+                           static_cast<double>(krow[i]) * delta;
+          sh[i * dvals + j] = static_cast<float>(s);
+        }
+      }
+    }
+    for (std::int64_t r = len - 1; r >= 0; --r) {
+      const std::int64_t t = t0 + r;
+      if (active) {
+        for (std::int64_t i = 0; i < dk; ++i)
+          sh[i * dvals + j] = head_ws[r * sd + i * dvals + j];
+      }
+      const double beta =
+          gdn_sigmoid_dev(static_cast<double>(beta_raw[t * hv + h]));
+      const double z = static_cast<double>(a_raw[t * hv + h]) + dtb;
+      const double sigz = gdn_sigmoid_dev(z);
+      const double decay = exp(-alog * gdn_softplus_dev(z));
+      const float* qrow = qn + (t * hk * dk + kh_off);
+      const float* krow = kn + (t * hk * dk + kh_off);
+      double vj = 0.0;
+      double do_j = 0.0;
+      if (active) {
+        vj = static_cast<double>(v[t * hv * dvals + h_off + j]);
+        do_j = static_cast<double>(dO[t * hv * dvals + h_off + j]);
+      }
+      // kv and delta for this step.
+      double kv = 0.0;
+      if (active) {
+        for (std::int64_t i = 0; i < dk; ++i) {
+          const double s_d =
+              static_cast<double>(sh[i * dvals + j]) * decay;
+          kv += s_d * static_cast<double>(krow[i]);
+        }
+      }
+      const double delta = active ? (vj - kv) * beta : 0.0;
+      // Pass A: qn gradient, first half of kn gradient, delta gradient.
+      double ddelta = 0.0;
+      for (std::int64_t i = 0; i < dk; ++i) {
+        float vals[2] = {0.0f, 0.0f};
+        double dsn = 0.0;
+        if (active) {
+          const double sp = static_cast<double>(sh[i * dvals + j]);
+          const double s_d = sp * decay;
+          const double kn_i = static_cast<double>(krow[i]);
+          const double s_new = s_d + kn_i * delta;
+          const double qeff = static_cast<double>(qrow[i]) * scale;
+          dsn = static_cast<double>(head_carry[i * dvals + j]) + qeff * do_j;
+          vals[0] = static_cast<float>(s_new * do_j);
+          vals[1] = static_cast<float>(dsn * delta);
+          ddelta += dsn * kn_i;
+        }
+        gdn_block_reduce(vals, 2, red, parity, nwarps);
+        if (j == 0) {
+          dqn[(t * hk + kh) * dk + i] =
+              static_cast<float>(scale * static_cast<double>(vals[0]));
+          dkn[(t * hk + kh) * dk + i] = vals[1];
+        }
+      }
+      double d_kv = 0.0;
+      float vb = 0.0f;
+      if (active) {
+        dv_out[t * hv * dvals + h_off + j] =
+            static_cast<float>(beta * ddelta);
+        d_kv = -beta * ddelta;
+        vb = static_cast<float>(ddelta * (vj - kv));
+      }
+      gdn_block_reduce(&vb, 1, red, parity, nwarps);
+      if (j == 0) {
+        dbeta_out[t * hv + h] =
+            static_cast<float>(static_cast<double>(vb) * beta * (1.0 - beta));
+      }
+      // Pass B: second half of kn gradient, carry update, decay gradient.
+      double d_decay_acc = 0.0;
+      for (std::int64_t i = 0; i < dk; ++i) {
+        float vals[1] = {0.0f};
+        if (active) {
+          const double sp = static_cast<double>(sh[i * dvals + j]);
+          const double s_d = sp * decay;
+          const double kn_i = static_cast<double>(krow[i]);
+          const double qeff = static_cast<double>(qrow[i]) * scale;
+          const double dsn =
+              static_cast<double>(head_carry[i * dvals + j]) + qeff * do_j;
+          const double dsd = dsn + kn_i * d_kv;
+          head_carry[i * dvals + j] = static_cast<float>(dsd * decay);
+          vals[0] = static_cast<float>(s_d * d_kv);
+          d_decay_acc += dsd * sp;
+        }
+        gdn_block_reduce(vals, 1, red, parity, nwarps);
+        if (j == 0) dkn[(t * hk + kh) * dk + i] += vals[0];
+      }
+      float vd = static_cast<float>(d_decay_acc);
+      gdn_block_reduce(&vd, 1, red, parity, nwarps);
+      if (j == 0) {
+        da_out[t * hv + h] = static_cast<float>(
+            -alog * sigz * static_cast<double>(vd) * decay);
+      }
+    }
+  }
+}
+
+static int gdn_max_dyn_smem = 0;
+
+static void gdn_shared_init() {
+  int optin = 0;
+  if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                             0) != cudaSuccess ||
+      optin <= 0)
+    optin = 48 * 1024;
+  int maxdyn = optin > 2048 ? optin - 1024 : optin;
+  const bool okf =
+      cudaFuncSetAttribute(gdn_recurrence_kernel,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           maxdyn) == cudaSuccess;
+  const bool okb =
+      cudaFuncSetAttribute(gdn_recurrence_bwd_kernel,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           maxdyn) == cudaSuccess;
+  gdn_max_dyn_smem = (okf && okb) ? maxdyn : 48 * 1024;
+}
+
+// conv1d_bwd: one thread per dx element; double accumulation, fixed order.
+__global__ void conv1d_bwd_kernel(const float* __restrict__ w,
+                                  const float* __restrict__ dY,
+                                  float* __restrict__ dX, std::int64_t B,
+                                  std::int64_t C, std::int64_t L,
+                                  std::int64_t O, std::int64_t K,
+                                  std::int64_t Lout, std::int64_t stride,
+                                  std::int64_t padding, std::int64_t dilation,
+                                  std::int64_t cpg, std::int64_t og) {
+  const std::int64_t total = B * C * L;
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t idx =
+           static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += step) {
+    const std::int64_t l = idx % L;
+    const std::int64_t c = (idx / L) % C;
+    const std::int64_t b = idx / (L * C);
+    const std::int64_t g = c / cpg;
+    const std::int64_t cin = c - g * cpg;
+    double sum = 0.0;
+    for (std::int64_t o = g * og; o < (g + 1) * og; ++o) {
+      const float* wp = w + (o * cpg + cin) * K;
+      const float* gyp = dY + (b * O + o) * Lout;
+      for (std::int64_t k = 0; k < K; ++k) {
+        const std::int64_t num = l + padding - k * dilation;
+        if (num < 0 || (num % stride) != 0) continue;
+        const std::int64_t j = num / stride;
+        if (j < 0 || j >= Lout) continue;
+        sum += static_cast<double>(gyp[j]) * static_cast<double>(wp[k]);
+      }
+    }
+    dX[(b * C + c) * L + l] = static_cast<float>(sum);
+  }
+}
+
+// l2norm_bwd: one warp per vector; fixed shuffle tree over 32 lanes.
+__global__ void l2norm_bwd_kernel(const float* __restrict__ x,
+                                  const float* __restrict__ dY,
+                                  float* __restrict__ dX, std::int64_t nvec,
+                                  std::int64_t dim, std::int64_t inner,
+                                  float eps) {
+  const int lane = threadIdx.x & 31;
+  const int warps_per_block = (blockDim.x >> 5);
+  const std::int64_t warp_id =
+      static_cast<std::int64_t>(blockIdx.x) * warps_per_block +
+      (threadIdx.x >> 5);
+  const std::int64_t stride_warps =
+      static_cast<std::int64_t>(gridDim.x) * warps_per_block;
+  const double deps = eps > 0.0f ? static_cast<double>(eps) : 0.0;
+  for (std::int64_t v = warp_id; v < nvec; v += stride_warps) {
+    const std::int64_t o = v / inner;
+    const std::int64_t i = v - o * inner;
+    const std::int64_t base = o * dim * inner + i;
+    double ss = 0.0;
+    for (std::int64_t k = lane; k < dim; k += 32) {
+      const double xv = static_cast<double>(x[base + k * inner]);
+      ss += xv * xv;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      ss += __shfl_down_sync(0xffffffffu, ss, off);
+    ss = __shfl_sync(0xffffffffu, ss, 0);
+    const double nrm = sqrt(ss);
+    const bool above = nrm > deps && nrm > 0.0;
+    double dot = 0.0;
+    if (above) {
+      for (std::int64_t k = lane; k < dim; k += 32) {
+        const double xv = static_cast<double>(x[base + k * inner]);
+        const double gv = static_cast<double>(dY[base + k * inner]);
+        dot += gv * (xv / nrm);
+      }
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1)
+        dot += __shfl_down_sync(0xffffffffu, dot, off);
+      dot = __shfl_sync(0xffffffffu, dot, 0);
+    }
+    for (std::int64_t k = lane; k < dim; k += 32) {
+      const double gv = static_cast<double>(dY[base + k * inner]);
+      double dxv;
+      if (above) {
+        const double xv = static_cast<double>(x[base + k * inner]);
+        const double y = xv / nrm;
+        dxv = (gv - y * dot) / nrm;
+      } else {
+        const double inv = deps > 0.0 ? 1.0 / deps : 0.0;
+        dxv = gv * inv;
+      }
+      dX[base + k * inner] = static_cast<float>(dxv);
+    }
+  }
+}
+
 void graph_forward_init() {
   tf32::init_gemm_tiles();
   tf32::init_conv_tiles();
   tf32::init_attn_tiles();
+  gdn_shared_init();
 }
 
 bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
@@ -1791,11 +2193,15 @@ bool graph_rms_norm(DevBuf out, DevBuf x, DevBuf w, std::int64_t rows,
 
 bool graph_rope_inplace(DevBuf x, std::int64_t rows, std::int64_t heads,
                         std::int64_t head_dim, std::uint64_t pos0,
-                        float theta_base, float freq_scale) {
+                        float theta_base, float freq_scale,
+                        std::int64_t rot_dims) {
   if (rows <= 0 || heads <= 0 || head_dim <= 0) return false;
+  if (rot_dims < 0 || rot_dims > head_dim || (rot_dims != 0 && rot_dims % 2))
+    return false;
   return ::sonicboom::nn::cuda::rope_neox_heads_batched_dev(
       ptr<float>(x), static_cast<int>(head_dim), static_cast<int>(heads),
-      static_cast<int>(rows), pos0, theta_base, freq_scale, {});
+      static_cast<int>(rows), pos0, theta_base, freq_scale, {},
+      static_cast<std::uint64_t>(rot_dims));
 }
 
 bool graph_silu_mul(DevBuf out, DevBuf g, DevBuf u, std::int64_t n) {
@@ -2352,6 +2758,92 @@ bool graph_l2_normalize(DevBuf out, DevBuf in, std::int64_t numel,
   if (numel == 0) return true;
   l2_normalize_kernel<<<grid_for(numel), kThreads, 0, cur_stream()>>>(
       ptr<float>(out), ptr<const float>(in), numel, dim, inner, eps);
+  return ok();
+}
+
+
+bool graph_conv1d_bwd(DevBuf dX, DevBuf x, DevBuf w, DevBuf dY,
+                      std::int64_t B, std::int64_t C, std::int64_t L,
+                      std::int64_t O, std::int64_t K, std::int64_t Lout,
+                      std::int64_t stride, std::int64_t padding,
+                      std::int64_t dilation, std::int64_t groups) {
+  (void)x;
+  if (B <= 0 || C <= 0 || L <= 0 || O <= 0 || K <= 0 || Lout <= 0 ||
+      stride <= 0 || padding < 0 || dilation <= 0)
+    return false;
+  if (groups <= 0) groups = 1;
+  if (C % groups || O % groups) return false;
+  const std::int64_t cpg = C / groups;
+  const std::int64_t og = O / groups;
+  conv1d_bwd_kernel<<<grid_for(B * C * L), kThreads, 0, cur_stream()>>>(
+      ptr<const float>(w), ptr<const float>(dY), ptr<float>(dX), B, C, L, O, K,
+      Lout, stride, padding, dilation, cpg, og);
+  return ok();
+}
+
+bool graph_l2norm_bwd(DevBuf dX, DevBuf x, DevBuf dY, std::int64_t outer,
+                      std::int64_t dim, std::int64_t inner, float eps) {
+  if (outer <= 0 || dim <= 0 || inner <= 0) return false;
+  const std::int64_t nvec = outer * inner;
+  l2norm_bwd_kernel<<<grid_for(nvec), kThreads, 0, cur_stream()>>>(
+      ptr<const float>(x), ptr<const float>(dY), ptr<float>(dX), nvec, dim,
+      inner, eps);
+  return ok();
+}
+
+bool graph_gdn_recurrence(DevBuf o, DevBuf qn, DevBuf kn, DevBuf v,
+                          DevBuf beta_raw, DevBuf a_raw, DevBuf a_log,
+                          DevBuf dt_bias, std::int64_t T,
+                          std::int64_t key_heads, std::int64_t value_heads,
+                          std::int64_t key_dim, std::int64_t value_dim) {
+  if (T <= 0 || key_heads <= 0 || value_heads <= 0 || key_dim <= 0 ||
+      value_dim <= 0 || value_heads % key_heads != 0)
+    return false;
+  if (gdn_max_dyn_smem == 0) gdn_shared_init();
+  const std::uint64_t smem =
+      static_cast<std::uint64_t>(key_dim * value_dim) * sizeof(float);
+  if (smem > static_cast<std::uint64_t>(gdn_max_dyn_smem)) return false;
+  unsigned threads = static_cast<unsigned>(
+      ((value_dim > 32 ? value_dim : 32) + 31) / 32 * 32);
+  if (threads > 1024) return false;
+  const double scale = 1.0 / std::sqrt(static_cast<double>(key_dim));
+  gdn_recurrence_kernel<<<static_cast<unsigned>(value_heads), threads, smem,
+                          cur_stream()>>>(
+      ptr<const float>(qn), ptr<const float>(kn), ptr<const float>(v),
+      ptr<const float>(beta_raw), ptr<const float>(a_raw),
+      ptr<const float>(a_log), ptr<const float>(dt_bias), ptr<float>(o), T,
+      key_heads, value_heads, key_dim, value_dim, scale);
+  return ok();
+}
+
+bool graph_gdn_recurrence_bwd(DevBuf dqn, DevBuf dkn, DevBuf dv,
+                              DevBuf dbeta_raw, DevBuf da_raw, DevBuf qn,
+                              DevBuf kn, DevBuf v, DevBuf beta_raw,
+                              DevBuf a_raw, DevBuf a_log, DevBuf dt_bias,
+                              DevBuf dO, std::int64_t T,
+                              std::int64_t key_heads,
+                              std::int64_t value_heads, std::int64_t key_dim,
+                              std::int64_t value_dim, DevBuf scratch) {
+  if (T <= 0 || key_heads <= 0 || value_heads <= 0 || key_dim <= 0 ||
+      value_dim <= 0 || key_heads != value_heads || scratch == 0)
+    return false;
+  if (gdn_max_dyn_smem == 0) gdn_shared_init();
+  const std::uint64_t smem =
+      static_cast<std::uint64_t>(key_dim * value_dim) * sizeof(float);
+  if (smem > static_cast<std::uint64_t>(gdn_max_dyn_smem)) return false;
+  unsigned threads = static_cast<unsigned>(
+      ((value_dim > 32 ? value_dim : 32) + 31) / 32 * 32);
+  if (threads > 1024) return false;
+  const double scale = 1.0 / std::sqrt(static_cast<double>(key_dim));
+  gdn_recurrence_bwd_kernel<<<static_cast<unsigned>(value_heads), threads,
+                              smem, cur_stream()>>>(
+      ptr<const float>(qn), ptr<const float>(kn), ptr<const float>(v),
+      ptr<const float>(beta_raw), ptr<const float>(a_raw),
+      ptr<const float>(a_log), ptr<const float>(dt_bias),
+      ptr<const float>(dO), ptr<float>(dqn), ptr<float>(dkn),
+      ptr<float>(dv), ptr<float>(dbeta_raw), ptr<float>(da_raw),
+      ptr<float>(scratch), T, key_heads, value_heads, key_dim, value_dim,
+      scale);
   return ok();
 }
 

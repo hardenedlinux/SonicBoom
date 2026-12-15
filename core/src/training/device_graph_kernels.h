@@ -123,7 +123,8 @@ bool graph_rms_norm(DevBuf out, DevBuf x, DevBuf w, std::int64_t rows,
 // position pos0 + r.
 bool graph_rope_inplace(DevBuf x, std::int64_t rows, std::int64_t heads,
                         std::int64_t head_dim, std::uint64_t pos0,
-                        float theta_base, float freq_scale);
+                        float theta_base, float freq_scale,
+                        std::int64_t rot_dims = 0);
 bool graph_silu_mul(DevBuf out, DevBuf g, DevBuf u, std::int64_t n);
 // out = max(in, 0) elementwise, with the CPU interpreter's rounding-free
 // semantics (a negative zero becomes +0).
@@ -287,6 +288,37 @@ bool graph_elementwise_chain(DevBuf out, const DevBuf* inputs,
 // max(||v||_2, eps).
 bool graph_l2_normalize(DevBuf out, DevBuf in, std::int64_t numel,
                         std::int64_t dim, std::int64_t inner, float eps);
+// Gated DeltaNet training vocabulary (Round 32).
+// conv1d_bwd: input adjoint of conv1d (x [B,C,L], w [O,C/groups,K], dY
+// [B,O,Lout]); writes dX [B,C,L]. The weight gradient is not produced.
+bool graph_conv1d_bwd(DevBuf dX, DevBuf x, DevBuf w, DevBuf dY, std::int64_t B,
+                      std::int64_t C, std::int64_t L, std::int64_t O,
+                      std::int64_t K, std::int64_t Lout, std::int64_t stride,
+                      std::int64_t padding, std::int64_t dilation,
+                      std::int64_t groups);
+// l2norm_bwd: adjoint of l2_normalize over the middle axis of an
+// [outer, dim, inner] view, with the forward's max(||v||, eps) clamp.
+bool graph_l2norm_bwd(DevBuf dX, DevBuf x, DevBuf dY, std::int64_t outer,
+                      std::int64_t dim, std::int64_t inner, float eps);
+// gdn_recurrence: forward gated delta-rule recurrence over T positions.
+bool graph_gdn_recurrence(DevBuf o, DevBuf qn, DevBuf kn, DevBuf v,
+                          DevBuf beta_raw, DevBuf a_raw, DevBuf a_log,
+                          DevBuf dt_bias, std::int64_t T,
+                          std::int64_t key_heads, std::int64_t value_heads,
+                          std::int64_t key_dim, std::int64_t value_dim);
+// gdn_recurrence_bwd: adjoint of gdn_recurrence for key_heads == value_heads.
+// Writes dqn, dkn, dv, dbeta_raw, da_raw. `scratch` holds the per-head carry
+// (value_heads*key_dim*value_dim floats), chunk workspace (value_heads*16*
+// key_dim*value_dim) and checkpoints (value_heads*ceil(T/16)*key_dim*
+// value_dim) in that order.
+bool graph_gdn_recurrence_bwd(DevBuf dqn, DevBuf dkn, DevBuf dv,
+                              DevBuf dbeta_raw, DevBuf da_raw, DevBuf qn,
+                              DevBuf kn, DevBuf v, DevBuf beta_raw,
+                              DevBuf a_raw, DevBuf a_log, DevBuf dt_bias,
+                              DevBuf dO, std::int64_t T,
+                              std::int64_t key_heads,
+                              std::int64_t value_heads, std::int64_t key_dim,
+                              std::int64_t value_dim, DevBuf scratch);
 // Elementwise activations; the kind matches UnaryKind in the implementation.
 enum class UnaryKind : int {
   Sin = 0,

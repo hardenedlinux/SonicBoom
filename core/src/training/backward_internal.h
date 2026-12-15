@@ -48,7 +48,8 @@ bool rmsnorm_bwd_dev(std::uint64_t dX, std::uint64_t dW, std::uint64_t x,
 
 bool rope_bwd_dev(std::uint64_t dX, std::uint64_t dY, std::int64_t rows,
                   std::int64_t heads, std::int64_t head_dim,
-                  std::uint64_t pos0, float theta_base, float freq_scale);
+                  std::uint64_t pos0, float theta_base, float freq_scale,
+                  std::int64_t rot_dims = 0);
 
 bool silu_mul_bwd_dev(std::uint64_t dG, std::uint64_t dU, std::uint64_t g,
                       std::uint64_t u, std::uint64_t dZ, std::int64_t n);

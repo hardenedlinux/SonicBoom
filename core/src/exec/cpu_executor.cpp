@@ -1250,7 +1250,62 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
         f32c(n.inputs[0]), rows, heads, head_dim,
         static_cast<std::uint64_t>(int_attr(n, "pos0", 0)),
         float_attr(n, "theta_base", 10000.0f),
-        float_attr(n, "freq_scale", 1.0f), f32(n.outputs[0]));
+        float_attr(n, "freq_scale", 1.0f), f32(n.outputs[0]),
+        int_attr(n, "rot_dims", 0));
+    return true;
+  }
+  case OpKind::Conv1dBwd: {
+    if (!arity(3, 1)) return false;
+    const auto x = shape(n.inputs[0]);
+    const auto w = shape(n.inputs[1]);
+    const auto dy = shape(n.inputs[2]);
+    training::conv1d_bwd_f32(
+        f32c(n.inputs[0]), f32c(n.inputs[1]), f32c(n.inputs[2]), x[0], x[1],
+        x[2], w[0], w[2], int_attr(n, "stride", 1),
+        int_attr(n, "padding", 0), int_attr(n, "dilation", 1),
+        int_attr(n, "groups", 1), dy[2], f32(n.outputs[0]));
+    return true;
+  }
+  case OpKind::L2NormBwd: {
+    if (!arity(2, 1)) return false;
+    const auto in = shape(n.inputs[0]);
+    auto axis = int_attr(n, "axis", -1);
+    if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+    std::int64_t outer = 1, inner = 1;
+    for (std::int64_t d = 0; d < axis; ++d) outer *= in[d];
+    for (std::size_t d = static_cast<std::size_t>(axis) + 1; d < in.size();
+         ++d)
+      inner *= in[d];
+    training::l2norm_bwd_f32(f32c(n.inputs[0]), f32c(n.inputs[1]), outer,
+                             in[axis], inner, float_attr(n, "epsilon", 1e-12f),
+                             f32(n.outputs[0]));
+    return true;
+  }
+  case OpKind::GdnRecurrence: {
+    if (!arity(7, 1)) return false;
+    const auto qn = shape(n.inputs[0]);
+    const auto v = shape(n.inputs[2]);
+    training::gdn_recurrence_f32(
+        f32c(n.inputs[0]), f32c(n.inputs[1]), f32c(n.inputs[2]),
+        f32c(n.inputs[3]), f32c(n.inputs[4]), f32c(n.inputs[5]),
+        f32c(n.inputs[6]), qn[0], int_attr(n, "key_heads", 0),
+        int_attr(n, "value_heads", 0), int_attr(n, "key_dim", 0),
+        v[1] / int_attr(n, "value_heads", 1), f32(n.outputs[0]));
+    return true;
+  }
+  case OpKind::GdnRecurrenceBwd: {
+    if (!arity(8, 5)) return false;
+    const auto qn = shape(n.inputs[0]);
+    const auto v = shape(n.inputs[2]);
+    training::gdn_recurrence_bwd_f32(
+        f32c(n.inputs[0]), f32c(n.inputs[1]), f32c(n.inputs[2]),
+        f32c(n.inputs[3]), f32c(n.inputs[4]), f32c(n.inputs[5]),
+        f32c(n.inputs[6]), f32c(n.inputs[7]), qn[0],
+        int_attr(n, "key_heads", 0), int_attr(n, "value_heads", 0),
+        int_attr(n, "key_dim", 0),
+        v[1] / int_attr(n, "value_heads", 1), f32(n.outputs[0]),
+        f32(n.outputs[1]), f32(n.outputs[2]), f32(n.outputs[3]),
+        f32(n.outputs[4]));
     return true;
   }
   case OpKind::SiluMulBwd: {
@@ -1930,6 +1985,9 @@ bool validate_node(const planner::Graph& g, const GraphNodeDesc& n, std::string*
     if (head_dim <= 0) return fail("`head_dim` is missing");
     if (x.empty() || x.back() % head_dim != 0)
       return fail("`head_dim` does not divide the last dimension");
+    const std::int64_t rot_dims = int_attr(n, "rot_dims", 0);
+    if (rot_dims < 0 || rot_dims > head_dim || (rot_dims != 0 && rot_dims % 2))
+      return fail("`rot_dims` must be even, non-negative and <= head_dim");
     return true;
   }
   case OpKind::SiluMul:
@@ -2363,6 +2421,107 @@ bool validate_node(const planner::Graph& g, const GraphNodeDesc& n, std::string*
     if (float_attr(n, "epsilon", 1e-12f) < 0.0f)
       return fail("`epsilon` must be non-negative");
     return f32_in(n.inputs[0]) && f32_in(n.outputs[0]);
+  }
+  case OpKind::Conv1dBwd: {
+    if (!arity(3, 1)) return false;
+    const auto& x = shape(n.inputs[0]);
+    const auto& w = shape(n.inputs[1]);
+    const auto& dy = shape(n.inputs[2]);
+    if (x.size() != 3 || w.size() != 3 || dy.size() != 3)
+      return fail("conv1d_bwd expects x/w/dY with rank 3");
+    const std::int64_t stride = int_attr(n, "stride", 1);
+    const std::int64_t padding = int_attr(n, "padding", 0);
+    const std::int64_t dilation = int_attr(n, "dilation", 1);
+    const std::int64_t groups = int_attr(n, "groups", 1);
+    if (stride <= 0 || dilation <= 0 || groups <= 0 || padding < 0)
+      return fail("conv1d_bwd stride/dilation/groups must be positive");
+    if (w[0] % groups != 0 || x[1] % groups != 0 || w[1] * groups != x[1])
+      return fail("conv1d_bwd groups do not divide the channels");
+    if (dy[0] != x[0] || dy[1] != w[0])
+      return fail("conv1d_bwd dY batch/channel mismatch");
+    if (shape(n.outputs[0]) != x)
+      return fail("conv1d_bwd result must have the input shape");
+    return f32_in(n.inputs[0]) && f32_in(n.inputs[1]) &&
+           f32_in(n.inputs[2]) && f32_in(n.outputs[0]);
+  }
+  case OpKind::L2NormBwd: {
+    if (!arity(2, 1)) return false;
+    const auto& in = shape(n.inputs[0]);
+    if (in.empty()) return fail("l2norm_bwd expects a non-scalar input");
+    auto axis = int_attr(n, "axis", -1);
+    if (axis < 0) axis += static_cast<std::int64_t>(in.size());
+    if (axis < 0 || static_cast<std::size_t>(axis) >= in.size())
+      return fail("`axis` out of range");
+    if (shape(n.inputs[1]) != in || shape(n.outputs[0]) != in)
+      return fail("l2norm_bwd keeps the shape");
+    if (float_attr(n, "epsilon", 1e-12f) < 0.0f)
+      return fail("`epsilon` must be non-negative");
+    return f32_in(n.inputs[0]) && f32_in(n.inputs[1]) &&
+           f32_in(n.outputs[0]);
+  }
+  case OpKind::GdnRecurrence: {
+    if (!arity(7, 1)) return false;
+    const auto& qn = shape(n.inputs[0]);
+    const auto& kn = shape(n.inputs[1]);
+    const auto& v = shape(n.inputs[2]);
+    const auto& br = shape(n.inputs[3]);
+    const auto& ar = shape(n.inputs[4]);
+    const auto& al = shape(n.inputs[5]);
+    const auto& db = shape(n.inputs[6]);
+    const auto& out = shape(n.outputs[0]);
+    const std::int64_t hk = int_attr(n, "key_heads", 0);
+    const std::int64_t hv = int_attr(n, "value_heads", 0);
+    const std::int64_t dk = int_attr(n, "key_dim", 0);
+    const std::int64_t dv = int_attr(n, "value_dim", 0);
+    if (hk <= 0 || hv <= 0 || dk <= 0 || dv <= 0 || hv % hk != 0)
+      return fail("gdn_recurrence head attributes are invalid");
+    if (qn.size() != 2 || kn.size() != 2 || v.size() != 2 || br.size() != 2 ||
+        ar.size() != 2 || al.size() != 1 || db.size() != 1 || out.size() != 2)
+      return fail("gdn_recurrence rank mismatch");
+    const std::int64_t T = qn[0];
+    if (T <= 0 || qn[1] != hk * dk || kn[0] != T || kn[1] != hk * dk ||
+        v[0] != T || v[1] != hv * dv || br[0] != T || br[1] != hv ||
+        ar[0] != T || ar[1] != hv || al[0] != hv || db[0] != hv ||
+        out[0] != T || out[1] != hv * dv)
+      return fail("gdn_recurrence shape mismatch");
+    for (const auto& in : n.inputs)
+      if (!f32_in(in)) return false;
+    return f32_in(n.outputs[0]);
+  }
+  case OpKind::GdnRecurrenceBwd: {
+    if (!arity(8, 5)) return false;
+    const auto& qn = shape(n.inputs[0]);
+    const auto& kn = shape(n.inputs[1]);
+    const auto& v = shape(n.inputs[2]);
+    const auto& br = shape(n.inputs[3]);
+    const auto& ar = shape(n.inputs[4]);
+    const auto& al = shape(n.inputs[5]);
+    const auto& db = shape(n.inputs[6]);
+    const auto& dO = shape(n.inputs[7]);
+    const std::int64_t hk = int_attr(n, "key_heads", 0);
+    const std::int64_t hv = int_attr(n, "value_heads", 0);
+    const std::int64_t dk = int_attr(n, "key_dim", 0);
+    const std::int64_t dv = int_attr(n, "value_dim", 0);
+    if (hk <= 0 || hv <= 0 || dk <= 0 || dv <= 0 || hv % hk != 0)
+      return fail("gdn_recurrence_bwd head attributes are invalid");
+    if (qn.size() != 2 || kn.size() != 2 || v.size() != 2 || br.size() != 2 ||
+        ar.size() != 2 || al.size() != 1 || db.size() != 1 || dO.size() != 2)
+      return fail("gdn_recurrence_bwd rank mismatch");
+    const std::int64_t T = qn[0];
+    if (T <= 0 || qn[1] != hk * dk || kn[0] != T || kn[1] != hk * dk ||
+        v[0] != T || v[1] != hv * dv || br[0] != T || br[1] != hv ||
+        ar[0] != T || ar[1] != hv || al[0] != hv || db[0] != hv ||
+        dO[0] != T || dO[1] != hv * dv)
+      return fail("gdn_recurrence_bwd shape mismatch");
+    if (shape(n.outputs[0]) != qn || shape(n.outputs[1]) != kn ||
+        shape(n.outputs[2]) != v || shape(n.outputs[3]) != br ||
+        shape(n.outputs[4]) != ar)
+      return fail("gdn_recurrence_bwd result shape mismatch");
+    for (const auto& in : n.inputs)
+      if (!f32_in(in)) return false;
+    for (const auto& out : n.outputs)
+      if (!f32_in(out)) return false;
+    return true;
   }
   case OpKind::Sin:
   case OpKind::Cos:

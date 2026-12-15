@@ -80,10 +80,56 @@ void rmsnorm_bwd_f32(const float* x, const float* w, const float* dY,
                      float* dW);
 
 // The rotation reads no forward activation: the position of a row is
-// `pos0 + row`, so only the upstream gradient is needed.
+// `pos0 + row`, so only the upstream gradient is needed. `rot_dims` rotates
+// only the first `rot_dims` channels of each head (the tail is passed through
+// unchanged); 0 means the full head_dim.
 void rope_bwd_f32(const float* dY, int64_t rows, int64_t heads,
                   int64_t head_dim, uint64_t pos0, float theta_base,
-                  float freq_scale, float* dX);
+                  float freq_scale, float* dX, int64_t rot_dims = 0);
+
+// --- R32: Gated DeltaNet (Qwen3.5) training vocabulary ----------------------
+//
+// conv1d_bwd: input adjoint of the causal depthwise/general conv1d.
+//   x [B,C,L], w [O,C/groups,K], dY [B,O,Lout]; writes dX [B,C,L].
+//   Forward: y[b,o,j] = sum_{c in group(o), k} w[o,c/groups,k] *
+//            x[b,c, j*stride - padding + k*dilation] (zero outside [0,L)).
+//   The weight/bias adjoints are not produced (LoRA freezes them).
+void conv1d_bwd_f32(const float* x, const float* w, const float* dY,
+                    int64_t B, int64_t C, int64_t L, int64_t O, int64_t K,
+                    int64_t stride, int64_t padding, int64_t dilation,
+                    int64_t groups, int64_t Lout, float* dX);
+
+// l2norm_bwd: adjoint of l2_normalize over one axis, with the forward's
+// `denom = max(||v||, eps)` clamp. x/dY/dX are [outer, dim, inner] row-major,
+// normalising along the middle axis.
+void l2norm_bwd_f32(const float* x, const float* dY, int64_t outer,
+                    int64_t dim, int64_t inner, float eps, float* dX);
+
+// gdn_recurrence: the gated delta-rule recurrence over T positions.
+//   qn,kn [T, key_heads*key_dim]; v, o [T, value_heads*value_dim];
+//   beta_raw, a_raw [T, value_heads]; a_log, dt_bias [value_heads].
+//   Per value head h (key head h / (value_heads/key_heads)):
+//     beta = sigmoid(beta_raw[t,h])
+//     g = -exp(a_log[h]) * softplus(a_raw[t,h] + dt_bias[h]), decay = exp(g)
+//     S *= decay; kv = S^T kn; delta = (v - kv)*beta; S += kn delta^T
+//     o = (qn * (1/sqrt(key_dim))) S
+//   S is [key_dim, value_dim], initialised to zero. Double accumulation.
+void gdn_recurrence_f32(const float* qn, const float* kn, const float* v,
+                        const float* beta_raw, const float* a_raw,
+                        const float* a_log, const float* dt_bias, int64_t T,
+                        int64_t key_heads, int64_t value_heads,
+                        int64_t key_dim, int64_t value_dim, float* o);
+
+// gdn_recurrence_bwd: adjoint of gdn_recurrence. Writes dqn [T,hk*dk],
+// dkn [T,hk*dk], dv [T,hv*dv], dbeta_raw [T,hv] and da_raw [T,hv] (all
+// overwritten, accumulated across value heads sharing a key head).
+void gdn_recurrence_bwd_f32(const float* qn, const float* kn, const float* v,
+                            const float* beta_raw, const float* a_raw,
+                            const float* a_log, const float* dt_bias,
+                            const float* dO, int64_t T, int64_t key_heads,
+                            int64_t value_heads, int64_t key_dim,
+                            int64_t value_dim, float* dqn, float* dkn,
+                            float* dv, float* dbeta_raw, float* da_raw);
 
 void silu_mul_bwd_f32(const float* g, const float* u, const float* dZ,
                       int64_t n, float* dG, float* dU);
@@ -118,7 +164,7 @@ bool rmsnorm_bwd(std::span<const float> x, std::span<const float> w,
 
 bool rope_bwd(std::span<const float> dY, int64_t rows, int64_t heads,
               int64_t head_dim, uint64_t pos0, float theta_base,
-              float freq_scale, std::span<float> dX);
+              float freq_scale, std::span<float> dX, int64_t rot_dims = 0);
 
 bool silu_mul_bwd(std::span<const float> g, std::span<const float> u,
                   std::span<const float> dZ, std::span<float> dG,

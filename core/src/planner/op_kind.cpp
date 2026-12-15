@@ -193,6 +193,14 @@ std::optional<OpKind> op_kind_from_name(std::string_view name) noexcept {
     return OpKind::LmHeadLoss;
   if (name == "lm_head_loss_bwd")
     return OpKind::LmHeadLossBwd;
+  if (name == "conv1d_bwd")
+    return OpKind::Conv1dBwd;
+  if (name == "l2norm_bwd")
+    return OpKind::L2NormBwd;
+  if (name == "gdn_recurrence")
+    return OpKind::GdnRecurrence;
+  if (name == "gdn_recurrence_bwd")
+    return OpKind::GdnRecurrenceBwd;
   return std::nullopt;
 }
 
@@ -286,6 +294,10 @@ const char* op_kind_name(OpKind k) noexcept {
     case OpKind::Div: return "div";
     case OpKind::LmHeadLoss: return "lm_head_loss";
     case OpKind::LmHeadLossBwd: return "lm_head_loss_bwd";
+    case OpKind::Conv1dBwd: return "conv1d_bwd";
+    case OpKind::L2NormBwd: return "l2norm_bwd";
+    case OpKind::GdnRecurrence: return "gdn_recurrence";
+    case OpKind::GdnRecurrenceBwd: return "gdn_recurrence_bwd";
   }
   return "?";
 }

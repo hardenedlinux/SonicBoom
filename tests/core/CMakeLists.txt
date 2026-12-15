@@ -144,6 +144,13 @@ set_tests_properties(test_gguf test_dequant test_gemma4 test_qwen2_config
                      test_vocab
   PROPERTIES LABELS model)
 
+# Gated DeltaNet backward host ops (conv1d_bwd, l2norm_bwd, gdn_recurrence_bwd)
+# and a single-layer GDN block: finite-difference gradient checks on the CPU
+# host references. Device-free, so it runs in every build.
+add_executable(test_gdn_backward test_gdn_backward.cpp)
+target_link_libraries(test_gdn_backward PRIVATE sonicboom)
+boom_add_cpp_test(test_gdn_backward)
+
 # Real GPU closed-loop test of the backward ops (matmul, softmax,
 # cross-entropy): device kernels vs an independent fp64 reference, plus
 # finite-difference gradient checks. Only built when the CUDA build is enabled;
