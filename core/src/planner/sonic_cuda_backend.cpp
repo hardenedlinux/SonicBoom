@@ -348,8 +348,10 @@ SonicCudaBackend::expert_cpu_mask(std::span<const int64_t> ids) const {
 void SonicCudaBackend::init_staging() {
   dump_ = NodeDump::create();
   // Round 17 D: predicted-expert prefetch. The pool's prefetch pipeline exists
-  // only when the same setting is on (expert_pool.cpp reads it again); the
-  // backend side decides when a prediction runs and what k it takes.
+  // only when the same setting is on, or "auto" passes the pool's static
+  // gate (expert_pool.cpp reads it again); the backend side decides when a
+  // prediction runs and what k it takes. Under "auto", prefetch_enabled()
+  // turns false if the pool releases the pipeline at a request boundary.
   if (const char* env = std::getenv("SONICBOOM_MOE_PREFETCH");
       env && *env && std::strcmp(env, "0") != 0 &&
       std::strcmp(env, "off") != 0) {

@@ -301,6 +301,11 @@ miss copies it, and normal page reclaim returns them afterwards.
   more than they save on the reference machine.
 - `SONICBOOM_STAGE_RING_MB=N` sizes the staging ring in MiB (default 128). The
   ring is allocated at pool creation; nothing is allocated per request.
+- `SONICBOOM_MOE_PREFETCH=auto` uploads predicted experts ahead of their
+  selection node only when the session-build pool holds at least 35% of the
+  routed experts and not all of them, and turns itself off permanently at a
+  request boundary if fewer than 90% of its predicted uploads were used (both
+  pure integer rules, no timing; the default is off).
 
 Neither switch can change a result: an expert's bytes are read from whichever
 copy is resident, and the arithmetic, including the per-node summation order,

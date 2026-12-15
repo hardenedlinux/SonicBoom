@@ -191,20 +191,31 @@ void note_host_faults_at_start() {
   g_minflt_at_start = uint64_t(ru.ru_minflt);
 }
 
-// SONICBOOM_MOE_PREFETCH=on gives the pool a second staging pipeline and makes
+// SONICBOOM_MOE_PREFETCH gives the pool a second staging pipeline and makes
 // the backend upload predicted experts ahead of their selection node. Off
-// unless set; "off"/"0" is off. SONICBOOM_CLO_DRAFT_PREFETCH (part 2g) feeds
-// the same pipeline from the speculative loop's drafts, so it requests the
-// pipeline too — the two predictions are independently switchable and each is
-// advisory.
-bool prefetch_on() {
+// unless set; "off"/"0" is off; "auto" creates the pipeline only when the
+// session-build static gate (prefetch_auto_allowed below) says the pool holds
+// a worthwhile share of the experts, and rebalance() turns it permanently off
+// again if the request-boundary precision gate says the predictions do not
+// pay (both pure integer rules, no timing). Any other value forces it on.
+// SONICBOOM_CLO_DRAFT_PREFETCH (part 2g) feeds the same pipeline from the
+// speculative loop's drafts, so it requests the pipeline too — the two
+// predictions are independently switchable and each is advisory.
+enum class PrefetchMode { Off, On, Auto };
+
+PrefetchMode prefetch_mode() {
   const char* env = std::getenv("SONICBOOM_MOE_PREFETCH");
-  const bool moe =
-      env && *env && std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0;
+  if (!env || !*env) return PrefetchMode::Off;
+  if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0)
+    return PrefetchMode::Off;
+  if (std::strcmp(env, "auto") == 0) return PrefetchMode::Auto;
+  return PrefetchMode::On;
+}
+
+bool draft_prefetch_on() {
   const char* draft = std::getenv("SONICBOOM_CLO_DRAFT_PREFETCH");
-  const bool draft_on = draft && *draft && std::strcmp(draft, "0") != 0 &&
-                        std::strcmp(draft, "off") != 0;
-  return moe || draft_on;
+  return draft && *draft && std::strcmp(draft, "0") != 0 &&
+         std::strcmp(draft, "off") != 0;
 }
 
 // Per-copy mapped-page advice (SONICBOOM_RING_ADVISE). In ring mode a
@@ -762,7 +773,19 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   // The prefetch pipeline (SONICBOOM_MOE_PREFETCH). Sized to hold one block's
   // predicted set in a single half; its copies run ahead of the selection node
   // that consumes them.
-  if (prefetch_on() && !pool->resident_) {
+  const PrefetchMode pf_mode = prefetch_mode();
+  const bool pf_draft = draft_prefetch_on();
+  bool pf_create = pf_mode == PrefetchMode::On || pf_draft;
+  if (pf_mode == PrefetchMode::Auto && !pf_create && !pool->resident_) {
+    // Static VRAM-share gate at session build: the pool ceiling (the whole
+    // budget for a non-growable pool) must be at least 35% of the routed
+    // experts and not all of them. A pool that holds the model needs no
+    // prefetch; a small slice thrashes.
+    pf_create = ExpertPool::prefetch_auto_allowed(pool->max_slots_,
+                                                  pool->total_keys_);
+  }
+  pool->prefetch_auto_ = pf_mode == PrefetchMode::Auto && pf_create;
+  if (pf_create && !pool->resident_) {
     uint64_t pf_bytes = 64ull << 20;
     if (const char* kb_env = std::getenv("SONICBOOM_MOE_PREFETCH_STAGE_KB");
         kb_env && *kb_env) {
@@ -1764,6 +1787,24 @@ std::expected<void, std::string> ExpertPool::rebalance(uint64_t kv_reserve_bytes
   std::lock_guard<std::mutex> lk(mutex_);
   if (blocks_.empty()) return {};
   ++stats_.pin_calls;
+
+  // SONICBOOM_MOE_PREFETCH=auto precision gate: a pure integer check at the
+  // request boundary. If fewer than 90% of the entries the prediction
+  // uploaded found a use, prefetch stays off from now on and the pipeline is
+  // released; no timing enters the decision.
+  if (prefetch_auto_ && prefetch_staging_ &&
+      !prefetch_auto_precise(stats_.prefetch_hits, stats_.prefetch_uploads)) {
+    device::staging_destroy(prefetch_staging_);
+    prefetch_staging_ = nullptr;
+    prefetch_ready_ = false;
+    prefetch_auto_ = false;
+    if (stats_enabled())
+      std::fprintf(stderr,
+                   "expert prefetch: auto disabled at boundary hits=%llu "
+                   "uploads=%llu\n",
+                   static_cast<unsigned long long>(stats_.prefetch_hits),
+                   static_cast<unsigned long long>(stats_.prefetch_uploads));
+  }
 
   // Storage pruning: grow toward the budget when the routing missed more than
   // a quarter of the entries it selected since the last boundary. The step is

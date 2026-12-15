@@ -127,6 +127,23 @@ class ExpertPool {
   // to the expert bytes.
   enum class HostPin { Ring, Full };
 
+  // SONICBOOM_MOE_PREFETCH=auto session-build gate (pure integer rule, no
+  // timing): prefetch is enabled only when the pool holds at least 35% of the
+  // routed experts and is not resident (pool_slots >= total_experts).
+  static bool prefetch_auto_allowed(uint64_t pool_slots,
+                                    uint64_t total_experts) noexcept {
+    if (pool_slots >= total_experts) return false;
+    return pool_slots * 100 >= total_experts * 35;
+  }
+
+  // Request-boundary precision gate for SONICBOOM_MOE_PREFETCH=auto (pure
+  // integer rule, no timing): prefetch hits must be at least 90% of the
+  // uploads it issued.
+  static bool prefetch_auto_precise(uint64_t hits,
+                                    uint64_t uploads) noexcept {
+    return hits * 100 >= uploads * 90;
+  }
+
   // Size the pool from `weights` and allocate its three device arrays.
   // Returns an error naming the missing bytes when the pool cannot hold every
   // expert a block may select at once, or when no device is present.
@@ -233,7 +250,10 @@ class ExpertPool {
   std::expected<void, std::string> prefetch(uint32_t block,
                                             std::span<const int64_t> ids);
 
-  // Whether the prefetch pipeline exists (SONICBOOM_MOE_PREFETCH=on).
+  // Whether the prefetch pipeline exists (SONICBOOM_MOE_PREFETCH=on, or
+  // =auto with the session-build static gate open and the precision gate not
+  // yet closed). Once =auto's precision gate closes it at a request boundary
+  // the pipeline is released and this is false from then on.
   bool prefetch_enabled() const noexcept { return prefetch_staging_ != nullptr; }
 
   // Storage pruning (SONICBOOM_EXPERT_POOL_GROW, default on): an auto-sized
@@ -490,6 +510,9 @@ class ExpertPool {
   // SONICBOOM_RING_ADVISE, resolved once at creation: per-copy madvise of
   // mapped expert pages (off by default).
   bool ring_advise_ = false;
+  // SONICBOOM_MOE_PREFETCH=auto with the static gate open: rebalance() applies
+  // the integer precision gate and releases the pipeline for good if it fails.
+  bool prefetch_auto_ = false;
   // Upload overlap: the policy, the per-entry mark of the last select() (0 when
   // the entry needs no wait), and the marks themselves, one reused per entry
   // index and created on first use.
