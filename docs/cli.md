@@ -310,9 +310,12 @@ is unchanged.
 `off` (the default) keeps every expert in the device pool; `all` computes each
 selected expert on the host instead of uploading it; `auto` follows the
 placement solver's per-expert labels, which watch the tokens' activation rate
-and keep the hot experts on the device while the rest compute on the host. The
-host path uses the same q8_1 activation quantization and the same per-expert
-dot-product order as the device kernel, and within one node the host-computed
-experts and the device ones mix; a stream therefore does not depend on where
-an expert ran. The switch applies to decode only — prefill and the verify
-step stay grouped on the device.
+and compare the measured host q8_1 compute cost against the upload it would
+replace (fixed machine constants: ~4.7 GB/s effective host throughput and
+~6.2 GB/s PCIe upload on the reference machine); an expert computes on the
+host only when that is cheaper at the observed miss rate. The host path uses
+the same q8_1 activation quantization and the same per-expert dot-product
+order as the device kernel, and within one node the host-computed experts and
+the device ones mix; a stream therefore does not depend on where an expert
+ran. The switch applies to decode only — prefill and the verify step stay
+grouped on the device.

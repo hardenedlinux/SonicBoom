@@ -1069,9 +1069,14 @@ void ExpertPool::solve_placement() {
   // Fixed tier constants: the link and host-RAM effective bandwidths and the
   // per-copy latency. They are machine properties, not measurements of this
   // run, so the same routing history labels the same way; no runtime timing
-  // enters the solve (its duration is reported, never read).
-  constexpr double kLinkBytesPerS = 12.0e9;
-  constexpr double kHostBytesPerS = 20.0e9;
+  // enters the solve (its duration is reported, never read). Calibrated on
+  // the Ryzen 5 5500 + RTX 3050 reference machine: PCIe upload ~6.2 GB/s
+  // (pin=full measured 6.288 GB/s), host q8_1 expert compute 5.548 s over
+  // 14,720 entries of 1,769,472-byte slots = ~377 us/entry, ~4.7 GB/s
+  // effective. The earlier 12/20 GB/s figures priced host compute below the
+  // upload it replaced and sent a whole 35B decode to the CPU.
+  constexpr double kLinkBytesPerS = 6.2e9;
+  constexpr double kHostBytesPerS = 4.7e9;
   constexpr double kLinkLatencyS = 20.0e-6;
   constexpr double kHostLatencyS = 15.0e-6;
   constexpr double kJoinPenaltyS = 15.0e-6;
@@ -1155,8 +1160,11 @@ void ExpertPool::solve_placement() {
     flow.run(source, sink);
     const std::vector<char> side = flow.source_side(source);
     for (int e = 0; e < experts; ++e) {
-      if (!side[size_t(e)])
-        next[size_t(info.key_base) + size_t(e)] = uint8_t(Placement::Cpu);
+      const size_t key = size_t(info.key_base) + size_t(e);
+      // Unobserved keys have no edge and so no source-side reachability;
+      // they stay upload-on-demand, not host-labelled.
+      if (act_rate_[key] > 0.0 && !side[size_t(e)])
+        next[key] = uint8_t(Placement::Cpu);
     }
   }
 
