@@ -41,6 +41,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -239,6 +240,241 @@ void testUnifiedPipeline() {
   if (lowered) check(lowered->nodes.size() == 1, "pipeline: one node lowered");
 }
 
+
+// --- Round 32 Part 1b: semantic-neutral glue fusion -------------------------
+
+std::optional<std::string> attrString(const planner::GraphNodeDesc &n,
+                                      const std::string &name) {
+  for (const sx::Attribute &a : n.attributes)
+    if (a.name == name)
+      if (const auto *v = std::get_if<std::string>(&a.value)) return *v;
+  return std::nullopt;
+}
+
+std::optional<std::vector<int64_t>> attrInts(const planner::GraphNodeDesc &n,
+                                             const std::string &name) {
+  for (const sx::Attribute &a : n.attributes)
+    if (a.name == name)
+      if (const auto *v = std::get_if<std::vector<int64_t>>(&a.value))
+        return *v;
+  return std::nullopt;
+}
+
+const planner::GraphNodeDesc *fusedOf(const planner::Graph &g) {
+  for (const planner::GraphNodeDesc &n : g.nodes)
+    if (n.op == planner::OpKind::FusedRegion) return &n;
+  return nullptr;
+}
+
+Built addRmsNorm() {
+  return build([](compiler::BoomBuilder &b) {
+    auto x = b.input("x", {2, 8}, sx::DType::Float32);
+    auto y = b.input("y", {2, 8}, sx::DType::Float32);
+    auto w = b.input("w", {8}, sx::DType::Float32);
+    auto add = b.node(planner::OpKind::Add, {x, y}, "residual", {2, 8}, {});
+    auto norm = b.node(planner::OpKind::RmsNorm, {add, w}, "norm", {2, 8},
+                       {sx::Attribute{"eps", 1e-6}});
+    b.set_output(norm);
+  });
+}
+
+Built addLayerNorm(bool affine, bool keep_sum) {
+  return build([&](compiler::BoomBuilder &b) {
+    auto x = b.input("x", {4, 8}, sx::DType::Float32);
+    auto y = b.input("y", {4, 8}, sx::DType::Float32);
+    auto add = b.node(planner::OpKind::Add, {x, y}, "residual", {4, 8}, {});
+    mlir::Value norm;
+    if (affine) {
+      auto w = b.input("w", {8}, sx::DType::Float32);
+      auto bias = b.input("bias", {8}, sx::DType::Float32);
+      norm = b.node(planner::OpKind::LayerNorm, {add, w, bias}, "norm",
+                    {4, 8},
+                    {sx::Attribute{"axis", int64_t(-1)},
+                     sx::Attribute{"eps", 1e-5}});
+    } else {
+      norm = b.node(planner::OpKind::LayerNorm, {add}, "norm", {4, 8},
+                    {sx::Attribute{"axis", int64_t(-1)},
+                     sx::Attribute{"eps", 1e-5}});
+    }
+    if (keep_sum) {
+      auto out = b.node(planner::OpKind::Add, {norm, add}, "out", {4, 8}, {});
+      b.set_output(out);
+    } else {
+      b.set_output(norm);
+    }
+  });
+}
+
+Built elementwiseChain() {
+  return build([](compiler::BoomBuilder &b) {
+    auto x = b.input("x", {2, 8}, sx::DType::Float32);
+    auto y = b.input("y", {2, 8}, sx::DType::Float32);
+    auto s = b.node(planner::OpKind::Add, {x, y}, "s", {2, 8}, {});
+    auto m = b.node(planner::OpKind::Mul, {s, y}, "m", {2, 8}, {});
+    auto g = b.node(planner::OpKind::Gelu, {m}, "g", {2, 8},
+                    {sx::Attribute{"approximate", std::string("tanh")}});
+    b.set_output(g);
+  });
+}
+
+Built softmaxChain() {
+  return build([](compiler::BoomBuilder &b) {
+    auto x = b.input("x", {2, 8}, sx::DType::Float32);
+    auto y = b.input("y", {2, 8}, sx::DType::Float32);
+    auto a = b.node(planner::OpKind::Add, {x, y}, "a", {2, 8}, {});
+    auto m = b.node(planner::OpKind::Mul, {a, y}, "m", {2, 8}, {});
+    auto s = b.node(planner::OpKind::Softmax, {m}, "s", {2, 8}, {});
+    b.set_output(s);
+  });
+}
+
+void testAddRmsNormFusion() {
+  Built b = addRmsNorm();
+  check(b.module.get() != nullptr, "add_rms_norm graph builds");
+  if (!b.module) return;
+  check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Forward, false,
+                                false, false, /*fuse_device_glue=*/true),
+        "Forward glue passes succeed on add->rms_norm");
+  check(nodesOf(graphOf(*b.module)).size() == 1,
+        "add->rms_norm fuses to one node");
+  auto lowered = compiler::boomToGraph(*b.module);
+  check(lowered.has_value(), "add_rms_norm lowers");
+  if (!lowered) return;
+  const planner::GraphNodeDesc *f = fusedOf(*lowered);
+  check(f != nullptr, "add_rms_norm node is FusedRegion");
+  if (f) {
+    check(attrString(*f, "fused_region") == "add_rms_norm",
+          "add_rms_norm region name");
+    check(f->inputs.size() == 3, "add_rms_norm has 3 operands (a, b, w)");
+    check(f->outputs.size() == 1, "add_rms_norm drops the dead sum result");
+    if (f->inputs.size() == 3) {
+      check(f->inputs[0].value == 0 && f->inputs[1].value == 1 &&
+                f->inputs[2].value == 2,
+            "add_rms_norm operand order is (a, b, w)");
+    }
+  }
+  // Training phase with glue enabled fuses too.
+  Built t = addRmsNorm();
+  if (t.module) {
+    check(compiler::runBoomPasses(*t.module, planner::IrPassPhase::Training,
+                                  false, false, false, true),
+          "Training glue passes succeed on add->rms_norm");
+    check(nodesOf(graphOf(*t.module)).size() == 1,
+          "Training add->rms_norm fuses to one node");
+  }
+}
+
+void testAddLayerNormFusion() {
+  // Affine with a retained sum result (the residual add is read again).
+  {
+    Built b = addLayerNorm(/*affine=*/true, /*keep_sum=*/true);
+    check(b.module.get() != nullptr, "add_layer_norm graph builds");
+    if (!b.module) return;
+    check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Forward,
+                                  false, false, false, true),
+          "Forward glue passes succeed on add->layer_norm");
+    auto lowered = compiler::boomToGraph(*b.module);
+    check(lowered.has_value(), "add_layer_norm lowers");
+    if (!lowered) return;
+    const planner::GraphNodeDesc *f = fusedOf(*lowered);
+    check(f != nullptr, "add_layer_norm node is FusedRegion");
+    if (f) {
+      check(attrString(*f, "fused_region") == "add_layer_norm",
+            "add_layer_norm region name");
+      check(f->inputs.size() == 4,
+            "add_layer_norm affine has 4 operands (a, b, w, bias)");
+      check(f->outputs.size() == 2,
+            "add_layer_norm keeps the sum as the second result");
+    }
+    check(lowered->nodes.size() == 2,
+          "add_layer_norm keeps the second residual add");
+  }
+  // Non-affine LayerNorm: operands (a, b), sum dropped.
+  {
+    Built b = addLayerNorm(/*affine=*/false, /*keep_sum=*/false);
+    if (!b.module) return;
+    check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Forward,
+                                  false, false, false, true),
+          "glue passes succeed on non-affine add->layer_norm");
+    auto lowered = compiler::boomToGraph(*b.module);
+    check(lowered.has_value(), "non-affine add_layer_norm lowers");
+    if (!lowered) return;
+    const planner::GraphNodeDesc *f = fusedOf(*lowered);
+    check(f != nullptr, "non-affine add_layer_norm node is FusedRegion");
+    if (f) {
+      check(attrString(*f, "fused_region") == "add_layer_norm",
+            "non-affine add_layer_norm region name");
+      check(f->inputs.size() == 2 && f->outputs.size() == 1,
+            "non-affine add_layer_norm has (a, b) and one result");
+    }
+  }
+}
+
+void testElementwiseChainFusion() {
+  Built b = elementwiseChain();
+  check(b.module.get() != nullptr, "elementwise chain graph builds");
+  if (!b.module) return;
+  check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Forward, false,
+                                false, false, true),
+        "glue passes succeed on elementwise chain");
+  check(nodesOf(graphOf(*b.module)).size() == 1,
+        "elementwise chain fuses to one node");
+  auto lowered = compiler::boomToGraph(*b.module);
+  check(lowered.has_value(), "elementwise chain lowers");
+  if (!lowered) return;
+  const planner::GraphNodeDesc *f = fusedOf(*lowered);
+  check(f != nullptr, "elementwise chain node is FusedRegion");
+  if (f) {
+    check(attrString(*f, "fused_region") == "elementwise_chain",
+          "elementwise chain region name");
+    check(f->inputs.size() == 2, "chain leaves are x and y (deduplicated)");
+    auto chain = attrInts(*f, "chain");
+    check(chain.has_value(), "chain program attribute present");
+    if (chain) {
+      const std::vector<int64_t> expect{0, 0, 1, 1, -1, 1, 12, -2, 0};
+      check(*chain == expect,
+            "chain program is add(x,y), mul(-1,y), gelu_tanh(-2)");
+    }
+  }
+}
+
+void testSoftmaxAncestorsProtected() {
+  Built b = softmaxChain();
+  check(b.module.get() != nullptr, "softmax chain graph builds");
+  if (!b.module) return;
+  check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Forward, false,
+                                false, false, true),
+        "glue passes succeed on softmax chain");
+  check(nodesOf(graphOf(*b.module)).size() == 3,
+        "softmax and its elementwise ancestors are not fused");
+  auto lowered = compiler::boomToGraph(*b.module);
+  check(lowered.has_value() && fusedOf(*lowered) == nullptr,
+        "softmax chain has no fused_region node");
+}
+
+void testDisableGlue() {
+  {
+    Built b = elementwiseChain();
+    if (!b.module) return;
+    ::setenv("SONICBOOM_IR_PASS_DISABLE", "FuseDeviceGluePass", 1);
+    bool ok = compiler::runBoomPasses(*b.module, planner::IrPassPhase::Forward,
+                                      false, false, false, true);
+    ::unsetenv("SONICBOOM_IR_PASS_DISABLE");
+    check(ok, "glue passes with FuseDeviceGluePass disabled succeed");
+    check(nodesOf(graphOf(*b.module)).size() == 3,
+          "disabled FuseDeviceGluePass keeps the reference node set");
+  }
+  {
+    // The glue flag defaults off (strict profile).
+    Built b = elementwiseChain();
+    if (!b.module) return;
+    check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Forward),
+          "Forward passes without the glue flag succeed");
+    check(nodesOf(graphOf(*b.module)).size() == 3,
+          "glue flag off keeps the reference node set");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -247,6 +483,11 @@ int main() {
   testStageMetadata();
   testTrainingDce();
   testUnifiedPipeline();
+  testAddRmsNormFusion();
+  testAddLayerNormFusion();
+  testElementwiseChainFusion();
+  testSoftmaxAncestorsProtected();
+  testDisableGlue();
   if (failures != 0) {
     std::cout << failures << " failure(s)\n";
     return 1;

@@ -63,6 +63,7 @@
 #include "conv_tf32.cuh"
 #include "gemm_tf32.cuh"
 #include "../nn/cuda_stream.h"
+#include <sonicboom/planner/device_glue.h>
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -74,6 +75,8 @@
 #include <limits>
 
 namespace sonicboom::training::detail {
+
+namespace dglue = sonicboom::planner::device_glue;
 
 namespace {
 
@@ -955,6 +958,178 @@ __global__ void unary_kernel(float* __restrict__ out,
                         threadIdx.x;
        i < n; i += step)
     out[i] = unary_dev(kind, in[i]);
+}
+
+// --- round 32: semantic-neutral glue regions --------------------------------
+//
+// The fused regions FuseDeviceGluePass builds on a traced device graph. Each
+// kernel evaluates the reference op sequence in the same order as the separate
+// ops, with explicit non-contracting f32 arithmetic, so a fused graph is
+// deterministic and matches the unfused graph's value to the last bit for the
+// add/norm forms.
+constexpr int kGlueMaxOperands = dglue::kMaxOperands;
+constexpr int kGlueMaxInstructions = dglue::kMaxInstructions;
+
+struct ChainArgs {
+  const float* inputs[kGlueMaxOperands];
+  std::int64_t strides[kGlueMaxOperands][kMaxRank];
+  std::uint64_t dense_mask;
+  std::int64_t dims[kMaxRank];
+  std::int32_t program[kGlueMaxInstructions * 3];
+  std::int32_t rank;
+  std::int32_t n_inputs;
+  std::int32_t n_instr;
+};
+
+__device__ __forceinline__ float glue_bcast_sum(
+    const float* __restrict__ a, const float* __restrict__ b, LayoutRef l,
+    std::int64_t o) {
+  std::int64_t rem = o;
+  std::int64_t oa = 0;
+  std::int64_t ob = 0;
+  for (std::int64_t d = l.rank - 1; d >= 0; --d) {
+    const std::int64_t dim = l.dims[d];
+    const std::int64_t idx = rem % dim;
+    rem /= dim;
+    oa += idx * l.strides_a[d];
+    ob += idx * l.strides_b[d];
+  }
+  return a[oa] + b[ob];
+}
+
+template <bool Dense>
+__device__ __forceinline__ float glue_sum_at(const float* __restrict__ a,
+                                             const float* __restrict__ b,
+                                             LayoutRef l, std::int64_t o) {
+  if constexpr (Dense) return a[o] + b[o];
+  else return glue_bcast_sum(a, b, l, o);
+}
+
+template <bool Dense>
+__global__ void add_rms_norm_kernel(float* __restrict__ out,
+                                    float* __restrict__ sum_out,
+                                    const float* __restrict__ a,
+                                    const float* __restrict__ b,
+                                    const float* __restrict__ w, LayoutRef l,
+                                    std::int64_t dim, float eps) {
+  __shared__ float sh[kThreads];
+  const std::int64_t r = blockIdx.x;
+  const std::int64_t base = r * dim;
+  float* yr = out + base;
+  const float ss = det_lane_reduce<kThreads>(sh, dim, [&](std::int64_t d) {
+    const float v = glue_sum_at<Dense>(a, b, l, base + d);
+    return v * v;
+  });
+  const float rinv = 1.0f / sqrtf(ss / static_cast<float>(dim) + eps);
+  for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x) {
+    const float v = glue_sum_at<Dense>(a, b, l, base + d);
+    if (sum_out != nullptr) sum_out[base + d] = v;
+    yr[d] = v * rinv * w[d];
+  }
+}
+
+template <bool Dense>
+__global__ void add_layer_norm_kernel(float* __restrict__ out,
+                                      float* __restrict__ sum_out,
+                                      const float* __restrict__ a,
+                                      const float* __restrict__ b,
+                                      const float* __restrict__ w,
+                                      const float* __restrict__ bias,
+                                      LayoutRef l, std::int64_t dim,
+                                      float eps) {
+  __shared__ float sh[kThreads];
+  const std::int64_t r = blockIdx.x;
+  const std::int64_t base = r * dim;
+  float* yr = out + base;
+  const float mean =
+      det_lane_reduce<kThreads>(sh, dim, [&](std::int64_t d) {
+        return glue_sum_at<Dense>(a, b, l, base + d);
+      }) /
+      static_cast<float>(dim);
+  __syncthreads();
+  const float var =
+      det_lane_reduce<kThreads>(sh, dim, [&](std::int64_t d) {
+        const float t = glue_sum_at<Dense>(a, b, l, base + d) - mean;
+        return t * t;
+      }) /
+      static_cast<float>(dim);
+  const float inv = 1.0f / sqrtf(var + eps);
+  for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x) {
+    const float v = glue_sum_at<Dense>(a, b, l, base + d);
+    if (sum_out != nullptr) sum_out[base + d] = v;
+    float y = (v - mean) * inv;
+    if (w != nullptr) y *= w[d];
+    if (bias != nullptr) y += bias[d];
+    yr[d] = y;
+  }
+}
+
+__device__ __forceinline__ float chain_leaf_value(const ChainArgs &c,
+                                                  int idx, std::int64_t o) {
+  const float *p = c.inputs[idx];
+  if (c.dense_mask & (std::uint64_t{1} << idx)) return p[o];
+  std::int64_t off = 0;
+  std::int64_t rem = o;
+  for (int d = c.rank - 1; d >= 0; --d) {
+    const std::int64_t dim = c.dims[d];
+    const std::int64_t i = rem % dim;
+    rem /= dim;
+    off += i * c.strides[idx][d];
+  }
+  return p[off];
+}
+
+template <int kCap>
+__device__ __forceinline__ float chain_instruction_value(const float *vals,
+                                                         int idx) {
+  float r = vals[0];
+#pragma unroll
+  for (int i = 1; i < kCap; ++i)
+    if (i == idx) r = vals[i];
+  return r;
+}
+
+template <int kCap>
+__global__ void elementwise_chain_kernel(float *__restrict__ out, ChainArgs c,
+                                         std::int64_t out_numel) {
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t o = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       o < out_numel; o += step) {
+    float vals[kCap] = {};
+#pragma unroll
+    for (int pc = 0; pc < kCap; ++pc) {
+      if (pc >= c.n_instr) continue;
+      const std::int32_t op = c.program[pc * 3];
+      const std::int32_t lr = c.program[pc * 3 + 1];
+      const std::int32_t rr = c.program[pc * 3 + 2];
+      auto refval = [&](std::int32_t ref) -> float {
+        if (ref >= 0) return chain_leaf_value(c, ref, o);
+        return chain_instruction_value<kCap>(vals, -ref - 1);
+      };
+      const float lv = refval(lr);
+      float v = lv;
+      if (op == dglue::kOpAdd) {
+        const float rv = refval(rr);
+        v = __fadd_rn(lv, rv);
+      } else if (op == dglue::kOpMul) {
+        const float rv = refval(rr);
+        v = __fmul_rn(lv, rv);
+      } else if (op == dglue::kOpSub) {
+        const float rv = refval(rr);
+        v = __fsub_rn(lv, rv);
+      } else if (op == dglue::kOpDiv) {
+        const float rv = refval(rr);
+        v = __fdiv_rn(lv, rv);
+      } else if (op == dglue::kOpRelu) {
+        v = lv > 0.0f ? lv : 0.0f;
+      } else {
+        v = unary_dev(op - dglue::kOpSin, lv);
+      }
+      vals[pc] = v;
+    }
+    out[o] = chain_instruction_value<kCap>(vals, c.n_instr - 1);
+  }
 }
 
 // --- round 26: HiFT primitives ----------------------------------------------
@@ -1862,6 +2037,88 @@ bool graph_layer_norm(DevBuf out, DevBuf x, DevBuf w, DevBuf b,
       ptr<float>(out), ptr<const float>(x),
       w != 0 ? ptr<const float>(w) : nullptr,
       b != 0 ? ptr<const float>(b) : nullptr, dim, eps);
+  return ok();
+}
+
+static bool dense_strides(const std::int64_t* dims,
+                          const std::int64_t* strides, std::int64_t rank) {
+  std::int64_t expected = 1;
+  for (std::int64_t d = rank - 1; d >= 0; --d) {
+    if (strides[d] != expected) return false;
+    expected *= dims[d];
+  }
+  return true;
+}
+
+bool graph_add_rms_norm(DevBuf out, DevBuf sum_out, DevBuf a, DevBuf b,
+                        DevBuf w, const std::int64_t* a_strides,
+                        const std::int64_t* b_strides,
+                        const std::int64_t* out_dims, std::int64_t rank,
+                        std::int64_t rows, std::int64_t dim, float eps) {
+  if (rows <= 0 || dim <= 0 || rank < 0 || rank > kMaxRank) return false;
+  const LayoutRef l = make_layout(out_dims, a_strides, b_strides, rank);
+  const bool dense = dense_strides(out_dims, a_strides, rank) &&
+                     dense_strides(out_dims, b_strides, rank);
+  auto kernel = dense ? add_rms_norm_kernel<true> : add_rms_norm_kernel<false>;
+  kernel<<<static_cast<unsigned>(rows), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), sum_out != 0 ? ptr<float>(sum_out) : nullptr,
+      ptr<const float>(a), ptr<const float>(b), ptr<const float>(w), l, dim,
+      eps);
+  return ok();
+}
+
+bool graph_add_layer_norm(DevBuf out, DevBuf sum_out, DevBuf a, DevBuf b,
+                          DevBuf w, DevBuf bias,
+                          const std::int64_t* a_strides,
+                          const std::int64_t* b_strides,
+                          const std::int64_t* out_dims, std::int64_t rank,
+                          std::int64_t rows, std::int64_t dim, float eps) {
+  if (rows <= 0 || dim <= 0 || rank < 0 || rank > kMaxRank) return false;
+  const LayoutRef l = make_layout(out_dims, a_strides, b_strides, rank);
+  const bool dense = dense_strides(out_dims, a_strides, rank) &&
+                     dense_strides(out_dims, b_strides, rank);
+  auto kernel =
+      dense ? add_layer_norm_kernel<true> : add_layer_norm_kernel<false>;
+  kernel<<<static_cast<unsigned>(rows), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), sum_out != 0 ? ptr<float>(sum_out) : nullptr,
+      ptr<const float>(a), ptr<const float>(b),
+      w != 0 ? ptr<const float>(w) : nullptr,
+      bias != 0 ? ptr<const float>(bias) : nullptr, l, dim, eps);
+  return ok();
+}
+
+bool graph_elementwise_chain(DevBuf out, const DevBuf* inputs,
+                             std::int64_t n_inputs,
+                             const std::int64_t* strides,
+                             const std::int64_t* out_dims, std::int64_t rank,
+                             const std::int32_t* program, std::int64_t n_instr,
+                             std::int64_t out_numel) {
+  if (out_numel < 0 || n_inputs <= 0 || n_inputs > kGlueMaxOperands)
+    return false;
+  if (rank < 0 || rank > kMaxRank) return false;
+  if (n_instr <= 0 || n_instr > kGlueMaxInstructions) return false;
+  if (out_numel == 0) return true;
+  ChainArgs c{};
+  for (std::int64_t i = 0; i < n_inputs; ++i) {
+    c.inputs[i] = ptr<const float>(inputs[i]);
+    for (std::int64_t d = 0; d < rank; ++d)
+      c.strides[i][d] = strides[i * rank + d];
+    if (dense_strides(out_dims, strides + i * rank, rank))
+      c.dense_mask |= std::uint64_t{1} << i;
+  }
+  for (std::int64_t d = 0; d < rank; ++d) c.dims[d] = out_dims[d];
+  for (std::int64_t k = 0; k < n_instr * 3; ++k) c.program[k] = program[k];
+  c.rank = static_cast<std::int32_t>(rank);
+  c.n_inputs = static_cast<std::int32_t>(n_inputs);
+  c.n_instr = static_cast<std::int32_t>(n_instr);
+  const auto launch = [&](auto kernel) {
+    kernel<<<grid_for(out_numel), kThreads, 0, cur_stream()>>>(
+        ptr<float>(out), c, out_numel);
+  };
+  if (n_instr <= 2) launch(elementwise_chain_kernel<2>);
+  else if (n_instr <= 4) launch(elementwise_chain_kernel<4>);
+  else if (n_instr <= 8) launch(elementwise_chain_kernel<8>);
+  else launch(elementwise_chain_kernel<16>);
   return ok();
 }
 

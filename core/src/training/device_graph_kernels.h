@@ -235,6 +235,28 @@ bool graph_concat_part(DevBuf out, DevBuf in, const std::int64_t* in_dims,
 // be 0. Mean and biased variance accumulate in double.
 bool graph_layer_norm(DevBuf out, DevBuf x, DevBuf w, DevBuf b,
                       std::int64_t rows, std::int64_t dim, float eps);
+// The fused DeviceGraph glue regions (planner/device_glue.h): add then
+// RMSNorm / LayerNorm over a broadcast sum, with the sum optionally written to
+// `sum_out` (0 to drop it).
+bool graph_add_rms_norm(DevBuf out, DevBuf sum_out, DevBuf a, DevBuf b,
+                        DevBuf w, const std::int64_t* a_strides,
+                        const std::int64_t* b_strides,
+                        const std::int64_t* out_dims, std::int64_t rank,
+                        std::int64_t rows, std::int64_t dim, float eps);
+bool graph_add_layer_norm(DevBuf out, DevBuf sum_out, DevBuf a, DevBuf b,
+                          DevBuf w, DevBuf bias,
+                          const std::int64_t* a_strides,
+                          const std::int64_t* b_strides,
+                          const std::int64_t* out_dims, std::int64_t rank,
+                          std::int64_t rows, std::int64_t dim, float eps);
+// One elementwise region: `chain` triplets (opcode, lhs_ref, rhs_ref); stride
+// array is flattened [n_inputs][rank], refs follow planner/device_glue.h.
+bool graph_elementwise_chain(DevBuf out, const DevBuf* inputs,
+                             std::int64_t n_inputs,
+                             const std::int64_t* strides,
+                             const std::int64_t* out_dims, std::int64_t rank,
+                             const std::int32_t* program, std::int64_t n_instr,
+                             std::int64_t out_numel);
 // L2 normalise vectors of length `dim` spaced `inner` floats apart, dividing by
 // max(||v||_2, eps).
 bool graph_l2_normalize(DevBuf out, DevBuf in, std::int64_t numel,

@@ -35,6 +35,7 @@
 #include <sonicboom/compiler/BoomPasses.h>
 #include <sonicboom/compiler/BoomDemand.h>
 #include <sonicboom/compiler/BoomTypes.h>
+#include <sonicboom/planner/device_glue.h>
 #include <sonicboom/planner/ir_passes.h>
 #include <sonicboom/planner/op_kind.h>
 #include <sonicboom/planner/partition.h>
@@ -48,8 +49,13 @@
 #include <mlir/Pass/Pass.h>
 #include <mlir/Pass/PassManager.h>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
+
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2123,6 +2129,520 @@ public:
   }
 };
 
+//--- semantic-neutral device glue fusion (Round 32 Part 1b) -----------------
+
+namespace device_glue_pass_detail {
+
+using namespace sonicboom::planner::device_glue;
+
+bool hasNodeAttr(mlir::ArrayAttr attrs, llvm::StringRef name) {
+  if (!attrs) return false;
+  for (mlir::Attribute entry : attrs) {
+    auto attr = llvm::dyn_cast<boom::NodeAttr>(entry);
+    if (attr && attr.getName() == name) return true;
+  }
+  return false;
+}
+
+std::optional<llvm::SmallVector<int64_t, 4>> staticShape(mlir::Value v) {
+  auto type = llvm::dyn_cast<boom::TensorType>(v.getType());
+  if (!type) return std::nullopt;
+  if (type.getShape().size() > static_cast<std::size_t>(kMaxRank))
+    return std::nullopt;
+  for (int64_t d : type.getShape())
+    if (d <= 0) return std::nullopt;
+  return llvm::SmallVector<int64_t, 4>(type.getShape().begin(),
+                                       type.getShape().end());
+}
+
+bool isF32Static(mlir::Value v) {
+  auto type = llvm::dyn_cast<boom::TensorType>(v.getType());
+  if (!type || type.getDtype() != llvm::StringRef("float32")) return false;
+  return staticShape(v).has_value();
+}
+
+std::optional<llvm::SmallVector<int64_t, 4>>
+broadcastShape(llvm::ArrayRef<int64_t> a, llvm::ArrayRef<int64_t> b) {
+  if (a.size() > static_cast<std::size_t>(kMaxRank) ||
+      b.size() > static_cast<std::size_t>(kMaxRank))
+    return std::nullopt;
+  const std::size_t rank = std::max(a.size(), b.size());
+  llvm::SmallVector<int64_t, 4> out(rank, 1);
+  for (std::size_t i = 0; i < rank; ++i) {
+    const int64_t da = i < rank - a.size() ? 1 : a[i - (rank - a.size())];
+    const int64_t db = i < rank - b.size() ? 1 : b[i - (rank - b.size())];
+    if (da <= 0 || db <= 0) return std::nullopt;
+    if (da == db)
+      out[i] = da;
+    else if (da == 1)
+      out[i] = db;
+    else if (db == 1)
+      out[i] = da;
+    else
+      return std::nullopt;
+  }
+  return out;
+}
+
+bool broadcastsTo(llvm::ArrayRef<int64_t> src, llvm::ArrayRef<int64_t> out) {
+  if (src.size() > out.size()) return false;
+  const std::size_t lead = out.size() - src.size();
+  for (std::size_t i = 0; i < src.size(); ++i)
+    if (src[i] != 1 && src[i] != out[lead + i]) return false;
+  return true;
+}
+
+bool geluTanhApprox(mlir::Operation *op) {
+  auto attrs = op->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+  if (!attrs) return false;
+  for (mlir::Attribute entry : attrs) {
+    auto attr = llvm::dyn_cast<boom::NodeAttr>(entry);
+    if (!attr || attr.getName() != "approximate") continue;
+    if (auto s = llvm::dyn_cast<mlir::StringAttr>(attr.getValue()))
+      return s.getValue() == "tanh";
+    if (auto b = llvm::dyn_cast<mlir::BoolAttr>(attr.getValue()))
+      return b.getValue();
+    return false;
+  }
+  return false;
+}
+
+struct EwInfo {
+  int32_t opcode = 0;
+  bool binary = false;
+};
+
+std::optional<EwInfo> classifyElementwise(mlir::Operation *op) {
+  if (!op || op->getNumResults() != 1) return std::nullopt;
+  const llvm::StringRef name = op->getName().getStringRef();
+  EwInfo info;
+  if (name == "boom.add") {
+    info = {kOpAdd, true};
+  } else if (name == "boom.mul") {
+    info = {kOpMul, true};
+  } else if (name == "boom.sub") {
+    info = {kOpSub, true};
+  } else if (name == "boom.div") {
+    info = {kOpDiv, true};
+  } else if (name == "boom.relu") {
+    info = {kOpRelu, false};
+  } else if (name == "boom.sin") {
+    info = {static_cast<int32_t>(Opcode::Sin), false};
+  } else if (name == "boom.cos") {
+    info = {static_cast<int32_t>(Opcode::Cos), false};
+  } else if (name == "boom.tanh") {
+    info = {static_cast<int32_t>(Opcode::Tanh), false};
+  } else if (name == "boom.exp") {
+    info = {static_cast<int32_t>(Opcode::Exp), false};
+  } else if (name == "boom.sqrt") {
+    info = {static_cast<int32_t>(Opcode::Sqrt), false};
+  } else if (name == "boom.mish") {
+    info = {static_cast<int32_t>(Opcode::Mish), false};
+  } else if (name == "boom.gelu") {
+    info = {static_cast<int32_t>(geluTanhApprox(op) ? Opcode::GeluTanh
+                                                   : Opcode::GeluExact),
+            false};
+  } else if (name == "boom.sigmoid") {
+    info = {static_cast<int32_t>(Opcode::Sigmoid), false};
+  } else if (name == "boom.silu") {
+    info = {static_cast<int32_t>(Opcode::Silu), false};
+  } else if (name == "boom.elu") {
+    info = {static_cast<int32_t>(Opcode::Elu), false};
+  } else {
+    return std::nullopt;
+  }
+
+  auto attrs = op->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+  if (!attrs) return std::nullopt;
+  if (hasNodeAttr(attrs, "batch") || hasNodeAttr(attrs, "fused_region") ||
+      hasNodeAttr(attrs, "chain"))
+    return std::nullopt;
+  if (op->hasAttr("batch")) return std::nullopt;
+
+  if (info.binary) {
+    if (op->getNumOperands() != 2) return std::nullopt;
+    auto a = staticShape(op->getOperand(0));
+    auto b = staticShape(op->getOperand(1));
+    auto r = staticShape(op->getResult(0));
+    if (!a || !b || !r) return std::nullopt;
+    if (!isF32Static(op->getOperand(0)) || !isF32Static(op->getOperand(1)) ||
+        !isF32Static(op->getResult(0)))
+      return std::nullopt;
+    auto out = broadcastShape(*a, *b);
+    if (!out || llvm::ArrayRef<int64_t>(*out) != llvm::ArrayRef<int64_t>(*r))
+      return std::nullopt;
+  } else {
+    if (op->getNumOperands() != 1) return std::nullopt;
+    auto a = staticShape(op->getOperand(0));
+    auto r = staticShape(op->getResult(0));
+    if (!a || !r) return std::nullopt;
+    if (!isF32Static(op->getOperand(0)) || !isF32Static(op->getResult(0)))
+      return std::nullopt;
+    if (llvm::ArrayRef<int64_t>(*a) != llvm::ArrayRef<int64_t>(*r))
+      return std::nullopt;
+  }
+  return info;
+}
+
+bool dominatesAt(mlir::Value v, mlir::Operation *before, mlir::Block &body) {
+  mlir::Operation *def = v.getDefiningOp();
+  if (!def) return true; // a block argument dominates everything in the body
+  if (def->getBlock() != &body) return false;
+  for (mlir::Operation &op : body) {
+    if (&op == def) return true;
+    if (&op == before) return false;
+  }
+  return false;
+}
+
+llvm::SmallVector<mlir::Attribute>
+copyAttrsMinus(mlir::ArrayAttr attrs, llvm::ArrayRef<llvm::StringRef> drop) {
+  llvm::SmallVector<mlir::Attribute> out;
+  if (!attrs) return out;
+  for (mlir::Attribute entry : attrs) {
+    auto attr = llvm::dyn_cast<boom::NodeAttr>(entry);
+    if (!attr) continue;
+    bool skip = false;
+    for (llvm::StringRef name : drop)
+      if (attr.getName() == name) skip = true;
+    if (!skip) out.push_back(entry);
+  }
+  return out;
+}
+
+} // namespace device_glue_pass_detail
+
+// FuseDeviceGluePass (Round 32 Part 1b): semantic-neutral glue fusion for a
+// traced device graph (Training / Forward phases).
+//
+// Two rewrites, both preserving every operand's value in the reference op
+// order (the kernels use explicit non-contracting f32 operations, and the CPU
+// executor evaluates the same sequence):
+//
+//   add -> rms_norm    -> fused_region "add_rms_norm"   operands (a, b, w)
+//   add -> layer_norm  -> fused_region "add_layer_norm" operands (a, b[, w[, bias]])
+//   elementwise chain  -> fused_region "elementwise_chain"
+//                         operands = broadcast leaves, attr `chain` = flattened
+//                         (opcode, lhs_ref, rhs_ref) triplets
+//
+// The sum of the add feeding a norm is kept as the region's second result when
+// the add is a graph output or has another reader; otherwise only the norm's
+// result remains and the add's tensor leaves the table.
+//
+// Nodes that feed a softmax (directly or through an elementwise chain) are
+// protected: the Forward mode's flash-attention span matcher expects the
+// exact mul -> add -> softmax sequence. A node carrying `batch` (an mmq-packed
+// activation) is left alone. The pass runs only when the caller enables it
+// (the opt-in tf32/standard profiles); the strict profile keeps its reference
+// node set.
+class FuseDeviceGluePass : public UnitPass<FuseDeviceGluePass> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseDeviceGluePass)
+
+  void runOnOperation() override {
+    using namespace device_glue_pass_detail;
+
+    const unit::Unit unit = unit::Unit::from(getOperation());
+    if (!unit) return signalPassFailure();
+    GraphEditor view(unit);
+    mlir::OpBuilder builder(view.ctx());
+    const mlir::Location loc = unit.loc();
+    mlir::Block &body = view.body();
+
+    // The elementwise ancestors of a softmax (the flash-attention span).
+    llvm::DenseSet<mlir::Operation *> protectedNodes;
+    const std::string softmaxName = boomOpName(planner::OpKind::Softmax);
+    llvm::SmallVector<mlir::Operation *> worklist;
+    for (mlir::Operation &node : body) {
+      if (node.getName().getStringRef() != softmaxName) continue;
+      for (mlir::Value operand : node.getOperands())
+        if (mlir::Operation *def = operand.getDefiningOp())
+          worklist.push_back(def);
+    }
+    while (!worklist.empty()) {
+      mlir::Operation *op = worklist.pop_back_val();
+      if (!protectedNodes.insert(op).second) continue;
+      if (!classifyElementwise(op)) continue;
+      for (mlir::Value operand : op->getOperands())
+        if (mlir::Operation *def = operand.getDefiningOp())
+          worklist.push_back(def);
+    }
+
+    // --- add -> norm ---------------------------------------------------------
+    const std::string addName = boomOpName(planner::OpKind::Add);
+    const std::string rmsName = boomOpName(planner::OpKind::RmsNorm);
+    const std::string lnName = boomOpName(planner::OpKind::LayerNorm);
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (mlir::Operation &node : body) {
+        mlir::Operation *norm = &node;
+        const llvm::StringRef normName = norm->getName().getStringRef();
+        const bool isRms = normName == rmsName;
+        const bool isLn = normName == lnName;
+        if (!isRms && !isLn) continue;
+        if (norm->getNumResults() != 1) continue;
+        if (protectedNodes.contains(norm)) continue;
+        auto normAttrs = norm->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+        if (!normAttrs) continue;
+        if (hasNodeAttr(normAttrs, "batch") || hasNodeAttr(normAttrs, "fused_region") ||
+            hasNodeAttr(normAttrs, "chain") || norm->hasAttr("batch"))
+          continue;
+        if ((isRms && norm->getNumOperands() != 2) ||
+            (isLn && (norm->getNumOperands() < 1 ||
+                      norm->getNumOperands() > 3)))
+          continue;
+        mlir::Value x = norm->getOperand(0);
+        mlir::Operation *add = x.getDefiningOp();
+        if (add == nullptr || add->getBlock() != &body) continue;
+        if (add->getName().getStringRef() != addName ||
+            add->getNumOperands() != 2 || add->getNumResults() != 1)
+          continue;
+        if (protectedNodes.contains(add)) continue;
+        auto addAttrs = add->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+        if (!addAttrs) continue;
+        if (hasNodeAttr(addAttrs, "batch") || hasNodeAttr(addAttrs, "fused_region") ||
+            hasNodeAttr(addAttrs, "chain") || add->hasAttr("batch"))
+          continue;
+        mlir::Value a = add->getOperand(0);
+        mlir::Value b = add->getOperand(1);
+        auto sa = staticShape(a);
+        auto sb = staticShape(b);
+        auto sx = staticShape(x);
+        if (!sa || !sb || !sx) continue;
+        if (!isF32Static(a) || !isF32Static(b) || !isF32Static(x) ||
+            !isF32Static(norm->getResult(0)))
+          continue;
+        auto bcast = broadcastShape(*sa, *sb);
+        if (!bcast || llvm::ArrayRef<int64_t>(*bcast) !=
+                          llvm::ArrayRef<int64_t>(*sx))
+          continue;
+        auto sn = staticShape(norm->getResult(0));
+        if (!sn || llvm::ArrayRef<int64_t>(*sn) != llvm::ArrayRef<int64_t>(*sx))
+          continue;
+        if (sx->empty()) continue;
+        if (isRms) {
+          if (!isF32Static(norm->getOperand(1))) continue;
+          auto sw = staticShape(norm->getOperand(1));
+          if (!sw || sw->size() != 1 || (*sw)[0] != sx->back()) continue;
+        } else {
+          int64_t axis = nodeAttrInt(normAttrs, "axis").value_or(-1);
+          if (axis < 0) axis += static_cast<int64_t>(sx->size());
+          if (axis < 0 || static_cast<std::size_t>(axis) >= sx->size())
+            continue;
+          int64_t dim = 1;
+          for (std::size_t d = static_cast<std::size_t>(axis); d < sx->size();
+               ++d)
+            dim *= (*sx)[d];
+          if (norm->getNumOperands() > 1) {
+            if (!isF32Static(norm->getOperand(1))) continue;
+            auto sw = staticShape(norm->getOperand(1));
+            if (!sw || sw->size() != 1 || (*sw)[0] != dim) continue;
+          }
+          if (norm->getNumOperands() > 2) {
+            if (!isF32Static(norm->getOperand(2))) continue;
+            auto sbias = staticShape(norm->getOperand(2));
+            if (!sbias || sbias->size() != 1 || (*sbias)[0] != dim) continue;
+          }
+        }
+        llvm::SmallVector<mlir::Value> fusedOperands{a, b};
+        bool dominates = true;
+        for (unsigned i = 1; i < norm->getNumOperands(); ++i) {
+          mlir::Value wv = norm->getOperand(i);
+          if (!isF32Static(wv) || !dominatesAt(wv, add, body)) {
+            dominates = false;
+            break;
+          }
+          fusedOperands.push_back(wv);
+        }
+        if (!dominates) continue;
+
+        const int64_t addId = GraphEditor::resultIds(*add)[0];
+        const int64_t normId = GraphEditor::resultIds(*norm)[0];
+        const bool addIsOutput =
+            llvm::is_contained(unit.outputs(), addId);
+        const bool keepSum = addIsOutput || !x.hasOneUse();
+
+        llvm::SmallVector<int64_t> resultIds{normId};
+        llvm::SmallVector<mlir::Type> resultTypes{norm->getResult(0).getType()};
+        if (keepSum) {
+          resultIds.push_back(addId);
+          resultTypes.push_back(add->getResult(0).getType());
+        }
+        auto attrs = copyAttrsMinus(
+            normAttrs, {llvm::StringRef("fused_region"), llvm::StringRef("chain")});
+        attrs.push_back(boom::NodeAttr::get(
+            view.ctx(), "fused_region",
+            builder.getStringAttr(isRms ? kAddRmsNorm : kAddLayerNorm)));
+        auto name = add->getAttrOfType<mlir::StringAttr>("node_name");
+        auto backend = add->getAttrOfType<mlir::StringAttr>("backend");
+        if (!backend) backend = norm->getAttrOfType<mlir::StringAttr>("backend");
+
+        builder.setInsertionPoint(add);
+        mlir::Operation *fused = buildNode(
+            builder, loc, planner::op_kind_name(planner::OpKind::FusedRegion),
+            GraphEditor::nodeId(*add),
+            name ? name.getValue()
+                 : llvm::StringRef(isRms ? kAddRmsNorm : kAddLayerNorm),
+            builder.getArrayAttr(attrs), resultIds, fusedOperands, resultTypes,
+            backend);
+
+        norm->getResult(0).replaceAllUsesWith(fused->getResult(0));
+        view.noteValue(normId, fused->getResult(0));
+        norm->erase();
+        if (keepSum) {
+          view.noteValue(addId, fused->getResult(1));
+          add->getResult(0).replaceAllUsesWith(fused->getResult(1));
+          add->erase();
+        } else {
+          view.dropTensor(addId);
+          add->erase();
+        }
+        changed = true;
+        break;
+      }
+    }
+
+    // --- elementwise chains --------------------------------------------------
+    llvm::DenseSet<int64_t> rejectedRootIds;
+    for (;;) {
+      // The candidate roots, latest first: fusing the last node of a chain
+      // absorbs the whole producer tree in one region.
+      llvm::SmallVector<mlir::Operation *> candidates;
+      for (mlir::Operation &node : body) {
+        if (node.getName().getStringRef() == addName ||
+            node.getName().getStringRef() == rmsName ||
+            node.getName().getStringRef() == lnName)
+          continue;
+        candidates.push_back(&node);
+      }
+      mlir::Operation *root = nullptr;
+      EwInfo rootInfo;
+      for (mlir::Operation *cand : llvm::reverse(candidates)) {
+        if (protectedNodes.contains(cand)) continue;
+        auto info = classifyElementwise(cand);
+        if (!info) continue;
+        const int64_t nid = GraphEditor::nodeId(*cand);
+        if (rejectedRootIds.contains(nid)) continue;
+        root = cand;
+        rootInfo = *info;
+        break;
+      }
+      if (root == nullptr) break;
+
+      auto rootShapeOpt = staticShape(root->getResult(0));
+      if (!rootShapeOpt) {
+        rejectedRootIds.insert(GraphEditor::nodeId(*root));
+        continue;
+      }
+      const llvm::SmallVector<int64_t, 4> outShape = *rootShapeOpt;
+
+      llvm::SmallVector<int64_t> program;      // (opcode, lhs, rhs) triplets
+      llvm::SmallVector<mlir::Value> leaves;   // operand values, leaf order
+      llvm::DenseMap<mlir::Value, int64_t> leafIndex;
+      llvm::DenseSet<mlir::Operation *> tentative;
+      llvm::SmallVector<mlir::Operation *> absorbed;
+      bool aborted = false;
+
+      std::function<bool(mlir::Value, int32_t &)> emitValue =
+          [&](mlir::Value v, int32_t &ref) -> bool {
+        mlir::Operation *def = v.getDefiningOp();
+        bool absorb = false;
+        auto defInfo = def ? classifyElementwise(def) : std::nullopt;
+        if (def && defInfo && def->getBlock() == &body && !protectedNodes.contains(def) &&
+            !tentative.contains(def) && v.hasOneUse()) {
+          const int64_t pid = view.idOf(v);
+          if (!llvm::is_contained(unit.outputs(), pid)) absorb = true;
+        }
+        if (absorb) {
+          if (static_cast<int>(program.size() / 3) >= kMaxInstructions - 1)
+            return false;
+          int32_t lhsRef = 0, rhsRef = 0;
+          tentative.insert(def);
+          if (defInfo->binary) {
+            if (!emitValue(def->getOperand(0), lhsRef)) return false;
+            if (!emitValue(def->getOperand(1), rhsRef)) return false;
+          } else {
+            if (!emitValue(def->getOperand(0), lhsRef)) return false;
+          }
+          const int32_t index = static_cast<int32_t>(program.size() / 3);
+          program.push_back(defInfo->opcode);
+          program.push_back(lhsRef);
+          program.push_back(defInfo->binary ? rhsRef : 0);
+          absorbed.push_back(def);
+          ref = -(index + 1);
+          return true;
+        }
+        auto it = leafIndex.find(v);
+        if (it != leafIndex.end()) {
+          ref = static_cast<int32_t>(it->second);
+          return true;
+        }
+        if (static_cast<int>(leaves.size()) >= kMaxOperands) return false;
+        auto sh = staticShape(v);
+        if (!sh || !isF32Static(v) || !broadcastsTo(*sh, outShape))
+          return false;
+        const int32_t index = static_cast<int32_t>(leaves.size());
+        leafIndex[v] = index;
+        leaves.push_back(v);
+        ref = index;
+        return true;
+      };
+
+      int32_t lhsRef = 0, rhsRef = 0;
+      if (rootInfo.binary) {
+        if (!emitValue(root->getOperand(0), lhsRef) ||
+            !emitValue(root->getOperand(1), rhsRef))
+          aborted = true;
+      } else {
+        if (!emitValue(root->getOperand(0), lhsRef)) aborted = true;
+      }
+      if (!aborted) {
+        if (static_cast<int>(program.size() / 3) >= kMaxInstructions)
+          aborted = true;
+        else {
+          program.push_back(rootInfo.opcode);
+          program.push_back(lhsRef);
+          program.push_back(rootInfo.binary ? rhsRef : 0);
+        }
+      }
+      if (aborted || program.size() / 3 < 2) {
+        rejectedRootIds.insert(GraphEditor::nodeId(*root));
+        continue;
+      }
+
+      auto rootAttrs = root->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+      auto attrs = copyAttrsMinus(
+          rootAttrs, {llvm::StringRef("fused_region"), llvm::StringRef("chain")});
+      attrs.push_back(boom::NodeAttr::get(
+          view.ctx(), "fused_region", builder.getStringAttr(kElementwiseChain)));
+      attrs.push_back(boom::NodeAttr::get(
+          view.ctx(), "chain", builder.getDenseI64ArrayAttr(program)));
+      auto name = root->getAttrOfType<mlir::StringAttr>("node_name");
+      auto backend = root->getAttrOfType<mlir::StringAttr>("backend");
+      const int64_t rootId = GraphEditor::resultIds(*root)[0];
+
+      builder.setInsertionPoint(root);
+      mlir::Operation *fused = buildNode(
+          builder, loc, planner::op_kind_name(planner::OpKind::FusedRegion),
+          GraphEditor::nodeId(*root),
+          name ? name.getValue() : llvm::StringRef(kElementwiseChain),
+          builder.getArrayAttr(attrs), llvm::ArrayRef<int64_t>{rootId}, leaves,
+          root->getResultTypes(), backend);
+
+      root->getResult(0).replaceAllUsesWith(fused->getResult(0));
+      view.noteValue(rootId, fused->getResult(0));
+      llvm::SmallVector<int64_t> absorbedIds;
+      for (mlir::Operation *op : absorbed)
+        absorbedIds.push_back(GraphEditor::resultIds(*op)[0]);
+      root->erase();
+      for (mlir::Operation *op : llvm::reverse(absorbed)) op->erase();
+      for (int64_t id : absorbedIds) view.dropTensor(id);
+    }
+
+    view.commitTable();
+  }
+};
+
 // BufferReusePass — liveness-based buffer assignment (Stage 7).
 //
 // The planner's memory assignment used to give every activation its own buffer.
@@ -2218,47 +2738,54 @@ public:
       const bool inplace = is_inplace_candidate(node);
       if (inplace) add_attr(&node, "inplace", 1);
 
-      // A class names one result; a node with several keeps the planner's
-      // per-tensor assignment for all of them.
-      if (node.getNumResults() != 1 ||
-          GraphEditor::resultIds(node).size() != 1) {
+      // Buffer classes are per result. `buf` names the first result; a
+      // node with several results (a fused add+norm keeps its sum) names the
+      // rest `buf_1`, `buf_2`, ... Each interval starts at this node, so two
+      // results of one node never share a slot even when one is dead at once.
+      const auto rids = GraphEditor::resultIds(node);
+      // Only the fused glue regions need per-result classes. Other
+      // multi-result nodes keep the planner's per-tensor assignment: leave them
+      // untouched so their printed plans and slot allocation stay identical.
+      if (!node.hasAttr("fused_region") &&
+          (node.getNumResults() != 1 || rids.size() != 1)) {
         ++pos;
         continue;
       }
-      const int64_t rid = GraphEditor::resultIds(node)[0];
-      const boom::TensorDescAttr desc = view.desc(rid);
-      if (!desc) {
-        ++pos;
-        continue;
-      }
-      const uint64_t bytes = desc.getByteSize();
+      for (std::size_t r = 0; r < rids.size(); ++r) {
+        const int64_t rid = rids[r];
+        const boom::TensorDescAttr desc = view.desc(rid);
+        if (!desc) continue;
+        const uint64_t bytes = desc.getByteSize();
 
-      int64_t cls = -1;
-      if (inplace) {
-        auto it = tensorClass.find(view.idOf(node.getOperand(0)));
-        if (it != tensorClass.end()) cls = it->second;
-      }
-      if (cls < 0) {
-        // Reuse by size class: a buffer of this byte size whose members are
-        // all dead before this node.
-        for (std::size_t c = 0; c < classes.size(); ++c)
-          if (classes[c].bytes == bytes && classes[c].lastLive < pos) {
-            cls = int64_t(c);
-            break;
-          }
-        if (cls < 0) {
-          cls = int64_t(classes.size());
-          classes.push_back(BufferClass{bytes, -1});
+        int64_t cls = -1;
+        if (inplace && r == 0) {
+          auto it = tensorClass.find(view.idOf(node.getOperand(0)));
+          if (it != tensorClass.end()) cls = it->second;
         }
+        if (cls < 0) {
+          // Reuse by size class: a buffer of this byte size whose members are
+          // all dead before this node.
+          for (std::size_t c = 0; c < classes.size(); ++c)
+            if (classes[c].bytes == bytes && classes[c].lastLive < pos) {
+              cls = int64_t(c);
+              break;
+            }
+          if (cls < 0) {
+            cls = int64_t(classes.size());
+            classes.push_back(BufferClass{bytes, -1});
+          }
+        }
+        tensorClass[rid] = cls;
+        const std::string attrName =
+            r == 0 ? std::string("buf") : ("buf_" + std::to_string(r));
+        add_attr(&node, attrName, cls);
+        const LiveInterval interval = live.of(view.value(rid));
+        const int64_t end = interval.last_consumer >= 0
+                                ? interval.last_consumer
+                                : interval.producer >= 0 ? interval.producer
+                                                         : pos;
+        classes[cls].lastLive = std::max(classes[cls].lastLive, end);
       }
-      tensorClass[rid] = cls;
-      add_attr(&node, "buf", cls);
-      const LiveInterval interval = live.of(view.value(rid));
-      const int64_t end = interval.last_consumer >= 0
-                              ? interval.last_consumer
-                              : interval.producer >= 0 ? interval.producer
-                                                       : pos;
-      classes[cls].lastLive = std::max(classes[cls].lastLive, end);
       ++pos;
     }
   }
@@ -3349,6 +3876,7 @@ struct DisabledPasses {
   bool prune_by_demand = false;
   bool dead_node_elimination = false;
   bool merge_expert_fetch = false;
+  bool fuse_device_glue = false;
 };
 
 // The names the switch accepts: the pass class names, one table so the parser
@@ -3386,6 +3914,7 @@ constexpr PassName kPassNames[] = {
     {"PruneByDemandPass", &DisabledPasses::prune_by_demand},
     {"DeadNodeEliminationPass", &DisabledPasses::dead_node_elimination},
     {"MergeExpertFetchPass", &DisabledPasses::merge_expert_fetch},
+    {"FuseDeviceGluePass", &DisabledPasses::fuse_device_glue},
 };
 
 // Read SONICBOOM_IR_PASS_DISABLE into `out`. Returns false, having named both
@@ -3436,7 +3965,7 @@ bool parseDisabledPasses(DisabledPasses &out) {
 // and the Graph rewrites are gone, so this is the emitter's only rewrite path.
 void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
                bool skip_kv_append_fusion, bool fuse_silu_mul,
-               bool rows_mmq) {
+               bool rows_mmq, bool fuse_device_glue) {
   DisabledPasses off;
   // A rejected list disables nothing: running the phase with no passes would
   // leave the graph unfused, and an ablation run would then report that as the
@@ -3569,6 +4098,10 @@ void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
     // the device executor may honour but need not.
     if (!off.dead_node_elimination)
       pm.addPass(std::make_unique<DeadNodeEliminationPass>());
+    // The DeviceGraph glue fusion is opt-in (the caller's numerics decision:
+    // under the tf32/training profile, not strict).
+    if (fuse_device_glue && !off.fuse_device_glue)
+      pm.addPass(std::make_unique<FuseDeviceGluePass>());
     if (!off.buffer_reuse) pm.addPass(std::make_unique<BufferReusePass>());
     return;
   case planner::IrPassPhase::Forward:
@@ -3578,6 +4111,8 @@ void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
     // buffer, then buffer reuse over what is left.
     if (!off.dead_node_elimination)
       pm.addPass(std::make_unique<DeadNodeEliminationPass>());
+    if (fuse_device_glue && !off.fuse_device_glue)
+      pm.addPass(std::make_unique<FuseDeviceGluePass>());
     if (!off.buffer_reuse) pm.addPass(std::make_unique<BufferReusePass>());
     return;
   }
@@ -4213,7 +4748,7 @@ bool finishConsumer(mlir::ModuleOp module) {
 // The phase's passes over the IR a caller built (compiler/BoomPasses.h).
 bool runBoomPasses(mlir::ModuleOp module, planner::IrPassPhase phase,
                    bool skip_kv_append_fusion, bool fuse_silu_mul,
-                   bool rows_mmq) {
+                   bool rows_mmq, bool fuse_device_glue) {
   // The unit of meaning in this IR is the graph or the step, not the module
   // that holds it (BoomVerify.cpp:21-24), and that is where the passes run:
   // both ops are IsolatedFromAbove, which is what makes them a pass anchor at
@@ -4237,7 +4772,8 @@ bool runBoomPasses(mlir::ModuleOp module, planner::IrPassPhase phase,
   // passes later.
   for (mlir::Operation *op : units) {
     mlir::PassManager pm(op->getName());
-    addPasses(pm, phase, skip_kv_append_fusion, fuse_silu_mul, rows_mmq);
+    addPasses(pm, phase, skip_kv_append_fusion, fuse_silu_mul, rows_mmq,
+              fuse_device_glue);
     if (mlir::failed(pm.run(op))) {
       std::fprintf(stderr,
                    "runBoomPasses(%s): a Boom IR pass failed (diagnostic "

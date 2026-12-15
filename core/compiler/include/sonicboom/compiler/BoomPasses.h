@@ -62,9 +62,16 @@ namespace sonicboom::compiler {
 // the mmq activation producers at this step's row count, resizing the
 // activation buffers to the mmq layout (decode buffers are smaller than the
 // mmq form, so the fusion is allowed to grow them).
+//
+// `fuse_device_glue` enables FuseDeviceGluePass in the Training and Forward
+// phases: the semantic-neutral glue fusion of a traced device graph (add ->
+// norm, elementwise chains) into boom.fused_region nodes. It is the caller's
+// numerics decision: the tf32/standard/training profiles enable it, strict
+// keeps the reference node set its goldens record.
 bool runBoomPasses(mlir::ModuleOp module, planner::IrPassPhase phase,
                    bool skip_kv_append_fusion = false,
-                   bool fuse_silu_mul = false, bool rows_mmq = false);
+                   bool fuse_silu_mul = false, bool rows_mmq = false,
+                   bool fuse_device_glue = false);
 
 // Resolve the consumer a graph declares (BoomOps.td, GraphOp::consumer) into
 // the graph that consumer needs. Run on the emitter's IR before the phase's

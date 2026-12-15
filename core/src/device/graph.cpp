@@ -59,6 +59,7 @@
 #include "sonicboom/compiler/BoomConversion.h"
 #include "sonicboom/compiler/BoomPasses.h"
 #include "sonicboom/compiler/BoomStage.h"
+#include "sonicboom/planner/device_glue.h"
 #include "sonicboom/planner/ir_passes.h"
 
 #include <mlir/IR/MLIRContext.h>
@@ -150,6 +151,14 @@ float float_attr(const GraphNodeDesc& node, std::string_view name,
   if (const auto* v = std::get_if<std::int64_t>(&a->value))
     return static_cast<float>(*v);
   return fallback;
+}
+
+std::optional<std::string> string_attr(const GraphNodeDesc& node,
+                                       std::string_view name) {
+  const sx::Attribute* a = find_attr(node, name);
+  if (a == nullptr) return std::nullopt;
+  if (const auto* v = std::get_if<std::string>(&a->value)) return *v;
+  return std::nullopt;
 }
 
 std::vector<std::int64_t> ints_attr(const GraphNodeDesc& node,
@@ -1958,6 +1967,89 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
           return fail("kernel launch failed");
       return true;
     }
+    case OpKind::FusedRegion: {
+      const auto region = string_attr(n, "fused_region");
+      if (!region)
+        return fail("fused_region node has no `fused_region` attribute");
+      using namespace planner::device_glue;
+      if (*region == kAddRmsNorm) {
+        if (n.inputs.size() != 3 || n.outputs.empty() || n.outputs.size() > 2)
+          return fail("add_rms_norm expects 3 inputs and 1 or 2 results");
+        const auto out = shape(n.outputs[0]);
+        if (out.empty()) return fail("add_rms_norm expects a ranked result");
+        const std::int64_t dim = out.back();
+        const std::int64_t rows = numel(n.outputs[0]) / dim;
+        const auto sa = broadcast_strides(out, shape(n.inputs[0]));
+        const auto sb = broadcast_strides(out, shape(n.inputs[1]));
+        const detail::DevBuf sum =
+            n.outputs.size() > 1 ? buf(n.outputs[1]) : 0;
+        if (!detail::graph_add_rms_norm(
+                buf(n.outputs[0]), sum, buf(n.inputs[0]), buf(n.inputs[1]),
+                buf(n.inputs[2]), sa.data(), sb.data(), out.data(),
+                static_cast<std::int64_t>(out.size()), rows, dim,
+                float_attr(n, "eps", 1e-6f)))
+          return fail("kernel launch failed");
+        return true;
+      }
+      if (*region == kAddLayerNorm) {
+        if (n.inputs.size() < 2 || n.inputs.size() > 4 ||
+            n.outputs.empty() || n.outputs.size() > 2)
+          return fail("add_layer_norm expects 2 to 4 inputs and 1 or 2 results");
+        const auto out = shape(n.outputs[0]);
+        if (out.empty()) return fail("add_layer_norm expects a ranked result");
+        auto axis = int_attr(n, "axis", -1);
+        if (axis < 0) axis += static_cast<std::int64_t>(out.size());
+        std::int64_t dim = 1;
+        for (std::size_t d = static_cast<std::size_t>(axis); d < out.size();
+             ++d)
+          dim *= out[d];
+        const float eps = find_attr(n, "epsilon") != nullptr
+                              ? float_attr(n, "epsilon", 1e-5f)
+                              : float_attr(n, "eps", 1e-5f);
+        const auto sa = broadcast_strides(out, shape(n.inputs[0]));
+        const auto sb = broadcast_strides(out, shape(n.inputs[1]));
+        const detail::DevBuf sum =
+            n.outputs.size() > 1 ? buf(n.outputs[1]) : 0;
+        if (!detail::graph_add_layer_norm(
+                buf(n.outputs[0]), sum, buf(n.inputs[0]), buf(n.inputs[1]),
+                n.inputs.size() > 2 ? buf(n.inputs[2]) : 0,
+                n.inputs.size() > 3 ? buf(n.inputs[3]) : 0, sa.data(),
+                sb.data(), out.data(),
+                static_cast<std::int64_t>(out.size()),
+                numel(n.outputs[0]) / dim, dim, eps))
+          return fail("kernel launch failed");
+        return true;
+      }
+      if (*region == kElementwiseChain) {
+        if (n.outputs.size() != 1)
+          return fail("elementwise_chain expects one result");
+        if (n.inputs.empty() || n.inputs.size() > kMaxOperands)
+          return fail("elementwise_chain expects 1..kMaxOperands operands");
+        const auto chain = ints_attr(n, "chain");
+        if (chain.empty() || chain.size() % 3 != 0)
+          return fail("elementwise_chain has a malformed `chain` program");
+        const auto out = shape(n.outputs[0]);
+        std::vector<detail::DevBuf> ins;
+        ins.reserve(n.inputs.size());
+        std::vector<std::int64_t> strides;
+        strides.reserve(n.inputs.size() * out.size());
+        for (TensorId id : n.inputs) {
+          ins.push_back(buf(id));
+          const auto st = broadcast_strides(out, shape(id));
+          strides.insert(strides.end(), st.begin(), st.end());
+        }
+        std::vector<std::int32_t> program(chain.begin(), chain.end());
+        if (!detail::graph_elementwise_chain(
+                buf(n.outputs[0]), ins.data(),
+                static_cast<std::int64_t>(n.inputs.size()), strides.data(),
+                out.data(), static_cast<std::int64_t>(out.size()),
+                program.data(), static_cast<std::int64_t>(chain.size() / 3),
+                numel(n.outputs[0])))
+          return fail("kernel launch failed");
+        return true;
+      }
+      return fail("unknown fused_region kind '" + *region + "'");
+    }
     default:
       *error = "node '" + n.name + "' (" + op_text(n) +
                "): not supported by the device training executor";
@@ -2587,6 +2679,136 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
                : fail("activations operate on float32");
   }
 
+  case OpKind::FusedRegion: {
+    const auto region = string_attr(n, "fused_region");
+    if (!region) return fail("fused_region node has no `fused_region` attribute");
+    using namespace planner::device_glue;
+    auto f32 = [&](TensorId id) { return dtype(id) == sx::DType::Float32; };
+    auto static_positive = [&](const std::vector<std::int64_t>& sh) {
+      if (sh.size() > static_cast<std::size_t>(kMaxRank)) return false;
+      for (std::int64_t d : sh)
+        if (d <= 0) return false;
+      return true;
+    };
+    auto broadcasts_to = [&](const std::vector<std::int64_t>& src,
+                             const std::vector<std::int64_t>& out) {
+      if (src.size() > out.size()) return false;
+      const std::size_t lead = out.size() - src.size();
+      for (std::size_t i = 0; i < src.size(); ++i)
+        if (src[i] != 1 && src[i] != out[lead + i]) return false;
+      return true;
+    };
+    if (*region == kAddRmsNorm) {
+      if (n.inputs.size() != 3 || n.outputs.empty() || n.outputs.size() > 2)
+        return fail("add_rms_norm expects 3 inputs and 1 or 2 results");
+      for (TensorId id : n.inputs)
+        if (!f32(id)) return fail("add_rms_norm operates on float32");
+      for (TensorId id : n.outputs)
+        if (!f32(id)) return fail("add_rms_norm results must be float32");
+      const auto& out = shape(n.outputs[0]);
+      if (out.empty()) return fail("add_rms_norm expects a ranked result");
+      if (!static_positive(out)) return fail("shape dimensions must be positive");
+      if (!static_positive(shape(n.inputs[0])) ||
+          !static_positive(shape(n.inputs[1])) ||
+          !static_positive(shape(n.inputs[2])))
+        return fail("shape dimensions must be positive");
+      if (!broadcasts_to(shape(n.inputs[0]), out) ||
+          !broadcasts_to(shape(n.inputs[1]), out))
+        return fail("add operands do not broadcast to the result shape");
+      if (shape(n.inputs[2]).size() != 1 || shape(n.inputs[2])[0] != out.back())
+        return fail("add_rms_norm weight must be one vector of the last axis");
+      if (n.outputs.size() > 1 && shape(n.outputs[1]) != out)
+        return fail("add_rms_norm sum must keep the result shape");
+      return float_attr(n, "eps", 1e-6f) >= 0.0f
+                 ? true
+                 : fail("`eps` must be non-negative");
+    }
+    if (*region == kAddLayerNorm) {
+      if (n.inputs.size() < 2 || n.inputs.size() > 4 || n.outputs.empty() ||
+          n.outputs.size() > 2)
+        return fail("add_layer_norm expects 2 to 4 inputs and 1 or 2 results");
+      for (TensorId id : n.inputs)
+        if (!f32(id)) return fail("add_layer_norm operates on float32");
+      for (TensorId id : n.outputs)
+        if (!f32(id)) return fail("add_layer_norm results must be float32");
+      const auto& out = shape(n.outputs[0]);
+      if (out.empty()) return fail("add_layer_norm expects a non-scalar result");
+      if (!static_positive(out)) return fail("shape dimensions must be positive");
+      if (!static_positive(shape(n.inputs[0])) ||
+          !static_positive(shape(n.inputs[1])))
+        return fail("shape dimensions must be positive");
+      auto axis = int_attr(n, "axis", -1);
+      if (axis < 0) axis += static_cast<std::int64_t>(out.size());
+      if (axis < 0 || static_cast<std::size_t>(axis) >= out.size())
+        return fail("`axis` out of range");
+      std::int64_t dim = 1;
+      for (std::size_t d = static_cast<std::size_t>(axis); d < out.size(); ++d)
+        dim *= out[d];
+      if (!broadcasts_to(shape(n.inputs[0]), out) ||
+          !broadcasts_to(shape(n.inputs[1]), out))
+        return fail("add operands do not broadcast to the result shape");
+      if (n.inputs.size() > 2 &&
+          (shape(n.inputs[2]).size() != 1 || shape(n.inputs[2])[0] != dim))
+        return fail("add_layer_norm weight must be one vector of the normalised span");
+      if (n.inputs.size() > 3 &&
+          (shape(n.inputs[3]).size() != 1 || shape(n.inputs[3])[0] != dim))
+        return fail("add_layer_norm bias must be one vector of the normalised span");
+      if (n.outputs.size() > 1 && shape(n.outputs[1]) != out)
+        return fail("add_layer_norm sum must keep the result shape");
+      const float eps = find_attr(n, "epsilon") != nullptr
+                            ? float_attr(n, "epsilon", 1e-5f)
+                            : float_attr(n, "eps", 1e-5f);
+      return eps >= 0.0f ? true : fail("`epsilon` must be non-negative");
+    }
+    if (*region == kElementwiseChain) {
+      if (n.outputs.size() != 1)
+        return fail("elementwise_chain expects one result");
+      if (n.inputs.empty() || n.inputs.size() > kMaxOperands)
+        return fail("elementwise_chain expects 1..kMaxOperands operands");
+      const auto chain = ints_attr(n, "chain");
+      if (chain.empty() || chain.size() % 3 != 0)
+        return fail("elementwise_chain has a malformed `chain` program");
+      const std::int64_t n_instr = static_cast<std::int64_t>(chain.size() / 3);
+      if (n_instr > kMaxInstructions)
+        return fail("elementwise_chain exceeds kMaxInstructions");
+      for (TensorId id : n.inputs)
+        if (!f32(id)) return fail("elementwise_chain operates on float32");
+      if (!f32(n.outputs[0])) return fail("elementwise_chain results must be float32");
+      const auto& out = shape(n.outputs[0]);
+      if (!static_positive(out))
+        return fail("elementwise_chain result shape must be static positive "
+                    "of rank at most kMaxRank");
+      for (TensorId id : n.inputs) {
+        if (!static_positive(shape(id)) || !broadcasts_to(shape(id), out))
+          return fail("elementwise_chain operand does not broadcast to the result shape");
+      }
+      auto ref_ok = [&](int64_t ref, std::int64_t instr) {
+        if (ref >= 0) return ref < static_cast<int64_t>(n.inputs.size());
+        const std::int64_t target = -ref - 1;
+        return target >= 0 && target < instr;
+      };
+      for (std::int64_t i = 0; i < n_instr; ++i) {
+        const int64_t opcode = chain[static_cast<std::size_t>(i * 3)];
+        const int64_t lhs = chain[static_cast<std::size_t>(i * 3 + 1)];
+        const int64_t rhs = chain[static_cast<std::size_t>(i * 3 + 2)];
+        if (!validOpcode(static_cast<int32_t>(opcode)))
+          return fail("elementwise_chain instruction has an invalid opcode");
+        if (!ref_ok(lhs, i))
+          return fail("elementwise_chain lhs reference is out of range");
+        if (isBinaryOpcode(static_cast<int32_t>(opcode))) {
+          if (!ref_ok(rhs, i))
+            return fail("elementwise_chain rhs reference is out of range");
+        } else if (isUnaryOpcode(static_cast<int32_t>(opcode))) {
+          if (rhs != 0)
+            return fail("elementwise_chain unary instruction has a rhs reference");
+        } else {
+          return fail("elementwise_chain instruction has an invalid opcode");
+        }
+      }
+      return true;
+    }
+    return fail("unknown fused_region kind '" + *region + "'");
+  }
   default:
     return fail("not supported by the device graph executor");
   }
@@ -2677,6 +2899,39 @@ bool execute_nodes(const Graph& graph,
 }
 #endif
 
+// Boom IR keeps its tensor table in order and passes drop entries for tensors
+// a fusion replaced (the table stays ordered but ids may then skip). The
+// device executor indexes its per-tensor arrays by TensorId, so compact the
+// ids densely here: every tensor, node reference, graph edge and stage fact
+// moves to its position in the table.
+void compact_tensor_ids(Graph &g) {
+  std::vector<TensorId> remap;
+  for (std::size_t i = 0; i < g.tensors.size(); ++i) {
+    const uint32_t old = g.tensors[i].id.value;
+    if (old >= remap.size()) {
+      const std::size_t old_size = remap.size();
+      remap.resize(static_cast<std::size_t>(old) + 1, TensorId{0});
+      for (std::size_t k = old_size; k < remap.size(); ++k)
+        remap[k] = TensorId{0xffffffffu};
+    }
+    remap[old] = TensorId{static_cast<uint32_t>(i)};
+  }
+  auto map_id = [&](TensorId id) {
+    if (id.value < remap.size() && remap[id.value].value != 0xffffffffu)
+      return remap[id.value];
+    return id;
+  };
+  for (std::size_t i = 0; i < g.tensors.size(); ++i)
+    g.tensors[i].id = TensorId{static_cast<uint32_t>(i)};
+  for (GraphNodeDesc &n : g.nodes) {
+    for (TensorId &in : n.inputs) in = map_id(in);
+    for (TensorId &out : n.outputs) out = map_id(out);
+  }
+  for (TensorId &id : g.inputs) id = map_id(id);
+  for (TensorId &id : g.outputs) id = map_id(id);
+  for (planner::TensorSources &e : g.facts.stages) e.tensor = map_id(e.tensor);
+}
+
 } // namespace
 
 // --- compile ----------------------------------------------------------------
@@ -2705,8 +2960,11 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
     return std::unexpected("Boom IR consumer resolution failed (diagnostic "
                            "above)");
   (void)compiler::recordStages(*module);
+  const bool device_glue =
+      inference ? tf32_fidelity() : precision == Precision::Tf32;
   if (!compiler::runBoomPasses(*module, inference ? planner::IrPassPhase::Forward
-                                                  : planner::IrPassPhase::Training))
+                                                  : planner::IrPassPhase::Training,
+                               false, false, false, device_glue))
     return std::unexpected("Boom IR " +
                            std::string(inference ? "Forward" : "Training") +
                            " passes failed (diagnostic above)");
@@ -2715,6 +2973,7 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
   auto lowered = compiler::boomToGraph(*module);
   if (!lowered)
     return std::unexpected("Boom IR -> graph lowering failed (diagnostic above)");
+  compact_tensor_ids(*lowered);
 
 #ifndef SONICBOOM_USE_CUDA
   return std::unexpected(
@@ -2837,35 +3096,38 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
 
   for (std::size_t i = 0; i < g.nodes.size(); ++i) {
     const GraphNodeDesc& n = g.nodes[i];
-    if (n.outputs.size() != 1) continue;  // a multi-result node: own buffers
-    const TensorId rid = n.outputs[0];
-    const std::uint64_t bytes = g.tensors[rid.value].size_bytes;
-    if (bytes == 0)
-      return std::unexpected("tensor '" + g.tensors[rid.value].name +
-                             "' has no storage");
     const int64_t here = int64_t(i);
-    int64_t slot = -1;
-    if (int_attr(n, "inplace", 0) == 1 && !n.inputs.empty() &&
-        slot_of[n.inputs[0].value] >= 0 &&
-        slot_live_until[slot_of[n.inputs[0].value]] <= here)
-      slot = slot_of[n.inputs[0].value];
-    if (slot < 0) {
-      const int64_t cls = int_attr(n, "buf", -1);
-      if (cls >= 0) {
-        auto it = class_slot.find(cls);
-        if (it != class_slot.end() && slot_live_until[it->second] > here) {
-          slot = new_slot(bytes);  // the class slot still holds a live tensor
-        } else {
-          if (it == class_slot.end())
-            it = class_slot.emplace(cls, new_slot(bytes)).first;
-          slot = it->second;
+    for (std::size_t r = 0; r < n.outputs.size(); ++r) {
+      const TensorId rid = n.outputs[r];
+      const std::uint64_t bytes = g.tensors[rid.value].size_bytes;
+      if (bytes == 0)
+        return std::unexpected("tensor '" + g.tensors[rid.value].name +
+                               "' has no storage");
+      int64_t slot = -1;
+      if (r == 0 && int_attr(n, "inplace", 0) == 1 && !n.inputs.empty() &&
+          slot_of[n.inputs[0].value] >= 0 &&
+          slot_live_until[slot_of[n.inputs[0].value]] <= here)
+        slot = slot_of[n.inputs[0].value];
+      if (slot < 0) {
+        const int64_t cls =
+            r == 0 ? int_attr(n, "buf", -1)
+                   : int_attr(n, "buf_" + std::to_string(r), -1);
+        if (cls >= 0) {
+          auto it = class_slot.find(cls);
+          if (it != class_slot.end() && slot_live_until[it->second] > here) {
+            slot = new_slot(bytes);  // the class slot still holds a live tensor
+          } else {
+            if (it == class_slot.end())
+              it = class_slot.emplace(cls, new_slot(bytes)).first;
+            slot = it->second;
+          }
         }
       }
+      if (slot < 0) slot = new_slot(bytes);
+      slot_of[rid.value] = slot;
+      slot_bytes[slot] = std::max(slot_bytes[slot], bytes);
+      slot_live_until[slot] = std::max(slot_live_until[slot], live_until(rid));
     }
-    if (slot < 0) slot = new_slot(bytes);
-    slot_of[rid.value] = slot;
-    slot_bytes[slot] = std::max(slot_bytes[slot], bytes);
-    slot_live_until[slot] = std::max(slot_live_until[slot], live_until(rid));
   }
   // A rewrite can leave a tensor with no producer and no consumer (the fused
   // attention span's T x T intermediates). Those get no storage at all. What

@@ -274,8 +274,8 @@ failure fails the plan — the IR is never lowered as if the phase had run.
 | **Decode** | `QuantizeOncePass`, `RmsNormQuantizePass`, `GeluMulQuantizePass`, `SiluMulQuantizePass`, `FuseGeluMulPass`, `BiasIntoGemvPass`, `ResidualAddIntoGemvPass`, `FuseResidualEpiloguePass`, `FuseSiblingGemvPass`, `FuseGlueRegionsPass`, `FuseHeadsNormRopeCastPass`, `FuseKvAppendIntoPrepPass`, `MergeExpertFetchPass`, `BufferReusePass`, `AsyncPrefetchPass` |
 | **Verify** | the decode list with `FuseKvAppendIntoPrepPass` skipped: a verify step appends one row per query position, which a single-row prep region cannot express |
 | **Prefill** | `RmsNormMmqPass`, `FuseAddRmsNormMmqPass`, `FuseRmsNormAddPass`, `FoldScaleIntoGluePass`, `GeluMulMmqPass`, `SiluMulMmqPass`, `FuseSliceScalePass`, `FuseGeluMulPass`, `FuseSiluMulPass` (standard numerics profile only), `ScaleIntoDensePass`, `FuseHeadsNormRopeCastPass`, `PrefillDispatchPass`, `DenseLayoutPropagationPass`, `MergeExpertFetchPass`, `BufferReusePass`, `AsyncPrefetchPass` |
-| **Training** | `DeadNodeEliminationPass`, `BufferReusePass` (semantic-neutral for a traced forward+backward graph) |
-| **Forward** | `DeadNodeEliminationPass`, `BufferReusePass` (semantic-neutral for a traced forward-only graph) |
+| **Training** | `DeadNodeEliminationPass`, `FuseDeviceGluePass` (caller-enabled tf32/training profile), `BufferReusePass` (semantic-neutral for a traced forward+backward graph) |
+| **Forward** | `DeadNodeEliminationPass`, `FuseDeviceGluePass` (caller-enabled tf32/standard profile), `BufferReusePass` (semantic-neutral for a traced forward-only graph) |
 
 The DeviceGraph (`core/src/device/graph.cpp`) and the CPU executor
 (`core/src/exec/cpu_executor.cpp`) lower through the same front half as the
@@ -317,6 +317,7 @@ What each pass does:
 | `BufferReusePass` | mark single-use elementwise results the executor may write in place; reads the shared liveness facts (`analyzeLiveness`) |
 | `AsyncPrefetchPass` | insert prefetch markers when model weights exceed `SONICBOOM_VRAM_THRESHOLD_MB` (`SONICBOOM_ASYNC_PREFETCH=on`) |
 | `DeadNodeEliminationPass` | remove effect-free/read-only nodes nothing reads, keeping every graph output (loss, gradient, optimizer state) |
+| `FuseDeviceGluePass` | the traced-device-graph glue fusion (sonicboom::planner/device_glue.h): `add -> rms_norm` / `add -> layer_norm` and maximal elementwise chains become `boom.fused_region` nodes (`add_rms_norm`, `add_layer_norm`, `elementwise_chain`); softmax ancestors and `batch` nodes are left alone, a norm-sum add keeps its value as the region's second result when read elsewhere or an output; opt-in (strict keeps the reference node set) |
 | `PruneByDemandPass` | the optional part of `resolveConsumer`: bypass a monotone map whose result is only ranked, and remove effect-free nodes nothing reads; recognizes graph outputs from the shared liveness facts |
 
 ### Ablation
@@ -331,6 +332,14 @@ and the folds it feeds together.
 `DeadNodeEliminationPass` is scheduled in both the Forward and Training
 phases; it never removes a node whose result is a graph output, and a node
 whose effect the IR does not declare free of memory effects is kept.
+
+`FuseDeviceGluePass` is scheduled in both the Forward and Training phases
+after dead-node elimination and before buffer reuse, but only when the caller
+passes `fuse_device_glue` — the DeviceGraph enables it under the tf32 /
+standard / training numerics profiles and leaves it off in strict. Its regions
+evaluate every operand in the reference op order (non-contracting f32
+arithmetic), so the CPU executor and device kernels produce deterministic,
+order-matching results.
 
 `PruneByDemandPass` names the demand-driven pruning inside `resolveConsumer`.
 With it disabled an argmax consumer reads the softcapped logits; the index-list

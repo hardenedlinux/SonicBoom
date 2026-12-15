@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+#pragma once
+
+// The semantic-neutral glue regions FuseDeviceGluePass builds on a traced
+// device graph (Training / Forward phases), and the small ABI three places
+// share: the pass that writes the region, the device executor that launches
+// it, and the CPU executor that evaluates it.
+//
+// The regions are hand-written kernels, not generated code: `add_rms_norm`,
+// `add_layer_norm` and `elementwise_chain`. Every one is a function of its
+// operands' values in the reference op order, so the strict numerics profile
+// could run them bit-for-bit; the pass still stays off there (the reference
+// graph's node set is what the strict goldens record) and runs under the
+// tf32/standard/training profiles.
+//
+// An elementwise chain is carried in one integer list, `chain`: flattened
+// triplets (opcode, lhs_ref, rhs_ref). A ref >= 0 is a leaf operand (index
+// into the node's operands, i.e. the broadcast inputs); a ref < 0 is
+// instruction -ref-1. A unary instruction ignores rhs_ref (0). The leaves are
+// the node's operands; the instruction list is evaluated in order under every
+// output element, broadcasting each leaf with the region's output shape.
+
+#include <cstdint>
+
+namespace sonicboom::planner::device_glue {
+
+// The region names carried in the node's `fused_region` attribute.
+inline constexpr const char *kAddRmsNorm = "add_rms_norm";
+inline constexpr const char *kAddLayerNorm = "add_layer_norm";
+inline constexpr const char *kElementwiseChain = "elementwise_chain";
+
+// Bounds the pass enforces and every backend validates before running.
+inline constexpr int kMaxOperands = 16;
+inline constexpr int kMaxInstructions = 16;
+inline constexpr int kMaxRank = 8;
+
+// One instruction opcode. The binary opcodes are 0..3; the unary opcodes start
+// at kOpSin and are ordered exactly like the CPU executor's UnaryFn (Sin,
+// Cos, Tanh, Exp, Sqrt, Mish, GeluExact, GeluTanh, Sigmoid, Silu, Elu) and the
+// device kernel's unary_dev switch, so `opcode - kOpSin` is the unary kind in
+// both backends.
+enum class Opcode : int32_t {
+  Add = 0,
+  Mul = 1,
+  Sub = 2,
+  Div = 3,
+  Relu = 4,
+  Sin = 5,
+  Cos = 6,
+  Tanh = 7,
+  Exp = 8,
+  Sqrt = 9,
+  Mish = 10,
+  GeluExact = 11,
+  GeluTanh = 12,
+  Sigmoid = 13,
+  Silu = 14,
+  Elu = 15,
+};
+
+inline constexpr int32_t kOpAdd = static_cast<int32_t>(Opcode::Add);
+inline constexpr int32_t kOpMul = static_cast<int32_t>(Opcode::Mul);
+inline constexpr int32_t kOpSub = static_cast<int32_t>(Opcode::Sub);
+inline constexpr int32_t kOpDiv = static_cast<int32_t>(Opcode::Div);
+inline constexpr int32_t kOpRelu = static_cast<int32_t>(Opcode::Relu);
+inline constexpr int32_t kOpSin = static_cast<int32_t>(Opcode::Sin);
+inline constexpr int32_t kOpElu = static_cast<int32_t>(Opcode::Elu);
+
+inline bool validOpcode(int32_t op) { return op >= kOpAdd && op <= kOpElu; }
+inline bool isBinaryOpcode(int32_t op) { return op >= kOpAdd && op <= kOpDiv; }
+inline bool isUnaryOpcode(int32_t op) {
+  return op == kOpRelu || (op >= kOpSin && op <= kOpElu);
+}
+
+} // namespace sonicboom::planner::device_glue

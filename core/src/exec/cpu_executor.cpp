@@ -47,6 +47,7 @@
 #include "sonicboom/nn/norm.h"
 #include "sonicboom/nn/rope.h"
 #include "sonicboom/nn/softmax.h"
+#include "sonicboom/planner/device_glue.h"
 #include "sonicboom/planner/graph.h"
 #include "sonicboom/planner/ir_passes.h"
 #include "sonicboom/planner/op_kind.h"
@@ -1535,6 +1536,151 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
     return true;
   }
 
+  case OpKind::FusedRegion: {
+    using namespace planner::device_glue;
+    const auto region = string_attr(n, "fused_region", "");
+    if (region.empty())
+      return fail("fused_region node has no `fused_region` attribute");
+    if (region == kAddRmsNorm) {
+      if (n.inputs.size() != 3 || n.outputs.empty() || n.outputs.size() > 2)
+        return fail("add_rms_norm expects 3 inputs and 1 or 2 results");
+      const auto out_shape = shape(n.outputs[0]);
+      if (out_shape.empty())
+        return fail("add_rms_norm expects a ranked result");
+      const std::int64_t dim = out_shape.back();
+      const std::int64_t rows = numel(n.outputs[0]) / dim;
+      const auto sa = broadcast_strides(out_shape, shape(n.inputs[0]));
+      const auto sb = broadcast_strides(out_shape, shape(n.inputs[1]));
+      std::vector<float> sum(static_cast<std::size_t>(rows * dim));
+      add_broadcast_kernel(f32c(n.inputs[0]), f32c(n.inputs[1]), sum.data(),
+                           out_shape.data(), sa.data(), sb.data(),
+                           static_cast<std::int64_t>(out_shape.size()),
+                           rows * dim);
+      if (n.outputs.size() > 1)
+        std::memcpy(f32(n.outputs[1]), sum.data(),
+                    sum.size() * sizeof(float));
+      const float* w = f32c(n.inputs[2]);
+      float* out = f32(n.outputs[0]);
+      const float eps = float_attr(n, "eps", 1e-6f);
+      for (std::int64_t r = 0; r < rows; ++r)
+        if (!nn::rms_norm(
+                std::span<const float>(sum.data() + r * dim, dim),
+                std::span<const float>(w, dim), eps,
+                std::span<float>(out + r * dim, dim)))
+          return fail("rms_norm kernel failed");
+      return true;
+    }
+    if (region == kAddLayerNorm) {
+      if (n.inputs.size() < 2 || n.inputs.size() > 4 || n.outputs.empty() ||
+          n.outputs.size() > 2)
+        return fail("add_layer_norm expects 2 to 4 inputs and 1 or 2 results");
+      const auto out_shape = shape(n.outputs[0]);
+      if (out_shape.empty())
+        return fail("add_layer_norm expects a ranked result");
+      auto axis = int_attr(n, "axis", -1);
+      if (axis < 0) axis += static_cast<std::int64_t>(out_shape.size());
+      std::int64_t dim = 1;
+      for (std::size_t d = static_cast<std::size_t>(axis);
+           d < out_shape.size(); ++d)
+        dim *= out_shape[d];
+      const std::int64_t rows = numel(n.outputs[0]) / dim;
+      const auto sa = broadcast_strides(out_shape, shape(n.inputs[0]));
+      const auto sb = broadcast_strides(out_shape, shape(n.inputs[1]));
+      std::vector<float> sum(static_cast<std::size_t>(rows * dim));
+      add_broadcast_kernel(f32c(n.inputs[0]), f32c(n.inputs[1]), sum.data(),
+                           out_shape.data(), sa.data(), sb.data(),
+                           static_cast<std::int64_t>(out_shape.size()),
+                           rows * dim);
+      if (n.outputs.size() > 1)
+        std::memcpy(f32(n.outputs[1]), sum.data(),
+                    sum.size() * sizeof(float));
+      const float eps = find_attr(n, "epsilon") != nullptr
+                            ? float_attr(n, "epsilon", 1e-5f)
+                            : float_attr(n, "eps", 1e-5f);
+      layer_norm_kernel(
+          sum.data(), n.inputs.size() > 2 ? f32c(n.inputs[2]) : nullptr,
+          n.inputs.size() > 3 ? f32c(n.inputs[3]) : nullptr,
+          f32(n.outputs[0]), rows, dim, eps);
+      return true;
+    }
+    if (region == kElementwiseChain) {
+      if (n.outputs.size() != 1)
+        return fail("elementwise_chain expects one result");
+      if (n.inputs.empty() || n.inputs.size() > kMaxOperands)
+        return fail("elementwise_chain expects 1..kMaxOperands operands");
+      const auto chain = ints_attr(n, "chain");
+      if (chain.empty() || chain.size() % 3 != 0)
+        return fail("elementwise_chain has a malformed `chain` program");
+      const std::int64_t n_instr =
+          static_cast<std::int64_t>(chain.size() / 3);
+      if (n_instr > kMaxInstructions)
+        return fail("elementwise_chain exceeds kMaxInstructions");
+      const auto out_shape = shape(n.outputs[0]);
+      const std::int64_t out_n = numel(n.outputs[0]);
+      const std::int64_t rank =
+          static_cast<std::int64_t>(out_shape.size());
+      std::vector<std::int64_t> strides;
+      strides.reserve(n.inputs.size() * out_shape.size());
+      for (TensorId id : n.inputs) {
+        const auto st = broadcast_strides(out_shape, shape(id));
+        strides.insert(strides.end(), st.begin(), st.end());
+      }
+      float* out = f32(n.outputs[0]);
+      for (std::int64_t o = 0; o < out_n; ++o) {
+        float leaves[kMaxOperands];
+        float vals[kMaxInstructions];
+        std::int64_t offs[kMaxOperands];
+        for (std::size_t i = 0; i < n.inputs.size(); ++i) offs[i] = 0;
+        std::int64_t rem = o;
+        for (std::int64_t d = rank; d-- > 0;) {
+          const std::int64_t c = rem % out_shape[static_cast<std::size_t>(d)];
+          rem /= out_shape[static_cast<std::size_t>(d)];
+          for (std::size_t i = 0; i < n.inputs.size(); ++i)
+            offs[i] += c * strides[i * static_cast<std::size_t>(rank) +
+                                      static_cast<std::size_t>(d)];
+        }
+        for (std::size_t i = 0; i < n.inputs.size(); ++i)
+          leaves[i] = f32c(n.inputs[i])[offs[i]];
+        for (std::int64_t i = 0; i < n_instr; ++i) {
+          const std::int32_t op =
+              static_cast<std::int32_t>(chain[static_cast<std::size_t>(i * 3)]);
+          const std::int64_t lr = chain[static_cast<std::size_t>(i * 3 + 1)];
+          const std::int64_t rr = chain[static_cast<std::size_t>(i * 3 + 2)];
+          const float lv =
+              lr >= 0 ? leaves[static_cast<std::size_t>(lr)]
+                      : vals[static_cast<std::size_t>(-lr - 1)];
+          float v = lv;
+          if (op == kOpAdd) {
+            const float rv = rr >= 0 ? leaves[static_cast<std::size_t>(rr)]
+                                     : vals[static_cast<std::size_t>(-rr - 1)];
+            v = lv + rv;
+          } else if (op == kOpMul) {
+            const float rv = rr >= 0 ? leaves[static_cast<std::size_t>(rr)]
+                                     : vals[static_cast<std::size_t>(-rr - 1)];
+            v = lv * rv;
+          } else if (op == kOpSub) {
+            const float rv = rr >= 0 ? leaves[static_cast<std::size_t>(rr)]
+                                     : vals[static_cast<std::size_t>(-rr - 1)];
+            v = lv - rv;
+          } else if (op == kOpDiv) {
+            const float rv = rr >= 0 ? leaves[static_cast<std::size_t>(rr)]
+                                     : vals[static_cast<std::size_t>(-rr - 1)];
+            v = lv / rv;
+          } else if (op == kOpRelu) {
+            v = lv > 0.0f ? lv : 0.0f;
+          } else {
+            v = unary_value(static_cast<UnaryFn>(op - kOpSin), lv);
+          }
+          vals[static_cast<std::size_t>(i)] = v;
+        }
+        out[o] = vals[static_cast<std::size_t>(n_instr - 1)];
+      }
+      return true;
+    }
+    return fail("unknown fused_region kind '" + region + "'");
+  }
+
+
   default:
     *error = node_text(n) + ": not supported by the CPU Boom executor";
     return false;
@@ -2092,6 +2238,134 @@ bool validate_node(const planner::Graph& g, const GraphNodeDesc& n, std::string*
     return f32_in(n.inputs[0]) && f32_in(n.outputs[0]);
   }
 
+  case OpKind::FusedRegion: {
+    using namespace planner::device_glue;
+    const auto region = string_attr(n, "fused_region", "");
+    if (region.empty())
+      return fail("fused_region node has no `fused_region` attribute");
+    auto static_positive = [&](const std::vector<std::int64_t>& sh) {
+      if (sh.size() > static_cast<std::size_t>(kMaxRank)) return false;
+      for (std::int64_t d : sh)
+        if (d <= 0) return false;
+      return true;
+    };
+    auto broadcasts_to = [&](const std::vector<std::int64_t>& src,
+                             const std::vector<std::int64_t>& out) {
+      if (src.size() > out.size()) return false;
+      const std::size_t lead = out.size() - src.size();
+      for (std::size_t i = 0; i < src.size(); ++i)
+        if (src[i] != 1 && src[i] != out[lead + i]) return false;
+      return true;
+    };
+    if (region == kAddRmsNorm) {
+      if (n.inputs.size() != 3 || n.outputs.empty() || n.outputs.size() > 2)
+        return fail("add_rms_norm expects 3 inputs and 1 or 2 results");
+      for (TensorId id : n.inputs)
+        if (!f32_in(id)) return false;
+      for (TensorId id : n.outputs)
+        if (!f32_in(id)) return false;
+      const auto& out = shape(n.outputs[0]);
+      if (out.empty()) return fail("add_rms_norm expects a ranked result");
+      if (!static_positive(out)) return fail("shape dimensions must be positive");
+      for (TensorId id : n.inputs)
+        if (!static_positive(shape(id)))
+          return fail("shape dimensions must be positive");
+      if (!broadcasts_to(shape(n.inputs[0]), out) ||
+          !broadcasts_to(shape(n.inputs[1]), out))
+        return fail("add operands do not broadcast to the result shape");
+      if (shape(n.inputs[2]).size() != 1 || shape(n.inputs[2])[0] != out.back())
+        return fail("add_rms_norm weight must be one vector of the last axis");
+      if (n.outputs.size() > 1 && shape(n.outputs[1]) != out)
+        return fail("add_rms_norm sum must keep the result shape");
+      return float_attr(n, "eps", 1e-6f) >= 0.0f
+                 ? true
+                 : fail("`eps` must be non-negative");
+    }
+    if (region == kAddLayerNorm) {
+      if (n.inputs.size() < 2 || n.inputs.size() > 4 || n.outputs.empty() ||
+          n.outputs.size() > 2)
+        return fail("add_layer_norm expects 2 to 4 inputs and 1 or 2 results");
+      for (TensorId id : n.inputs)
+        if (!f32_in(id)) return false;
+      for (TensorId id : n.outputs)
+        if (!f32_in(id)) return false;
+      const auto& out = shape(n.outputs[0]);
+      if (out.empty()) return fail("add_layer_norm expects a non-scalar result");
+      if (!static_positive(out)) return fail("shape dimensions must be positive");
+      for (TensorId id : n.inputs)
+        if (!static_positive(shape(id)))
+          return fail("shape dimensions must be positive");
+      auto axis = int_attr(n, "axis", -1);
+      if (axis < 0) axis += static_cast<std::int64_t>(out.size());
+      if (axis < 0 || static_cast<std::size_t>(axis) >= out.size())
+        return fail("`axis` out of range");
+      std::int64_t dim = 1;
+      for (std::size_t d = static_cast<std::size_t>(axis); d < out.size(); ++d)
+        dim *= out[d];
+      if (!broadcasts_to(shape(n.inputs[0]), out) ||
+          !broadcasts_to(shape(n.inputs[1]), out))
+        return fail("add operands do not broadcast to the result shape");
+      if (n.inputs.size() > 2 &&
+          (shape(n.inputs[2]).size() != 1 || shape(n.inputs[2])[0] != dim))
+        return fail("add_layer_norm weight must be one vector of the normalised span");
+      if (n.inputs.size() > 3 &&
+          (shape(n.inputs[3]).size() != 1 || shape(n.inputs[3])[0] != dim))
+        return fail("add_layer_norm bias must be one vector of the normalised span");
+      if (n.outputs.size() > 1 && shape(n.outputs[1]) != out)
+        return fail("add_layer_norm sum must keep the result shape");
+      const float eps = find_attr(n, "epsilon") != nullptr
+                            ? float_attr(n, "epsilon", 1e-5f)
+                            : float_attr(n, "eps", 1e-5f);
+      return eps >= 0.0f ? true : fail("`epsilon` must be non-negative");
+    }
+    if (region == kElementwiseChain) {
+      if (n.outputs.size() != 1)
+        return fail("elementwise_chain expects one result");
+      if (n.inputs.empty() || n.inputs.size() > kMaxOperands)
+        return fail("elementwise_chain expects 1..kMaxOperands operands");
+      const auto chain = ints_attr(n, "chain");
+      if (chain.empty() || chain.size() % 3 != 0)
+        return fail("elementwise_chain has a malformed `chain` program");
+      const std::int64_t n_instr = static_cast<std::int64_t>(chain.size() / 3);
+      if (n_instr > kMaxInstructions)
+        return fail("elementwise_chain exceeds kMaxInstructions");
+      for (TensorId id : n.inputs)
+        if (!f32_in(id)) return false;
+      if (!f32_in(n.outputs[0])) return false;
+      const auto& out = shape(n.outputs[0]);
+      if (!static_positive(out))
+        return fail("elementwise_chain result shape must be static positive "
+                    "of rank at most kMaxRank");
+      for (TensorId id : n.inputs)
+        if (!static_positive(shape(id)) || !broadcasts_to(shape(id), out))
+          return fail("elementwise_chain operand does not broadcast to the result shape");
+      auto ref_ok = [&](int64_t ref, std::int64_t instr) {
+        if (ref >= 0) return ref < static_cast<int64_t>(n.inputs.size());
+        const std::int64_t target = -ref - 1;
+        return target >= 0 && target < instr;
+      };
+      for (std::int64_t i = 0; i < n_instr; ++i) {
+        const int64_t opcode = chain[static_cast<std::size_t>(i * 3)];
+        const int64_t lhs = chain[static_cast<std::size_t>(i * 3 + 1)];
+        const int64_t rhs = chain[static_cast<std::size_t>(i * 3 + 2)];
+        if (!validOpcode(static_cast<int32_t>(opcode)))
+          return fail("elementwise_chain instruction has an invalid opcode");
+        if (!ref_ok(lhs, i))
+          return fail("elementwise_chain lhs reference is out of range");
+        if (isBinaryOpcode(static_cast<int32_t>(opcode))) {
+          if (!ref_ok(rhs, i))
+            return fail("elementwise_chain rhs reference is out of range");
+        } else if (isUnaryOpcode(static_cast<int32_t>(opcode))) {
+          if (rhs != 0)
+            return fail("elementwise_chain unary instruction has a rhs reference");
+        } else {
+          return fail("elementwise_chain instruction has an invalid opcode");
+        }
+      }
+      return true;
+    }
+    return fail("unknown fused_region kind '" + region + "'");
+  }
   default:
     *error = node_text(n) + ": not supported by the CPU Boom executor";
     return false;
