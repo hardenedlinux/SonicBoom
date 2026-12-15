@@ -652,10 +652,10 @@ LivenessFacts analyzeLiveness(mlir::Operation *unitOp) {
     for (auto [index, result] : llvm::enumerate(node.getResults())) {
       LiveInterval &interval = facts.values[result];
       interval.producer = pos;
-      const int64_t id = resultIds &&
-                              static_cast<std::size_t>(index) < resultIds.size()
-                             ? resultIds[index]
-                             : unit::idOf(result);
+      const int64_t id =
+          resultIds && index < static_cast<std::size_t>(resultIds.size())
+              ? resultIds[index]
+              : unit::idOf(result);
       if (id >= 0 && outputs.contains(id)) {
         interval.last_consumer = INT64_MAX;
         interval.isOutput = true;
