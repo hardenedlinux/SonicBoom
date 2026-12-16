@@ -4257,8 +4257,7 @@ public:
     // reaches a pass.
     if (!unit) return signalPassFailure();
     GraphEditor view(unit);
-    const llvm::StringRef fetch_name =
-        planner::op_kind_name(planner::OpKind::ExpertFetch);
+    const std::string fetch_name = boomOpName(planner::OpKind::ExpertFetch);
     llvm::DenseMap<int64_t, mlir::Operation *> first_of_layer;
     llvm::SmallVector<mlir::Operation *> merged;
     for (mlir::Operation &node : view.body()) {

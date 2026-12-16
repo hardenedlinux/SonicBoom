@@ -95,8 +95,12 @@ int indexOf(std::vector<mlir::Operation *> nodes, llvm::StringRef name,
 }
 
 // MoeRoute -> ExpertFetch -> MoeExperts -> shared chain -> Add(moe, sg).
-Built moeLayer() {
-  return build([](compiler::BoomBuilder &b) {
+// `verify_rows` > 0 emits the row-dealt verify graph; `dup_fetch` emits a
+// second fetch for the same layer and ids operand, with MoeExperts taking the
+// second — the transfer-CSE case MergeExpertFetchPass resolves before this pass.
+Built moeLayer(int verify_rows = 0, bool dup_fetch = false) {
+  return build([verify_rows, dup_fetch](compiler::BoomBuilder &b) {
+    if (verify_rows > 0) b.set_row_scale(int64_t(verify_rows), "verify");
     auto f = b.input("f", {8}, sx::DType::Float32);
     std::vector<sx::Attribute> route_a = {
         sx::Attribute{"layer", int64_t(0)},
@@ -112,6 +116,9 @@ Built moeLayer() {
         sx::Attribute{"used", int64_t(2)}};
     auto fetched = b.node(planner::OpKind::ExpertFetch, {routed[0]},
                           "moe_fetch", {1}, fetch_a);
+    if (dup_fetch)
+      fetched = b.node(planner::OpKind::ExpertFetch, {routed[0]},
+                       "moe_fetch_dup", {1}, fetch_a);
     std::vector<sx::Attribute> expert_a = {
         sx::Attribute{"layer", int64_t(0)},
         sx::Attribute{"slot", int64_t(1)},
@@ -229,11 +236,79 @@ void testDisabled() {
         "disabled pass leaves the shared chain after MoeExperts");
 }
 
+void testVerifyPhaseSchedules() {
+  Built b = moeLayer(4);
+  check(b.module.get() != nullptr, "verify MoE layer builds");
+  if (!b.module) return;
+  check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Verify),
+        "Verify passes succeed on the MoE layer");
+  auto lowered = compiler::boomToGraph(*b.module);
+  check(lowered.has_value(), "verify graph lowers");
+  if (!lowered) return;
+  auto tensorName = [&](const planner::GraphNodeDesc &n) -> std::string {
+    if (n.outputs.empty()) return {};
+    const planner::TensorDesc *td = lowered->find_tensor(n.outputs[0]);
+    return td ? td->name : std::string();
+  };
+  auto indexOfName = [&](const std::string &name) -> int {
+    for (size_t i = 0; i < lowered->nodes.size(); ++i)
+      if (tensorName(lowered->nodes[i]) == name) return int(i);
+    return -1;
+  };
+  const int fetch = indexOfName("moe_fetch");
+  const int experts = indexOfName("moe");
+  bool ordered = fetch >= 0 && experts > fetch;
+  int last = fetch;
+  for (const auto &name : {std::string("sup"), std::string("sgate"),
+                           std::string("silu"), std::string("sfh"),
+                           std::string("sfo"), std::string("sgi"),
+                           std::string("sgs"), std::string("sg")}) {
+    const int at = indexOfName(name);
+    if (at <= last || at >= experts) ordered = false;
+    last = at;
+  }
+  check(ordered,
+        "verify phase schedules the shared chain between ExpertFetch and "
+        "MoeExperts");
+}
+
+void testDuplicateFetchMergedThenScheduled() {
+  Built b = moeLayer(0, true);
+  check(b.module.get() != nullptr, "duplicate-fetch MoE layer builds");
+  if (!b.module) return;
+  check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Decode),
+        "Decode passes succeed on duplicate fetch");
+  auto lowered = compiler::boomToGraph(*b.module);
+  check(lowered.has_value(), "merged graph lowers");
+  if (!lowered) return;
+  int fetches = 0;
+  for (const auto &n : lowered->nodes)
+    if (n.op == planner::OpKind::ExpertFetch) ++fetches;
+  check(fetches == 1, "MergeExpertFetchPass merges the duplicate fetch");
+  auto tensorName = [&](const planner::GraphNodeDesc &n) -> std::string {
+    if (n.outputs.empty()) return {};
+    const planner::TensorDesc *td = lowered->find_tensor(n.outputs[0]);
+    return td ? td->name : std::string();
+  };
+  auto indexOfName = [&](const std::string &name) -> int {
+    for (size_t i = 0; i < lowered->nodes.size(); ++i)
+      if (tensorName(lowered->nodes[i]) == name) return int(i);
+    return -1;
+  };
+  const int fetch = indexOfName("moe_fetch");
+  const int experts = indexOfName("moe");
+  const int sup = indexOfName("sup");
+  check(fetch >= 0 && experts > fetch && sup > fetch && sup < experts,
+        "ScheduleExpertOverlapPass still schedules after the fetch merge");
+}
+
 } // namespace
 
 int main() {
   testReordered();
   testDisabled();
+  testVerifyPhaseSchedules();
+  testDuplicateFetchMergedThenScheduled();
   if (failures != 0) {
     std::cout << failures << " failure(s)\n";
     return 1;
