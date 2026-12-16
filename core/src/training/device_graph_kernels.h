@@ -284,6 +284,19 @@ bool graph_elementwise_chain(DevBuf out, const DevBuf* inputs,
                              const std::int64_t* out_dims, std::int64_t rank,
                              const std::int32_t* program, std::int64_t n_instr,
                              std::int64_t out_numel);
+// CosyVoice3 Flow/HiFT regions (planner/device_glue.h, Round 34 Part 3b):
+// snake (x, a, ai) -> x + sin(x*a)^2 * ai; add_layer_norm_modulate
+// (a, b, scale, one, shift) -> ((layer_norm(a+b) * (scale+one)) + shift)[, a+b].
+// Stride arrays are flattened [n_inputs][rank].
+bool graph_snake(DevBuf out, const DevBuf* inputs,
+                 const std::int64_t* strides, const std::int64_t* out_dims,
+                 std::int64_t rank, std::int64_t out_numel);
+bool graph_add_layer_norm_modulate(DevBuf out, DevBuf sum_out,
+                                   const DevBuf* inputs,
+                                   const std::int64_t* strides,
+                                   const std::int64_t* out_dims,
+                                   std::int64_t rank, std::int64_t rows,
+                                   std::int64_t dim, float eps);
 // L2 normalise vectors of length `dim` spaced `inner` floats apart, dividing by
 // max(||v||_2, eps).
 bool graph_l2_normalize(DevBuf out, DevBuf in, std::int64_t numel,

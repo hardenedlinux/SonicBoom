@@ -1193,6 +1193,90 @@ __global__ void add_layer_norm_kernel(float* __restrict__ out,
   }
 }
 
+struct GlueArgs {
+  const float* inputs[kGlueMaxOperands];
+  std::int64_t strides[kGlueMaxOperands][kMaxRank];
+  std::uint64_t dense_mask;
+  std::int64_t dims[kMaxRank];
+  std::int32_t rank;
+};
+
+__device__ __forceinline__ float glue_input_value(const GlueArgs &g,
+                                                  int idx, std::int64_t o) {
+  const float *p = g.inputs[idx];
+  if (g.dense_mask & (std::uint64_t{1} << idx)) return p[o];
+  std::int64_t off = 0;
+  std::int64_t rem = o;
+  for (int d = g.rank - 1; d >= 0; --d) {
+    const std::int64_t dim = g.dims[d];
+    const std::int64_t i = rem % dim;
+    rem /= dim;
+    off += i * g.strides[idx][d];
+  }
+  return p[off];
+}
+
+// CosyVoice3 HiFT Snake: y = x + sin(x * a)^2 * ai (Round 34 Part 3b).
+__global__ void snake_kernel(float *__restrict__ out, GlueArgs g,
+                             std::int64_t out_numel) {
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t o = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       o < out_numel; o += step) {
+    const float x = glue_input_value(g, 0, o);
+    const float a = glue_input_value(g, 1, o);
+    const float ai = glue_input_value(g, 2, o);
+    const float t = __fmul_rn(x, a);
+    const float sn = sinf(t);
+    const float ss = __fmul_rn(sn, sn);
+    const float m = __fmul_rn(ss, ai);
+    out[o] = __fadd_rn(x, m);
+  }
+}
+
+// CosyVoice3 Flow: add + non-affine LayerNorm + AdaLN modulate (Round 34).
+//   sum = a + b
+//   n   = layer_norm(sum, axis, epsilon)
+//   y   = (n * (scale + one)) + shift
+template <bool DenseAB>
+__global__ void add_layer_norm_modulate_kernel(float *__restrict__ out,
+                                               float *__restrict__ sum_out,
+                                               GlueArgs g, std::int64_t dim,
+                                               float eps) {
+  __shared__ float sh[kThreads];
+  const std::int64_t r = blockIdx.x;
+  const std::int64_t base = r * dim;
+  auto sum_at = [&](std::int64_t o) -> float {
+    if constexpr (DenseAB)
+      return g.inputs[0][o] + g.inputs[1][o];
+    else
+      return glue_input_value(g, 0, o) + glue_input_value(g, 1, o);
+  };
+  const float mean =
+      det_lane_reduce<kThreads>(sh, dim, [&](std::int64_t d) {
+        return sum_at(base + d);
+      }) /
+      static_cast<float>(dim);
+  __syncthreads();
+  const float var =
+      det_lane_reduce<kThreads>(sh, dim, [&](std::int64_t d) {
+        const float t = sum_at(base + d) - mean;
+        return t * t;
+      }) /
+      static_cast<float>(dim);
+  const float inv = 1.0f / sqrtf(var + eps);
+  for (std::int64_t d = threadIdx.x; d < dim; d += blockDim.x) {
+    const std::int64_t o = base + d;
+    const float v = sum_at(o);
+    if (sum_out != nullptr) sum_out[o] = v;
+    const float nrm = (v - mean) * inv;
+    const float sp =
+        __fadd_rn(glue_input_value(g, 2, o), glue_input_value(g, 3, o));
+    const float prod = __fmul_rn(nrm, sp);
+    out[o] = __fadd_rn(prod, glue_input_value(g, 4, o));
+  }
+}
+
 __device__ __forceinline__ float chain_leaf_value(const ChainArgs &c,
                                                   int idx, std::int64_t o) {
   const float *p = c.inputs[idx];
@@ -2749,6 +2833,53 @@ bool graph_elementwise_chain(DevBuf out, const DevBuf* inputs,
   else if (n_instr <= 4) launch(elementwise_chain_kernel<4>);
   else if (n_instr <= 8) launch(elementwise_chain_kernel<8>);
   else launch(elementwise_chain_kernel<16>);
+  return ok();
+}
+
+bool graph_snake(DevBuf out, const DevBuf* inputs,
+                 const std::int64_t* strides, const std::int64_t* out_dims,
+                 std::int64_t rank, std::int64_t out_numel) {
+  if (out_numel < 0 || rank < 0 || rank > kMaxRank) return false;
+  if (out_numel == 0) return true;
+  GlueArgs g{};
+  for (int i = 0; i < 3; ++i) {
+    g.inputs[i] = ptr<const float>(inputs[i]);
+    for (std::int64_t d = 0; d < rank; ++d)
+      g.strides[i][d] = strides[i * rank + d];
+    if (dense_strides(out_dims, strides + i * rank, rank))
+      g.dense_mask |= std::uint64_t{1} << i;
+  }
+  for (std::int64_t d = 0; d < rank; ++d) g.dims[d] = out_dims[d];
+  g.rank = static_cast<std::int32_t>(rank);
+  snake_kernel<<<grid_for(out_numel), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), g, out_numel);
+  return ok();
+}
+
+bool graph_add_layer_norm_modulate(DevBuf out, DevBuf sum_out,
+                                   const DevBuf* inputs,
+                                   const std::int64_t* strides,
+                                   const std::int64_t* out_dims,
+                                   std::int64_t rank, std::int64_t rows,
+                                   std::int64_t dim, float eps) {
+  if (rows <= 0 || dim <= 0 || rank < 0 || rank > kMaxRank) return false;
+  GlueArgs g{};
+  for (int i = 0; i < 5; ++i) {
+    g.inputs[i] = ptr<const float>(inputs[i]);
+    for (std::int64_t d = 0; d < rank; ++d)
+      g.strides[i][d] = strides[i * rank + d];
+    if (dense_strides(out_dims, strides + i * rank, rank))
+      g.dense_mask |= std::uint64_t{1} << i;
+  }
+  for (std::int64_t d = 0; d < rank; ++d) g.dims[d] = out_dims[d];
+  g.rank = static_cast<std::int32_t>(rank);
+  const bool dense_ab = dense_strides(out_dims, strides, rank) &&
+                        dense_strides(out_dims, strides + rank, rank);
+  auto kernel = dense_ab ? add_layer_norm_modulate_kernel<true>
+                         : add_layer_norm_modulate_kernel<false>;
+  kernel<<<static_cast<unsigned>(rows), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), sum_out != 0 ? ptr<float>(sum_out) : nullptr, g, dim,
+      eps);
   return ok();
 }
 

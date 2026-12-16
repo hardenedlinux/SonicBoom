@@ -2177,6 +2177,62 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
           return fail("kernel launch failed");
         return true;
       }
+      if (*region == kSnake) {
+        if (n.inputs.size() != 3 || n.outputs.size() != 1)
+          return fail("snake expects 3 inputs and 1 result");
+        const auto out = shape(n.outputs[0]);
+        if (out.empty()) return fail("snake expects a ranked result");
+        std::vector<detail::DevBuf> ins;
+        ins.reserve(n.inputs.size());
+        std::vector<std::int64_t> strides;
+        strides.reserve(n.inputs.size() * out.size());
+        for (TensorId id : n.inputs) {
+          ins.push_back(buf(id));
+          const auto st = broadcast_strides(out, shape(id));
+          strides.insert(strides.end(), st.begin(), st.end());
+        }
+        if (!detail::graph_snake(buf(n.outputs[0]), ins.data(),
+                                 strides.data(), out.data(),
+                                 static_cast<std::int64_t>(out.size()),
+                                 numel(n.outputs[0])))
+          return fail("kernel launch failed");
+        return true;
+      }
+      if (*region == kAddLayerNormModulate) {
+        if (n.inputs.size() != 5 || n.outputs.empty() ||
+            n.outputs.size() > 2)
+          return fail(
+              "add_layer_norm_modulate expects 5 inputs and 1 or 2 results");
+        const auto out = shape(n.outputs[0]);
+        if (out.empty())
+          return fail("add_layer_norm_modulate expects a ranked result");
+        auto axis = int_attr(n, "axis", -1);
+        if (axis < 0) axis += static_cast<std::int64_t>(out.size());
+        std::int64_t dim = 1;
+        for (std::size_t d = static_cast<std::size_t>(axis); d < out.size();
+             ++d)
+          dim *= out[d];
+        const float eps = find_attr(n, "epsilon") != nullptr
+                              ? float_attr(n, "epsilon", 1e-5f)
+                              : float_attr(n, "eps", 1e-5f);
+        std::vector<detail::DevBuf> ins;
+        ins.reserve(n.inputs.size());
+        std::vector<std::int64_t> strides;
+        strides.reserve(n.inputs.size() * out.size());
+        for (TensorId id : n.inputs) {
+          ins.push_back(buf(id));
+          const auto st = broadcast_strides(out, shape(id));
+          strides.insert(strides.end(), st.begin(), st.end());
+        }
+        const detail::DevBuf sum =
+            n.outputs.size() > 1 ? buf(n.outputs[1]) : 0;
+        if (!detail::graph_add_layer_norm_modulate(
+                buf(n.outputs[0]), sum, ins.data(), strides.data(),
+                out.data(), static_cast<std::int64_t>(out.size()),
+                numel(n.outputs[0]) / dim, dim, eps))
+          return fail("kernel launch failed");
+        return true;
+      }
       return fail("unknown fused_region kind '" + *region + "'");
     }
     default:
@@ -3068,6 +3124,49 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
         }
       }
       return true;
+    }
+    if (*region == kSnake) {
+      if (n.inputs.size() != 3 || n.outputs.size() != 1)
+        return fail("snake expects 3 inputs and 1 result");
+      for (TensorId id : n.inputs)
+        if (!f32(id)) return fail("snake operates on float32");
+      if (!f32(n.outputs[0])) return fail("snake result must be float32");
+      const auto& out = shape(n.outputs[0]);
+      if (out.empty() || !static_positive(out))
+        return fail("snake result shape must be static positive of rank at "
+                    "most kMaxRank");
+      for (TensorId id : n.inputs)
+        if (!static_positive(shape(id)) || !broadcasts_to(shape(id), out))
+          return fail("snake operand does not broadcast to the result shape");
+      return true;
+    }
+    if (*region == kAddLayerNormModulate) {
+      if (n.inputs.size() != 5 || n.outputs.empty() || n.outputs.size() > 2)
+        return fail(
+            "add_layer_norm_modulate expects 5 inputs and 1 or 2 results");
+      for (TensorId id : n.inputs)
+        if (!f32(id)) return fail("add_layer_norm_modulate operates on float32");
+      for (TensorId id : n.outputs)
+        if (!f32(id))
+          return fail("add_layer_norm_modulate results must be float32");
+      const auto& out = shape(n.outputs[0]);
+      if (out.empty() || !static_positive(out))
+        return fail("add_layer_norm_modulate result shape must be static "
+                    "positive of rank at most kMaxRank");
+      for (TensorId id : n.inputs)
+        if (!static_positive(shape(id)) || !broadcasts_to(shape(id), out))
+          return fail("add_layer_norm_modulate operand does not broadcast to "
+                      "the result shape");
+      auto axis = int_attr(n, "axis", -1);
+      if (axis < 0) axis += static_cast<std::int64_t>(out.size());
+      if (axis < 0 || static_cast<std::size_t>(axis) >= out.size())
+        return fail("`axis` out of range");
+      if (n.outputs.size() > 1 && shape(n.outputs[1]) != out)
+        return fail("add_layer_norm_modulate sum must keep the result shape");
+      const float eps = find_attr(n, "epsilon") != nullptr
+                            ? float_attr(n, "epsilon", 1e-5f)
+                            : float_attr(n, "eps", 1e-5f);
+      return eps >= 0.0f ? true : fail("`epsilon` must be non-negative");
     }
     return fail("unknown fused_region kind '" + *region + "'");
   }
