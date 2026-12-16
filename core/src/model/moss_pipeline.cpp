@@ -579,16 +579,30 @@ std::expected<MossImage, std::string> MossPipeline::decode(
     }
   }
 
-  // Stage lifecycle (memory_budget.h): the VAE's decode workspace (~2 GiB of
-  // ATen temporaries at 512x512) does not fit beside the Q8_0 DiT's ~5.4 GiB
-  // on an 8 GiB device. Ask the stage planner which resident stages must be
-  // released; the DiT's host Q8_0 mirror stays, so the next sample reloads it
-  // without re-quantizing. The decision is budget-driven, not hardcoded.
-  constexpr uint64_t kMossVaeWorkspaceBytes = uint64_t{2} << 30;
+  // Stage lifecycle (memory_budget.h): the VAE's decode workspace is ATen
+  // temporaries + cuDNN workspace + caching-allocator fragmentation, measured
+  // at ~2 GiB for 512x512 and ~6.5 GiB for 1024x1024 (it scales with the
+  // output area, which is 64x the latent area). The planner decides from real
+  // device memory whether resident stages must be released; the DiT's host
+  // quantized mirror stays, so the next sample reloads it without
+  // re-quantizing. The decision is budget-driven, not hardcoded.
+  const uint64_t latent_pixels = uint64_t(h) * uint64_t(w);
+  const uint64_t vae_workspace_bytes =
+      (uint64_t{1} << 29) + uint64_t{3} * (uint64_t{1} << 19) * latent_pixels;
+  // The CLO activation arena (~2.2 GiB at 1024) is the DiT's decode-time
+  // transient, not a resident weight. Release it before measuring free device
+  // memory so a quantized DiT (Q4_K/Q4_0, ~2.8 GiB) stays resident beside the
+  // 512x512 VAE workspace (~2 GiB + 1 GiB margin = 3 GiB); the next forward
+  // re-allocates the arena. A Q8_0 DiT (~5.0 GiB) does not fit beside it, and
+  // at 1024x1024 no DiT fits beside the ~6.5 GiB workspace, so the planner
+  // evicts it there.
+#if defined(SONICBOOM_USE_CUDA)
+  if (impl_->dit_cuda) impl_->dit_cuda->release_workspace();
+#endif
   uint64_t free_now = 0;
   const bool have_free = planner::device::free_bytes(&free_now);
   const planner::StageAcquirePlan plan = impl_->stages.plan_acquire(
-      planner::StageId::Vae, kMossVaeWorkspaceBytes, have_free ? free_now : 0,
+      planner::StageId::Vae, vae_workspace_bytes, have_free ? free_now : 0,
       planner::kMemorySafetyMargin);
   std::printf("[moss.stage] acquire=moss.vae workspace_bytes=%llu "
               "free_bytes=%llu margin_bytes=%llu evict=%zu "
@@ -612,6 +626,8 @@ std::expected<MossImage, std::string> MossPipeline::decode(
   const auto decode_t0 = std::chrono::steady_clock::now();
   auto decoded = impl_->vae->decode(unshuffled, 2 * h, 2 * w);
   const double decode_ms = Impl::ms_since(decode_t0);
+  uint64_t free_after_decode = 0;
+  (void)planner::device::free_bytes(&free_after_decode);
   // The VAE runs through ATen kernels, whose caching allocator keeps ~2 GiB of
   // decode temporaries as free cached blocks. Hand them back to the driver so
   // the DiT's next upload (raw cudaMalloc, ~5.4 GiB) fits beside them; without
@@ -620,14 +636,19 @@ std::expected<MossImage, std::string> MossPipeline::decode(
   const bool workspace_released =
       impl_->stages.release_workspace(planner::StageId::Vae);
   const double release_ms = Impl::ms_since(release_t0);
+  uint64_t free_after_release = 0;
+  (void)planner::device::free_bytes(&free_after_release);
   const uint64_t vae_bytes =
       static_cast<uint64_t>(impl_->vae->weight_bytes());
   impl_->stages.mark_resident(planner::StageId::Vae, vae_bytes);
   std::printf("[moss.stage] moss.vae decode_ms=%.3f release_ms=%.3f "
-              "state=resident device_resident_bytes=%llu workspace_released=%s\n",
+              "state=resident device_resident_bytes=%llu workspace_released=%s "
+              "free_after_decode=%llu free_after_release=%llu\n",
               decode_ms, release_ms,
               static_cast<unsigned long long>(vae_bytes),
-              workspace_released ? "yes" : "no");
+              workspace_released ? "yes" : "no",
+              static_cast<unsigned long long>(free_after_decode),
+              static_cast<unsigned long long>(free_after_release));
   if (!decoded) return std::unexpected(decoded.error());
 
   MossImage image;

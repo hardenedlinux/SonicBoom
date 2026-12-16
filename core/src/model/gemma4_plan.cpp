@@ -7573,6 +7573,7 @@ static void warm_mmq_group_split_model(const Gemma4Model& m,
       case QuantType::Q6_K: return MmqUpType::Q6_K;
       case QuantType::Q5_0: return MmqUpType::Q5_0;
       case QuantType::Q8_0: return MmqUpType::Q8_0;
+      case QuantType::Q4_0: return MmqUpType::Q4_0;
       default: return std::nullopt;
     }
   };

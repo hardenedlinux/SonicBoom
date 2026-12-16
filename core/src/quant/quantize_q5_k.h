@@ -10,6 +10,8 @@ namespace sonicboom::quant {
 // returns the serialized blocks in ggml's on-disk layout (144/176/210 bytes
 // per 256 elements for Q4_K/Q5_K/Q6_K).
 std::vector<uint8_t> quantize_f32_to_q4_k(const float* src, uint64_t n_elems);
+// Same Q4_K conversion into a caller-provided buffer of (n_elems/256)*144 bytes.
+void quantize_f32_to_q4_k_into(const float* src, uint64_t n_elems, uint8_t* out);
 std::vector<uint8_t> quantize_f32_to_q5_k(const float* src, uint64_t n_elems);
 std::vector<uint8_t> quantize_f32_to_q6_k(const float* src, uint64_t n_elems);
 }

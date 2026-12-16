@@ -60,6 +60,7 @@ bool matvec_q8_1_mirror(const quant::QuantizedTensor& w,
       return true;
     case quant::QuantType::Q5_0:
     case quant::QuantType::Q8_0:
+    case quant::QuantType::Q4_0:
       return false;  // legacy blocks take q8_0, not the q8_1 kernel
   }
   return false;

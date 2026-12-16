@@ -171,6 +171,14 @@ __device__ inline float dequant_q8_0_value(const uint8_t* blk, int l) {
          float(reinterpret_cast<const int8_t*>(blk + 2)[l]);
 }
 
+// Q4_0 is 18 bytes {fp16 d; uint8 qs[16]}: low nibble qs[j] is element j
+// (0..15), high nibble is element j+16, offset by -8.
+__device__ inline float dequant_q4_0_value(const uint8_t* blk, int l) {
+  const int byte = blk[2 + (l & 15)];
+  const int nib = (l < 16) ? (byte & 0x0F) : (byte >> 4);
+  return half_to_float(ld_u16(blk)) * float(nib - 8);
+}
+
 // Unpack the q3_K 12-byte scales block into 16 int8 values.
 __device__ inline void unpack_q3_K_scales(const uint8_t* src, int8_t* scales) {
   const uint32_t a0 = ld_u32(src + 0);
@@ -927,6 +935,16 @@ __global__ void gather_q8_0_row(const uint8_t* __restrict__ w, int64_t row_host,
   out[i] = dequant_q8_0_value(w + ((size_t)row * blocks_per_row + b) * 34, i & 31);
 }
 
+__global__ void gather_q4_0_row(const uint8_t* __restrict__ w, int64_t row_host,
+                                const float* __restrict__ row_dev,
+                                float* __restrict__ out, int blocks_per_row) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= blocks_per_row * 32) return;
+  const int64_t row = row_dev ? (int64_t)row_dev[0] : row_host;
+  const int b = i >> 5;
+  out[i] = dequant_q4_0_value(w + ((size_t)row * blocks_per_row + b) * 18, i & 31);
+}
+
 // Launch the single-row gather kernel for `row` of a device-resident packed
 // tensor. `w` points at the packed tensor start on the device. The row is either
 // `row_host` (a host value baked into the launch) or, when `row_dev` is non-null,
@@ -960,6 +978,10 @@ bool launch_gather_row(const uint8_t* w, int64_t row_host, const float* row_dev,
     case QuantType::Q8_0:
       BOOM_NOTE_LAUNCH(gather_q8_0_row, grid, 256, 0, cur_stream());
       gather_q8_0_row<<<grid, 256, 0, cur_stream()>>>(w, row_host, row_dev, out, blocks_per_row);
+      break;
+    case QuantType::Q4_0:
+      BOOM_NOTE_LAUNCH(gather_q4_0_row, grid, 256, 0, cur_stream());
+      gather_q4_0_row<<<grid, 256, 0, cur_stream()>>>(w, row_host, row_dev, out, blocks_per_row);
       break;
     default:
       return false;
@@ -1110,6 +1132,21 @@ __global__ void gather_q8_0_batched(const uint8_t* __restrict__ w,
   out[(size_t)c * width + k] = dequant_q8_0_value(blk, k & 31);
 }
 
+__global__ void gather_q4_0_batched(const uint8_t* __restrict__ w,
+                                    const uint64_t* __restrict__ rows,
+                                    float* __restrict__ out, int blocks_per_row,
+                                    int n) {
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  const int width = blocks_per_row * 32;
+  if (k >= width) return;
+  const int c = blockIdx.y;
+  if (c >= n) return;
+  const int64_t row = (int64_t)rows[c];
+  const int b = k >> 5;
+  const uint8_t* blk = w + ((size_t)row * blocks_per_row + b) * 18;
+  out[(size_t)c * width + k] = dequant_q4_0_value(blk, k & 31);
+}
+
 // Launch the batched gather for n token ids (`rows`, device uint64_t[n]) of a
 // device-resident packed tensor `w`. grid.y == n (one column per token),
 // grid.x covers the width. Shared by the resident and mapped variants.
@@ -1140,6 +1177,10 @@ bool launch_gather_batched(const uint8_t* w, const uint64_t* rows, QuantType typ
     case QuantType::Q8_0:
       BOOM_NOTE_LAUNCH(gather_q8_0_batched, grid, 256, 0, cur_stream());
       gather_q8_0_batched<<<grid, 256, 0, cur_stream()>>>(w, rows, out, blocks_per_row, n);
+      break;
+    case QuantType::Q4_0:
+      BOOM_NOTE_LAUNCH(gather_q4_0_batched, grid, 256, 0, cur_stream());
+      gather_q4_0_batched<<<grid, 256, 0, cur_stream()>>>(w, rows, out, blocks_per_row, n);
       break;
     default:
       return false;
@@ -1259,6 +1300,14 @@ __global__ void dequant_q8_0_f16(const uint8_t* __restrict__ w,
   if (idx >= numel) return;
   const int64_t b = idx >> 5;
   out[idx] = __float2half_rn(dequant_q8_0_value(w + b * 34, int(idx & 31)));
+}
+
+__global__ void dequant_q4_0_f16(const uint8_t* __restrict__ w,
+                                 __half* __restrict__ out, int64_t numel) {
+  const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= numel) return;
+  const int64_t b = idx >> 5;
+  out[idx] = __float2half_rn(dequant_q4_0_value(w + b * 18, int(idx & 31)));
 }
 
 // f32 -> fp16 (round-to-nearest), elementwise, for the activation operand.
@@ -1463,6 +1512,7 @@ int coop_min_blocks_per_row() {
 
 SONICBOOM_DEFINE_LEGACY_GEMV(q5_0, 22, dequant_q5_0_value)
 SONICBOOM_DEFINE_LEGACY_GEMV(q8_0, 34, dequant_q8_0_value)
+SONICBOOM_DEFINE_LEGACY_GEMV(q4_0, 18, dequant_q4_0_value)
 #undef SONICBOOM_DEFINE_LEGACY_GEMV
 
 // Launch the K-quant gemv against device-resident x/y, dispatching on
@@ -1510,6 +1560,10 @@ void launch_gemv(QuantType qt, const uint8_t* wp, const float* xp, float* yp,
         BOOM_NOTE_LAUNCH(gemv_q8_0_coop, grid, block, 0, cur_stream());
         gemv_q8_0_coop<<<grid, block, 0, cur_stream()>>>(wp, xp, yp, blocks_per_row, num_rows);
         break;
+      case QuantType::Q4_0:
+        BOOM_NOTE_LAUNCH(gemv_q4_0_coop, grid, block, 0, cur_stream());
+        gemv_q4_0_coop<<<grid, block, 0, cur_stream()>>>(wp, xp, yp, blocks_per_row, num_rows);
+        break;
     }
   } else {
     // Zero-fill on the current stream so the base (atomic-accumulate) gemv is
@@ -1543,6 +1597,10 @@ void launch_gemv(QuantType qt, const uint8_t* wp, const float* xp, float* yp,
       case QuantType::Q8_0:
         BOOM_NOTE_LAUNCH(gemv_q8_0_base, grid, block, 0, cur_stream());
         gemv_q8_0_base<<<grid, block, 0, cur_stream()>>>(wp, xp, yp, blocks_per_row, num_blocks);
+        break;
+      case QuantType::Q4_0:
+        BOOM_NOTE_LAUNCH(gemv_q4_0_base, grid, block, 0, cur_stream());
+        gemv_q4_0_base<<<grid, block, 0, cur_stream()>>>(wp, xp, yp, blocks_per_row, num_blocks);
         break;
     }
   }
@@ -2298,6 +2356,7 @@ bool gemv_bias_epilogue_supported(QuantType qt) {
     case QuantType::Q5_K:
     case QuantType::Q5_0:
     case QuantType::Q8_0:
+    case QuantType::Q4_0:
       return true;
     case QuantType::Q6_K:
       return gemv_q6k_epilogue_enabled();
@@ -2354,6 +2413,11 @@ static void launch_gemv_q8_1_rows(QuantType qt, const uint8_t* wp,
     case QuantType::Q8_0:
       BOOM_NOTE_LAUNCH(q8_1::gemv_q8_0_q8_1, grid, block, 0, cur_stream());
       q8_1::gemv_q8_0_q8_1<<<grid, block, 0, cur_stream()>>>(
+          wp, xq, yp, blocks_per_row, num_rows, bias, add);
+      break;
+    case QuantType::Q4_0:
+      BOOM_NOTE_LAUNCH(q8_1::gemv_q4_0_q8_1, grid, block, 0, cur_stream());
+      q8_1::gemv_q4_0_q8_1<<<grid, block, 0, cur_stream()>>>(
           wp, xq, yp, blocks_per_row, num_rows, bias, add);
       break;
   }
@@ -2491,6 +2555,25 @@ __global__ void gemv_gather_q8_0_q8_1(const uint8_t* __restrict__ w,
   if (lane == 0) dst[r] = sum;
 }
 
+__global__ void gemv_gather_q4_0_q8_1(const uint8_t* __restrict__ w,
+                                      const q8_1::block_q8_1* __restrict__ y,
+                                      float* __restrict__ dst,
+                                      int blocks_per_row,
+                                      const int* __restrict__ idx, int m) {
+  const int lane = threadIdx.x;
+  const int r = blockIdx.y * blockDim.y + threadIdx.y;
+  if (r >= m) return;
+  const int row = idx[r];
+  float sum = 0.0f;
+  for (int b = lane; b < blocks_per_row; b += 32) {
+    const uint8_t* wb = w + ((size_t)row * blocks_per_row + b) * 18;
+    sum += q8_1::vec_dot_q4_0_q8_1(wb, y + b);
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+  if (lane == 0) dst[r] = sum;
+}
+
 }  // namespace
 
 // The gathered launch: one warp per compact row, block width from the shape
@@ -2530,6 +2613,11 @@ static void launch_gemv_gather_rows(QuantType qt, const uint8_t* wp,
     case QuantType::Q8_0:
       BOOM_NOTE_LAUNCH(gemv_gather_q8_0_q8_1, grid, block, 0, cur_stream());
       gemv_gather_q8_0_q8_1<<<grid, block, 0, cur_stream()>>>(
+          wp, xq, yp, blocks_per_row, idx, m);
+      break;
+    case QuantType::Q4_0:
+      BOOM_NOTE_LAUNCH(gemv_gather_q4_0_q8_1, grid, block, 0, cur_stream());
+      gemv_gather_q4_0_q8_1<<<grid, block, 0, cur_stream()>>>(
           wp, xq, yp, blocks_per_row, idx, m);
       break;
   }
@@ -2903,6 +2991,13 @@ void launch_gemv_q8_1_batched(QuantType qt, int wp, const uint8_t* wp_w,
         q8_1::gemv_q8_0_q8_1_batched<T><<<grid, block, 0, cur_stream()>>>(
             wp_w, xq, yp, blocks_per_row, num_rows, n, bias, add);
       }
+      break;
+    case QuantType::Q4_0:
+      BOOM_NOTE_LAUNCH_TP("q8_1::gemv_q4_0_q8_1_batched",
+                        ::sonicboom::planner::plan_detail::tp_label({{"T", T}}),
+                        grid, block, 0, cur_stream());
+      q8_1::gemv_q4_0_q8_1_batched<T><<<grid, block, 0, cur_stream()>>>(
+          wp_w, xq, yp, blocks_per_row, num_rows, n, bias, add);
       break;
   }
 }
@@ -4143,6 +4238,10 @@ bool matmul_f16_cublas_weight_dev(const QuantizedTensor& W, const void* d_w,
       BOOM_NOTE_LAUNCH(dequant_q8_0_f16, dgrid, 256, 0, cur_stream());
       dequant_q8_0_f16<<<dgrid, 256, 0, cur_stream()>>>(wp, wf, numel);
       break;
+    case QuantType::Q4_0:
+      BOOM_NOTE_LAUNCH(dequant_q4_0_f16, dgrid, 256, 0, cur_stream());
+      dequant_q4_0_f16<<<dgrid, 256, 0, cur_stream()>>>(wp, wf, numel);
+      break;
     default:
       return false;
   }
@@ -4253,6 +4352,7 @@ static std::optional<MmqUpType> mmq_up_type_of(QuantType t) {
     case QuantType::Q6_K: return MmqUpType::Q6_K;
     case QuantType::Q5_0: return MmqUpType::Q5_0;
     case QuantType::Q8_0: return MmqUpType::Q8_0;
+    case QuantType::Q4_0: return MmqUpType::Q4_0;
   }
   return std::nullopt;
 }
@@ -4766,6 +4866,7 @@ bool decode_family_group_cached(const std::string& key, int build_key,
 int decode_family_ds(QuantType qt) {
   if (qt == QuantType::Q4_K || qt == QuantType::Q5_K) return 1;
   if (qt == QuantType::Q6_K) return -1;
+  if (qt == QuantType::Q4_0) return 1;
   return 0;
 }
 

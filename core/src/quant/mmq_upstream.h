@@ -37,7 +37,7 @@
 
 namespace sonicboom::quant::cuda {
 
-// The six GGUF quant formats SonicBoom uses.
+// The seven GGUF quant formats SonicBoom uses.
 enum class MmqUpType : int {
     Q3_K,
     Q4_K,
@@ -45,6 +45,7 @@ enum class MmqUpType : int {
     Q6_K,
     Q5_0,
     Q8_0,
+    Q4_0,
 };
 
 // Every device copy of a packed weight carries this zeroed tail.  The tiled

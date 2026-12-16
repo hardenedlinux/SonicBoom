@@ -278,11 +278,15 @@ std::vector<uint8_t> quantize_f32_to_q5_k(const float* src,uint64_t n_elems) {
   return out;
 }
 
-std::vector<uint8_t> quantize_f32_to_q4_k(const float* src, uint64_t n_elems) {
+void quantize_f32_to_q4_k_into(const float* src, uint64_t n_elems, uint8_t* out) {
   assert(n_elems % 256 == 0);
-  std::vector<uint8_t> out((n_elems / 256) * 144);
   for (uint64_t i = 0; i < n_elems / 256; ++i)
-    quantize_block_q4_k(src + i * 256, out.data() + i * 144);
+    quantize_block_q4_k(src + i * 256, out + i * 144);
+}
+
+std::vector<uint8_t> quantize_f32_to_q4_k(const float* src, uint64_t n_elems) {
+  std::vector<uint8_t> out((n_elems / 256) * 144);
+  quantize_f32_to_q4_k_into(src, n_elems, out.data());
   return out;
 }
 

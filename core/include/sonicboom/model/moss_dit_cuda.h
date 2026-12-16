@@ -18,13 +18,15 @@
 
 // CUDA path for the MOSS-Image diffusion transformer.
 //
-// The checkpoint ships bf16 weights. This path quantizes every projection to
-// Q8_0 *at load* (the released bf16 bytes are never up-cast into storage) and
-// runs the same arithmetic as DiffusionTransformer::forward with f32
-// activations resident on the device: one host call per projection, norm,
-// elementwise glue and attention per block, and a single D2H copy of the final
-// latent. The projection kernel is the same MMQ/q8_1 path the LLM prefill uses,
-// so a Q8_0 DiT runs on the int8 tensor cores.
+// The checkpoint ships bf16 weights. This path quantizes every projection *at
+// load* (the released bf16 bytes are never up-cast into storage) and runs the
+// same arithmetic as DiffusionTransformer::forward with f32 activations
+// resident on the device: one host call per projection, norm, elementwise glue
+// and attention per block, and a single D2H copy of the final latent. The 42
+// DiT body blocks use the format chosen by SONICBOOM_MOSS_QUANT=q8_0|q4_k|q4_0
+// (default q8_0); the small head/tail layers stay Q8_0. Projections run through
+// the shared quantized device matmul (MMQ on the int8 tensor cores / q8_1).
+// The converted-weight disk cache is isolated per format.
 //
 // Weight loading is chunked: one reader thread preads the next tensor into one
 // of two pinned staging buffers while the main thread quantizes the current
@@ -32,8 +34,8 @@
 // quantization and upload overlap). When pread is unavailable or
 // SONICBOOM_MOSS_LOAD=mmap is set, the safetensors mmap is used instead and
 // each tensor's pages are dropped with madvise(DONTNEED) after use. Weights
-// stay in Q8_0 on the host (mirroring the device copy) for the lifetime of the
-// object.
+// stay quantized on the host (mirroring the device copy) for the lifetime of
+// the object.
 
 #include <sonicboom/model/moss_dit.h>
 
@@ -68,17 +70,23 @@ class CudaDiffusionTransformer {
   ~CudaDiffusionTransformer();
 
   const DitConfig& config() const noexcept;
-  // Bytes of Q8_0 storage (host and device are both this size).
+  // Bytes of quantized storage (host and device are both this size).
   int64_t weight_bytes() const noexcept;
 
-  // Drop the device-resident weights and scratch buffers (the host Q8_0
-  // mirror stays); the next forward re-uploads it. Used before the VAE decode,
-  // whose peak does not fit beside the DiT on an 8 GiB device. Idempotent.
+  // Drop the device-resident weights and scratch buffers (the host quantized
+  // mirror stays); the next forward re-uploads it. The pipeline calls this only
+  // when the VAE workspace does not fit beside the resident DiT. Idempotent.
   void release_device();
 
-  // True while the Q8_0 weights and scratch are resident on the device.
+  // Free only the CLO activation arena (the device-resident weights and the
+  // compiled plans stay); the next forward re-allocates it. The pipeline calls
+  // this before acquiring the VAE workspace so the workspace fits beside the
+  // DiT instead of forcing a DiT release. Idempotent.
+  void release_workspace();
+
+  // True while the weights and scratch are resident on the device.
   bool device_resident() const noexcept;
-  // Bring the device-resident weights back from the host Q8_0 mirror if they
+  // Bring the device-resident weights back from the host mirror if they
   // were released; a no-op when already resident. Lets the pipeline time and
   // account the reload before the first forward after a release.
   std::expected<void, std::string> ensure_device_resident();

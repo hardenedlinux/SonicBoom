@@ -2039,11 +2039,12 @@ void mul_mat_q_case(const boom_cuda_props & props, const mmq_args & args, cudaSt
 #define DECL_MMQ_CASE_W4A4(type)                                                   \
     template void mul_mat_q_case<type, GGML_PREC_Q4>(const boom_cuda_props & props, const mmq_args & args, cudaStream_t stream, int cfg, int nsplit, float * split_scratch) \
 
-// SonicBoom: only the six quant types used by SonicBoom are instantiated.
+// SonicBoom: only the seven quant types used by SonicBoom are instantiated.
 // Upstream puts these definitions in ggml-cuda/template-instances/*.cu; this
 // import has a single TU, so they are instantiated here (no `extern`).
 DECL_MMQ_CASE(GGML_TYPE_Q5_0);
 DECL_MMQ_CASE(GGML_TYPE_Q8_0);
+DECL_MMQ_CASE(GGML_TYPE_Q4_0);
 // -----------------------------------------
 DECL_MMQ_CASE(GGML_TYPE_Q3_K);
 DECL_MMQ_CASE(GGML_TYPE_Q4_K);
@@ -2052,7 +2053,6 @@ DECL_MMQ_CASE(GGML_TYPE_Q6_K);
 #if 0 // SonicBoom: the remaining upstream quant types are not instantiated.
 extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
-extern DECL_MMQ_CASE(GGML_TYPE_Q4_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q4_1);
 extern DECL_MMQ_CASE(GGML_TYPE_Q5_1);
 // -----------------------------------------

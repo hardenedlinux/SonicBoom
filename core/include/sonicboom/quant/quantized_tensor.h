@@ -50,12 +50,14 @@ enum class QuantType : uint8_t {
   Q6_K,
   Q5_0,
   Q8_0,
+  Q4_0,
 };
 
 // True for the 32-element legacy formats, whose activation type is q8_0 rather
 // than the K-quants' q8_K (ggml's type traits make the same split).
 constexpr bool is_legacy_quant(QuantType type) {
-  return type == QuantType::Q5_0 || type == QuantType::Q8_0;
+  return type == QuantType::Q5_0 || type == QuantType::Q8_0 ||
+         type == QuantType::Q4_0;
 }
 
 struct QuantTypeInfo {

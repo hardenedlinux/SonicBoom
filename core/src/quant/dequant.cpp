@@ -222,6 +222,11 @@ void dequantize_q8_0(std::span<const std::byte> blocks, uint64_t n_blocks,
   ggml_derived::dequantize_q8_0(blocks, n_blocks, out);
 }
 
+void dequantize_q4_0(std::span<const std::byte> blocks, uint64_t n_blocks,
+                     float* out) {
+  ggml_derived::dequantize_q4_0(blocks, n_blocks, out);
+}
+
 void dequantize_q6_K(std::span<const std::byte> blocks, uint64_t n_blocks,
                      float* out) {
   const std::byte* p = blocks.data();
@@ -273,6 +278,9 @@ bool dequantize_f32(const QuantizedTensor& t, float* out, uint64_t out_capacity)
     case QuantType::Q8_0:
       dequantize_q8_0(t.data(), t.num_blocks(), out);
       return true;
+    case QuantType::Q4_0:
+      dequantize_q4_0(t.data(), t.num_blocks(), out);
+      return true;
   }
   return false;
 }
@@ -308,6 +316,9 @@ bool dequantize_row_f32(const QuantizedTensor& t, uint64_t row, float* out,
       return true;
     case QuantType::Q8_0:
       dequantize_q8_0(blocks, blocks_per_row, out);
+      return true;
+    case QuantType::Q4_0:
+      dequantize_q4_0(blocks, blocks_per_row, out);
       return true;
   }
   return false;

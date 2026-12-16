@@ -411,6 +411,28 @@ __device__ __forceinline__ float vec_dot_q5_0_q8_1(const uint8_t* wb,
   return half_to_float(ld_u16(wb)) * yb->d * float(sumi - 16 * sumu);
 }
 
+// q4_0: 4-bit unsigned nibbles biased by -8 (low nibble elements 0..15, high
+// nibble 16..31), scaled by the fp16 delta. The -8 bias is folded in through
+// the q8 sum, as in q5_0.
+__device__ __forceinline__ float vec_dot_q4_0_q8_1(const uint8_t* wb,
+                                                   const block_q8_1* yb) {
+  int sumi = 0;
+  int sumw = 0;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t x = ld_u32(wb + 2 + 4 * i);
+    const int lo = int(x & 0x0F0F0F0Fu);
+    const int hi = int((x >> 4) & 0x0F0F0F0Fu);
+    const int qlo = get_int_b4(yb->qs, i);      // elements 4i..4i+3
+    const int qhi = get_int_b4(yb->qs, 4 + i);  // elements 16+4i..19+4i
+    sumi = __dp4a(lo, qlo, sumi);
+    sumi = __dp4a(hi, qhi, sumi);
+    sumw = __dp4a(0x01010101, qlo, sumw);
+    sumw = __dp4a(0x01010101, qhi, sumw);
+  }
+  return half_to_float(ld_u16(wb)) * yb->d * float(sumi - 8 * sumw);
+}
+
 // --- warp-per-row mmvq kernels ---------------------------------------------
 //
 // Each kernel takes two optional [num_rows] epilogue operands (nullptr => plain
@@ -594,6 +616,7 @@ __global__ void gemv_q6_K_q8_1(const uint8_t* __restrict__ w,
 
 SONICBOOM_DEFINE_LEGACY_MMVQ(q5_0, 22, vec_dot_q5_0_q8_1)
 SONICBOOM_DEFINE_LEGACY_MMVQ(q8_0, 34, vec_dot_q8_0_q8_1)
+SONICBOOM_DEFINE_LEGACY_MMVQ(q4_0, 18, vec_dot_q4_0_q8_1)
 #undef SONICBOOM_DEFINE_LEGACY_MMVQ
 
 // --- sibling launches ------------------------------------------------------

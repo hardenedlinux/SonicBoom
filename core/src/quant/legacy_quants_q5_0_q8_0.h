@@ -159,6 +159,22 @@ inline void dequantize_q8_0(std::span<const std::byte> blocks, uint64_t n_blocks
   }
 }
 
+// Q4_0 (ggml-quants.c dequantize_row_q4_0): low nibble carries elements
+// 0..15, high nibble 16..31, offset by -8, scaled by the fp16 delta.
+inline void dequantize_q4_0(std::span<const std::byte> blocks, uint64_t n_blocks,
+                            float* out) {
+  const auto* x = reinterpret_cast<const block_q4_0*>(blocks.data());
+  for (uint64_t i = 0; i < n_blocks; ++i) {
+    const float d = half_to_float(x[i].d);
+    for (int j = 0; j < QK4_0 / 2; ++j) {
+      const int v0 = int(x[i].qs[j] & 0x0F) - 8;
+      const int v1 = int(x[i].qs[j] >> 4) - 8;
+      out[i * QK4_0 + j] = float(v0) * d;
+      out[i * QK4_0 + j + QK4_0 / 2] = float(v1) * d;
+    }
+  }
+}
+
 // --- activation quantization (ggml-quants.c quantize_row_q8_0_ref) ----------
 
 // Quantize a contiguous f32 activation (length `n`, a multiple of 32) to q8_0:
@@ -280,6 +296,22 @@ inline float vec_dot_q8_0_q8_0(const std::byte* w, const block_q8_0* y,
   for (uint64_t i = 0; i < n_blocks; ++i) {
     int sumi = 0;
     for (int j = 0; j < QK8_0; ++j) sumi += int32_t(x[i].qs[j]) * int32_t(y[i].qs[j]);
+    sumf += float(sumi) * half_to_float(x[i].d) * half_to_float(y[i].d);
+  }
+  return sumf;
+}
+
+inline float vec_dot_q4_0_q8_0(const std::byte* w, const block_q8_0* y,
+                              uint64_t n_blocks) {
+  const auto* x = reinterpret_cast<const block_q4_0*>(w);
+  float sumf = 0.0f;
+  for (uint64_t i = 0; i < n_blocks; ++i) {
+    int sumi = 0;
+    for (int j = 0; j < QK4_0 / 2; ++j) {
+      const int32_t v0 = int32_t(x[i].qs[j] & 0x0F) - 8;
+      const int32_t v1 = int32_t(x[i].qs[j] >> 4) - 8;
+      sumi += v0 * int32_t(y[i].qs[j]) + v1 * int32_t(y[i].qs[j + QK4_0 / 2]);
+    }
     sumf += float(sumi) * half_to_float(x[i].d) * half_to_float(y[i].d);
   }
   return sumf;

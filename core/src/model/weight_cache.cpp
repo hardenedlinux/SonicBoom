@@ -211,13 +211,13 @@ std::string fingerprint_hex(uint64_t fp) {
 }
 
 std::filesystem::path sidecar_path(const std::filesystem::path &dir,
-                                   uint64_t fp) {
-  return dir / ("moss-image-" + fingerprint_hex(fp) + "-" + kFormatTag + ".id");
+                                   uint64_t fp, std::string_view tag) {
+  return dir / ("moss-image-" + fingerprint_hex(fp) + "-" + std::string(tag) + ".id");
 }
 
 std::filesystem::path cache_path(const std::filesystem::path &dir,
-                                 const std::string &sha) {
-  return dir / ("moss-image-" + sha.substr(0, 16) + "-" + kFormatTag + ".sbw");
+                                 const std::string &sha, std::string_view tag) {
+  return dir / ("moss-image-" + sha.substr(0, 16) + "-" + std::string(tag) + ".sbw");
 }
 
 void write_le(uint8_t *p, uint64_t v, size_t n) {
@@ -346,11 +346,12 @@ const TensorRecord *CacheFile::find(std::string_view name) const {
 }
 
 std::optional<CacheFile> open_existing(
-    std::span<const std::filesystem::path> shards) {
+    std::span<const std::filesystem::path> shards,
+    std::string_view format_tag) {
   const auto dir = directory();
   if (!dir) return std::nullopt;
   if (shards.empty()) return std::nullopt;
-  const auto side = sidecar_path(*dir, path_fingerprint(shards));
+  const auto side = sidecar_path(*dir, path_fingerprint(shards), format_tag);
   std::ifstream in(side);
   if (!in) return std::nullopt;
 
@@ -382,7 +383,7 @@ std::optional<CacheFile> open_existing(
       return std::nullopt;
   }
 
-  const auto path = cache_path(*dir, sha);
+  const auto path = cache_path(*dir, sha, format_tag);
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return std::nullopt;
   struct stat st;
@@ -475,7 +476,8 @@ std::string checkpoint_sha256(std::span<const std::filesystem::path> shards) {
 
 std::expected<std::filesystem::path, std::string> store(
     std::span<const std::filesystem::path> shards,
-    std::span<const WriteTensor> tensors, const std::string &sha) {
+    std::span<const WriteTensor> tensors, const std::string &sha,
+    std::string_view format_tag) {
   const auto dir = directory();
   if (!dir) return std::unexpected("weight cache disabled");
   std::error_code ec;
@@ -484,8 +486,8 @@ std::expected<std::filesystem::path, std::string> store(
   if (tensors.empty()) return std::unexpected("no tensors to cache");
   if (sha.size() != 64) return std::unexpected("no checkpoint digest");
 
-  auto path = cache_path(*dir, sha);
-  const auto side = sidecar_path(*dir, path_fingerprint(shards));
+  auto path = cache_path(*dir, sha, format_tag);
+  const auto side = sidecar_path(*dir, path_fingerprint(shards), format_tag);
 
   const auto lock_path = *dir / ".sbw.lock";
   const int lock = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);

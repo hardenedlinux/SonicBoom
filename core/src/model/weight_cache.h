@@ -69,9 +69,12 @@ std::optional<std::filesystem::path> directory();
 
 // Open an existing cache for these shard files. Cheap: never reads the shard
 // contents. Returns nullopt on a miss, a sidecar mismatch, a bad header, or a
-// disabled cache.
+// disabled cache. `format_tag` isolates caches of different weight formats
+// (e.g. "q8_0-v1" vs "q4_k-v1" vs "q4_0-v1"); the tag is part of both the
+// sidecar and cache file names, so opening one format never sees another's.
 std::optional<CacheFile> open_existing(
-    std::span<const std::filesystem::path> shards);
+    std::span<const std::filesystem::path> shards,
+    std::string_view format_tag = kFormatTag);
 
 // Read one tensor's converted bytes and bias out of an open cache. `q8_out`
 // must be exactly the record's q8_bytes and `bias_out` sized to bias_count
@@ -99,7 +102,8 @@ std::string checkpoint_sha256(std::span<const std::filesystem::path> shards);
 // and never leaves a partial cache file.
 std::expected<std::filesystem::path, std::string> store(
     std::span<const std::filesystem::path> shards,
-    std::span<const WriteTensor> tensors, const std::string &checkpoint_sha);
+    std::span<const WriteTensor> tensors, const std::string &checkpoint_sha,
+    std::string_view format_tag = kFormatTag);
 
 // SHA-256 of a file's contents, lowercase hex. Exposed for tests.
 std::string sha256_file(const std::filesystem::path &path);

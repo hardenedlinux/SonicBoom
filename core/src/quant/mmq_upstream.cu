@@ -72,6 +72,7 @@ ggml_type to_ggml_type(MmqUpType type) {
         case MmqUpType::Q6_K: return GGML_TYPE_Q6_K;
         case MmqUpType::Q5_0: return GGML_TYPE_Q5_0;
         case MmqUpType::Q8_0: return GGML_TYPE_Q8_0;
+        case MmqUpType::Q4_0: return GGML_TYPE_Q4_0;
     }
     return GGML_TYPE_COUNT;
 }
@@ -307,6 +308,7 @@ bool mmq_up_matmul(const void * weights, MmqUpType type, const int32_t * y_q8,
         case GGML_TYPE_Q6_K: return run_mmq<GGML_TYPE_Q6_K>(weights, y_q8, dst, M, K, n, stream, cfg, split_k, bias, add);
         case GGML_TYPE_Q5_0: return run_mmq<GGML_TYPE_Q5_0>(weights, y_q8, dst, M, K, n, stream, cfg, split_k, bias, add);
         case GGML_TYPE_Q8_0: return run_mmq<GGML_TYPE_Q8_0>(weights, y_q8, dst, M, K, n, stream, cfg, split_k, bias, add);
+        case GGML_TYPE_Q4_0: return run_mmq<GGML_TYPE_Q4_0>(weights, y_q8, dst, M, K, n, stream, cfg, split_k, bias, add);
         default:             return false;
     }
 }
@@ -330,6 +332,7 @@ bool mmq_up_matmul_gather(const void * weights, MmqUpType type,
         case GGML_TYPE_Q6_K: return run_mmq_gather<GGML_TYPE_Q6_K>(weights, y_q8, dst, M, K, n, row_idx, stream, cfg, split_k);
         case GGML_TYPE_Q5_0: return run_mmq_gather<GGML_TYPE_Q5_0>(weights, y_q8, dst, M, K, n, row_idx, stream, cfg, split_k);
         case GGML_TYPE_Q8_0: return run_mmq_gather<GGML_TYPE_Q8_0>(weights, y_q8, dst, M, K, n, row_idx, stream, cfg, split_k);
+        case GGML_TYPE_Q4_0: return run_mmq_gather<GGML_TYPE_Q4_0>(weights, y_q8, dst, M, K, n, row_idx, stream, cfg, split_k);
         default:             return false;
     }
 }
@@ -755,7 +758,8 @@ bool mmq_up_group_matmul(const sonicboom::quant::cuda::MmqGroupArgs & args,
     }
     // The members' shared column count, from the first member's block row
     // stride and its format's element count per block.
-    const int qk = (types[0] == MmqUpType::Q5_0 || types[0] == MmqUpType::Q8_0)
+    const int qk = (types[0] == MmqUpType::Q5_0 || types[0] == MmqUpType::Q8_0 ||
+                    types[0] == MmqUpType::Q4_0)
                        ? 32
                        : 256;
     const int64_t cols = int64_t(args.m[0].blocks_per_row) * qk;
@@ -845,16 +849,17 @@ bool mmq_up_cfg_neutral(MmqUpType type, int cfg) {
     // shape and n <= 16.  Config 2 (I = 64, 128 threads) passed for every
     // type; configs 1, 3, 4 and 5 do not match the MMA warp row mapping
     // (mmq_cfg_rows_fit), so they were never launched and are not listed.
-    static const bool neutral[6][MMQ_CFG_COUNT] = {
+    static const bool neutral[7][MMQ_CFG_COUNT] = {
         /* Q3_K */ {true, false, true, false, false, false, true},
         /* Q4_K */ {true, false, true, false, false, false, true},
         /* Q5_K */ {true, false, true, false, false, false, true},
         /* Q6_K */ {true, false, true, false, false, false, true},
         /* Q5_0 */ {true, false, true, false, false, false, true},
         /* Q8_0 */ {true, false, true, false, false, false, true},
+        /* Q4_0 */ {true, false, false, false, false, false, false},
     };
     const int row = static_cast<int>(type);
-    if (row < 0 || row >= 6 || cfg < 0 || cfg >= MMQ_CFG_COUNT) {
+    if (row < 0 || row >= 7 || cfg < 0 || cfg >= MMQ_CFG_COUNT) {
         return false;
     }
     return neutral[row][cfg];
@@ -930,6 +935,7 @@ void mmq_block_meta(MmqUpType type, int * qk, int * bytes) {
         case MmqUpType::Q6_K: *qk = 256; *bytes = 210; break;
         case MmqUpType::Q5_0: *qk = 32;  *bytes = 22;  break;
         case MmqUpType::Q8_0: *qk = 32;  *bytes = 34;  break;
+        case MmqUpType::Q4_0: *qk = 32;  *bytes = 18;  break;
     }
 }
 
@@ -941,6 +947,7 @@ const char * mmq_type_name(MmqUpType type) {
         case MmqUpType::Q6_K: return "q6_K";
         case MmqUpType::Q5_0: return "q5_0";
         case MmqUpType::Q8_0: return "q8_0";
+        case MmqUpType::Q4_0: return "q4_0";
     }
     return "unknown";
 }
@@ -1590,6 +1597,7 @@ void mmq_up_warm(const QuantizedTensor * const * weights, size_t count,
                 case QuantType::Q6_K: return MmqUpType::Q6_K;
                 case QuantType::Q5_0: return MmqUpType::Q5_0;
                 case QuantType::Q8_0: return MmqUpType::Q8_0;
+                case QuantType::Q4_0: return MmqUpType::Q4_0;
             }
             return std::nullopt;
         }();

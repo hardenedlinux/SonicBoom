@@ -30,6 +30,7 @@ static constexpr QuantTypeInfo kTypeInfo[] = {
     {"q6_K", 14, 256, 210, QuantType::Q6_K},
     {"q5_0", 6, 32, 22, QuantType::Q5_0},
     {"q8_0", 8, 32, 34, QuantType::Q8_0},
+    {"q4_0", 2, 32, 18, QuantType::Q4_0},
 };
 
 const QuantTypeInfo* quant_type_info(QuantType type) {

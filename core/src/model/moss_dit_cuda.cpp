@@ -15,11 +15,13 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 // Host side of the MOSS-Image CUDA DiT: weight loading (pread with two pinned
-// staging buffers, or mmap fallback with madvise), Q8_0 quantization at load,
-// and the per-block forward orchestration. The kernels and the CUDA API live
-// in moss_dit_kernels.cu (nvcc, C++20); this TU is C++23 like the rest of the
-// core. Every projection goes through the shared Q8_0 device matmul, whose
-// device weight cache is populated here at load time.
+// staging buffers, or mmap fallback with madvise), quantization at load
+// (Q8_0 for the small head/tail layers; Q8_0/Q4_K/Q4_0 for the 42 body blocks,
+// selected by SONICBOOM_MOSS_QUANT), and the per-block forward orchestration.
+// The kernels and the CUDA API live in moss_dit_kernels.cu (nvcc, C++20); this
+// TU is C++23 like the rest of the core. Every projection goes through the
+// shared quantized device matmul, whose device weight cache is populated here
+// at load time.
 
 #include <sonicboom/model/moss_dit_cuda.h>
 
@@ -36,6 +38,7 @@
 #include "../planner/memory_budget.h"
 #include "../quant/cuda_resident.h"
 #include "../quant/legacy_quants_q5_0_q8_0.h"
+#include "../quant/quantize_q5_k.h"
 #include "../safetensors/json.h"
 #include "moss_dit_kernels.h"
 #include "moss_dit_plan.h"
@@ -115,17 +118,68 @@ uint64_t text_hash(std::span<const float> text, int64_t text_len) {
   return h;
 }
 
-// Convert a row range of a BF16 matrix to Q8_0. Row ranges are disjoint, so
-// conversion fans out across cores with no synchronization: this is the 15 s
-// single-threaded phase of the load.
-void convert_q8_rows(const uint16_t* src, uint64_t cols,
-                     quant::ggml_derived::block_q8_0* dst, uint64_t bpr,
-                     uint64_t begin, uint64_t end) {
+// Body-quant format selected by SONICBOOM_MOSS_QUANT (Round 34 Part 2b):
+// q8_0 (default), q4_k, or q4_0. Only the 42 DiT blocks' projections use it;
+// the small/sensitive embedding, modulation, and head layers stay Q8_0.
+quant::QuantType body_quant_from_env() {
+  const char* env = std::getenv("SONICBOOM_MOSS_QUANT");
+  if (env == nullptr || *env == '\0') return quant::QuantType::Q8_0;
+  if (std::strcmp(env, "q4_k") == 0) return quant::QuantType::Q4_K;
+  if (std::strcmp(env, "q4_0") == 0) return quant::QuantType::Q4_0;
+  if (std::strcmp(env, "q8_0") != 0)
+    std::fprintf(stderr,
+                 "sonicboom: SONICBOOM_MOSS_QUANT=%s is not q8_0|q4_k|q4_0; "
+                 "using q8_0\n",
+                 env);
+  return quant::QuantType::Q8_0;
+}
+
+// Serialized bytes of one quantized row (cols is a whole number of blocks).
+uint64_t row_bytes_for(quant::QuantType qt, uint64_t cols) {
+  const auto* info = quant::quant_type_info(qt);
+  if (info == nullptr || info->block_size == 0) return 0;
+  return (cols / info->block_size) * info->bytes_per_block;
+}
+
+// Weight-cache format tag isolating each quantized layout.
+std::string_view cache_tag_for(quant::QuantType body) {
+  switch (body) {
+    case quant::QuantType::Q4_K:
+      return "q4_k-v1";
+    case quant::QuantType::Q4_0:
+      return "q4_0-v1";
+    default:
+      return weight_cache::kFormatTag;
+  }
+}
+
+// Convert a row range of a BF16 matrix to the task's quant format. Row ranges
+// are disjoint, so conversion fans out across cores with no synchronization:
+// this is the 15 s single-threaded phase of the load for Q8_0.
+void convert_rows(quant::QuantType qt, const uint16_t* src, uint64_t cols,
+                  std::byte* dst, uint64_t begin, uint64_t end) {
+  const uint64_t row_bytes = row_bytes_for(qt, cols);
   std::vector<float> rowf(cols);
   for (uint64_t r = begin; r < end; ++r) {
     const uint16_t* in = src + r * cols;
     for (uint64_t i = 0; i < cols; ++i) rowf[i] = bf16_to_f32(in[i]);
-    quant::ggml_derived::quantize_q8_0(rowf.data(), cols, dst + r * bpr);
+    std::byte* out = dst + r * row_bytes;
+    switch (qt) {
+      case quant::QuantType::Q4_K:
+        quant::quantize_f32_to_q4_k_into(
+            rowf.data(), cols, reinterpret_cast<uint8_t*>(out));
+        break;
+      case quant::QuantType::Q4_0:
+        quant::ggml_derived::quantize_q4_0(
+            rowf.data(), cols,
+            reinterpret_cast<quant::ggml_derived::block_q4_0*>(out));
+        break;
+      default:
+        quant::ggml_derived::quantize_q8_0(
+            rowf.data(), cols,
+            reinterpret_cast<quant::ggml_derived::block_q8_0*>(out));
+        break;
+    }
   }
 }
 
@@ -237,6 +291,9 @@ struct CloNode {
   double scale = 0.0;
   int64_t cfg_split = 0;
   bool mmq_q8 = false;
+  // Activation scale layout the consuming MMQ matmul expects: true for the
+  // half2 ds4 layout (Q4_K/Q5_K/Q4_0 weights), false for float d4 (Q8_0 etc).
+  bool mmq_ds4 = false;
 };
 
 }  // namespace
@@ -247,7 +304,7 @@ struct CudaDiffusionTransformer::Impl {
   int64_t weight_bytes = 0;
 
   struct QMat {
-    std::vector<std::byte> bytes;  // permanent Q8_0 storage (pageable)
+    std::vector<std::byte> bytes;  // permanent quantized storage (pageable)
     quant::QuantizedTensor tensor;
     uint64_t rows = 0, cols = 0;
     std::vector<float> bias;
@@ -346,9 +403,11 @@ struct CudaDiffusionTransformer::Impl {
   }
 
   // Device-resident weights hold ~5.4 GiB at Q8_0, which does not leave room
-  // for the VAE decoder's peak at 512x512 on an 8 GiB part. decode() in the
-  // pipeline calls release_device() first; the next forward re-uploads from the
-  // host Q8_0 mirror (no re-quantization), so the cost is one H2D pass.
+  // for the VAE decoder's peak at 512x512 on an 8 GiB part; at Q4_K/Q4_0 the
+  // body is ~3.0 GiB and the workspace fits beside it. decode() in the
+  // pipeline releases only when the budget check cannot keep the DiT; the next
+  // forward re-uploads from the host mirror (no re-quantization), so the cost
+  // is one H2D pass.
   bool weights_resident = true;
 
   bool upload_qmat(QMat& m) {
@@ -392,6 +451,9 @@ struct CudaDiffusionTransformer::Impl {
   int clo_next = 0;
   void* clo_arena = nullptr;
   size_t clo_arena_bytes = 0;
+  // Largest arena any built slot needs; survives release_workspace() so the
+  // next forward can re-allocate the arena without rebuilding the plans.
+  size_t clo_arena_high_water = 0;
   // Remembers a batched CFG plan rejected by the device memory budget so the
   // plan is not rebuilt (and the arena not retried) every denoising step.
   struct CfgDenied {
@@ -408,8 +470,29 @@ struct CudaDiffusionTransformer::Impl {
     cdit::device_free(clo_arena);
     clo_arena = nullptr;
     clo_arena_bytes = 0;
+    clo_arena_high_water = 0;
     clo_next = 0;
     cfg_denied = CfgDenied{};
+  }
+  // Free the activation arena (the largest decode-time transient beside the
+  // VAE workspace) while keeping the residual bus and the device-resident
+  // weights. The next forward re-allocates the high-water size; the built slot
+  // plans stay valid because buffer addresses are resolved per node.
+  void release_workspace() {
+    if (clo_arena == nullptr) return;
+    cdit::device_free(clo_arena);
+    clo_arena = nullptr;
+    clo_arena_bytes = 0;
+  }
+  std::expected<void, std::string> ensure_workspace() {
+    if (clo_arena != nullptr || clo_arena_high_water == 0) return {};
+    void* p = cdit::device_alloc(clo_arena_high_water);
+    if (p == nullptr)
+      return std::unexpected("MOSS CLO arena re-allocation failed (" +
+                             std::to_string(clo_arena_high_water) + " bytes)");
+    clo_arena = p;
+    clo_arena_bytes = clo_arena_high_water;
+    return {};
   }
   void* clo_buf_ptr(const CloState& clo, int cls) const {
     if (clo_arena == nullptr || cls < 0 ||
@@ -539,6 +622,10 @@ struct CudaDiffusionTransformer::Impl {
     // Build compiled nodes in graph order, resolving operand locations and
     // sizing classes (a Quantize output carries the mmq packed byte count).
     std::unordered_map<uint32_t, bool> q8_mmq;
+    // Per-value activation scale layout required by an mmq QuantizedMatmulQ8
+    // consumer (0 = unset, 1 = d4, 2 = ds4); a Quantize node reads it back.
+    std::unordered_map<uint32_t, int> q8_ds;
+    std::vector<uint32_t> q8_out_value;
     CloNode cn;
     std::vector<CloNode> nodes;
     for (const auto& n : g.nodes) {
@@ -591,6 +678,22 @@ struct CudaDiffusionTransformer::Impl {
       } else if (n.op == planner::OpKind::QuantizedMatmulQ8 && !n.inputs.empty()) {
         auto q = q8_mmq.find(n.inputs[0].value);
         cn.mmq_q8 = q != q8_mmq.end() && q->second;
+        if (cn.mmq_q8) {
+          // The activation quantize layout must match the weight type: Q4_K,
+          // Q5_K and Q4_0 MMQ read half2 ds4 scales, the rest float d4.
+          const quant::QuantType wt =
+              cn.layer >= 0 ? body_quant : quant::QuantType::Q8_0;
+          const int ds =
+              (wt == quant::QuantType::Q4_K || wt == quant::QuantType::Q5_K ||
+               wt == quant::QuantType::Q4_0)
+                  ? 2
+                  : 1;
+          int& slot = q8_ds[n.inputs[0].value];
+          if (slot != 0 && slot != ds)
+            return std::unexpected(
+                "MOSS CLO plan: conflicting mmq activation scale layouts");
+          slot = ds;
+        }
       }
 
       for (size_t r = 0; r < n.outputs.size(); ++r) {
@@ -606,7 +709,13 @@ struct CudaDiffusionTransformer::Impl {
         }
         grow_class(cls_of[n.outputs[r].value], bytes);
       }
+      q8_out_value.push_back(n.outputs.empty() ? 0u : n.outputs[0].value);
       nodes.push_back(cn);
+    }
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      if (nodes[i].op != planner::OpKind::Quantize || !nodes[i].mmq_q8) continue;
+      auto it = q8_ds.find(q8_out_value[i]);
+      nodes[i].mmq_ds4 = it != q8_ds.end() && it->second == 2;
     }
 
     std::vector<size_t> class_offsets(class_sizes.size(), 0);
@@ -655,6 +764,7 @@ struct CudaDiffusionTransformer::Impl {
                                std::to_string(arena_need) + " bytes)");
       clo_arena = p;
       clo_arena_bytes = arena_need;
+      clo_arena_high_water = std::max(clo_arena_high_water, arena_need);
     }
     clo.class_offsets = std::move(class_offsets);
     clo.class_sizes = std::move(class_sizes);
@@ -793,7 +903,8 @@ struct CudaDiffusionTransformer::Impl {
           if (node.mmq_q8) {
             ok = quant::cuda::quantize_mmq_q8_1_dev(
                 f0, static_cast<quant::cuda::BlockQ8_1Mmq*>(out[0]),
-                int(dim), int(n), quant::cuda::MmqDsD4);
+                int(dim), int(n),
+                node.mmq_ds4 ? quant::cuda::MmqDsDS4 : quant::cuda::MmqDsD4);
           } else {
             const uint64_t blocks = node.out_meta[0].elements / 32;
             if (node.out_meta[0].elements % 32 != 0) return std::unexpected("MOSS CLO: quantize width not multiple of 32");
@@ -1140,17 +1251,24 @@ struct CudaDiffusionTransformer::Impl {
 
   // --- weight loading ------------------------------------------------------
 
+  quant::QuantType body_quant = quant::QuantType::Q8_0;
+
   struct Task {
     std::string name;
     uint64_t rows = 0, cols = 0;
     QMat* dst = nullptr;
     std::string bias;
     bool has_bias = false;
+    quant::QuantType quant = quant::QuantType::Q8_0;
+
+    uint64_t expected_bytes() const {
+      return rows * row_bytes_for(quant, cols);
+    }
   };
   std::vector<Task> tasks;
 
   void add_task(std::string name, uint64_t rows, uint64_t cols, QMat& dst,
-                std::string bias = {}) {
+                std::string bias = {}, bool body = false) {
     Task t;
     t.name = std::move(name);
     t.rows = rows;
@@ -1158,10 +1276,12 @@ struct CudaDiffusionTransformer::Impl {
     t.dst = &dst;
     t.bias = std::move(bias);
     t.has_bias = !t.bias.empty();
+    t.quant = body ? body_quant : quant::QuantType::Q8_0;
     tasks.push_back(std::move(t));
   }
 
   void plan_tasks() {
+    body_quant = body_quant_from_env();
     const uint64_t d = uint64_t(cfg.dim), f = uint64_t(cfg.ffn_dim);
     const uint64_t td = uint64_t(cfg.text_dim), ch = uint64_t(cfg.latent_channels);
     const uint64_t freq = uint64_t(cfg.freq_dim);
@@ -1188,12 +1308,12 @@ struct CudaDiffusionTransformer::Impl {
     for (int64_t l = 0; l < cfg.num_layers; ++l) {
       const std::string p = "layers." + std::to_string(l) + ".proj.";
       VideoLayer& v = layers[uint64_t(l)];
-      add_task(p + "q.weight", d, d, v.q);
-      add_task(p + "k.weight", d, d, v.k);
-      add_task(p + "v.weight", d, d, v.v);
-      add_task(p + "o.weight", d, d, v.o);
-      add_task(p + "ffn_up_gate.weight", 2 * f, d, v.ffn_up_gate);
-      add_task(p + "ffn_down.weight", d, f, v.ffn_down);
+      add_task(p + "q.weight", d, d, v.q, {}, true);
+      add_task(p + "k.weight", d, d, v.k, {}, true);
+      add_task(p + "v.weight", d, d, v.v, {}, true);
+      add_task(p + "o.weight", d, d, v.o, {}, true);
+      add_task(p + "ffn_up_gate.weight", 2 * f, d, v.ffn_up_gate, {}, true);
+      add_task(p + "ffn_down.weight", d, f, v.ffn_down, {}, true);
     }
     add_task("final_linear_video.weight", ch, d, final_linear);
   }
@@ -1228,18 +1348,20 @@ struct CudaDiffusionTransformer::Impl {
     }
   } q8_stage;
 
-  std::expected<void, std::string> ingest_q8(const uint16_t* src,
-                                             uint64_t elements, Task& task,
-                                             void* up) {
+  std::expected<void, std::string> ingest_tensor(const uint16_t* src,
+                                                 uint64_t elements, Task& task,
+                                                 void* up) {
     QMat& m = *task.dst;
     if (elements != task.rows * task.cols)
       return std::unexpected(task.name + ": element count mismatch");
-    const uint64_t bpr = task.cols / 32;
-    const size_t bytes = size_t(task.rows * bpr * 34);
+    const auto* qinfo = quant::quant_type_info(task.quant);
+    if (qinfo == nullptr || task.cols % qinfo->block_size != 0)
+      return std::unexpected(task.name + ": cols not a whole number of blocks");
+    const size_t bytes = size_t(task.expected_bytes());
     void* stage = q8_stage.get(up, bytes);
     if (stage == nullptr)
       return std::unexpected("pinned staging allocation for " + task.name);
-    auto* dst = static_cast<quant::ggml_derived::block_q8_0*>(stage);
+    auto* dst = static_cast<std::byte*>(stage);
     const unsigned threads = convert_threads();
     std::vector<std::thread> workers;
     if (threads > 1 && task.rows > 1) {
@@ -1248,24 +1370,25 @@ struct CudaDiffusionTransformer::Impl {
         const uint64_t begin = std::min(task.rows, uint64_t(t) * chunk);
         if (begin >= task.rows) break;
         const uint64_t end = std::min(task.rows, begin + chunk);
-        workers.emplace_back(convert_q8_rows, src, task.cols, dst, bpr, begin,
-                             end);
+        workers.emplace_back(convert_rows, task.quant, src, task.cols, dst,
+                             begin, end);
       }
-      convert_q8_rows(src, task.cols, dst, bpr, 0,
-                      std::min(task.rows, chunk));
+      convert_rows(task.quant, src, task.cols, dst, 0,
+                   std::min(task.rows, chunk));
       for (auto& w : workers) w.join();
     } else {
-      convert_q8_rows(src, task.cols, dst, bpr, 0, task.rows);
+      convert_rows(task.quant, src, task.cols, dst, 0, task.rows);
     }
-    // Permanent Q8 storage mirrors the staged bytes; the device copy is taken
-    // from the pinned stage so it can proceed asynchronously.
+    // Permanent host storage mirrors the staged bytes; the device copy is
+    // taken from the pinned stage so it can proceed asynchronously.
     m.bytes.assign(static_cast<const std::byte*>(stage),
                    static_cast<const std::byte*>(stage) + bytes);
     m.rows = task.rows;
     m.cols = task.cols;
-    m.tensor = quant::QuantizedTensor(quant::QuantType::Q8_0,
-                                      {task.cols, task.rows}, m.bytes);
-    if (!m.tensor.valid()) return std::unexpected(task.name + ": invalid Q8_0");
+    m.tensor = quant::QuantizedTensor(task.quant, {task.cols, task.rows},
+                                      m.bytes);
+    if (!m.tensor.valid())
+      return std::unexpected(task.name + ": invalid " + qinfo->name);
     // 256-byte zeroed tail: the MMQ kernel reads past the last row.
     void* d = cdit::device_alloc(bytes + 256);
     if (d == nullptr)
@@ -1424,7 +1547,8 @@ struct CudaDiffusionTransformer::Impl {
       } else {
         Entry& e = entries[i];
         const auto* src = static_cast<const uint16_t*>(stage.buf[idx]);
-        if (auto r = ingest_q8(src, e.bytes / 2, *e.task, up); !r) err = r.error();
+        if (auto r = ingest_tensor(src, e.bytes / 2, *e.task, up); !r)
+          err = r.error();
       }
       if (!err.empty()) {
         {
@@ -1472,7 +1596,7 @@ struct CudaDiffusionTransformer::Impl {
       if (data->size() != task.rows * task.cols * 2)
         return std::unexpected(task.name + ": size mismatch");
       const auto* src = reinterpret_cast<const uint16_t*>(data->data());
-      if (auto r = ingest_q8(src, data->size() / 2, task, up); !r)
+      if (auto r = ingest_tensor(src, data->size() / 2, task, up); !r)
         return std::unexpected(r.error());
       const uintptr_t base = reinterpret_cast<uintptr_t>(data->data());
       void* aligned = reinterpret_cast<void*>(base & ~uintptr_t(page - 1));
@@ -1498,6 +1622,9 @@ struct CudaDiffusionTransformer::Impl {
       const weight_cache::CacheFile& file,
       const weight_cache::TensorRecord& rec, Task& task, void* up) {
     QMat& m = *task.dst;
+    const auto* qinfo = quant::quant_type_info(task.quant);
+    if (qinfo == nullptr || rec.q8_bytes != task.expected_bytes())
+      return std::unexpected(task.name + ": cache payload size mismatch");
     const size_t bytes = size_t(rec.q8_bytes);
     void* stage = q8_stage.get(up, bytes);
     if (stage == nullptr)
@@ -1512,9 +1639,10 @@ struct CudaDiffusionTransformer::Impl {
     m.bytes.assign(staged.begin(), staged.end());
     m.rows = task.rows;
     m.cols = task.cols;
-    m.tensor = quant::QuantizedTensor(quant::QuantType::Q8_0,
-                                      {task.cols, task.rows}, m.bytes);
-    if (!m.tensor.valid()) return std::unexpected(task.name + ": invalid Q8_0");
+    m.tensor = quant::QuantizedTensor(task.quant, {task.cols, task.rows},
+                                      m.bytes);
+    if (!m.tensor.valid())
+      return std::unexpected(task.name + ": invalid " + qinfo->name);
     void* d = cdit::device_alloc(bytes + 256);
     if (d == nullptr)
       return std::unexpected("device alloc failed for " + task.name);
@@ -1546,11 +1674,13 @@ struct CudaDiffusionTransformer::Impl {
   std::expected<bool, std::string> load_weights_cache(void* up) {
     if (!weight_cache::directory()) return false;
     const auto shards = shard_paths();
-    auto file = weight_cache::open_existing(shards);
+    auto file =
+        weight_cache::open_existing(shards, cache_tag_for(body_quant));
     if (!file) return false;
     for (const Task& task : tasks) {
       const auto* rec = file->find(task.name);
       if (rec == nullptr || rec->rows != task.rows || rec->cols != task.cols ||
+          rec->q8_bytes != task.expected_bytes() ||
           (task.has_bias && rec->bias_count != task.rows))
         return false;  // format or geometry mismatch: rebuild
     }
@@ -1576,7 +1706,8 @@ struct CudaDiffusionTransformer::Impl {
       if (task.has_bias) w.bias = std::span<const float>(task.dst->bias);
       tensors.push_back(std::move(w));
     }
-    auto r = weight_cache::store(shards, tensors, sha);
+    auto r =
+        weight_cache::store(shards, tensors, sha, cache_tag_for(body_quant));
     if (r)
       std::fprintf(stderr, "sonicboom: weight cache: %s\n", r->c_str());
     else
@@ -1759,7 +1890,7 @@ struct CudaDiffusionTransformer::Impl {
   }
 
   // Time embedding: fp64 sinusoid, f32 MLP (Linear -> SiLU -> Linear), all on
-  // the host: four tiny matvecs through the same Q8_0 weights.
+  // the host: four tiny matvecs through the same weights.
   std::expected<void, std::string> prepare_modulation(
       float timestep, std::vector<float>& mod_host,
       std::vector<float>& headmod_host) {
@@ -2031,6 +2162,7 @@ struct CudaDiffusionTransformer::Impl {
           return std::unexpected(r.error());
       }
       CloState& clo = clo_slots[slot];
+      if (auto r = ensure_workspace(); !r) return std::unexpected(r.error());
       if (auto r = clo_forward(clo, tokens); !r)
         return std::unexpected(r.error());
       DitSample sample;
@@ -2197,6 +2329,7 @@ struct CudaDiffusionTransformer::Impl {
       }
     }
     CloState& clo = clo_slots[slot];
+    if (auto r = ensure_workspace(); !r) return std::unexpected(r.error());
     if (auto r = clo_forward(clo, total_tokens); !r)
       return std::unexpected(r.error());
     const float* op =
@@ -2265,12 +2398,15 @@ CudaDiffusionTransformer::load(const std::filesystem::path& dir) {
   if (!reader) return std::unexpected("safetensors: " + reader.error().message);
   impl->reader = std::make_unique<safetensors::ShardedReader>(std::move(*reader));
   impl->plan_tasks();
-  // Report the Q8_0 storage the object actually holds, not the checkpoint's
-  // bf16 size: rows * (cols/32) blocks of 34 bytes, plus f32 biases.
+  // Report the quantized storage the object actually holds, not the
+  // checkpoint's bf16 size: per-task block bytes plus f32 biases.
   for (const auto& t : impl->tasks) {
-    impl->weight_bytes += int64_t(t.rows * (t.cols / 32) * 34);
+    impl->weight_bytes += int64_t(t.expected_bytes());
     if (t.has_bias) impl->weight_bytes += int64_t(t.rows * 4);
   }
+  std::fprintf(stderr, "sonicboom: moss.dit quant=%s body_bytes=%.2f GiB\n",
+               quant::quant_type_info(impl->body_quant)->name,
+               double(impl->weight_bytes) / (1024.0 * 1024.0 * 1024.0));
   if (auto r = impl->load_norms(); !r) return std::unexpected(r.error());
 
   void* up = cdit::stream_create();
@@ -2297,6 +2433,9 @@ int64_t CudaDiffusionTransformer::weight_bytes() const noexcept {
 }
 
 void CudaDiffusionTransformer::release_device() { impl_->release_device(); }
+void CudaDiffusionTransformer::release_workspace() {
+  impl_->release_workspace();
+}
 bool CudaDiffusionTransformer::device_resident() const noexcept {
   return impl_->weights_resident;
 }
