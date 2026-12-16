@@ -26,6 +26,7 @@
 
 using sonicboom::moss::DitPlanConfig;
 using sonicboom::moss::DitPlanStats;
+using sonicboom::moss::build_moss_dit_cfg_plan;
 using sonicboom::moss::build_moss_dit_plan;
 
 namespace {
@@ -125,11 +126,54 @@ void testDisableSwitch() {
   }
 }
 
+void testCfgPlan() {
+  DitPlanConfig cfg = small_cfg();
+  DitPlanStats st;
+  // hw=4, cond=2 -> 6 rows, uncond=3 -> 7 rows, CFG stream = 13 rows.
+  auto g = build_moss_dit_cfg_plan(cfg, 2, 2, 2, 3, {1}, &st);
+  check(g.has_value(), "CFG plan builds");
+  if (!g) {
+    std::cout << "  error: " << g.error() << "\n";
+    return;
+  }
+  check(st.tokens == 13 && st.hw == 4 && st.text_len == 2 &&
+            st.text_len2 == 3,
+        "CFG geometry 13 tokens, cond=2, uncond=3");
+  check(st.cond_only_layers == 1, "one cond-only layer");
+  check(st.rms_modulate == 3, "rms_modulate = layers + final head (3)");
+  check(st.gated_add_rms_modulate == 2, "gated_add_rms_modulate = layers (2)");
+  check(st.rms_rope == 4, "rms_rope = 2 per layer (4)");
+  check(st.moss_sdpa == 2 && st.situ_glu == 2 && st.gated_add == 2,
+        "pre-emitted regions survive lowering");
+  check(st.fused_regions == 18,
+        "CFG fused regions: shared 7 + cond-only 9 + final 2");
+  check(st.quantize_nodes == 2, "one shared QKV Quantize per layer");
+  check(st.quantized_matmul_q8 == 6, "Q/K/V share the q8 activation");
+  check(st.quantized_matmul == 7, "o + ffn up/down per layer + final head");
+  check(st.rms_norm == 0 && st.rms_norm_heads == 0 && st.rope == 0 &&
+            st.mul == 0 && st.add == 0,
+        "all elementwise/norm glue fused in the CFG plan");
+  check(st.ir_nodes == 33,
+        "33 IR nodes: shared 14 + cond-only 16 + final 3");
+  check(st.activation_bytes > st.buffer_class_bytes,
+        "BufferReusePass saves activation bytes in the CFG plan");
+
+  // Without uncond skip layers both blocks run over the full stream.
+  auto g2 = build_moss_dit_cfg_plan(cfg, 2, 2, 2, 3, {}, &st);
+  check(g2.has_value(), "CFG plan without cond-only layers builds");
+  if (g2) {
+    check(st.cond_only_layers == 0, "no cond-only layers");
+    check(st.fused_regions == 16, "16 fused regions without copy/merge");
+    check(st.ir_nodes == 31, "31 IR nodes without copy/merge");
+  }
+}
+
 }  // namespace
 
 int main() {
   testDefaultPlan();
   testDisableSwitch();
+  testCfgPlan();
   if (failures) {
     std::cout << failures << " failure(s)\n";
     return 1;

@@ -32,6 +32,8 @@
 #include <sonicboom/planner/graph.h>
 #include <sonicboom/planner/op_kind.h>
 
+#include "../planner/device_pool.h"
+#include "../planner/memory_budget.h"
 #include "../quant/cuda_resident.h"
 #include "../quant/legacy_quants_q5_0_q8_0.h"
 #include "../safetensors/json.h"
@@ -147,6 +149,15 @@ bool clo_enabled() {
            std::strcmp(env, "false") == 0);
 }
 
+// CFG cond+uncond batching (Round 34 Part 2a). Default on; set
+// SONICBOOM_MOSS_CFG_BATCH=0 to force the two-forward path for A/B.
+bool cfg_batch_enabled() {
+  const char* env = std::getenv("SONICBOOM_MOSS_CFG_BATCH");
+  if (env == nullptr || *env == '\0') return true;
+  return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+           std::strcmp(env, "false") == 0);
+}
+
 bool node_attr_int(const planner::GraphNodeDesc& n, const char* name,
                    int64_t* out) {
   for (const sx::Attribute& a : n.attributes)
@@ -224,6 +235,7 @@ struct CloNode {
   int64_t ffn = 0;
   double eps = 0.0;
   double scale = 0.0;
+  int64_t cfg_split = 0;
   bool mmq_q8 = false;
 };
 
@@ -297,7 +309,7 @@ struct CudaDiffusionTransformer::Impl {
   // keeps up to two device outputs (cond and uncond under CFG).
   struct RopeCacheEntry {
     bool valid = false;
-    int64_t h = 0, w = 0, text_len = 0;
+    int64_t h = 0, w = 0, text_len = 0, text_len2 = 0;
     void* rcos = nullptr;
     void* rsin = nullptr;
     size_t bytes = 0;
@@ -358,7 +370,9 @@ struct CudaDiffusionTransformer::Impl {
   // --- Boom IR / CLO executor state (Round 33 Part 3b-2) --------------------
   struct CloState {
     bool built = false;
+    bool cfg_batch = false;
     int64_t h = 0, w = 0, text_len = 0;
+    int64_t text_len2 = 0;  // uncond text length for a CFG-batched slot
     std::vector<int64_t> skips;
     // Per-slot layout inside the shared CLO activation arena. Only one slot
     // executes at a time, so the arena storage is reused across slots; each
@@ -370,13 +384,23 @@ struct CudaDiffusionTransformer::Impl {
     int output_class = -1;
     DitPlanStats stats;
   };
-  // Up to two graphs, keyed by geometry and text length: CFG alternates the
-  // positive and negative conditioning lengths within a sampling step, so a
-  // single slot rebuilds and reallocates every forward.
-  CloState clo_slots[2];
+  // Up to four graphs, keyed by geometry and text lengths: CFG alternates the
+  // positive and negative conditioning lengths within a sampling step, and the
+  // batched CFG plan uses its own slot beside the single-condition slots.
+  static constexpr int kCloSlots = 4;
+  CloState clo_slots[kCloSlots];
   int clo_next = 0;
   void* clo_arena = nullptr;
   size_t clo_arena_bytes = 0;
+  // Remembers a batched CFG plan rejected by the device memory budget so the
+  // plan is not rebuilt (and the arena not retried) every denoising step.
+  struct CfgDenied {
+    bool set = false;
+    int64_t h = 0, w = 0, cond_len = 0, uncond_len = 0;
+    std::vector<int64_t> skips;
+    uint64_t free_at = 0;
+  };
+  CfgDenied cfg_denied;
 
   static void clo_release_slot(CloState& st) { st = CloState{}; }
   void clo_release() {
@@ -385,6 +409,7 @@ struct CudaDiffusionTransformer::Impl {
     clo_arena = nullptr;
     clo_arena_bytes = 0;
     clo_next = 0;
+    cfg_denied = CfgDenied{};
   }
   void* clo_buf_ptr(const CloState& clo, int cls) const {
     if (clo_arena == nullptr || cls < 0 ||
@@ -393,9 +418,10 @@ struct CudaDiffusionTransformer::Impl {
     return static_cast<std::byte*>(clo_arena) + clo.class_offsets[size_t(cls)];
   }
 
-  std::expected<void, std::string> clo_build(
+  std::expected<void, std::string> clo_build_impl(
       CloState& clo, int64_t height, int64_t width, int64_t text_len,
-      const std::vector<int64_t>& skip_layers) {
+      int64_t text_len2, bool cfg_batch,
+      const std::vector<int64_t>& skip_layers, bool* budget_denied) {
     clo_release_slot(clo);
     std::vector<int64_t> skips;
     for (int64_t l : skip_layers)
@@ -413,7 +439,11 @@ struct CudaDiffusionTransformer::Impl {
     pc.latent_channels = cfg.latent_channels;
     pc.eps = double(kRmsEps);
     DitPlanStats stats;
-    auto plan = build_moss_dit_plan(pc, height, width, text_len, skips, &stats);
+    auto plan = cfg_batch
+                    ? build_moss_dit_cfg_plan(pc, height, width, text_len,
+                                              text_len2, skips, &stats)
+                    : build_moss_dit_plan(pc, height, width, text_len, skips,
+                                          &stats);
     if (!plan) return std::unexpected("MOSS CLO plan: " + plan.error());
     const planner::Graph& g = *plan;
 
@@ -485,7 +515,10 @@ struct CudaDiffusionTransformer::Impl {
         return false;
       };
       ok = named("x", CloKind::X) || named("rcos", CloKind::Rcos) ||
-           named("rsin", CloKind::Rsin) || named("final_norm", CloKind::FinalNorm) ||
+           named("rcos_cond", CloKind::Rcos) ||
+           named("rsin", CloKind::Rsin) ||
+           named("rsin_cond", CloKind::Rsin) ||
+           named("final_norm", CloKind::FinalNorm) ||
            named("head_shift", CloKind::HeadShift) ||
            named("head_scale", CloKind::HeadScale) ||
            layer_norm("norm1", CloKind::Norm1) ||
@@ -521,6 +554,7 @@ struct CudaDiffusionTransformer::Impl {
       double dv = 0.0;
       if (node_attr_double(n, "eps", &dv)) cn.eps = dv;
       if (node_attr_double(n, "scale", &dv)) cn.scale = dv;
+      if (node_attr_int(n, "cfg_split", &iv)) cn.cfg_split = iv;
 
       for (const planner::TensorId id : n.inputs) {
         auto it = loc_of.find(id.value);
@@ -585,6 +619,29 @@ struct CudaDiffusionTransformer::Impl {
     }
     if (arena_need == 0)
       return std::unexpected("MOSS CLO plan: no activation buffers");
+    if (cfg_batch && (clo_arena == nullptr || arena_need > clo_arena_bytes)) {
+      // Budget check before growing the device arena: the batched CFG
+      // activation footprint is about twice a single forward's, and at large
+      // latent grids it does not fit the 8 GiB part beside the DiT weights.
+      uint64_t free_now = 0;
+      const bool have_free = planner::device::free_bytes(&free_now);
+      const uint64_t reclaim = clo_arena != nullptr ? clo_arena_bytes : 0;
+      const uint64_t avail =
+          have_free ? free_now + reclaim : 0;
+      const uint64_t margin = planner::kMemorySafetyMargin;
+      if (!have_free || avail < arena_need + margin) {
+        std::fprintf(stderr,
+                     "[moss.cfg_batch] fallback h=%lld w=%lld cond=%lld "
+                     "uncond=%lld arena_bytes=%zu free_bytes=%llu "
+                     "margin_bytes=%llu reason=budget\n",
+                     (long long)height, (long long)width, (long long)text_len,
+                     (long long)text_len2, arena_need,
+                     (unsigned long long)free_now,
+                     (unsigned long long)margin);
+        if (budget_denied != nullptr) *budget_denied = true;
+        return {};
+      }
+    }
     if (clo_arena == nullptr || arena_need > clo_arena_bytes) {
       // Grow-only: an existing slot's offsets remain valid in the larger
       // arena. Free before allocating so the peak stays at one arena.
@@ -612,8 +669,27 @@ struct CudaDiffusionTransformer::Impl {
     clo.h = height;
     clo.w = width;
     clo.text_len = text_len;
+    clo.text_len2 = text_len2;
+    clo.cfg_batch = cfg_batch;
     clo.skips = std::move(skips);
     clo.built = true;
+    if (cfg_batch) {
+      uint64_t free_now = 0;
+      (void)planner::device::free_bytes(&free_now);
+      std::fprintf(stderr,
+                   "[moss.cfg_batch] plan h=%lld w=%lld cond=%lld uncond=%lld "
+                   "cond_only=%lld arena_bytes=%zu free_bytes=%llu "
+                   "ir_nodes=%lld fused=%lld buffer_classes=%lld "
+                   "act_bytes=%llu buf_bytes=%llu\n",
+                   (long long)height, (long long)width, (long long)text_len,
+                   (long long)text_len2, (long long)stats.cond_only_layers,
+                   arena_need,
+                   (unsigned long long)free_now, (long long)stats.ir_nodes,
+                   (long long)stats.fused_regions,
+                   (long long)stats.buffer_classes,
+                   (unsigned long long)stats.activation_bytes,
+                   (unsigned long long)stats.buffer_class_bytes);
+    }
     std::fprintf(stderr,
                  "[moss.clo] plan h=%lld w=%lld text=%lld layers=%lld "
                  "ir_nodes=%lld fused=%lld quantize=%lld q8mm=%lld "
@@ -628,6 +704,21 @@ struct CudaDiffusionTransformer::Impl {
                  (unsigned long long)stats.activation_bytes,
                  (unsigned long long)stats.buffer_class_bytes);
     return {};
+  }
+
+  std::expected<void, std::string> clo_build(
+      CloState& clo, int64_t height, int64_t width, int64_t text_len,
+      const std::vector<int64_t>& skip_layers) {
+    return clo_build_impl(clo, height, width, text_len, 0, false, skip_layers,
+                          nullptr);
+  }
+
+  std::expected<void, std::string> clo_build_cfg(
+      CloState& clo, int64_t height, int64_t width, int64_t cond_len,
+      int64_t uncond_len, const std::vector<int64_t>& cond_only_layers,
+      bool* budget_denied) {
+    return clo_build_impl(clo, height, width, cond_len, uncond_len, true,
+                          cond_only_layers, budget_denied);
   }
 
   const QMat* clo_weight(const CloNode& n) const {
@@ -816,17 +907,51 @@ struct CudaDiffusionTransformer::Impl {
                 static_cast<const float*>(in[3]), float(node.eps), o0,
                 int(node.heads), int(node.head_dim), long(tokens_n));
           } else if (node.region == kMossSdpa) {
-            const int64_t tokens_n =
-                tokens > 0 ? node.out_meta[0].shape[0] : 0;
-            ok = cdit::sdpa_full(
-                f0, f1, static_cast<const float*>(in[2]), int(tokens_n),
-                int(node.heads), int(node.head_dim), float(node.scale), o0);
+            const int64_t total_rows = node.out_meta[0].shape[0];
+            const int64_t row_dim = node.out_meta[0].shape.back();
+            const float* vv = static_cast<const float*>(in[2]);
+            if (node.cfg_split > 0 && node.cfg_split < total_rows) {
+              const int64_t c_rows = node.cfg_split;
+              const int64_t u_rows = total_rows - c_rows;
+              const int64_t coff = c_rows * row_dim;
+              ok = cdit::sdpa_full(f0, f1, vv, int(c_rows),
+                                   int(node.heads), int(node.head_dim),
+                                   float(node.scale), o0) &&
+                   cdit::sdpa_full(f0 + coff, f1 + coff, vv + coff,
+                                   int(u_rows), int(node.heads),
+                                   int(node.head_dim), float(node.scale),
+                                   o0 + coff);
+            } else {
+              ok = cdit::sdpa_full(
+                  f0, f1, vv, int(total_rows), int(node.heads),
+                  int(node.head_dim), float(node.scale), o0);
+            }
           } else if (node.region == kMossSituGlu) {
             ok = cdit::situ_glu_fused(f0, o0, int(node.ffn), long(elems));
           } else if (node.region == kMossGatedAdd) {
             ok = cdit::gated_add_out(
                 f0, f1, static_cast<const float*>(in[2]), o0, int(dim),
                 long(elems));
+          } else if (node.region == kMossCopyRows) {
+            ok = cdit::copy_d2d(o0, f0, size_t(elems) * 4);
+          } else if (node.region == kMossMergeRows) {
+            const int64_t split = node.cfg_split;
+            const int64_t rows = node.out_meta[0].shape[0];
+            if (split > 0 && split < rows) {
+              const int64_t tail = rows - split;
+              ok = cdit::copy_d2d(o0, f0, size_t(split * dim) * 4) &&
+                   cdit::copy_d2d(o0 + split * dim, f1 + split * dim,
+                                  size_t(tail * dim) * 4);
+            }
+          } else if (node.region == kMossGatherRows) {
+            const int64_t split = node.cfg_split;
+            const int64_t rows = int64_t(node.out_meta[0].elements / uint64_t(dim));
+            const int64_t hw_rows = rows / 2;
+            if (split > 0 && rows % 2 == 0) {
+              ok = cdit::copy_d2d(o0, f0, size_t(hw_rows * dim) * 4) &&
+                   cdit::copy_d2d(o0 + hw_rows * dim, f0 + split * dim,
+                                  size_t(hw_rows * dim) * 4);
+            }
           } else {
             return std::unexpected("MOSS CLO: unknown fused_region '" +
                                    node.region + "'");
@@ -1633,31 +1758,12 @@ struct CudaDiffusionTransformer::Impl {
                            d, total);
   }
 
-  std::expected<DitSample, std::string> forward(
-      std::span<const float> hidden, int64_t height, int64_t width,
-      float timestep, std::span<const float> text, int64_t text_len,
-      const std::vector<int64_t>& skip_layers) {
-    const int64_t dim = cfg.dim, hd = cfg.head_dim();
-    const int64_t channels = cfg.latent_channels;
-    if (height <= 0 || width <= 0)
-      return std::unexpected("forward: bad latent grid");
-    if (text_len <= 0) return std::unexpected("forward: empty text sequence");
-    const int64_t hw = height * width;
-    const int64_t tokens = hw + text_len;
-    if (hidden.size() < size_t(channels * hw))
-      return std::unexpected("forward: hidden_states shorter than [C][H][W]");
-    if (text.size() < size_t(text_len * cfg.text_dim))
-      return std::unexpected("forward: encoder_hidden_states too short");
-    for (int64_t l : skip_layers) {
-      if (l < 0 || l >= cfg.num_layers)
-        return std::unexpected("forward: skip_layers out of range");
-    }
-    if (auto r = ensure_resident(); !r) return std::unexpected(r.error());
-    if (!ensure_buffers(tokens, text_len, hw))
-      return fail("device scratch allocation");
-
-    // Time embedding: fp64 sinusoid, f32 MLP (Linear -> SiLU -> Linear), all on
-    // the host: four tiny matvecs through the same Q8_0 weights.
+  // Time embedding: fp64 sinusoid, f32 MLP (Linear -> SiLU -> Linear), all on
+  // the host: four tiny matvecs through the same Q8_0 weights.
+  std::expected<void, std::string> prepare_modulation(
+      float timestep, std::vector<float>& mod_host,
+      std::vector<float>& headmod_host) {
+    const int64_t dim = cfg.dim;
     const int64_t half = cfg.freq_dim / 2;
     std::vector<float> temb(size_t(cfg.freq_dim));
     for (int64_t i = 0; i < half; ++i) {
@@ -1668,7 +1774,8 @@ struct CudaDiffusionTransformer::Impl {
     }
     std::vector<float> t1(static_cast<size_t>(dim), 0.0f),
         t2(static_cast<size_t>(dim), 0.0f);
-    std::vector<float> mod_host(size_t(6 * dim)), headmod_host(size_t(2 * dim));
+    mod_host.assign(size_t(6 * dim), 0.0f);
+    headmod_host.assign(size_t(2 * dim), 0.0f);
     if (!quant::cuda::matvec_f32(time0.tensor, temb, t1))
       return std::unexpected("time_embedding.0 matvec failed");
     if (time0.d_bias != nullptr) {
@@ -1695,11 +1802,23 @@ struct CudaDiffusionTransformer::Impl {
       for (int64_t i = 0; i < 2 * dim; ++i)
         headmod_host[size_t(i)] += head_mod.bias[size_t(i)];
     }
+    return {};
+  }
 
-    // 4-axis half-split RoPE tables, host fp64 -> f32, as the reference.
-    // Step-invariant: the device copy is kept across forwards keyed by
-    // (height, width, text_len) and reused while the scratch pointers and
-    // their capacity are unchanged.
+  // 4-axis half-split RoPE tables, host fp64 -> f32, as the reference.
+  // Step-invariant: the device copy is kept across forwards keyed by
+  // (height, width, text_len, text_len2) and reused while the scratch pointers
+  // and their capacity are unchanged. text_len2 > 0 builds the combined table
+  // of a CFG-batched forward: the cond table (text_len) followed by the uncond
+  // table (text_len2), each segment using its own text_len coordinate.
+  std::expected<void, std::string> prepare_rope(int64_t height, int64_t width,
+                                                int64_t text_len,
+                                                int64_t text_len2) {
+    const int64_t hd = cfg.head_dim();
+    const int64_t hw = height * width;
+    const int64_t cond_tokens = hw + text_len;
+    const int64_t tokens =
+        text_len2 > 0 ? cond_tokens + hw + text_len2 : cond_tokens;
     const int64_t bands = hd / 8;
     const int64_t stride = hd / 2;
     const size_t rope_bytes = size_t(tokens * stride) * 4;
@@ -1708,7 +1827,8 @@ struct CudaDiffusionTransformer::Impl {
     if (licm) {
       for (RopeCacheEntry& e : rope_cache)
         if (e.valid && e.h == height && e.w == width &&
-            e.text_len == text_len && e.bytes >= rope_bytes) {
+            e.text_len == text_len && e.text_len2 == text_len2 &&
+            e.bytes >= rope_bytes) {
           rope_hit = &e;
           break;
         }
@@ -1733,24 +1853,33 @@ struct CudaDiffusionTransformer::Impl {
       }
       std::vector<float> rcos(size_t(tokens * stride)),
           rsin(size_t(tokens * stride));
-      for (int64_t t = 0; t < tokens; ++t) {
-        double coord[4] = {0.0, 0.0, 0.0, 0.0};
-        if (t < hw) {
-          const int64_t ih = t / width, iw = t % width;
-          coord[1] = double(text_len);
-          coord[2] = double(ih) - double(height - 1) / 2.0;
-          coord[3] = double(iw) - double(width - 1) / 2.0;
-        } else {
-          coord[1] = double(t - hw);
-        }
-        for (int64_t axis = 0; axis < 4; ++axis) {
-          for (int64_t j = 0; j < bands; ++j) {
-            const double angle = coord[axis] * double(rope_bands[size_t(j)]);
-            rcos[size_t(t * stride + axis * bands + j)] = float(std::cos(angle));
-            rsin[size_t(t * stride + axis * bands + j)] = float(std::sin(angle));
+      auto fill_segment = [&](int64_t row_base, int64_t seg_text_len,
+                              int64_t seg_tokens) {
+        for (int64_t t = 0; t < seg_tokens; ++t) {
+          double coord[4] = {0.0, 0.0, 0.0, 0.0};
+          if (t < hw) {
+            const int64_t ih = t / width, iw = t % width;
+            coord[1] = double(seg_text_len);
+            coord[2] = double(ih) - double(height - 1) / 2.0;
+            coord[3] = double(iw) - double(width - 1) / 2.0;
+          } else {
+            coord[1] = double(t - hw);
+          }
+          const int64_t row = row_base + t;
+          for (int64_t axis = 0; axis < 4; ++axis) {
+            for (int64_t j = 0; j < bands; ++j) {
+              const double angle = coord[axis] * double(rope_bands[size_t(j)]);
+              rcos[size_t(row * stride + axis * bands + j)] =
+                  float(std::cos(angle));
+              rsin[size_t(row * stride + axis * bands + j)] =
+                  float(std::sin(angle));
+            }
           }
         }
-      }
+      };
+      fill_segment(0, text_len, cond_tokens);
+      if (text_len2 > 0)
+        fill_segment(cond_tokens, text_len2, hw + text_len2);
       void* rp = licm ? e.rcos : d_rcos.p;
       void* sp = licm ? e.rsin : d_rsin.p;
       if (!cdit::upload(rp, rcos.data(), rcos.size() * 4) ||
@@ -1761,6 +1890,7 @@ struct CudaDiffusionTransformer::Impl {
         e.h = height;
         e.w = width;
         e.text_len = text_len;
+        e.text_len2 = text_len2;
         rope_hit = &e;
       }
       active_rcos = rp;
@@ -1769,6 +1899,94 @@ struct CudaDiffusionTransformer::Impl {
       active_rcos = rope_hit->rcos;
       active_rsin = rope_hit->rsin;
     }
+    return {};
+  }
+
+  // Text refinement (proj -> bias -> 2 text blocks) is step-invariant for a
+  // given conditioning and RoPE offset (the row offset into active_rcos/rsin).
+  // Cache up to two device outputs keyed by (text hash, text_len, rope_offset)
+  // and copy the result into d_x at `dest_row`.
+  std::expected<void, std::string> embed_text_into_x(
+      std::span<const float> text, int64_t text_len, int64_t rope_offset,
+      int64_t dest_row, bool licm) {
+    const int64_t dim = cfg.dim;
+    const size_t text_bytes = size_t(text_len * dim) * 4;
+    const uint64_t t_hash = licm ? text_hash(text, text_len) : 0;
+    TextCacheEntry* hit = nullptr;
+    if (licm) {
+      for (TextCacheEntry& e : text_cache)
+        if (e.valid && e.hash == t_hash && e.text_len == text_len &&
+            e.rope_offset == rope_offset && e.bytes == text_bytes) {
+          hit = &e;
+          break;
+        }
+    }
+    float* dest = static_cast<float*>(d_x.p) + dest_row * dim;
+    if (hit != nullptr) {
+      if (!cdit::copy_d2d(dest, hit->data, text_bytes))
+        return fail("text token copy");
+      return {};
+    }
+    if (!cdit::upload(d_textin.p, text.data(),
+                      size_t(text_len * cfg.text_dim) * 4))
+      return fail("text input upload");
+    if (!mm(text_proj, static_cast<const float*>(d_textin.p),
+            static_cast<float*>(d_tx.p), int(text_len)))
+      return std::unexpected("text_embedder.proj matmul failed");
+    if (!add_bias(text_proj, static_cast<float*>(d_tx.p), int(text_len)))
+      return fail("text_embedder.proj bias");
+    if (!text_blocks(text_len, rope_offset)) return fail("text blocks");
+    if (!cdit::copy_d2d(dest, d_tx.p, text_bytes))
+      return fail("text token copy");
+    if (licm) {
+      TextCacheEntry& e = text_cache[text_cache_next];
+      text_cache_next ^= 1;
+      if (e.bytes != text_bytes) {
+        cdit::device_free(e.data);
+        e.data = cdit::device_alloc(text_bytes);
+        e.bytes = e.data != nullptr ? text_bytes : 0;
+      }
+      if (e.data != nullptr && cdit::copy_d2d(e.data, d_tx.p, text_bytes)) {
+        e.valid = true;
+        e.hash = t_hash;
+        e.text_len = text_len;
+        e.rope_offset = rope_offset;
+      } else {
+        e.valid = false;
+      }
+    }
+    return {};
+  }
+
+  std::expected<DitSample, std::string> forward(
+      std::span<const float> hidden, int64_t height, int64_t width,
+      float timestep, std::span<const float> text, int64_t text_len,
+      const std::vector<int64_t>& skip_layers) {
+    const int64_t dim = cfg.dim;
+    const int64_t channels = cfg.latent_channels;
+    if (height <= 0 || width <= 0)
+      return std::unexpected("forward: bad latent grid");
+    if (text_len <= 0) return std::unexpected("forward: empty text sequence");
+    const int64_t hw = height * width;
+    const int64_t tokens = hw + text_len;
+    if (hidden.size() < size_t(channels * hw))
+      return std::unexpected("forward: hidden_states shorter than [C][H][W]");
+    if (text.size() < size_t(text_len * cfg.text_dim))
+      return std::unexpected("forward: encoder_hidden_states too short");
+    for (int64_t l : skip_layers) {
+      if (l < 0 || l >= cfg.num_layers)
+        return std::unexpected("forward: skip_layers out of range");
+    }
+    if (auto r = ensure_resident(); !r) return std::unexpected(r.error());
+    if (!ensure_buffers(tokens, text_len, hw))
+      return fail("device scratch allocation");
+
+    std::vector<float> mod_host, headmod_host;
+    if (auto r = prepare_modulation(timestep, mod_host, headmod_host); !r)
+      return std::unexpected(r.error());
+    if (auto r = prepare_rope(height, width, text_len, 0); !r)
+      return std::unexpected(r.error());
+    const bool licm = licm_enabled();
     if (!cdit::upload(d_mod.p, mod_host.data(), mod_host.size() * 4) ||
         !cdit::upload(d_headmod.p, headmod_host.data(),
                       headmod_host.size() * 4) ||
@@ -1786,56 +2004,8 @@ struct CudaDiffusionTransformer::Impl {
     if (!add_bias(video_embedder, static_cast<float*>(d_x.p), int(hw)))
       return fail("video_embedder bias");
 
-    // Text refinement (proj -> bias -> 2 text blocks) is step-invariant for a
-    // given conditioning and RoPE offset (the video token grid). Cache up to
-    // two device outputs keyed by (text hash, text_len, rope_offset).
-    const size_t text_bytes = size_t(text_len * dim) * 4;
-    const uint64_t t_hash = licm ? text_hash(text, text_len) : 0;
-    TextCacheEntry* hit = nullptr;
-    if (licm) {
-      for (TextCacheEntry& e : text_cache)
-        if (e.valid && e.hash == t_hash && e.text_len == text_len &&
-            e.rope_offset == hw && e.bytes == text_bytes) {
-          hit = &e;
-          break;
-        }
-    }
-    if (hit != nullptr) {
-      if (!cdit::copy_d2d(static_cast<float*>(d_x.p) + hw * dim, hit->data,
-                          text_bytes))
-        return fail("text token copy");
-    } else {
-      if (!cdit::upload(d_textin.p, text.data(),
-                        size_t(text_len * cfg.text_dim) * 4))
-        return fail("text input upload");
-      if (!mm(text_proj, static_cast<const float*>(d_textin.p),
-              static_cast<float*>(d_tx.p), int(text_len)))
-        return std::unexpected("text_embedder.proj matmul failed");
-      if (!add_bias(text_proj, static_cast<float*>(d_tx.p), int(text_len)))
-        return fail("text_embedder.proj bias");
-      if (!text_blocks(text_len, hw)) return fail("text blocks");
-      if (!cdit::copy_d2d(static_cast<float*>(d_x.p) + hw * dim, d_tx.p,
-                          text_bytes))
-        return fail("text token copy");
-      if (licm) {
-        TextCacheEntry& e = text_cache[text_cache_next];
-        text_cache_next ^= 1;
-        if (e.bytes != text_bytes) {
-          cdit::device_free(e.data);
-          e.data = cdit::device_alloc(text_bytes);
-          e.bytes = e.data != nullptr ? text_bytes : 0;
-        }
-        if (e.data != nullptr &&
-            cdit::copy_d2d(e.data, d_tx.p, text_bytes)) {
-          e.valid = true;
-          e.hash = t_hash;
-          e.text_len = text_len;
-          e.rope_offset = hw;
-        } else {
-          e.valid = false;
-        }
-      }
-    }
+    if (auto r = embed_text_into_x(text, text_len, hw, hw, licm); !r)
+      return std::unexpected(r.error());
 
     if (clo_enabled()) {
       std::vector<int64_t> skips;
@@ -1845,9 +2015,9 @@ struct CudaDiffusionTransformer::Impl {
           skips.push_back(l);
       std::sort(skips.begin(), skips.end());
       int slot = -1;
-      for (int i = 0; i < 2; ++i) {
+      for (int i = 0; i < kCloSlots; ++i) {
         CloState& c = clo_slots[i];
-        if (c.built && c.h == height && c.w == width &&
+        if (c.built && !c.cfg_batch && c.h == height && c.w == width &&
             c.text_len == text_len && c.skips == skips) {
           slot = i;
           break;
@@ -1855,7 +2025,7 @@ struct CudaDiffusionTransformer::Impl {
       }
       if (slot < 0) {
         slot = clo_next;
-        clo_next ^= 1;
+        clo_next = (clo_next + 1) % kCloSlots;
         if (auto r = clo_build(clo_slots[slot], height, width, text_len, skips);
             !r)
           return std::unexpected(r.error());
@@ -1908,6 +2078,151 @@ struct CudaDiffusionTransformer::Impl {
     if (!cdit::download(sample.values.data(), d_hidden.p, sample.values.size() * 4))
       return fail("latent download");
     return sample;
+  }
+
+  std::expected<DitCfgSample, std::string> forward_cfg(
+      std::span<const float> hidden, int64_t height, int64_t width,
+      float timestep, std::span<const float> cond_text, int64_t cond_len,
+      std::span<const float> uncond_text, int64_t uncond_len,
+      const std::vector<int64_t>& uncond_skip_layers) {
+    const int64_t dim = cfg.dim;
+    const int64_t channels = cfg.latent_channels;
+    if (height <= 0 || width <= 0)
+      return std::unexpected("forward_cfg: bad latent grid");
+    if (cond_len <= 0 || uncond_len <= 0)
+      return std::unexpected("forward_cfg: empty text sequence");
+    const int64_t hw = height * width;
+    const int64_t cond_tokens = hw + cond_len;
+    const int64_t uncond_tokens = hw + uncond_len;
+    const int64_t total_tokens = cond_tokens + uncond_tokens;
+    if (hidden.size() < size_t(channels * hw))
+      return std::unexpected(
+          "forward_cfg: hidden_states shorter than [C][H][W]");
+    if (cond_text.size() < size_t(cond_len * cfg.text_dim) ||
+        uncond_text.size() < size_t(uncond_len * cfg.text_dim))
+      return std::unexpected("forward_cfg: encoder_hidden_states too short");
+    std::vector<int64_t> skips;
+    for (int64_t l : uncond_skip_layers) {
+      if (l < 0 || l >= cfg.num_layers)
+        return std::unexpected("forward_cfg: uncond_skip_layers out of range");
+      if (std::find(skips.begin(), skips.end(), l) == skips.end())
+        skips.push_back(l);
+    }
+    std::sort(skips.begin(), skips.end());
+    static const std::vector<int64_t> kNoSkip;
+
+    auto sequential = [&]() -> std::expected<DitCfgSample, std::string> {
+      auto c = forward(hidden, height, width, timestep, cond_text, cond_len,
+                       kNoSkip);
+      if (!c) return std::unexpected(c.error());
+      auto u = forward(hidden, height, width, timestep, uncond_text,
+                       uncond_len, uncond_skip_layers);
+      if (!u) return std::unexpected(u.error());
+      DitCfgSample out;
+      out.cond = std::move(*c);
+      out.uncond = std::move(*u);
+      out.batched = false;
+      return out;
+    };
+
+    if (!cfg_batch_enabled() || !clo_enabled()) return sequential();
+    if (cfg_denied.set && cfg_denied.h == height && cfg_denied.w == width &&
+        cfg_denied.cond_len == cond_len &&
+        cfg_denied.uncond_len == uncond_len && cfg_denied.skips == skips) {
+      uint64_t free_now = 0;
+      if (!planner::device::free_bytes(&free_now) ||
+          free_now <= cfg_denied.free_at + (uint64_t(64) << 20))
+        return sequential();
+      cfg_denied = CfgDenied{};
+    }
+
+    if (auto r = ensure_resident(); !r) return std::unexpected(r.error());
+    if (!ensure_buffers(total_tokens, std::max(cond_len, uncond_len), hw))
+      return fail("device scratch allocation");
+
+    std::vector<float> mod_host, headmod_host;
+    if (auto r = prepare_modulation(timestep, mod_host, headmod_host); !r)
+      return std::unexpected(r.error());
+    if (auto r = prepare_rope(height, width, cond_len, uncond_len); !r)
+      return std::unexpected(r.error());
+    const bool licm = licm_enabled();
+    if (!cdit::upload(d_mod.p, mod_host.data(), mod_host.size() * 4) ||
+        !cdit::upload(d_headmod.p, headmod_host.data(),
+                      headmod_host.size() * 4) ||
+        !cdit::upload(d_hidden.p, hidden.data(), size_t(channels * hw) * 4))
+      return fail("input upload");
+
+    if (!cdit::video_to_tokens(static_cast<const float*>(d_hidden.p),
+                               static_cast<float*>(d_y.p), int(channels), int(hw)))
+      return fail("video embed transpose");
+    float* x = static_cast<float*>(d_x.p);
+    if (!mm(video_embedder, static_cast<const float*>(d_y.p), x, int(hw)) ||
+        !add_bias(video_embedder, x, int(hw)) ||
+        !mm(video_embedder, static_cast<const float*>(d_y.p),
+            x + cond_tokens * dim, int(hw)) ||
+        !add_bias(video_embedder, x + cond_tokens * dim, int(hw)))
+      return std::unexpected("video_embedder matmul failed");
+
+    if (auto r = embed_text_into_x(cond_text, cond_len, hw, hw, licm); !r)
+      return std::unexpected(r.error());
+    if (auto r = embed_text_into_x(uncond_text, uncond_len,
+                                   cond_tokens + hw, cond_tokens + hw, licm);
+        !r)
+      return std::unexpected(r.error());
+
+    int slot = -1;
+    for (int i = 0; i < kCloSlots; ++i) {
+      CloState& c = clo_slots[i];
+      if (c.built && c.cfg_batch && c.h == height && c.w == width &&
+          c.text_len == cond_len && c.text_len2 == uncond_len &&
+          c.skips == skips) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot < 0) {
+      slot = clo_next;
+      clo_next = (clo_next + 1) % kCloSlots;
+      bool denied = false;
+      if (auto r = clo_build_cfg(clo_slots[slot], height, width, cond_len,
+                                 uncond_len, skips, &denied);
+          !r)
+        return std::unexpected(r.error());
+      if (denied) {
+        uint64_t free_now = 0;
+        (void)planner::device::free_bytes(&free_now);
+        cfg_denied = CfgDenied{true, height, width, cond_len, uncond_len,
+                               skips, free_now};
+        return sequential();
+      }
+    }
+    CloState& clo = clo_slots[slot];
+    if (auto r = clo_forward(clo, total_tokens); !r)
+      return std::unexpected(r.error());
+    const float* op =
+        static_cast<const float*>(clo_buf_ptr(clo, clo.output_class));
+    DitCfgSample out;
+    out.cond.height = height;
+    out.cond.width = width;
+    out.cond.values.resize(size_t(channels * hw));
+    out.uncond.height = height;
+    out.uncond.width = width;
+    out.uncond.values.resize(size_t(channels * hw));
+    if (!cdit::tokens_to_video(op, static_cast<float*>(d_hidden.p),
+                               int(channels), int(hw)))
+      return fail("latent transpose");
+    if (!cdit::download(out.cond.values.data(), d_hidden.p,
+                        out.cond.values.size() * 4))
+      return fail("latent download");
+    if (!cdit::tokens_to_video(op + hw * channels,
+                               static_cast<float*>(d_hidden.p), int(channels),
+                               int(hw)))
+      return fail("latent transpose");
+    if (!cdit::download(out.uncond.values.data(), d_hidden.p,
+                        out.uncond.values.size() * 4))
+      return fail("latent download");
+    out.batched = true;
+    return out;
   }
 
   ~Impl() {
@@ -1996,6 +2311,16 @@ std::expected<DitSample, std::string> CudaDiffusionTransformer::forward(
     const std::vector<int64_t>& skip_layers) {
   return impl_->forward(hidden, height, width, timestep, text, text_len,
                         skip_layers);
+}
+
+std::expected<DitCfgSample, std::string> CudaDiffusionTransformer::forward_cfg(
+    std::span<const float> hidden, int64_t height, int64_t width, float timestep,
+    std::span<const float> cond_text, int64_t cond_len,
+    std::span<const float> uncond_text, int64_t uncond_len,
+    const std::vector<int64_t>& uncond_skip_layers) {
+  return impl_->forward_cfg(hidden, height, width, timestep, cond_text,
+                            cond_len, uncond_text, uncond_len,
+                            uncond_skip_layers);
 }
 
 }  // namespace sonicboom::moss

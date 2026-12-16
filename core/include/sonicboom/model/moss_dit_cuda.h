@@ -50,6 +50,14 @@ namespace sonicboom::moss {
 // True when a usable CUDA device is present.
 bool dit_cuda_available() noexcept;
 
+// The two CFG condition branches evaluated by one forward_cfg() call. `batched`
+// is true when both ran in one packed DiT pass (weights read once).
+struct DitCfgSample {
+  DitSample cond;
+  DitSample uncond;
+  bool batched = false;
+};
+
 class CudaDiffusionTransformer {
  public:
   static std::expected<std::unique_ptr<CudaDiffusionTransformer>, std::string>
@@ -81,6 +89,18 @@ class CudaDiffusionTransformer {
       std::span<const float> hidden, int64_t height, int64_t width,
       float timestep, std::span<const float> text, int64_t text_len,
       const std::vector<int64_t>& skip_layers = {});
+
+  // Evaluate the classifier-free-guidance pair in one batched DiT pass when
+  // SONICBOOM_MOSS_CFG_BATCH is enabled, CLO is enabled and the activation
+  // arena fits the device memory budget. Layers in uncond_skip_layers run on
+  // the cond branch only. Falls back to two sequential forward() calls when
+  // batching is disabled or the budget check rejects the batched arena
+  // (DitCfgSample::batched is then false).
+  std::expected<DitCfgSample, std::string> forward_cfg(
+      std::span<const float> hidden, int64_t height, int64_t width,
+      float timestep, std::span<const float> cond_text, int64_t cond_len,
+      std::span<const float> uncond_text, int64_t uncond_len,
+      const std::vector<int64_t>& uncond_skip_layers = {});
 
  private:
   struct Impl;

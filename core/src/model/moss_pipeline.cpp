@@ -223,6 +223,43 @@ struct MossPipeline::Impl {
 #endif
     return dit->forward(hidden, height, width, timestep, text, text_len, skip);
   }
+
+  std::expected<DitCfgSample, std::string> forward_cfg(
+      std::span<const float> hidden, int64_t height, int64_t width,
+      float timestep, std::span<const float> cond_text, int64_t cond_len,
+      std::span<const float> uncond_text, int64_t uncond_len,
+      const std::vector<int64_t>& skip) const {
+#if defined(SONICBOOM_USE_CUDA)
+    if (dit_cuda) {
+      if (!stages.is_resident(planner::StageId::Dit) ||
+          !dit_cuda->device_resident()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (auto r = dit_cuda->ensure_device_resident(); !r)
+          return std::unexpected(r.error());
+        const double ms = ms_since(t0);
+        stages.mark_resident(planner::StageId::Dit,
+                             uint64_t(dit_cuda->weight_bytes()));
+        std::printf("[moss.stage] moss.dit reload_ms=%.3f state=resident "
+                    "device_resident_bytes=%lld\n",
+                    ms, static_cast<long long>(dit_cuda->weight_bytes()));
+      }
+      return dit_cuda->forward_cfg(hidden, height, width, timestep, cond_text,
+                                   cond_len, uncond_text, uncond_len, skip);
+    }
+#endif
+    static const std::vector<int64_t> kNoSkip;
+    auto c = dit->forward(hidden, height, width, timestep, cond_text, cond_len,
+                          kNoSkip);
+    if (!c) return std::unexpected(c.error());
+    auto u = dit->forward(hidden, height, width, timestep, uncond_text,
+                          uncond_len, skip);
+    if (!u) return std::unexpected(u.error());
+    DitCfgSample out;
+    out.cond = std::move(*c);
+    out.uncond = std::move(*u);
+    out.batched = false;
+    return out;
+  }
 };
 
 MossPipeline::MossPipeline(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -408,33 +445,38 @@ std::expected<MossLatent, std::string> MossPipeline::sample(
     const bool skip_active =
         cfg.slg_start <= fraction && fraction < cfg.slg_stop;
 
-    auto cond_out = [&] {
-      NvtxRange forward_range("moss.dit_forward");
-      return impl_->forward(current.values, current.height, current.width,
-                            timestep, cond.text, cond.text_len, kNoSkip);
-    }();
-    if (!cond_out) return std::unexpected(cond_out.error());
-    ++forwards;
-    pred = cond_out->values;
     const bool need_conditional =
         !cfg.slg_layers.empty() && cfg.slg_scale > 0.0f && skip_active;
-    if (need_conditional) conditional = cond_out->values;
-
     if (do_cfg) {
       const std::vector<int64_t>& skip =
           (skip_active && !cfg.uncond_skip_layers.empty())
               ? cfg.uncond_skip_layers
               : kNoSkip;
-      auto uncond_out = [&] {
+      auto cfg_out = [&] {
         NvtxRange forward_range("moss.dit_forward");
-        return impl_->forward(current.values, current.height, current.width,
-                              timestep, cond.negative, cond.negative_len, skip);
+        return impl_->forward_cfg(
+            current.values, current.height, current.width, timestep,
+            cond.text, cond.text_len, cond.negative, cond.negative_len, skip);
       }();
-      if (!uncond_out) return std::unexpected(uncond_out.error());
+      if (!cfg_out) return std::unexpected(cfg_out.error());
       ++forwards;
+      ++forwards;
+      pred = cfg_out->cond.values;
+      if (need_conditional) conditional = cfg_out->cond.values;
       const float scale = cfg.guidance_scale;
       for (size_t i = 0; i < pred.size(); ++i)
-        pred[i] = uncond_out->values[i] + scale * (pred[i] - uncond_out->values[i]);
+        pred[i] =
+            cfg_out->uncond.values[i] + scale * (pred[i] - cfg_out->uncond.values[i]);
+    } else {
+      auto cond_out = [&] {
+        NvtxRange forward_range("moss.dit_forward");
+        return impl_->forward(current.values, current.height, current.width,
+                              timestep, cond.text, cond.text_len, kNoSkip);
+      }();
+      if (!cond_out) return std::unexpected(cond_out.error());
+      ++forwards;
+      pred = cond_out->values;
+      if (need_conditional) conditional = cond_out->values;
     }
 
     if (need_conditional) {

@@ -46,6 +46,8 @@ struct DitPlanStats {
   int64_t tokens = 0;
   int64_t hw = 0;
   int64_t text_len = 0;
+  int64_t text_len2 = 0;
+  int64_t cond_only_layers = 0;
   int64_t layers = 0;
   int64_t skipped_layers = 0;
   int64_t ir_nodes = 0;
@@ -76,5 +78,19 @@ struct DitPlanStats {
 std::expected<planner::Graph, std::string> build_moss_dit_plan(
     const DitPlanConfig& cfg, int64_t height, int64_t width, int64_t text_len,
     const std::vector<int64_t>& skip_layers, DitPlanStats* stats = nullptr);
+
+// Emit a CFG-batched DiT: the positive (cond_len) and negative (uncond_len)
+// text conditioning share one token stream laid out
+//   [cond video hw | cond text Lc | uncond video hw | uncond text Lu]
+// so every projection, glue region and fused norm reads the weights once per
+// step. Attention runs as two separate SDPA calls split at the condition
+// boundary; the final head gathers the two video row ranges into [2*hw, dim]
+// and projects them to [2*hw, channels] (cond rows first). Layers in
+// cond_only_layers run only on the cond rows (the negative branch's skipped
+// blocks) through row copy/merge regions.
+std::expected<planner::Graph, std::string> build_moss_dit_cfg_plan(
+    const DitPlanConfig& cfg, int64_t height, int64_t width, int64_t cond_len,
+    int64_t uncond_len, const std::vector<int64_t>& cond_only_layers,
+    DitPlanStats* stats = nullptr);
 
 }  // namespace sonicboom::moss

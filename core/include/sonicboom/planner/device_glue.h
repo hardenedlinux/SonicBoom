@@ -63,6 +63,16 @@ inline constexpr const char *kRmsRope = "rms_rope";
 inline constexpr const char *kMossSdpa = "moss_sdpa";
 inline constexpr const char *kMossSituGlu = "situ_glu";
 inline constexpr const char *kMossGatedAdd = "gated_add";
+// CFG-batched row routing regions (Round 34 Part 2a):
+//   moss_copy_rows   (x) -> y
+//       y = first rows of x (one cond-only block)
+//   moss_merge_rows  (x_cond_block, x_full) -> y
+//       y = concat(x_cond_block, x_full[cfg_split:])
+//   moss_gather_rows (x) -> y
+//       y = concat(x[0:hw], x[cfg_split:cfg_split+hw])
+inline constexpr const char *kMossCopyRows = "moss_copy_rows";
+inline constexpr const char *kMossMergeRows = "moss_merge_rows";
+inline constexpr const char *kMossGatherRows = "moss_gather_rows";
 
 // Bounds the pass enforces and every backend validates before running.
 inline constexpr int kMaxOperands = 16;
