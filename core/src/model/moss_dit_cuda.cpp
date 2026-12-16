@@ -1982,6 +1982,13 @@ int64_t CudaDiffusionTransformer::weight_bytes() const noexcept {
 }
 
 void CudaDiffusionTransformer::release_device() { impl_->release_device(); }
+bool CudaDiffusionTransformer::device_resident() const noexcept {
+  return impl_->weights_resident;
+}
+std::expected<void, std::string>
+CudaDiffusionTransformer::ensure_device_resident() {
+  return impl_->ensure_resident();
+}
 
 std::expected<DitSample, std::string> CudaDiffusionTransformer::forward(
     std::span<const float> hidden, int64_t height, int64_t width, float timestep,

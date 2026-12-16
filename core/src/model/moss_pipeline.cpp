@@ -30,9 +30,12 @@
 #endif
 
 #include "../planner/decision_registry.h"
+#include "../planner/device_pool.h"
+#include "../planner/memory_budget.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <utility>
 
@@ -175,6 +178,19 @@ struct MossPipeline::Impl {
   std::unique_ptr<CudaDiffusionTransformer> dit_cuda;
 #endif
   std::unique_ptr<VaeDecoder> vae;
+  // Unified stage lifecycle (memory_budget.h): the text encoder is host-only
+  // (zero device bytes), the DiT holds its Q8_0 weights on the device, and the
+  // VAE's weights stay device-resident while its decode workspace is acquired
+  // and released around each decode. Release/reload decisions come from
+  // StageLifecycle::plan_acquire instead of a hardcoded caller sequence.
+  mutable planner::StageLifecycle stages;
+  bool stages_declared = false;
+
+  static double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+  }
 
   const DitConfig& dit_config() const noexcept {
 #if defined(SONICBOOM_USE_CUDA)
@@ -188,9 +204,22 @@ struct MossPipeline::Impl {
       float timestep, std::span<const float> text, int64_t text_len,
       const std::vector<int64_t>& skip) const {
 #if defined(SONICBOOM_USE_CUDA)
-    if (dit_cuda)
+    if (dit_cuda) {
+      if (!stages.is_resident(planner::StageId::Dit) ||
+          !dit_cuda->device_resident()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (auto r = dit_cuda->ensure_device_resident(); !r)
+          return std::unexpected(r.error());
+        const double ms = ms_since(t0);
+        stages.mark_resident(planner::StageId::Dit,
+                             uint64_t(dit_cuda->weight_bytes()));
+        std::printf("[moss.stage] moss.dit reload_ms=%.3f state=resident "
+                    "device_resident_bytes=%lld\n",
+                    ms, static_cast<long long>(dit_cuda->weight_bytes()));
+      }
       return dit_cuda->forward(hidden, height, width, timestep, text, text_len,
                                skip);
+    }
 #endif
     return dit->forward(hidden, height, width, timestep, text, text_len, skip);
   }
@@ -286,6 +315,46 @@ std::expected<std::unique_ptr<MossPipeline>, std::string> MossPipeline::load(
   auto vae = VaeDecoder::load(root / "vae");
   if (!vae) return std::unexpected("vae: " + vae.error());
   impl->vae = std::move(*vae);
+
+  // Declare the three pipeline stages and their initial device footprints.
+  // The text encoder is host-only (its bf16 weights do not fit the device), so
+  // its device-resident byte count is zero and it is never evicted.
+  impl->stages.declare(planner::StageId::Text, "moss.text");
+  impl->stages.declare(planner::StageId::Dit, "moss.dit");
+  impl->stages.declare(planner::StageId::Vae, "moss.vae");
+#if defined(SONICBOOM_USE_CUDA)
+  if (impl->dit_cuda)
+    impl->stages.set_release(planner::StageId::Dit,
+                             [self = impl.get()] { self->dit_cuda->release_device(); });
+#endif
+  if (impl->vae)
+    impl->stages.set_workspace_release(
+        planner::StageId::Vae,
+        [self = impl.get()] { self->vae->release_cached_memory(); });
+  const uint64_t text_host =
+      impl->text ? static_cast<uint64_t>(impl->text->weight_bytes()) : 0;
+  impl->stages.mark_resident(planner::StageId::Text, 0);
+  const uint64_t dit_bytes =
+#if defined(SONICBOOM_USE_CUDA)
+      impl->dit_cuda ? static_cast<uint64_t>(impl->dit_cuda->weight_bytes()) : 0;
+#else
+      0;
+#endif
+  if (dit_bytes != 0) impl->stages.mark_resident(planner::StageId::Dit, dit_bytes);
+  const uint64_t vae_bytes =
+      impl->vae ? static_cast<uint64_t>(impl->vae->weight_bytes()) : 0;
+  impl->stages.mark_resident(planner::StageId::Vae, vae_bytes);
+  std::printf("[moss.stage] moss.text state=resident mode=cpu "
+              "device_resident_bytes=0 host_bytes=%llu\n",
+              static_cast<unsigned long long>(text_host));
+  std::printf("[moss.stage] moss.dit state=%s device_resident_bytes=%llu\n",
+              impl->stages.is_resident(planner::StageId::Dit) ? "resident"
+                                                              : "released",
+              static_cast<unsigned long long>(dit_bytes));
+  std::printf("[moss.stage] moss.vae state=resident device_resident_bytes=%llu\n",
+              static_cast<unsigned long long>(vae_bytes));
+  std::printf("%s", impl->stages.format().c_str());
+  impl->stages_declared = true;
   return std::unique_ptr<MossPipeline>(new MossPipeline(std::move(impl)));
 }
 
@@ -468,19 +537,55 @@ std::expected<MossImage, std::string> MossPipeline::decode(
     }
   }
 
-  // The Q8_0 DiT holds ~5.4 GiB of the 8 GiB device; the VAE's conv peak does
-  // not fit beside it. Release the DiT first (the host mirror stays, so a later
-  // sample re-uploads without re-quantizing).
-#if defined(SONICBOOM_USE_CUDA)
-  if (impl_->dit_cuda) impl_->dit_cuda->release_device();
-#endif
+  // Stage lifecycle (memory_budget.h): the VAE's decode workspace (~2 GiB of
+  // ATen temporaries at 512x512) does not fit beside the Q8_0 DiT's ~5.4 GiB
+  // on an 8 GiB device. Ask the stage planner which resident stages must be
+  // released; the DiT's host Q8_0 mirror stays, so the next sample reloads it
+  // without re-quantizing. The decision is budget-driven, not hardcoded.
+  constexpr uint64_t kMossVaeWorkspaceBytes = uint64_t{2} << 30;
+  uint64_t free_now = 0;
+  const bool have_free = planner::device::free_bytes(&free_now);
+  const planner::StageAcquirePlan plan = impl_->stages.plan_acquire(
+      planner::StageId::Vae, kMossVaeWorkspaceBytes, have_free ? free_now : 0,
+      planner::kMemorySafetyMargin);
+  std::printf("[moss.stage] acquire=moss.vae workspace_bytes=%llu "
+              "free_bytes=%llu margin_bytes=%llu evict=%zu "
+              "reclaimed_bytes=%llu fits=%s\n",
+              static_cast<unsigned long long>(plan.need_bytes),
+              static_cast<unsigned long long>(plan.free_bytes),
+              static_cast<unsigned long long>(plan.margin_bytes),
+              plan.evict.size(),
+              static_cast<unsigned long long>(plan.reclaimed_bytes),
+              plan.fits ? "yes" : "no");
+  for (planner::StageId id : plan.evict) {
+    const char* stage_name = impl_->stages.name(id);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool hooked = impl_->stages.release(id);
+    const double ms = Impl::ms_since(t0);
+    std::printf("[moss.stage] %s release_ms=%.3f state=released "
+                "device_resident_bytes=0 hooked=%s\n",
+                stage_name, ms, hooked ? "yes" : "no");
+  }
   NvtxRange vae_range("moss.vae");
+  const auto decode_t0 = std::chrono::steady_clock::now();
   auto decoded = impl_->vae->decode(unshuffled, 2 * h, 2 * w);
+  const double decode_ms = Impl::ms_since(decode_t0);
   // The VAE runs through ATen kernels, whose caching allocator keeps ~2 GiB of
   // decode temporaries as free cached blocks. Hand them back to the driver so
   // the DiT's next upload (raw cudaMalloc, ~5.4 GiB) fits beside them; without
   // this a second generation on the same pipeline runs out of memory.
-  impl_->vae->release_cached_memory();
+  const auto release_t0 = std::chrono::steady_clock::now();
+  const bool workspace_released =
+      impl_->stages.release_workspace(planner::StageId::Vae);
+  const double release_ms = Impl::ms_since(release_t0);
+  const uint64_t vae_bytes =
+      static_cast<uint64_t>(impl_->vae->weight_bytes());
+  impl_->stages.mark_resident(planner::StageId::Vae, vae_bytes);
+  std::printf("[moss.stage] moss.vae decode_ms=%.3f release_ms=%.3f "
+              "state=resident device_resident_bytes=%llu workspace_released=%s\n",
+              decode_ms, release_ms,
+              static_cast<unsigned long long>(vae_bytes),
+              workspace_released ? "yes" : "no");
   if (!decoded) return std::unexpected(decoded.error());
 
   MossImage image;

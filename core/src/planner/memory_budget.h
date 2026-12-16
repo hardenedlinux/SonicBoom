@@ -44,7 +44,9 @@
 #include <sonicboom/model/weights.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace sonicboom::planner {
 
@@ -147,5 +149,79 @@ TrainMemoryPlan plan_train_memory(bool free_known, uint64_t free_bytes,
                                   uint64_t persistent_bytes,
                                   uint64_t boundaries_bytes,
                                   uint64_t per_block_bytes, uint32_t n_layers);
+
+
+// Unified device-memory stage lifecycle for multi-stage pipelines (MOSS:
+// text encoder -> DiT -> VAE decoder). Each stage declares its device-resident
+// footprint; a stage that needs working space asks `plan_acquire`, which names
+// the resident stages to release first. The caller performs the releases (the
+// planner carries no device API) and updates residency. The same plan shape
+// serves an async prefetch scheduler: `plan_prefetch` answers what the next
+// stage needs without evicting the active one.
+enum class StageId : uint32_t { Text = 0, Dit = 1, Vae = 2, Count = 3 };
+inline constexpr size_t kStageCount = static_cast<size_t>(StageId::Count);
+
+struct StageSlot {
+  const char* name = "";
+  bool resident = false;
+  uint64_t bytes = 0;
+};
+
+using StageHook = std::function<void()>;
+
+struct StageAcquirePlan {
+  uint64_t need_bytes = 0;
+  uint64_t free_bytes = 0;
+  uint64_t margin_bytes = 0;
+  std::vector<StageId> evict;  // release order
+  uint64_t reclaimed_bytes = 0;
+  bool fits = true;
+  bool already_resident = false;
+};
+
+class StageLifecycle {
+ public:
+  StageLifecycle();
+  void declare(StageId id, const char* name);
+  // Register the device-side release actions for a stage's resident weights
+  // and for its transient working memory (e.g. a decoder's cached workspace).
+  // The planner itself still carries no device API; these hooks let the
+  // pipeline route every release through the lifecycle instead of calling
+  // subsystem release methods directly.
+  void set_release(StageId id, StageHook fn);
+  void set_workspace_release(StageId id, StageHook fn);
+  // Apply the registered weight-release hook (if any) and mark the stage
+  // released. Returns false when no hook is registered or the id is invalid.
+  bool release(StageId id);
+  // Apply the registered workspace-release hook (if any) without changing the
+  // stage's resident weight accounting. Returns false when no hook is set.
+  bool release_workspace(StageId id);
+  void mark_resident(StageId id, uint64_t bytes);
+  void mark_released(StageId id);
+  bool is_resident(StageId id) const;
+  uint64_t resident_bytes(StageId id) const;
+  uint64_t total_resident_bytes() const;
+  const char* name(StageId id) const;
+  // What must be released so `need_bytes` of additional working space fits in
+  // `free_bytes` after the safety margin. Resident stages are considered for
+  // eviction in reverse pipeline order (Vae, Dit, Text), skipping `id` itself.
+  // Pure; the caller issues the releases in `evict` order and calls
+  // mark_released, then marks `id` resident with its new footprint.
+  StageAcquirePlan plan_acquire(StageId id, uint64_t need_bytes,
+                                uint64_t free_bytes,
+                                uint64_t margin_bytes = 0) const;
+  // Async-prefetch query: what a future stage would have to evict without
+  // touching `keep` (the stage currently running). A scheduler starts the
+  // upload once `evict` is applied and `fits` is true.
+  StageAcquirePlan plan_prefetch(StageId next, uint64_t need_bytes,
+                                 uint64_t free_bytes, uint64_t margin_bytes,
+                                 StageId keep) const;
+  std::string format() const;
+
+ private:
+  StageSlot slots_[kStageCount];
+  StageHook release_[kStageCount];
+  StageHook workspace_release_[kStageCount];
+};
 
 } // namespace sonicboom::planner

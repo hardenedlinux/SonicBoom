@@ -68,6 +68,13 @@ class CudaDiffusionTransformer {
   // whose peak does not fit beside the DiT on an 8 GiB device. Idempotent.
   void release_device();
 
+  // True while the Q8_0 weights and scratch are resident on the device.
+  bool device_resident() const noexcept;
+  // Bring the device-resident weights back from the host Q8_0 mirror if they
+  // were released; a no-op when already resident. Lets the pipeline time and
+  // account the reload before the first forward after a release.
+  std::expected<void, std::string> ensure_device_resident();
+
   // Same contract as DiffusionTransformer::forward, without the optional debug
   // dumps (the parity harness compares the returned latent).
   std::expected<DitSample, std::string> forward(

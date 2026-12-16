@@ -259,4 +259,152 @@ TrainMemoryPlan plan_train_memory(bool free_known, uint64_t free_bytes,
   return p;
 }
 
+
+StageLifecycle::StageLifecycle() = default;
+
+namespace {
+size_t stage_index(StageId id) {
+  const size_t i = static_cast<size_t>(id);
+  return i < kStageCount ? i : kStageCount;
+}
+} // namespace
+
+void StageLifecycle::declare(StageId id, const char* name) {
+  const size_t i = stage_index(id);
+  if (i < kStageCount) slots_[i].name = name != nullptr ? name : "";
+}
+
+void StageLifecycle::set_release(StageId id, StageHook fn) {
+  const size_t i = stage_index(id);
+  if (i < kStageCount) release_[i] = std::move(fn);
+}
+
+void StageLifecycle::set_workspace_release(StageId id, StageHook fn) {
+  const size_t i = stage_index(id);
+  if (i < kStageCount) workspace_release_[i] = std::move(fn);
+}
+
+bool StageLifecycle::release(StageId id) {
+  const size_t i = stage_index(id);
+  if (i >= kStageCount) return false;
+  const bool hooked = static_cast<bool>(release_[i]);
+  if (hooked) release_[i]();
+  mark_released(id);
+  return hooked;
+}
+
+bool StageLifecycle::release_workspace(StageId id) {
+  const size_t i = stage_index(id);
+  if (i >= kStageCount || !workspace_release_[i]) return false;
+  workspace_release_[i]();
+  return true;
+}
+
+void StageLifecycle::mark_resident(StageId id, uint64_t bytes) {
+  const size_t i = stage_index(id);
+  if (i >= kStageCount) return;
+  slots_[i].resident = true;
+  slots_[i].bytes = bytes;
+}
+
+void StageLifecycle::mark_released(StageId id) {
+  const size_t i = stage_index(id);
+  if (i >= kStageCount) return;
+  slots_[i].resident = false;
+  slots_[i].bytes = 0;
+}
+
+bool StageLifecycle::is_resident(StageId id) const {
+  const size_t i = stage_index(id);
+  return i < kStageCount && slots_[i].resident;
+}
+
+uint64_t StageLifecycle::resident_bytes(StageId id) const {
+  const size_t i = stage_index(id);
+  return i < kStageCount ? slots_[i].bytes : 0;
+}
+
+uint64_t StageLifecycle::total_resident_bytes() const {
+  uint64_t total = 0;
+  for (const StageSlot& slot : slots_)
+    if (slot.resident) total += slot.bytes;
+  return total;
+}
+
+const char* StageLifecycle::name(StageId id) const {
+  const size_t i = stage_index(id);
+  return i < kStageCount && slots_[i].name != nullptr ? slots_[i].name : "";
+}
+
+StageAcquirePlan StageLifecycle::plan_acquire(StageId id, uint64_t need_bytes,
+                                              uint64_t free_bytes,
+                                              uint64_t margin_bytes) const {
+  const size_t self = stage_index(id);
+  StageAcquirePlan plan;
+  plan.need_bytes = need_bytes;
+  plan.free_bytes = free_bytes;
+  plan.margin_bytes = margin_bytes;
+  plan.already_resident = self < kStageCount && slots_[self].resident;
+  const uint64_t target = need_bytes + margin_bytes;
+  uint64_t available = free_bytes;
+  for (size_t k = kStageCount; k > 0; --k) {
+    const size_t i = k - 1;
+    if (i == self || !slots_[i].resident || slots_[i].bytes == 0) continue;
+    if (available >= target) break;
+    plan.evict.push_back(static_cast<StageId>(i));
+    plan.reclaimed_bytes += slots_[i].bytes;
+    available += slots_[i].bytes;
+  }
+  plan.fits = available >= target;
+  return plan;
+}
+
+StageAcquirePlan StageLifecycle::plan_prefetch(StageId next,
+                                               uint64_t need_bytes,
+                                               uint64_t free_bytes,
+                                               uint64_t margin_bytes,
+                                               StageId keep) const {
+  const size_t self = stage_index(next);
+  const size_t kept = stage_index(keep);
+  StageAcquirePlan plan;
+  plan.need_bytes = need_bytes;
+  plan.free_bytes = free_bytes;
+  plan.margin_bytes = margin_bytes;
+  plan.already_resident = self < kStageCount && slots_[self].resident;
+  const uint64_t target = need_bytes + margin_bytes;
+  uint64_t available = free_bytes;
+  for (size_t k = kStageCount; k > 0; --k) {
+    const size_t i = k - 1;
+    if (i == self || i == kept || !slots_[i].resident || slots_[i].bytes == 0) continue;
+    if (available >= target) break;
+    plan.evict.push_back(static_cast<StageId>(i));
+    plan.reclaimed_bytes += slots_[i].bytes;
+    available += slots_[i].bytes;
+  }
+  plan.fits = available >= target;
+  return plan;
+}
+
+std::string StageLifecycle::format() const {
+  std::string out;
+  char line[256];
+  for (size_t i = 0; i < kStageCount; ++i) {
+    const StageSlot& slot = slots_[i];
+    if (slot.name == nullptr || slot.name[0] == '\0') continue;
+    std::snprintf(line, sizeof line,
+                  "[stage-budget] %s %s resident_bytes=%llu (%.1f MiB)\n",
+                  slot.name, slot.resident ? "resident" : "released",
+                  (unsigned long long)slot.bytes,
+                  static_cast<double>(slot.bytes) / (1024.0 * 1024.0));
+    out += line;
+  }
+  std::snprintf(line, sizeof line,
+                "[stage-budget] total resident_bytes=%llu (%.1f MiB)\n",
+                (unsigned long long)total_resident_bytes(),
+                static_cast<double>(total_resident_bytes()) /
+                    (1024.0 * 1024.0));
+  out += line;
+  return out;
+}
+
 } // namespace sonicboom::planner
