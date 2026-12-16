@@ -538,6 +538,32 @@ private:
   uint64_t moe_fetch_rows_ = 0;  // ids entries the fetch selected
   bool moe_fetch_ready_ = false;
 
+  // Round 33 2b-2: host cache of a route ids tensor's values, keyed by the
+  // ids output TensorId, device handle, layer and element count. A hit lets
+  // ExpertFetch (or the MoeExperts fallback without a fetch) use the host ids
+  // already read once instead of paying device::download's sync again. The
+  // cache is populated only after a download; it is invalidated whenever the
+  // producing MoeRoute executes again, on any key/handle mismatch, and while a
+  // CUDA Graph capture is in progress (capture always falls back to the
+  // download path). SONICBOOM_MOE_ROUTE_HOST_CACHE=0 disables it for A/B.
+  struct MoeRouteHostCache {
+    bool valid = false;
+    uint32_t tensor_id = 0;
+    uint64_t handle = 0;
+    int64_t layer = -1;
+    uint64_t elements = 0;
+    std::vector<int64_t> ids;
+  };
+  MoeRouteHostCache moe_route_cache_;
+  bool moe_route_host_cache_ = true;
+  bool moe_route_cache_lookup(uint32_t tensor_id, uint64_t handle,
+                              int64_t layer, uint64_t elements,
+                              const int64_t *&ids);
+  void moe_route_cache_store(uint32_t tensor_id, uint64_t handle,
+                             int64_t layer, uint64_t elements,
+                             const std::vector<int64_t> &ids);
+  void moe_route_cache_invalidate(uint32_t tensor_id, uint64_t handle);
+
   // The device address of the position / token a kernel reads or writes for the
   // current step: the single-step slots outside chunk mode, the step's own ring
   // slot inside it.

@@ -363,6 +363,12 @@ void SonicCudaBackend::init_staging() {
         moe_prefetch_k_ = uint32_t(v);
     }
   }
+  // Round 33 2b-2: host cache of route ids (default on; =0 for A/B).
+  if (const char* env = std::getenv("SONICBOOM_MOE_ROUTE_HOST_CACHE");
+      env && *env &&
+      (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+       std::strcmp(env, "false") == 0))
+    moe_route_host_cache_ = false;
   // Round 17 E: compute pool misses on the host instead of uploading them.
   if (const char* env = std::getenv("SONICBOOM_MOE_CPU_MISSES");
       env && *env && std::strcmp(env, "0") != 0 &&
@@ -1198,6 +1204,47 @@ bool SonicCudaBackend::read_cache_row(const KvCacheDev& cache, bool is_k,
     out[size_t(i)] = float(h);
   }
   return true;
+}
+
+bool SonicCudaBackend::moe_route_cache_lookup(uint32_t tensor_id,
+                                              uint64_t handle, int64_t layer,
+                                              uint64_t elements,
+                                              const int64_t *&ids) {
+  if (!moe_route_host_cache_ || sonicboom::cuda::boom_capturing()) {
+    moe_route_cache_.valid = false;
+    return false;
+  }
+  if (!moe_route_cache_.valid) return false;
+  if (moe_route_cache_.tensor_id != tensor_id ||
+      moe_route_cache_.handle != handle || moe_route_cache_.layer != layer ||
+      moe_route_cache_.elements != elements)
+    return false;
+  ids = moe_route_cache_.ids.data();
+  return true;
+}
+
+void SonicCudaBackend::moe_route_cache_store(uint32_t tensor_id,
+                                             uint64_t handle, int64_t layer,
+                                             uint64_t elements,
+                                             const std::vector<int64_t> &ids) {
+  if (!moe_route_host_cache_ || sonicboom::cuda::boom_capturing()) {
+    moe_route_cache_.valid = false;
+    return;
+  }
+  moe_route_cache_.valid = true;
+  moe_route_cache_.tensor_id = tensor_id;
+  moe_route_cache_.handle = handle;
+  moe_route_cache_.layer = layer;
+  moe_route_cache_.elements = elements;
+  moe_route_cache_.ids = ids;
+}
+
+void SonicCudaBackend::moe_route_cache_invalidate(uint32_t tensor_id,
+                                                  uint64_t handle) {
+  if (!moe_route_cache_.valid) return;
+  if (moe_route_cache_.tensor_id == tensor_id ||
+      moe_route_cache_.handle == handle)
+    moe_route_cache_.valid = false;
 }
 
 std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
@@ -3069,9 +3116,27 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       const bool verify_f = verify_attr(vr) && vr > 0;
       const bool prefill_f = !verify_f && batch_attr(nb) && nb > 0;
       std::vector<int64_t> ids(size_t(rows_f * k));
-      if (!device::download(in[0].device.handle, ids.data(), ib)) {
-        ok = false;
-        break;
+      {
+        const bool route_cache_on =
+            moe_route_host_cache_ && !sonicboom::cuda::boom_capturing();
+        const uint32_t ids_tensor =
+            node->inputs.empty() ? 0u : node->inputs[0].value;
+        const uint64_t ids_elements = ib / sizeof(int64_t);
+        const int64_t *cached = nullptr;
+        if (route_cache_on &&
+            moe_route_cache_lookup(ids_tensor, in[0].device.handle,
+                                   int64_t(weight_layer), ids_elements,
+                                   cached)) {
+          ids.assign(cached, cached + size_t(rows_f * k));
+        } else {
+          if (!device::download(in[0].device.handle, ids.data(), ib)) {
+            ok = false;
+            break;
+          }
+          if (route_cache_on)
+            moe_route_cache_store(ids_tensor, in[0].device.handle,
+                                  int64_t(weight_layer), ids_elements, ids);
+        }
       }
       auto pool = expert_pool_for(model_->weights);
       if (!pool) return std::unexpected(fail(pool.error()));
@@ -3204,7 +3269,10 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         xdev = dev_mut(staged);
       }
       // Both results land in this node's device buffers: the host never sees
-      // the logits, the probabilities or the selected ids here.
+      // the logits, the probabilities or the selected ids here. A fresh route
+      // result makes any cached host copy of these ids stale.
+      if (!node->outputs.empty())
+        moe_route_cache_invalidate(node->outputs[0].value, out_handle);
       ok = nn::cuda::moe_route_dev(
           xdev, router_q, router_f32, uint32_t(experts), uint32_t(used),
           float(route_scale), reinterpret_cast<int64_t*>(out_handle),
@@ -3285,9 +3353,25 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         ids = std::move(moe_fetch_ids_);
       } else {
         ids.resize(size_t(rows * k));
-        if (!device::download(in[1].device.handle, ids.data(), ib)) {
-          ok = false;
-          break;
+        const bool route_cache_on =
+            moe_route_host_cache_ && !sonicboom::cuda::boom_capturing();
+        const uint32_t ids_tensor =
+            node->inputs.size() > 1 ? node->inputs[1].value : 0u;
+        const uint64_t ids_elements = ib / sizeof(int64_t);
+        const int64_t *cached = nullptr;
+        if (route_cache_on &&
+            moe_route_cache_lookup(ids_tensor, in[1].device.handle,
+                                   int64_t(weight_layer), ids_elements,
+                                   cached)) {
+          ids.assign(cached, cached + size_t(rows * k));
+        } else {
+          if (!device::download(in[1].device.handle, ids.data(), ib)) {
+            ok = false;
+            break;
+          }
+          if (route_cache_on)
+            moe_route_cache_store(ids_tensor, in[1].device.handle,
+                                  int64_t(weight_layer), ids_elements, ids);
         }
         // SONICBOOM_MOE_CPU_MISSES and SONICBOOM_EXPERT_CPU apply to decode
         // only (verify and prefill keep uploading every miss), and only with
