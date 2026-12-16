@@ -480,6 +480,12 @@ constexpr KnobRow kKnobRows[] = {
      "creation, aligned down to 64-slot blocks and clamped to the block floor; "
      "rebalance() grows the rest",
      "residency cannot change the arithmetic", 0, 0},
+    {"expert-pool.evict", "SONICBOOM_EXPERT_EVICT", "protected",
+     "protected|lfu",
+     "expert pool victim policy: protected keeps a deterministic protected-hot "
+     "region (promoted after repeated hits) beside a probation admission "
+     "region; lfu is the round-33 aging-LFU rule",
+     "residency cannot change the arithmetic", 0, 0},
     {"kv.pages", "SONICBOOM_KV_PAGES", "on", "on|off",
      "allocate a session's global KV layers in 256-position pages sized to "
      "the request and grow them at request boundaries",

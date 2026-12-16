@@ -686,6 +686,10 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   const auto init_frac = expert_pool_policy::parse_init_frac(
       std::getenv("SONICBOOM_EXPERT_POOL_INIT_FRAC"));
   if (!init_frac) return std::unexpected(init_frac.error());
+  const auto evict_policy = expert_pool_policy::parse_evict_policy(
+      std::getenv("SONICBOOM_EXPERT_EVICT"));
+  if (!evict_policy) return std::unexpected(evict_policy.error());
+  pool->evict_policy_ = *evict_policy;
   // What make_room() may not go below: a whole block, or the experts one block
   // may select at once, whichever is larger; never more than the budget. A
   // resident pool keeps the same floor: when a later KV set genuinely cannot
@@ -731,6 +735,9 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   pool->slot_of_.assign(pool->total_keys_, -1);
   pool->uses_.assign(pool->total_keys_, 0);
   pool->prefetched_.assign(pool->total_keys_, 0);
+  pool->protected_key_.assign(pool->total_keys_, 0);
+  pool->prob_hits_.assign(pool->total_keys_, 0);
+  pool->protected_count_ = 0;
   // Round 31 Part 4: the placement solver follows SONICBOOM_EXPERT_CPU=auto
   // (the backend's host-compute switch). Its statistics and labels exist only
   // then. A fully resident pool never streams, so it needs no placement.
@@ -1444,6 +1451,14 @@ std::expected<void, std::string> ExpertPool::select(
   // hits on the slot an earlier entry uploaded, so they carry its mark.
   std::vector<std::pair<int64_t, uint64_t>> marks;
   marks.reserve(ids.size());
+  // Protected-hot policy: keys hit in this node (distinct, not uploaded in
+  // this node) earn a probation hit once the node is accounted below.
+  std::vector<int64_t> hit_keys;
+  std::vector<int64_t> uploaded_keys;
+  if (protected_evict()) {
+    hit_keys.reserve(needed.size());
+    uploaded_keys.reserve(needed.size());
+  }
   auto mark_for = [this](size_t j) -> uint64_t {
     if (event_handles_[j] == 0) event_handles_[j] = device::event_create();
     return event_handles_[j];
@@ -1469,6 +1484,15 @@ std::expected<void, std::string> ExpertPool::select(
       if (prefetched_[size_t(key)] != 0) {
         prefetched_[size_t(key)] = 0;
         ++stats_.prefetch_hits;
+      }
+      if (protected_evict()) {
+        const bool fresh_upload =
+            std::find(uploaded_keys.begin(), uploaded_keys.end(), key) !=
+            uploaded_keys.end();
+        if (!fresh_upload &&
+            std::find(hit_keys.begin(), hit_keys.end(), key) ==
+                hit_keys.end())
+          hit_keys.push_back(key);
       }
       // A repeated id: this entry is a hit on a slot an earlier entry of this
       // same node is still uploading, so it waits for that entry's mark.
@@ -1543,6 +1567,10 @@ std::expected<void, std::string> ExpertPool::select(
       }
       owner_[victim] = key;
       slot_of_[key] = victim;
+      if (protected_evict()) {
+        clear_protected(key);
+        uploaded_keys.push_back(key);
+      }
       ++stats_.misses;
       ++misses_since_boundary_;
       slot = victim;
@@ -1578,6 +1606,15 @@ std::expected<void, std::string> ExpertPool::select(
     if (s < 0) continue;
     stamp_[size_t(s)] = node;
     ++uses_[size_t(key)];
+  }
+  if (protected_evict()) {
+    for (int64_t key : hit_keys) {
+      const int32_t s = slot_of_[size_t(key)];
+      if (s < 0 || pinned_[size_t(s)]) continue;
+      if (protected_key_[size_t(key)]) continue;
+      if (++prob_hits_[size_t(key)] >= expert_pool_policy::kPromoteHits)
+        promote_protected(key, needed);
+    }
   }
 
   if (!put(sel_host_.data(), sel_handle_,
@@ -1621,13 +1658,26 @@ int32_t ExpertPool::victim_for(const std::vector<int64_t>& needed) const {
   // stamp, then the lowest slot index. An empty slot has no key, so it counts
   // as unused and is taken first. A slot holding a pinned key is never a
   // victim: the pinned region moves only in rebalance().
+  const auto needed_fn = [&needed](int64_t key) {
+    return std::find(needed.begin(), needed.end(), key) != needed.end();
+  };
+  if (protected_evict()) {
+    return expert_pool_policy::pick_victim_protected(
+        n_slots_, [this](uint64_t s) { return owner_[s]; },
+        [this](uint64_t s) {
+          const int64_t k = owner_[s];
+          return k >= 0 ? uses_[size_t(k)] : uint32_t{0};
+        },
+        [this](uint64_t s) { return stamp_[s]; },
+        [this](uint64_t s) { return pinned_[size_t(s)] != 0; },
+        [this](int64_t k) { return protected_key_[size_t(k)] != 0; },
+        needed_fn);
+  }
   int32_t victim = -1;
   uint64_t victim_use = 0, victim_stamp = 0;
   for (uint64_t s = 0; s < n_slots_; ++s) {
     if (pinned_[size_t(s)]) continue;
-    if (owner_[s] >= 0 &&
-        std::find(needed.begin(), needed.end(), owner_[s]) != needed.end())
-      continue;
+    if (owner_[s] >= 0 && needed_fn(owner_[s])) continue;
     const uint64_t use =
         owner_[s] >= 0 ? uses_[size_t(owner_[s])] : uint64_t{0};
     if (victim < 0 || use < victim_use ||
@@ -1640,7 +1690,72 @@ int32_t ExpertPool::victim_for(const std::vector<int64_t>& needed) const {
   return victim;
 }
 
+void ExpertPool::clear_protected(int64_t key) {
+  if (protected_key_.empty() || key < 0 ||
+      size_t(key) >= protected_key_.size())
+    return;
+  const size_t k = size_t(key);
+  if (protected_key_[k]) {
+    protected_key_[k] = 0;
+    if (protected_count_ > 0) --protected_count_;
+  }
+  prob_hits_[k] = 0;
+}
+
+void ExpertPool::forget_protection() {
+  std::fill(protected_key_.begin(), protected_key_.end(), 0);
+  std::fill(prob_hits_.begin(), prob_hits_.end(), 0);
+  protected_count_ = 0;
+}
+
+int32_t ExpertPool::protected_demotion(
+    const std::vector<int64_t>& needed) const {
+  return expert_pool_policy::pick_demotion_protected(
+      n_slots_, [this](uint64_t s) { return owner_[s]; },
+      [this](uint64_t s) {
+        const int64_t k = owner_[s];
+        return k >= 0 ? uses_[size_t(k)] : uint32_t{0};
+      },
+      [this](uint64_t s) { return stamp_[s]; },
+      [this](uint64_t s) { return pinned_[size_t(s)] != 0; },
+      [this](int64_t k) { return protected_key_[size_t(k)] != 0; },
+      [&needed](int64_t k) {
+        return std::find(needed.begin(), needed.end(), k) != needed.end();
+      });
+}
+
+void ExpertPool::promote_protected(int64_t key,
+                                   const std::vector<int64_t>& needed) {
+  const uint64_t cap = protected_cap();
+  if (cap == 0 || key < 0 || size_t(key) >= protected_key_.size()) return;
+  if (protected_key_[size_t(key)]) return;
+  if (protected_count_ >= cap) {
+    const int32_t victim = protected_demotion(needed);
+    if (victim < 0) return;
+    const int64_t old = owner_[size_t(victim)];
+    if (old < 0) return;
+    clear_protected(old);
+    if (protected_count_ >= cap) return;
+  }
+  protected_key_[size_t(key)] = 1;
+  ++protected_count_;
+  prob_hits_[size_t(key)] = 0;
+}
+
+void ExpertPool::enforce_protected_cap() {
+  if (!protected_evict()) return;
+  const std::vector<int64_t> none;
+  while (protected_count_ > protected_cap()) {
+    const int32_t victim = protected_demotion(none);
+    if (victim < 0) break;
+    const int64_t key = owner_[size_t(victim)];
+    if (key < 0) break;
+    clear_protected(key);
+  }
+}
+
 void ExpertPool::note_evicted(int64_t key) {
+  if (protected_evict()) clear_protected(key);
   if (prefetched_[size_t(key)] == 0) return;
   prefetched_[size_t(key)] = 0;
   stats_.prefetch_waste += gate_of_[size_t(key)]->byte_size() +
@@ -1694,6 +1809,7 @@ std::expected<void, std::string> ExpertPool::prefetch(
     std::fill(slot_of_.begin(), slot_of_.end(), -1);
     std::fill(prefetched_.begin(), prefetched_.end(), 0);
     std::fill(pinned_.begin(), pinned_.end(), 0);
+    forget_protection();
     prefetch_ready_ = device::staging_fence(prefetch_staging_);
     return std::unexpected(std::string("expert pool: ") + msg);
   };
@@ -1733,6 +1849,7 @@ std::expected<void, std::string> ExpertPool::prefetch(
     }
     owner_[slot] = key;
     slot_of_[size_t(key)] = slot;
+    if (protected_evict()) clear_protected(key);
     stamp_[slot] = stats_.nodes;
     prefetched_[size_t(key)] = 1;
     ++stats_.prefetch_uploads;
@@ -1794,6 +1911,7 @@ std::expected<void, std::string> ExpertPool::grow_to(uint64_t slots) {
   const uint64_t pin_cap = n_slots_ > max_experts_ ? n_slots_ - max_experts_ : 0;
   pin_slots_ =
       std::min<uint64_t>(uint64_t(double(n_slots_) * pin_frac_), pin_cap);
+  enforce_protected_cap();
   if (stats_enabled())
     std::fprintf(stderr, "expert pool: grew to %llu slots\n",
                  static_cast<unsigned long long>(n_slots_));
@@ -1884,6 +2002,7 @@ std::expected<void, std::string> ExpertPool::rebalance(uint64_t kv_reserve_bytes
   entries_since_boundary_ = 0;
   misses_since_boundary_ = 0;
   if (placement_enabled_) solve_placement();
+  enforce_protected_cap();
   if (pin_slots_ == 0) return {};
 
   // The pinned set. With the placement solver on, its Resident labels are the
@@ -2008,6 +2127,7 @@ std::expected<void, std::string> ExpertPool::rebalance(uint64_t kv_reserve_bytes
   if (staging_ && !device::staging_commit(staging_))
     return std::unexpected(
         "expert pool: cannot commit the rebalanced pinned copies");
+  enforce_protected_cap();
   return {};
 }
 
@@ -2161,6 +2281,7 @@ std::expected<void, std::string> ExpertPool::resize_arrays(uint64_t target) {
     pin_slots_ = std::min<uint64_t>(uint64_t(double(target) * pin_frac_),
                                     pin_cap);
     for (uint64_t s = pin_slots_; s < target; ++s) pinned_[size_t(s)] = 0;
+    enforce_protected_cap();
   };
   // Fast path: the smaller arrays fit beside the old ones; copy the surviving
   // prefix device-to-device and let the old arrays go afterwards.
@@ -2252,6 +2373,7 @@ std::expected<void, std::string> ExpertPool::resize_arrays(uint64_t target) {
     std::fill(stamp_.begin(), stamp_.end(), 0);
     std::fill(slot_of_.begin(), slot_of_.end(), -1);
     std::fill(pinned_.begin(), pinned_.end(), 0);
+    forget_protection();
     return std::unexpected(
         "expert pool: cannot restore the surviving slots after trimming");
   }
@@ -2267,6 +2389,7 @@ void ExpertPool::clear() {
   std::fill(prefetched_.begin(), prefetched_.end(), 0);
   std::fill(pinned_.begin(), pinned_.end(), 0);
   std::fill(entry_events_.begin(), entry_events_.end(), 0);
+  forget_protection();
   prefetch_ready_ = false;
   stats_ = Stats{};
 }

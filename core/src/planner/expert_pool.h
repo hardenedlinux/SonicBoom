@@ -69,6 +69,7 @@
 #include <sonicboom/model/weights.h>
 
 #include "device_pool.h"
+#include "expert_pool_policy.h"
 
 #include <array>
 #include <cstdint>
@@ -416,8 +417,27 @@ class ExpertPool {
 
   // The slot select()/prefetch() would evict for this node's `needed` keys:
   // lowest aging use, then oldest stamp, then lowest index; empty slots first.
-  // -1 when every slot holds a needed key.
+  // Under the protected-hot policy probation/empty slots are preferred over
+  // protected ones. -1 when every slot holds a needed key.
   int32_t victim_for(const std::vector<int64_t>& needed) const;
+  // Protected-hot eviction (SONICBOOM_EXPERT_EVICT=protected, default).
+  // `protected_key_` marks the resident keys in the protected region; new
+  // misses enter probation, a key is promoted after kPromoteHits hits fetched
+  // while in probation, and a full protected region demotes its lowest-use,
+  // oldest-stamped protected key back to probation. All decisions read the
+  // routing history and slot order only.
+  bool protected_evict() const noexcept {
+    return evict_policy_ == expert_pool_policy::EvictPolicy::Protected;
+  }
+  uint64_t protected_cap() const noexcept {
+    return expert_pool_policy::protected_cap_slots(n_slots_, max_experts_,
+                                                   pin_slots_);
+  }
+  void clear_protected(int64_t key);
+  void forget_protection();
+  int32_t protected_demotion(const std::vector<int64_t>& needed) const;
+  void promote_protected(int64_t key, const std::vector<int64_t>& needed);
+  void enforce_protected_cap();
   // Drop the prefetch bookkeeping of an evicted key: a slot uploaded ahead and
   // evicted before any selection used it is wasted upload.
   void note_evicted(int64_t key);
@@ -437,6 +457,12 @@ class ExpertPool {
   // Per global key: node-uses since the count last halved. Kept across an
   // eviction, so a key that leaves and comes back returns with its history.
   std::vector<uint32_t> uses_;
+  // Eviction policy and protected-hot state (per global key).
+  expert_pool_policy::EvictPolicy evict_policy_ =
+      expert_pool_policy::EvictPolicy::Protected;
+  std::vector<uint8_t> protected_key_;
+  std::vector<uint8_t> prob_hits_;  // hits while in probation, current stay
+  uint64_t protected_count_ = 0;
 
   // Round 31 Part 4 placement statistics (grown only when the solver is on).
   // Per global key: activations observed since the last boundary and the EWMA

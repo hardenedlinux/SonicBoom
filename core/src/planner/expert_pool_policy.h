@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <expected>
 #include <string>
 
@@ -89,6 +90,109 @@ inline uint64_t initial_pool_slots(uint64_t max_slots, uint64_t max_experts,
   if (target < floor) target = floor;
   if (target > max_slots) target = max_slots;
   return target;
+}
+
+// Eviction policy (SONICBOOM_EXPERT_EVICT): `protected` (default) keeps a
+// deterministic protected-hot region beside a probation admission region;
+// `lfu` is the round-33 aging-LFU rule that prefers the globally lowest use
+// count. Both pick victims from the routing history and slot order alone.
+enum class EvictPolicy { Lfu, Protected };
+inline constexpr uint64_t kPromoteHits = 2;  // hits in probation to promote
+inline constexpr double kProtectedShare = 0.5;
+
+inline std::expected<EvictPolicy, std::string> parse_evict_policy(
+    const char* env) {
+  if (!env || !*env) return EvictPolicy::Protected;
+  if (std::strcmp(env, "protected") == 0) return EvictPolicy::Protected;
+  if (std::strcmp(env, "lfu") == 0) return EvictPolicy::Lfu;
+  return std::unexpected(
+      std::string("expert pool: SONICBOOM_EXPERT_EVICT is not protected or "
+                  "lfu: ") +
+      env);
+}
+
+// Protected-hot region size: about half the slots, capped so the probation
+// region still holds every expert one node may select at once (minus the
+// slots already outside the evictable set through pinning).
+inline uint64_t protected_cap_slots(uint64_t n_slots, uint64_t max_experts,
+                                    uint64_t pin_slots = 0) {
+  if (n_slots == 0) return 0;
+  const uint64_t pinned = std::min(pin_slots, n_slots);
+  const uint64_t eligible = n_slots - pinned;
+  const uint64_t cache_floor = std::min<uint64_t>(max_experts, eligible);
+  const uint64_t room = eligible > cache_floor ? eligible - cache_floor : 0;
+  const uint64_t share =
+      static_cast<uint64_t>(double(n_slots) * kProtectedShare);
+  return std::min(share, room);
+}
+
+// Deterministic victim choice for the protected-hot policy. A slot holding a
+// key not in `needed` is a candidate; a probation or empty slot is preferred
+// over a protected one. Within a class the lowest use count wins, then the
+// oldest stamp, then the lowest slot index. If every candidate is protected
+// (protected overflow) the lowest-ranked protected slot is chosen and the
+// caller demotes its key back to probation.
+template <typename KeyFn, typename UseFn, typename StampFn, typename PinnedFn,
+          typename ProtectedFn, typename NeededFn>
+inline int32_t pick_victim_protected(uint64_t n_slots, KeyFn key_fn,
+                                     UseFn use_fn, StampFn stamp_fn,
+                                     PinnedFn pinned_fn, ProtectedFn prot_fn,
+                                     NeededFn needed_fn) {
+  int32_t victim = -1;
+  uint64_t victim_use = 0, victim_stamp = 0;
+  int32_t overflow = -1;
+  uint64_t overflow_use = 0, overflow_stamp = 0;
+  for (uint64_t s = 0; s < n_slots; ++s) {
+    if (pinned_fn(s)) continue;
+    const int64_t key = key_fn(s);
+    if (key >= 0 && needed_fn(key)) continue;
+    const uint64_t use = key >= 0 ? uint64_t(use_fn(s)) : uint64_t{0};
+    const uint64_t stamp = uint64_t(stamp_fn(s));
+    if (key >= 0 && prot_fn(key)) {
+      if (overflow < 0 || use < overflow_use ||
+          (use == overflow_use && stamp < overflow_stamp)) {
+        overflow = int32_t(s);
+        overflow_use = use;
+        overflow_stamp = stamp;
+      }
+      continue;
+    }
+    if (victim < 0 || use < victim_use ||
+        (use == victim_use && stamp < victim_stamp)) {
+      victim = int32_t(s);
+      victim_use = use;
+      victim_stamp = stamp;
+    }
+  }
+  return victim >= 0 ? victim : overflow;
+}
+
+// Deterministic demotion candidate: the protected resident slot outside
+// `needed` with the lowest use count, then the oldest stamp, then the lowest
+// slot index. -1 when there is none.
+template <typename KeyFn, typename UseFn, typename StampFn, typename PinnedFn,
+          typename ProtectedFn, typename NeededFn>
+inline int32_t pick_demotion_protected(uint64_t n_slots, KeyFn key_fn,
+                                       UseFn use_fn, StampFn stamp_fn,
+                                       PinnedFn pinned_fn,
+                                       ProtectedFn prot_fn,
+                                       NeededFn needed_fn) {
+  int32_t best = -1;
+  uint64_t best_use = 0, best_stamp = 0;
+  for (uint64_t s = 0; s < n_slots; ++s) {
+    if (pinned_fn(s)) continue;
+    const int64_t key = key_fn(s);
+    if (key < 0 || !prot_fn(key) || needed_fn(key)) continue;
+    const uint64_t use = uint64_t(use_fn(s));
+    const uint64_t stamp = uint64_t(stamp_fn(s));
+    if (best < 0 || use < best_use ||
+        (use == best_use && stamp < best_stamp)) {
+      best = int32_t(s);
+      best_use = use;
+      best_stamp = stamp;
+    }
+  }
+  return best;
 }
 
 }  // namespace sonicboom::planner::expert_pool_policy
