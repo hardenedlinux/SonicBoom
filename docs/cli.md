@@ -23,6 +23,7 @@ Run `boom --help` for the command list, `boom help COMMAND` or
 |-----------|--------------|
 | `chat`    | interactive chat with a GGUF model |
 | `serve`   | OpenAI-compatible HTTP server |
+| `image`   | generate an image from a diffusion model directory |
 | `prep`    | tokenize ChatML JSONL into training shards |
 | `train`   | LoRA fine-tune, then export merged weights or an adapter |
 | `export`  | merge a checkpoint into base weights or write an adapter |
@@ -192,6 +193,48 @@ size produce a loadable file. 1-D tensors are copied as F32.
 The output is deterministic: the same checkpoint, template and type produce
 the same bytes, tensor to tensor, run to run.
 
+## `boom image`
+
+Generates an image from a diffusion model directory (MOSS-Image: `text_encoder/`,
+`transformer/`, `vae/`, `tokenizer/`) through the Guile binding and the stable
+C ABI (`boom_image_*`); no external tool is launched. The directory is
+recognized from its metadata (see below), never from its name.
+
+| Option | Meaning |
+|--------|---------|
+| `--model DIR` | image model directory (required) |
+| `--prompt TEXT` | text prompt (default: empty) |
+| `--negative TEXT` | negative prompt for classifier-free guidance (default: empty) |
+| `--size WxH` | image size, both multiples of 16 (default `512x512`) |
+| `--steps N` | denoising steps (default 20) |
+| `--cfg X` | classifier-free guidance scale (default 3.0) |
+| `--seed N` | noise seed (default 0) |
+| `--quant F` | DiT body weight format: `q8_0` (default), `q4_k` or `q4_0` |
+| `--cache T` | cross-step residual cache: `off` (default), `balanced` or `fast` |
+| `--no-cfg-batch` | run the unconditional pass as its own forward |
+| `--out PATH` | output image, `.png` or `.ppm` (required) |
+
+```
+boom image --model models/MOSS-Image-SFT --prompt "a red apple" \
+           --size 512x512 --steps 20 --out apple.png
+```
+
+`sb-moss` remains available as a low-level driver for development and
+benchmarks; `boom image` is the user-facing entry.
+
+### Model kind detection
+
+Paths are classified from authoritative metadata, never from a file name:
+
+| Path | Kind |
+|------|------|
+| directory with `model_index.json`, or both `transformer/` and `vae/` | `image` (architecture recognized through `boom_image_model_arch`) |
+| `.gguf` file | `llm` (its `general.architecture` header is read) |
+| directory with `model.safetensors` and `config.json` | `llm-weights` |
+
+Anything else is an explicit error. `boom image` requires `image`; `boom serve`
+uses the same detection to decide which endpoints to mount.
+
 ## `boom eval`
 
 Answers every validation row greedily — there is no sampling and the row
@@ -227,13 +270,17 @@ traced path.
 `chat` is an interactive session against a model — a GGUF file, or a merged
 safetensors directory decoded through the engine as above; the conversation is
 re-rendered with the model family's chat template each turn, and `/exit` or
-`/quit` ends it. `serve` runs the OpenAI-compatible HTTP server on a GGUF
-file; its endpoints and request format are described in
-[serve-openai.md](serve-openai.md).
+`/quit` ends it. `serve` runs the OpenAI-compatible HTTP server; `--model`
+auto-detects the model kind from its metadata: a `.gguf` file mounts the chat
+endpoints, an image model directory mounts the image endpoint
+(`/v1/images/generations`, `/sonicboom/models`, ...) alone. `--image-model DIR`
+still names an image model served alongside a chat model. The endpoints and
+request format are described in [serve-openai.md](serve-openai.md).
 
 | Option | `chat` | `serve` |
 |--------|--------|---------|
-| `--model PATH` | GGUF or merged directory (required) | GGUF (required) |
+| `--model PATH` | GGUF or merged directory (required) | GGUF file or image model directory (auto-detected) |
+| `--image-model DIR` | — | image model served alongside a chat model |
 | `--tokenizer FILE` | tokenizer GGUF for a merged model | — |
 | `--n-ctx N` | default 2048 | default 16384 |
 | `--temp X` / `--seed N` | sampling | — |

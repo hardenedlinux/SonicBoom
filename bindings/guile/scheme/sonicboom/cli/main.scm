@@ -21,6 +21,7 @@
 (define %commands
   '(("chat"    "interactive chat with a GGUF model")
     ("serve"   "run the OpenAI-compatible API server")
+    ("image"   "generate images from a diffusion model directory")
     ("prep"    "tokenize ChatML JSONL into training shards")
     ("train"   "LoRA fine-tune, export merged weights or an adapter")
     ("export"  "merge a checkpoint into base weights or write an adapter")

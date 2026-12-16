@@ -568,11 +568,14 @@ write each chunk. Both workarounds stay inside `serve/`.
 
 Options: `--backend real|mock`, `--model` (default
 `models/qwen2.5-7b-instruct-1m-q4_k_m.gguf`), `--model-id` (default
-`qwen2.5-7b`), `--image-model`, `--host`, `--port`, `--queue`,
+`qwen2.5-7b`), `--image-model`, `--image-only 1` (catalog holds only the image
+model; no chat model is served or loaded at startup), `--host`, `--port`, `--queue`,
 `--max-sessions` (default 1 for the real backend, 4 for the mock), `--token-budget`,
 `--context-length` (default 16384 for the real backend, 8192 for the mock),
 `--step-delay`, `--prefill-delay`, `--runtime-dir`, `--request-log`,
-`--replay-store`. The app sets `server.websocket = true` and
+`--replay-store`. Through `boom serve --model PATH` the model kind is detected
+from metadata (a GGUF file is a chat model; an image model directory selects
+the `--image-only 1` catalog). The app sets `server.websocket = true` and
 `server.runners = queue + 2` (each running or waiting stream holds a runner).
 `--replay-store DIR` is off by default and stores request bodies locally; see
 [`reproducible-api.md`](reproducible-api.md) for what it keeps and the privacy

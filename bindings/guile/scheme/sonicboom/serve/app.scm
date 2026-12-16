@@ -52,6 +52,8 @@
 ;;;   --image-model DIR               MOSS-Image root, served as the
 ;;;                                   "moss-image" model and switched to on
 ;;;                                   an image request (models/MOSS-Image-SFT)
+;;;   --image-only 1                  catalog holds only the image model; no
+;;;                                   chat model is served or loaded at startup
 ;;;   --queue N                       requests allowed to wait (8)
 ;;;   --max-sessions N --token-budget N   session pool, per model (1 for the
 ;;;                                   real backend, 4 for the mock; 32768)
@@ -106,6 +108,7 @@
                  (max-sessions (value #t)) (token-budget (value #t))
                  (context-length (value #t)) (step-delay (value #t))
                  (prefill-delay (value #t)) (image-model (value #t))
+                 (image-only (value #t))
                  (request-log (value #t))
                  (replay-store (value #t))
                  (runtime-dir (value #t)))))
@@ -170,19 +173,24 @@
 
 (define image-model-path (option 'image-model "models/MOSS-Image-SFT"))
 (define image-model-id "moss-image")
+;; Image-only catalog: no chat model is served or loaded at startup (--model
+;; named an image model directory, or only --image-model was given).
+(define image-only (option 'image-only #f))
 
 (define catalog
   (append
-   (case (string->symbol backend-name)
-     ((mock) (list (make-residency-entry "sonicboom-mock-gemma" 'chat
-                                         (mock-config "sonicboom-mock-gemma" 'gemma))
-                   (make-residency-entry "sonicboom-mock-qwen" 'chat
-                                         (mock-config "sonicboom-mock-qwen" 'qwen))))
-     (else
-      (list (make-residency-entry
-             model-id 'chat
-             `((id . ,model-id) (path . ,model-path)
-               (context-length . ,(option 'context-length 16384)))))))
+   (if image-only
+       '()
+       (case (string->symbol backend-name)
+         ((mock) (list (make-residency-entry "sonicboom-mock-gemma" 'chat
+                                             (mock-config "sonicboom-mock-gemma" 'gemma))
+                       (make-residency-entry "sonicboom-mock-qwen" 'chat
+                                             (mock-config "sonicboom-mock-qwen" 'qwen))))
+         (else
+          (list (make-residency-entry
+                 model-id 'chat
+                 `((id . ,model-id) (path . ,model-path)
+                   (context-length . ,(option 'context-length 16384))))))))
    (list (make-residency-entry image-model-id 'image image-model-path
                                #:arch "moss-image"))))
 
@@ -211,10 +219,12 @@
 
 ;; Like a single-model server, the first chat model is loaded before the
 ;; server serves anything; a failed load fails startup as it always did.
-(residency-load! residency
-                 (or (find (lambda (id) (eq? 'chat (residency-kind residency id)))
-                           (residency-ids residency))
-                     (error "the catalog has no chat model")))
+(let ((first-chat (find (lambda (id) (eq? 'chat (residency-kind residency id)))
+                        (residency-ids residency))))
+  (if first-chat
+      (residency-load! residency first-chat)
+      (unless image-only
+        (error "the catalog has no chat model"))))
 
 ;; The style registry: named, versioned style assets a chat request asks for
 ;; with "sonicboom": {"style": {"id", "version", "alpha"}}. In memory; created
@@ -240,7 +250,7 @@
 ;;; and is never part of the request log.)
 
 (define model-files
-  (if (equal? backend-name "real")
+  (if (and (equal? backend-name "real") (not image-only))
       (list (cons model-id model-path))
       '()))
 

@@ -606,7 +606,8 @@ if(GUILE_EXECUTABLE)
       guile-model-binding guile-model-concurrency guile-executable-cache
       guile-compile guile-trace-grad guile-trace-lower guile-train-tiny
       test_adamw_lr_input
-      guile-nn-trace guile-serve-http guile-serve-units guile-cpp-e2e)
+      guile-nn-trace guile-serve-http guile-serve-units guile-cpp-e2e
+      guile-cli-image)
     if(TEST ${_quick_test})
       set_tests_properties(${_quick_test} PROPERTIES LABELS quick)
     endif()
@@ -673,6 +674,58 @@ if(GUILE_EXECUTABLE)
             ${CMAKE_CURRENT_SOURCE_DIR}/scheme)
   set_tests_properties(boom-multiarch-layout PROPERTIES LABELS quick)
 
+  # guile-cli-image checks `boom image' help and detect-model-kind's
+  # metadata-only paths (a synthetic GGUF, a safetensors + config.json
+  # directory, the error exits); no model is loaded, no device is needed.
+  add_test(
+    NAME guile-cli-image
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test-cli-image.scm)
+  set_tests_properties(guile-cli-image PROPERTIES LABELS quick)
+
+  # boom-cli-image-help runs the build-tree `boom help image' the way a user
+  # does; the same wrapper resolution as boom-cli-smoke.
+  add_test(
+    NAME boom-cli-image-help
+    COMMAND ${BOOM_BUILD_BIN} help image)
+  set_tests_properties(boom-cli-image-help PROPERTIES
+    LABELS quick
+    PASS_REGULAR_EXPRESSION "Usage: boom image"
+    ENVIRONMENT_MODIFICATION
+      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+
+  add_test(
+    NAME boom-cli-help-lists-image
+    COMMAND ${BOOM_BUILD_BIN} --help)
+  set_tests_properties(boom-cli-help-lists-image PROPERTIES
+    LABELS quick
+    PASS_REGULAR_EXPRESSION "image +generate images"
+    ENVIRONMENT_MODIFICATION
+      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+
+  # guile-cli-image-smoke is the end-to-end `boom image' smoke against the
+  # MOSS-Image directory: detect-model-kind reports 'image, a 4-step 512x512
+  # run writes a non-empty 512x512 PNG and a repeated run is byte-identical.
+  # Needs the model and a CUDA device, so it is a model test holding the device
+  # lock; the script skips cleanly when either is absent.
+  add_test(
+    NAME guile-cli-image-smoke
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            SONICBOOM_SRC_DIR=${CMAKE_SOURCE_DIR}
+            BOOM_BIN=${BOOM_BUILD_BIN}
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test-cli-image-smoke.scm)
+  set_tests_properties(guile-cli-image-smoke PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    RESOURCE_LOCK gpu_vram LABELS model)
+
   install(PROGRAMS ${BOOM_CLI} DESTINATION ${CMAKE_INSTALL_BINDIR})
   install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/scheme/sonicboom
           DESTINATION ${CMAKE_INSTALL_DATADIR}/guile/site/3.0
@@ -692,7 +745,7 @@ if(GUILE_EXECUTABLE)
   # execution label, so the closing gate runs it in the serial phase.
   boom_mark_gpu(guile-param guile-train-tiny test_adamw_lr_input
     guile-grad-accum guile-tf32-precision guile-activation-checkpoint
-    guile-inference guile-image guile-serve-images
+    guile-inference guile-image guile-serve-images guile-cli-image-smoke
     guile-serve-switch-vmlck guile-serve-bos)
 
 else()

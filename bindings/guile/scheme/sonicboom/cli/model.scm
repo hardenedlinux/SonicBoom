@@ -12,6 +12,7 @@
 (define-module (sonicboom cli model)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
+  #:use-module (srfi srfi-34)
   #:use-module (srfi srfi-13)
   #:use-module (ice-9 format)
   #:use-module (ice-9 ftw)
@@ -22,9 +23,12 @@
   #:use-module (sonicboom cli common)
   #:use-module (sonicboom cli gguf)
   #:use-module (sonicboom compile)
+  #:use-module (sonicboom error)
   #:use-module (sonicboom ffi)
+  #:use-module (sonicboom image)
   #:use-module (sonicboom trace tensor)
   #:export (read-safetensors-header find-sibling-gguf
+            detect-model-kind
             safetensors-in-dir resolve-tokenizer engine-gguf
             load-mcfg mcfg? mcfg-arch mcfg-hidden mcfg-ff mcfg-layers
             mcfg-qh mcfg-kvh mcfg-hd mcfg-vocab mcfg-eps mcfg-theta
@@ -305,6 +309,64 @@ pass --tokenizer FILE or --gguf FILE" model-path))
               (die "engine conversion failed: ~a" (capture-error err)))
             (rename-file tmp out)))
         out)))))
+
+;;; --- model kind -------------------------------------------------------------
+
+;; Load the image model just far enough to ask the C ABI for its architecture;
+;; a directory whose markers matched but whose weights do not load is an
+;; explicit error, not a silent fallback.
+(define (probe-image-arch path)
+  (let ((model (guard (c ((sonicboom-error? c)
+                          (die "~a: not a loadable image model: ~a"
+                               path (sonicboom-error-message c))))
+                 (load-image-model path))))
+    (dynamic-wind
+      (lambda () #t)
+      (lambda () (image-model-arch model))
+      (lambda () (free-image-model! model)))))
+
+(define (dir-exists? p)
+  (and (file-exists? p) (file-is-directory? p)))
+
+(define (detect-model-kind path)
+  "Classify a model file or directory from its authoritative metadata.
+
+A directory carrying model_index.json, or both transformer/ and vae/, is an
+image model; its architecture is recognized through the C API's
+boom_image_model_arch and a directory that fails to load is an error. A
+GGUF file is an LLM after its header's general.architecture has been read. A
+directory with model.safetensors and config.json is a merged safetensors LLM
+('llm-weights). Anything else is an explicit error; a file name is never
+guessed from.
+Args:
+  path: the model file or directory to classify.
+Returns: one of the symbols 'image, 'llm, 'llm-weights.
+PyTorch: none"
+  (cond
+   ((not (file-exists? path))
+    (die "model path does not exist: ~a" path))
+   ((file-is-directory? path)
+    (cond
+     ((or (file-exists? (string-append path "/model_index.json"))
+          (and (dir-exists? (string-append path "/transformer"))
+               (dir-exists? (string-append path "/vae"))))
+      (let ((arch (probe-image-arch path)))
+        (unless (string=? arch "moss-image")
+          (die "~a: unsupported image model architecture: ~a" path arch))
+        'image))
+     ((and (file-exists? (string-append path "/model.safetensors"))
+           (file-exists? (string-append path "/config.json")))
+      'llm-weights)
+     (else
+      (die "unrecognized model directory ~a (expected an image model with \
+model_index.json or transformer/+vae/, or a merged model with \
+model.safetensors and config.json)" path))))
+   ((ends-with? path ".gguf")
+    (gguf-arch (read-gguf-metadata path))
+    'llm)
+   (else
+    (die "unrecognized model file ~a (expected a .gguf file or a model \
+directory)" path))))
 
 ;;; --- model definition (optional) --------------------------------------------
 
