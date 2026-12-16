@@ -394,13 +394,17 @@ std::expected<void, std::string> attention(
     int64_t groups, double eps, float* scratch, float* gn_mean,
     float* gn_rstd) {
   const int64_t C = a.c, S = H * W, BQ = attn_band(S);
+  // prod holds either the [BQ][S] scores or the [BQ][C] attention values,
+  // whichever is wider: at small resolutions S < C (e.g. S=64, C=384), so the
+  // [BQ][S] score plane is not big enough for the pv output.
+  const int64_t prod_cols = std::max<int64_t>(S, C);
   float* gn = scratch;              // [C][S]
   float* q = gn + C * S;            // [S][C]
   float* k = q + C * S;             // [S][C]
   float* v = k + C * S;             // [S][C]
   float* u = v + C * S;             // [S][C]
-  float* prod = u + C * S;          // [BQ][S] or [BQ][C]
-  float* probs = prod + BQ * S;     // [BQ][S]
+  float* prod = u + C * S;          // [BQ][max(S,C)]
+  float* probs = prod + BQ * prod_cols;  // [BQ][S]
 
   if (auto e = check(aten_vae_group_norm(gn, gn_mean, gn_rstd, x, a.gw.p,
                                          a.gb.p, 1, C, S, groups, eps),
@@ -540,9 +544,12 @@ std::expected<std::vector<float>, std::string> VaeDecoder::decode(
     b = arena.alloc(kLevel);
     if (b == nullptr) return std::unexpected("VAE decode: cudaMalloc failed");
   }
-  // gn + q/k/v/u (five [C][S] buffers) plus the banded scores and softmax.
+  // gn + q/k/v/u (five [C][S] buffers), the banded attention products
+  // ([BQ][max(S,C)] for scores or pv output) and the [BQ][S] softmax.
+  const int64_t attn_c = cfg.channels[0];
   const int64_t attn_scratch =
-      5 * cfg.channels[0] * s + 2 * attn_band(s) * s;
+      5 * attn_c * s +
+      attn_band(s) * (std::max<int64_t>(s, attn_c) + s);
   float* scratch = arena.alloc(attn_scratch);
   float* gn_mean = arena.alloc(cfg.norm_groups);
   float* gn_rstd = arena.alloc(cfg.norm_groups);
