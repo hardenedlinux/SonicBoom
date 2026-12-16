@@ -281,4 +281,9 @@ bool ledger_on() noexcept;
 // ledger off this is one branch.
 void note_external(const char *purpose, uint64_t bytes, bool add);
 
+// Live device bytes currently held by cached model weights ("weights" purpose
+// above). Always tracked, independent of SONICBOOM_MEM_LEDGER; zero without a
+// device.
+uint64_t live_external_weights() noexcept;
+
 } // namespace sonicboom::planner::device

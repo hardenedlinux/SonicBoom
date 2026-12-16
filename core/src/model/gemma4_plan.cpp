@@ -6743,6 +6743,11 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
           uint64_t(m.config.expert_ff) + uint64_t(m.config.shared_expert_ff));
       const uint64_t manual = moe_prefill_chunk_override();
       const uint64_t non_expert = planner::non_expert_weight_bytes(m.weights);
+      // Weights already uploaded are no longer part of free memory, so only
+      // the still-pending share has to be reserved from it here.
+      const uint64_t resident_non_expert =
+          std::min(non_expert, planner::device::live_external_weights());
+      const uint64_t upload_pending = non_expert - resident_non_expert;
       const uint64_t verify_bytes =
           slot_bytes * planner::kExpertPoolBlockSlots;
       // make_room() must leave room for everything tiers 1-3 reserve out of
@@ -6750,8 +6755,9 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
       // non-expert weights are uploaded lazily after this point, and the
       // margin and verify runtime stay reserved. Otherwise a large initial
       // pool passes the allocation check and is over-committed later.
-      const uint64_t yield_need = non_expert + planner::kMemorySafetyMargin +
-                                  kv_growth + verify_bytes;
+      const uint64_t yield_need = upload_pending +
+                                  planner::kMemorySafetyMargin + kv_growth +
+                                  verify_bytes;
       if (manual != 0) {
         chunk = manual;
         const uint64_t chunk_bytes =
