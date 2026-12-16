@@ -94,6 +94,10 @@ struct Block {
 };
 std::unordered_map<uint64_t, Block> g_blocks;
 Stats g_stats;
+// Live device bytes of cached model weights (external purpose "weights"),
+// tracked whether or not the ledger is on: the session memory plan adds them
+// back to free memory and only reserves what has not been uploaded yet.
+uint64_t g_external_weights_live = 0;
 
 // Pointer-ordered keys: purposes are static literals, so pointer identity is
 // the purpose's identity.
@@ -1216,6 +1220,12 @@ void note_external(const char* purpose, uint64_t bytes, bool add) {
   if (bytes == 0) return;
   (void)available();  // arms the ledger if this is the first call
   std::lock_guard<std::mutex> lk(g_mutex);
+  if (purpose && std::strcmp(purpose, "weights") == 0) {
+    if (add)
+      g_external_weights_live += bytes;
+    else
+      g_external_weights_live -= std::min(g_external_weights_live, bytes);
+  }
   if (!g_ledger.on) return;
   MemLedger::Purpose& p =
       g_ledger.external[purpose ? purpose : kUntagged];
@@ -1231,6 +1241,15 @@ void note_external(const char* purpose, uint64_t bytes, bool add) {
   (void)purpose;
   (void)bytes;
   (void)add;
+#endif
+}
+
+uint64_t live_external_weights() noexcept {
+#ifdef SONICBOOM_USE_CUDA
+  std::lock_guard<std::mutex> lk(g_mutex);
+  return g_external_weights_live;
+#else
+  return 0;
 #endif
 }
 

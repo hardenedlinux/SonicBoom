@@ -6743,6 +6743,12 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
           uint64_t(m.config.expert_ff) + uint64_t(m.config.shared_expert_ff));
       const uint64_t manual = moe_prefill_chunk_override();
       const uint64_t non_expert = planner::non_expert_weight_bytes(m.weights);
+      // Weights uploaded before this point already left free_bytes, so they
+      // are added back to the plan total and only the still-pending share is
+      // reserved out of free memory.
+      const uint64_t resident_non_expert =
+          std::min(non_expert, planner::device::live_external_weights());
+      const uint64_t upload_pending = non_expert - resident_non_expert;
       const uint64_t verify_bytes =
           slot_bytes * planner::kExpertPoolBlockSlots;
       // make_room() must leave room for everything tiers 1-3 reserve out of
@@ -6750,8 +6756,9 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
       // non-expert weights are uploaded lazily after this point, and the
       // margin and verify runtime stay reserved. Otherwise a large initial
       // pool passes the allocation check and is over-committed later.
-      const uint64_t yield_need = non_expert + planner::kMemorySafetyMargin +
-                                  kv_growth + verify_bytes;
+      const uint64_t yield_need = upload_pending +
+                                  planner::kMemorySafetyMargin + kv_growth +
+                                  verify_bytes;
       if (manual != 0) {
         chunk = manual;
         const uint64_t chunk_bytes =
@@ -6772,7 +6779,7 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
         // current KV set, which the new one replaces). The non-expert weights
         // are not counted: they are uploaded lazily, so free_now has not paid
         // for them yet and tier 1 reserves their space from it.
-        in.held_bytes = pool_held + kv_held;
+        in.held_bytes = pool_held + kv_held + resident_non_expert;
         in.non_expert_bytes = non_expert;
         in.kv_bytes = kv_want;
         in.verify_bytes = slot_bytes * planner::kExpertPoolBlockSlots;
