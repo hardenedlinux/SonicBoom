@@ -714,6 +714,82 @@ void layer_norm_kernel(const float* x, const float* w, const float* b,
   }
 }
 
+std::int64_t glue_offset(std::int64_t o, const std::int64_t* dims,
+                         const std::int64_t* strides, std::int64_t rank) {
+  std::int64_t off = 0;
+  std::int64_t rem = o;
+  for (std::int64_t d = rank; d-- > 0;) {
+    const std::int64_t c = rem % dims[d];
+    rem /= dims[d];
+    off += c * strides[d];
+  }
+  return off;
+}
+
+// CosyVoice3 HiFT Snake: y = x + sin(x * a)^2 * ai.
+void snake_kernel(const float* x, const float* a, const float* ai, float* out,
+                  const std::int64_t* dims, const std::int64_t* sx,
+                  const std::int64_t* sa, const std::int64_t* sai,
+                  std::int64_t rank, std::int64_t n) {
+  for (std::int64_t i = 0; i < n; ++i) {
+    const std::int64_t ox = glue_offset(i, dims, sx, rank);
+    const std::int64_t oa = glue_offset(i, dims, sa, rank);
+    const std::int64_t oai = glue_offset(i, dims, sai, rank);
+    const float t = x[ox] * a[oa];
+    const float sn = unary_value(UnaryFn::Sin, t);
+    const float ss = sn * sn;
+    const float m = ss * ai[oai];
+    out[i] = x[ox] + m;
+  }
+}
+
+// CosyVoice3 Flow fused add + non-affine LayerNorm + AdaLN modulate:
+//   sum = a + b
+//   n   = layer_norm(sum, axis, epsilon)
+//   y   = (n * (scale + one)) + shift
+void add_layer_norm_modulate_kernel(
+    const float* a, const float* b, const float* scale, const float* one,
+    const float* shift, float* out, float* sum_out,
+    const std::int64_t* dims, const std::int64_t* sa, const std::int64_t* sb,
+    const std::int64_t* sscale, const std::int64_t* sone,
+    const std::int64_t* sshift, std::int64_t rank, std::int64_t rows,
+    std::int64_t dim, float eps) {
+  std::vector<float> sum(static_cast<std::size_t>(dim));
+  for (std::int64_t r = 0; r < rows; ++r) {
+    const std::int64_t base = r * dim;
+    for (std::int64_t d = 0; d < dim; ++d) {
+      const std::int64_t o = base + d;
+      const float v =
+          a[glue_offset(o, dims, sa, rank)] +
+          b[glue_offset(o, dims, sb, rank)];
+      sum[static_cast<std::size_t>(d)] = v;
+      if (sum_out != nullptr) sum_out[o] = v;
+    }
+    double mean = 0.0;
+    for (std::int64_t d = 0; d < dim; ++d)
+      mean += static_cast<double>(sum[static_cast<std::size_t>(d)]);
+    mean /= static_cast<double>(dim);
+    double var = 0.0;
+    for (std::int64_t d = 0; d < dim; ++d) {
+      const double t =
+          static_cast<double>(sum[static_cast<std::size_t>(d)]) - mean;
+      var += t * t;
+    }
+    var /= static_cast<double>(dim);
+    const double inv = 1.0 / std::sqrt(var + static_cast<double>(eps));
+    for (std::int64_t d = 0; d < dim; ++d) {
+      const std::int64_t o = base + d;
+      const double y =
+          (static_cast<double>(sum[static_cast<std::size_t>(d)]) - mean) * inv;
+      const float nrm = static_cast<float>(y);
+      const float sp = scale[glue_offset(o, dims, sscale, rank)] +
+                       one[glue_offset(o, dims, sone, rank)];
+      const float prod = nrm * sp;
+      out[o] = prod + shift[glue_offset(o, dims, sshift, rank)];
+    }
+  }
+}
+
 // L2 normalisation over one axis: every strided vector along `axis` is divided
 // by max(||v||_2, epsilon).
 void l2_normalize_kernel(const float* x, float* out,
@@ -1865,6 +1941,52 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       }
       return true;
     }
+    if (region == kSnake) {
+      if (n.inputs.size() != 3 || n.outputs.size() != 1)
+        return fail("snake expects 3 inputs and 1 result");
+      const auto out_shape = shape(n.outputs[0]);
+      if (out_shape.empty())
+        return fail("snake expects a ranked result");
+      const std::int64_t rank =
+          static_cast<std::int64_t>(out_shape.size());
+      const auto sx = broadcast_strides(out_shape, shape(n.inputs[0]));
+      const auto sa = broadcast_strides(out_shape, shape(n.inputs[1]));
+      const auto sai = broadcast_strides(out_shape, shape(n.inputs[2]));
+      snake_kernel(f32c(n.inputs[0]), f32c(n.inputs[1]), f32c(n.inputs[2]),
+                   f32(n.outputs[0]), out_shape.data(), sx.data(), sa.data(),
+                   sai.data(), rank, numel(n.outputs[0]));
+      return true;
+    }
+    if (region == kAddLayerNormModulate) {
+      if (n.inputs.size() != 5 || n.outputs.empty() || n.outputs.size() > 2)
+        return fail("add_layer_norm_modulate expects 5 inputs and 1 or 2 results");
+      const auto out_shape = shape(n.outputs[0]);
+      if (out_shape.empty())
+        return fail("add_layer_norm_modulate expects a ranked result");
+      auto axis = int_attr(n, "axis", -1);
+      if (axis < 0) axis += static_cast<std::int64_t>(out_shape.size());
+      std::int64_t dim = 1;
+      for (std::size_t d = static_cast<std::size_t>(axis);
+           d < out_shape.size(); ++d)
+        dim *= out_shape[d];
+      const std::int64_t rows = numel(n.outputs[0]) / dim;
+      const float eps = find_attr(n, "epsilon") != nullptr
+                            ? float_attr(n, "epsilon", 1e-5f)
+                            : float_attr(n, "eps", 1e-5f);
+      const auto sa = broadcast_strides(out_shape, shape(n.inputs[0]));
+      const auto sb = broadcast_strides(out_shape, shape(n.inputs[1]));
+      const auto ss = broadcast_strides(out_shape, shape(n.inputs[2]));
+      const auto so = broadcast_strides(out_shape, shape(n.inputs[3]));
+      const auto sh = broadcast_strides(out_shape, shape(n.inputs[4]));
+      add_layer_norm_modulate_kernel(
+          f32c(n.inputs[0]), f32c(n.inputs[1]), f32c(n.inputs[2]),
+          f32c(n.inputs[3]), f32c(n.inputs[4]), f32(n.outputs[0]),
+          n.outputs.size() > 1 ? f32(n.outputs[1]) : nullptr,
+          out_shape.data(), sa.data(), sb.data(), ss.data(), so.data(),
+          sh.data(), static_cast<std::int64_t>(out_shape.size()), rows, dim,
+          eps);
+      return true;
+    }
     return fail("unknown fused_region kind '" + region + "'");
   }
 
@@ -2673,6 +2795,47 @@ bool validate_node(const planner::Graph& g, const GraphNodeDesc& n, std::string*
         }
       }
       return true;
+    }
+    if (region == kSnake) {
+      if (n.inputs.size() != 3 || n.outputs.size() != 1)
+        return fail("snake expects 3 inputs and 1 result");
+      for (TensorId id : n.inputs)
+        if (!f32_in(id)) return false;
+      if (!f32_in(n.outputs[0])) return false;
+      const auto& out = shape(n.outputs[0]);
+      if (!static_positive(out) || out.empty())
+        return fail("snake result shape must be static positive of rank at "
+                    "most kMaxRank");
+      for (TensorId id : n.inputs)
+        if (!static_positive(shape(id)) || !broadcasts_to(shape(id), out))
+          return fail("snake operand does not broadcast to the result shape");
+      return true;
+    }
+    if (region == kAddLayerNormModulate) {
+      if (n.inputs.size() != 5 || n.outputs.empty() || n.outputs.size() > 2)
+        return fail("add_layer_norm_modulate expects 5 inputs and 1 or 2 results");
+      for (TensorId id : n.inputs)
+        if (!f32_in(id)) return false;
+      for (TensorId id : n.outputs)
+        if (!f32_in(id)) return false;
+      const auto& out = shape(n.outputs[0]);
+      if (out.empty() || !static_positive(out))
+        return fail("add_layer_norm_modulate result shape must be static "
+                    "positive of rank at most kMaxRank");
+      for (TensorId id : n.inputs)
+        if (!static_positive(shape(id)) || !broadcasts_to(shape(id), out))
+          return fail("add_layer_norm_modulate operand does not broadcast to "
+                      "the result shape");
+      auto axis = int_attr(n, "axis", -1);
+      if (axis < 0) axis += static_cast<std::int64_t>(out.size());
+      if (axis < 0 || static_cast<std::size_t>(axis) >= out.size())
+        return fail("`axis` out of range");
+      if (n.outputs.size() > 1 && shape(n.outputs[1]) != out)
+        return fail("add_layer_norm_modulate sum must keep the result shape");
+      const float eps = find_attr(n, "epsilon") != nullptr
+                            ? float_attr(n, "epsilon", 1e-5f)
+                            : float_attr(n, "eps", 1e-5f);
+      return eps >= 0.0f ? true : fail("`epsilon` must be non-negative");
     }
     return fail("unknown fused_region kind '" + region + "'");
   }

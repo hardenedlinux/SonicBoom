@@ -410,6 +410,126 @@ void testAddLayerNormFusion() {
   }
 }
 
+Built snakeGraph() {
+  return build([](compiler::BoomBuilder &b) {
+    auto x = b.input("x", {1, 4, 8}, sx::DType::Float32);
+    auto a = b.input("a", {1}, sx::DType::Float32);
+    auto ai = b.input("ai", {1}, sx::DType::Float32);
+    auto t = b.node(planner::OpKind::Mul, {x, a}, "t", {1, 4, 8}, {});
+    auto s = b.node(planner::OpKind::Sin, {t}, "s", {1, 4, 8}, {});
+    auto sq = b.node(planner::OpKind::Mul, {s, s}, "sq", {1, 4, 8}, {});
+    auto m = b.node(planner::OpKind::Mul, {sq, ai}, "m", {1, 4, 8}, {});
+    auto out = b.node(planner::OpKind::Add, {x, m}, "snake", {1, 4, 8}, {});
+    b.set_output(out);
+  });
+}
+
+Built addLayerNormModulateGraph(bool keep_sum) {
+  return build([&](compiler::BoomBuilder &b) {
+    auto x = b.input("x", {2, 4, 8}, sx::DType::Float32);
+    auto y = b.input("y", {2, 4, 8}, sx::DType::Float32);
+    auto scale = b.input("scale", {2, 1, 8}, sx::DType::Float32);
+    auto one = b.input("one", {1}, sx::DType::Float32);
+    auto shift = b.input("shift", {2, 1, 8}, sx::DType::Float32);
+    auto sum = b.node(planner::OpKind::Add, {x, y}, "sum", {2, 4, 8}, {});
+    auto norm = b.node(planner::OpKind::LayerNorm, {sum}, "norm", {2, 4, 8},
+                       {sx::Attribute{"axis", int64_t(-1)},
+                        sx::Attribute{"epsilon", 1e-6}});
+    auto sp = b.node(planner::OpKind::Add, {scale, one}, "scale_one",
+                     {2, 1, 8}, {});
+    auto prod = b.node(planner::OpKind::Mul, {norm, sp}, "prod", {2, 4, 8},
+                       {});
+    auto tl = b.node(planner::OpKind::Add, {prod, shift}, "modulate",
+                     {2, 4, 8}, {});
+    if (keep_sum) {
+      auto out = b.node(planner::OpKind::Add, {sum, tl}, "tail", {2, 4, 8},
+                        {});
+      b.set_output(out);
+    } else {
+      b.set_output(tl);
+    }
+  });
+}
+
+void testSnakeFusion() {
+  Built b = snakeGraph();
+  check(b.module.get() != nullptr, "snake graph builds");
+  if (!b.module) return;
+  check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Forward,
+                                false, false, false, true),
+        "Forward glue passes succeed on snake");
+  check(nodesOf(graphOf(*b.module)).size() == 1,
+        "snake fuses to one node");
+  auto lowered = compiler::boomToGraph(*b.module);
+  check(lowered.has_value(), "snake lowers");
+  if (!lowered) return;
+  const planner::GraphNodeDesc *f = fusedOf(*lowered);
+  check(f != nullptr, "snake node is FusedRegion");
+  if (f) {
+    check(attrString(*f, "fused_region") == "snake", "snake region name");
+    check(f->inputs.size() == 3 && f->outputs.size() == 1,
+          "snake has (x, a, ai) and one result");
+    if (f->inputs.size() == 3) {
+      check(f->inputs[0].value == 0 && f->inputs[1].value == 1 &&
+                f->inputs[2].value == 2,
+            "snake operand order is (x, a, ai)");
+    }
+  }
+}
+
+void testAddLayerNormModulateFusion() {
+  {
+    Built b = addLayerNormModulateGraph(/*keep_sum=*/false);
+    check(b.module.get() != nullptr, "add_layer_norm_modulate graph builds");
+    if (!b.module) return;
+    check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Forward,
+                                  false, false, false, true),
+          "Forward glue passes succeed on add+norm+modulate");
+    check(nodesOf(graphOf(*b.module)).size() == 1,
+          "add+norm+modulate fuses to one node");
+    auto lowered = compiler::boomToGraph(*b.module);
+    check(lowered.has_value(), "add_layer_norm_modulate lowers");
+    if (!lowered) return;
+    const planner::GraphNodeDesc *f = fusedOf(*lowered);
+    check(f != nullptr, "add_layer_norm_modulate node is FusedRegion");
+    if (f) {
+      check(attrString(*f, "fused_region") == "add_layer_norm_modulate",
+            "add_layer_norm_modulate region name");
+      check(f->inputs.size() == 5 && f->outputs.size() == 1,
+            "add_layer_norm_modulate has 5 operands and one result");
+    }
+  }
+  {
+    Built b = addLayerNormModulateGraph(/*keep_sum=*/true);
+    if (!b.module) return;
+    check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Forward,
+                                  false, false, false, true),
+          "Forward glue passes succeed on retained-sum modulate");
+    check(nodesOf(graphOf(*b.module)).size() == 2,
+          "retained-sum modulate keeps the tail add");
+    auto lowered = compiler::boomToGraph(*b.module);
+    check(lowered.has_value(), "retained-sum modulate lowers");
+    if (!lowered) return;
+    const planner::GraphNodeDesc *f = fusedOf(*lowered);
+    check(f != nullptr, "retained-sum modulate is FusedRegion");
+    if (f) {
+      check(attrString(*f, "fused_region") == "add_layer_norm_modulate",
+            "retained-sum modulate region name");
+      check(f->inputs.size() == 5 && f->outputs.size() == 2,
+            "retained-sum modulate carries the sum as result 1");
+    }
+    const planner::GraphNodeDesc *tail = nullptr;
+    for (const planner::GraphNodeDesc &n : lowered->nodes)
+      if (n.op != planner::OpKind::FusedRegion) tail = &n;
+    bool consumes_sum = false;
+    if (f && tail && f->outputs.size() == 2)
+      for (const planner::TensorId id : tail->inputs)
+        if (id == f->outputs[1]) consumes_sum = true;
+    check(lowered->nodes.size() == 2 && tail != nullptr && consumes_sum,
+          "tail add consumes the fused sum result");
+  }
+}
+
 void testElementwiseChainFusion() {
   Built b = elementwiseChain();
   check(b.module.get() != nullptr, "elementwise chain graph builds");
@@ -473,6 +593,28 @@ void testDisableGlue() {
     check(nodesOf(graphOf(*b.module)).size() == 3,
           "glue flag off keeps the reference node set");
   }
+  {
+    Built b = snakeGraph();
+    if (!b.module) return;
+    ::setenv("SONICBOOM_IR_PASS_DISABLE", "FuseDeviceGluePass", 1);
+    bool ok = compiler::runBoomPasses(*b.module, planner::IrPassPhase::Forward,
+                                      false, false, false, true);
+    ::unsetenv("SONICBOOM_IR_PASS_DISABLE");
+    check(ok, "snake passes with FuseDeviceGluePass disabled succeed");
+    check(nodesOf(graphOf(*b.module)).size() == 5,
+          "disabled FuseDeviceGluePass keeps the raw snake chain");
+  }
+  {
+    Built b = addLayerNormModulateGraph(/*keep_sum=*/false);
+    if (!b.module) return;
+    ::setenv("SONICBOOM_IR_PASS_DISABLE", "FuseDeviceGluePass", 1);
+    bool ok = compiler::runBoomPasses(*b.module, planner::IrPassPhase::Forward,
+                                      false, false, false, true);
+    ::unsetenv("SONICBOOM_IR_PASS_DISABLE");
+    check(ok, "modulate passes with FuseDeviceGluePass disabled succeed");
+    check(nodesOf(graphOf(*b.module)).size() == 5,
+          "disabled FuseDeviceGluePass keeps the raw modulate chain");
+  }
 }
 
 } // namespace
@@ -485,6 +627,8 @@ int main() {
   testUnifiedPipeline();
   testAddRmsNormFusion();
   testAddLayerNormFusion();
+  testSnakeFusion();
+  testAddLayerNormModulateFusion();
   testElementwiseChainFusion();
   testSoftmaxAncestorsProtected();
   testDisableGlue();

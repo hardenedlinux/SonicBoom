@@ -2807,6 +2807,357 @@ public:
       }
     }
 
+    // --- CosyVoice3 Flow: layer_norm + modulate (Round 34 Part 3b) ----------
+    //
+    //   Add(Mul(LayerNorm(Add(a, b)), Add(scale, one)), shift)
+    //       -> fused_region "add_layer_norm_modulate"
+    //          operands (a, b, scale, one, shift)
+    //          results (modulated y[, sum])
+    //
+    // LayerNorm is the non-affine forward form Flow uses. The raw residual Add
+    // feeding the norm stays in the graph (with its operand updated to the
+    // fused sum result), so the next residual add->norm chain keeps matching
+    // the same Add node as it does after the add->norm pass.
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (mlir::Operation &node : body) {
+        mlir::Operation *outer = &node;
+        if (outer->getName().getStringRef() != addName ||
+            outer->getNumOperands() != 2 || outer->getNumResults() != 1)
+          continue;
+        auto outerAttrs = outer->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+        if (glueRejected(outer, outerAttrs, protectedNodes)) continue;
+
+        mlir::Operation *mul = outer->getOperand(0).getDefiningOp();
+        mlir::Value shift = outer->getOperand(1);
+        if (!mul || mul->getBlock() != &body ||
+            mul->getName().getStringRef() != mulName) {
+          mul = outer->getOperand(1).getDefiningOp();
+          shift = outer->getOperand(0);
+        }
+        if (!mul || mul->getBlock() != &body ||
+            mul->getName().getStringRef() != mulName ||
+            mul->getNumOperands() != 2 || mul->getNumResults() != 1)
+          continue;
+        auto mulAttrs = mul->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+        if (glueRejected(mul, mulAttrs, protectedNodes)) continue;
+
+        mlir::Operation *scaleAdd = mul->getOperand(0).getDefiningOp();
+        mlir::Operation *norm = mul->getOperand(1).getDefiningOp();
+        if (!scaleAdd || scaleAdd->getBlock() != &body ||
+            scaleAdd->getName().getStringRef() != addName) {
+          scaleAdd = mul->getOperand(1).getDefiningOp();
+          norm = mul->getOperand(0).getDefiningOp();
+        }
+        if (!scaleAdd || scaleAdd->getBlock() != &body ||
+            scaleAdd->getName().getStringRef() != addName ||
+            scaleAdd->getNumOperands() != 2 ||
+            scaleAdd->getNumResults() != 1 || !norm ||
+            norm->getBlock() != &body ||
+            norm->getName().getStringRef() != lnName ||
+            norm->getNumOperands() != 1 || norm->getNumResults() != 1)
+          continue;
+        auto scaleAttrs =
+            scaleAdd->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+        if (glueRejected(scaleAdd, scaleAttrs, protectedNodes)) continue;
+        auto normAttrs = norm->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+        if (glueRejected(norm, normAttrs, protectedNodes)) continue;
+        if (!nodeAttrFloat(normAttrs, "epsilon") &&
+            !nodeAttrFloat(normAttrs, "eps"))
+          continue;
+
+        mlir::Operation *xmid = norm->getOperand(0).getDefiningOp();
+        if (!xmid || xmid->getBlock() != &body ||
+            xmid->getName().getStringRef() != addName ||
+            xmid->getNumOperands() != 2 || xmid->getNumResults() != 1)
+          continue;
+        auto xmidAttrs = xmid->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+        if (glueRejected(xmid, xmidAttrs, protectedNodes)) continue;
+
+        mlir::Value a = xmid->getOperand(0);
+        mlir::Value b = xmid->getOperand(1);
+        mlir::Value scale = scaleAdd->getOperand(0);
+        mlir::Value one = scaleAdd->getOperand(1);
+
+        auto sOut = staticShape(outer->getResult(0));
+        auto sNorm = staticShape(norm->getResult(0));
+        auto sMul = staticShape(mul->getResult(0));
+        auto sScaleAdd = staticShape(scaleAdd->getResult(0));
+        auto sXmid = staticShape(xmid->getResult(0));
+        auto sA = staticShape(a);
+        auto sB = staticShape(b);
+        auto sScale = staticShape(scale);
+        auto sOne = staticShape(one);
+        auto sShift = staticShape(shift);
+        if (!sOut || !sNorm || !sMul || !sScaleAdd || !sXmid || !sA ||
+            !sB || !sScale || !sOne || !sShift)
+          continue;
+        if (sOut->empty()) continue;
+        if (!isF32Static(a) || !isF32Static(b) || !isF32Static(scale) ||
+            !isF32Static(one) || !isF32Static(shift) ||
+            !isF32Static(norm->getResult(0)) ||
+            !isF32Static(mul->getResult(0)) ||
+            !isF32Static(scaleAdd->getResult(0)) ||
+            !isF32Static(xmid->getResult(0)) ||
+            !isF32Static(outer->getResult(0)))
+          continue;
+        if (!sameShape(*sNorm, *sOut) || !sameShape(*sMul, *sOut) ||
+            !sameShape(*sXmid, *sOut) || !broadcastsTo(*sScaleAdd, *sOut))
+          continue;
+        if (!broadcastsTo(*sA, *sOut) || !broadcastsTo(*sB, *sOut) ||
+            !broadcastsTo(*sScale, *sOut) || !broadcastsTo(*sOne, *sOut) ||
+            !broadcastsTo(*sShift, *sOut))
+          continue;
+        int64_t axis = nodeAttrInt(normAttrs, "axis").value_or(-1);
+        if (axis < 0) axis += static_cast<int64_t>(sOut->size());
+        if (axis < 0 || static_cast<std::size_t>(axis) >= sOut->size())
+          continue;
+
+        if (!norm->getResult(0).hasOneUse() ||
+            !mul->getResult(0).hasOneUse() ||
+            !scaleAdd->getResult(0).hasOneUse())
+          continue;
+        const int64_t normId = GraphEditor::resultIds(*norm)[0];
+        const int64_t mulId = GraphEditor::resultIds(*mul)[0];
+        const int64_t scaleAddId = GraphEditor::resultIds(*scaleAdd)[0];
+        const int64_t xmidId = GraphEditor::resultIds(*xmid)[0];
+        const int64_t yId = GraphEditor::resultIds(*outer)[0];
+        if (llvm::is_contained(unit.outputs(), normId) ||
+            llvm::is_contained(unit.outputs(), mulId) ||
+            llvm::is_contained(unit.outputs(), scaleAddId))
+          continue;
+
+        bool domOk = dominatesAt(a, outer, body) &&
+                     dominatesAt(b, outer, body) &&
+                     dominatesAt(scale, outer, body) &&
+                     dominatesAt(one, outer, body) &&
+                     dominatesAt(shift, outer, body);
+        if (!domOk) continue;
+        // x_mid's other readers must come after the fused region; norm is the
+        // only in-chain reader and is erased.
+        for (mlir::OpOperand &use : xmid->getResult(0).getUses()) {
+          if (use.getOwner() == norm) continue;
+          if (use.getOwner() == outer || use.getOwner() == mul ||
+              use.getOwner() == scaleAdd ||
+              !opBefore(outer, use.getOwner(), body)) {
+            domOk = false;
+            break;
+          }
+        }
+        if (!domOk) continue;
+
+        const bool xmidIsOutput =
+            llvm::is_contained(unit.outputs(), xmidId);
+        const bool keepSum = xmidIsOutput || !xmid->getResult(0).hasOneUse();
+        llvm::SmallVector<mlir::Attribute> attrs = copyAttrsMinus(
+            normAttrs,
+            {llvm::StringRef("fused_region"), llvm::StringRef("chain")});
+        attrs.push_back(boom::NodeAttr::get(
+            view.ctx(), "fused_region",
+            builder.getStringAttr(kAddLayerNormModulate)));
+        auto name = outer->getAttrOfType<mlir::StringAttr>("node_name");
+        auto backend = outer->getAttrOfType<mlir::StringAttr>("backend");
+        if (!backend) backend = norm->getAttrOfType<mlir::StringAttr>("backend");
+
+        llvm::SmallVector<mlir::Value, 5> fusedOperands{a, b, scale, one,
+                                                       shift};
+        llvm::SmallVector<int64_t, 2> resultIds{yId};
+        llvm::SmallVector<mlir::Type, 2> resultTypes{
+            outer->getResult(0).getType()};
+        if (keepSum) {
+          resultIds.push_back(xmidId);
+          resultTypes.push_back(xmid->getResult(0).getType());
+        }
+
+        builder.setInsertionPoint(outer);
+        mlir::Operation *fused = buildNode(
+            builder, loc, planner::op_kind_name(planner::OpKind::FusedRegion),
+            GraphEditor::nodeId(*outer),
+            name ? name.getValue()
+                 : llvm::StringRef(kAddLayerNormModulate),
+            builder.getArrayAttr(attrs), resultIds, fusedOperands, resultTypes,
+            backend);
+
+        outer->getResult(0).replaceAllUsesWith(fused->getResult(0));
+        view.noteValue(yId, fused->getResult(0));
+        if (keepSum) {
+          xmid->getResult(0).replaceAllUsesWith(fused->getResult(1));
+          view.noteValue(xmidId, fused->getResult(1));
+        } else {
+          view.dropTensor(xmidId);
+        }
+        outer->erase();
+        mul->erase();
+        scaleAdd->erase();
+        norm->erase();
+        xmid->erase();
+        view.dropTensor(normId);
+        view.dropTensor(mulId);
+        view.dropTensor(scaleAddId);
+        changed = true;
+        break;
+      }
+    }
+
+    // --- CosyVoice3 HiFT: Snake activation (Round 34 Part 3b) ---------------
+    //
+    //   Add(x, Mul(Mul(s, s), ai)),  s = Sin(Mul(x, a))
+    //       -> fused_region "snake" operands (x, a, ai) -> y
+    //
+    // One fused kernel per Snake replaces the mul/sin/mul/mul/add chain. The
+    // pass runs before the elementwise chain pass so the raw nodes are matched
+    // here instead of being absorbed into chains around the outer add.
+    const std::string sinName = boomOpName(planner::OpKind::Sin);
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (mlir::Operation &node : body) {
+        mlir::Operation *outer = &node;
+        if (outer->getName().getStringRef() != addName ||
+            outer->getNumOperands() != 2 || outer->getNumResults() != 1)
+          continue;
+        auto outerAttrs = outer->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+        if (glueRejected(outer, outerAttrs, protectedNodes)) continue;
+
+        mlir::Operation *omul = outer->getOperand(1).getDefiningOp();
+        mlir::Value x = outer->getOperand(0);
+        if (!omul || omul->getBlock() != &body ||
+            omul->getName().getStringRef() != mulName) {
+          omul = outer->getOperand(0).getDefiningOp();
+          x = outer->getOperand(1);
+        }
+        if (!omul || omul->getBlock() != &body ||
+            omul->getName().getStringRef() != mulName ||
+            omul->getNumOperands() != 2 || omul->getNumResults() != 1)
+          continue;
+        auto omulAttrs = omul->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+        if (glueRejected(omul, omulAttrs, protectedNodes)) continue;
+
+        mlir::Operation *square = omul->getOperand(0).getDefiningOp();
+        mlir::Value ai = omul->getOperand(1);
+        if (!square || square->getBlock() != &body ||
+            square->getName().getStringRef() != mulName) {
+          square = omul->getOperand(1).getDefiningOp();
+          ai = omul->getOperand(0);
+        }
+        if (!square || square->getBlock() != &body ||
+            square->getName().getStringRef() != mulName ||
+            square->getNumOperands() != 2 || square->getNumResults() != 1)
+          continue;
+        auto sqAttrs = square->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+        if (glueRejected(square, sqAttrs, protectedNodes)) continue;
+        if (square->getOperand(0) != square->getOperand(1)) continue;
+        mlir::Value s = square->getOperand(0);
+
+        mlir::Operation *sinNode = s.getDefiningOp();
+        if (!sinNode || sinNode->getBlock() != &body ||
+            sinNode->getName().getStringRef() != sinName ||
+            sinNode->getNumOperands() != 1 || sinNode->getNumResults() != 1)
+          continue;
+        auto sinAttrs = sinNode->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+        if (glueRejected(sinNode, sinAttrs, protectedNodes)) continue;
+
+        mlir::Operation *imul = sinNode->getOperand(0).getDefiningOp();
+        if (!imul || imul->getBlock() != &body ||
+            imul->getName().getStringRef() != mulName ||
+            imul->getNumOperands() != 2 || imul->getNumResults() != 1)
+          continue;
+        auto imulAttrs = imul->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+        if (glueRejected(imul, imulAttrs, protectedNodes)) continue;
+
+        mlir::Value a;
+        if (imul->getOperand(0) == x)
+          a = imul->getOperand(1);
+        else if (imul->getOperand(1) == x)
+          a = imul->getOperand(0);
+        else
+          continue;
+
+        if (!omul->getResult(0).hasOneUse() ||
+            !square->getResult(0).hasOneUse() ||
+            !imul->getResult(0).hasOneUse())
+          continue;
+        bool sUsesOk = true;
+        for (mlir::OpOperand &use : s.getUses())
+          if (use.getOwner() != square) {
+            sUsesOk = false;
+            break;
+          }
+        if (!sUsesOk) continue;
+
+        auto sOut = staticShape(outer->getResult(0));
+        auto sX = staticShape(x);
+        auto sA = staticShape(a);
+        auto sAi = staticShape(ai);
+        auto sT = staticShape(imul->getResult(0));
+        auto sS = staticShape(sinNode->getResult(0));
+        auto sSq = staticShape(square->getResult(0));
+        auto sOm = staticShape(omul->getResult(0));
+        if (!sOut || !sX || !sA || !sAi || !sT || !sS || !sSq || !sOm)
+          continue;
+        if (sOut->empty()) continue;
+        if (!isF32Static(x) || !isF32Static(a) || !isF32Static(ai) ||
+            !isF32Static(imul->getResult(0)) ||
+            !isF32Static(sinNode->getResult(0)) ||
+            !isF32Static(square->getResult(0)) ||
+            !isF32Static(omul->getResult(0)) ||
+            !isF32Static(outer->getResult(0)))
+          continue;
+        if (!sameShape(*sT, *sOut) || !sameShape(*sS, *sOut) ||
+            !sameShape(*sSq, *sOut) || !sameShape(*sOm, *sOut))
+          continue;
+        if (!broadcastsTo(*sX, *sOut) || !broadcastsTo(*sA, *sOut) ||
+            !broadcastsTo(*sAi, *sOut))
+          continue;
+
+        const int64_t sinId = GraphEditor::resultIds(*sinNode)[0];
+        const int64_t sqId = GraphEditor::resultIds(*square)[0];
+        const int64_t omulId = GraphEditor::resultIds(*omul)[0];
+        const int64_t imulId = GraphEditor::resultIds(*imul)[0];
+        const int64_t yId = GraphEditor::resultIds(*outer)[0];
+        if (llvm::is_contained(unit.outputs(), sinId) ||
+            llvm::is_contained(unit.outputs(), sqId) ||
+            llvm::is_contained(unit.outputs(), omulId) ||
+            llvm::is_contained(unit.outputs(), imulId))
+          continue;
+        if (!dominatesAt(x, outer, body) || !dominatesAt(a, outer, body) ||
+            !dominatesAt(ai, outer, body))
+          continue;
+
+        llvm::SmallVector<mlir::Attribute> attrs = copyAttrsMinus(
+            outerAttrs,
+            {llvm::StringRef("fused_region"), llvm::StringRef("chain")});
+        attrs.push_back(boom::NodeAttr::get(
+            view.ctx(), "fused_region", builder.getStringAttr(kSnake)));
+        auto name = outer->getAttrOfType<mlir::StringAttr>("node_name");
+        auto backend = outer->getAttrOfType<mlir::StringAttr>("backend");
+        if (!backend)
+          backend = sinNode->getAttrOfType<mlir::StringAttr>("backend");
+
+        llvm::SmallVector<mlir::Value, 3> fusedOperands{x, a, ai};
+        builder.setInsertionPoint(outer);
+        mlir::Operation *fused = buildNode(
+            builder, loc, planner::op_kind_name(planner::OpKind::FusedRegion),
+            GraphEditor::nodeId(*outer),
+            name ? name.getValue() : llvm::StringRef(kSnake),
+            builder.getArrayAttr(attrs), llvm::ArrayRef<int64_t>{yId},
+            fusedOperands, outer->getResultTypes(), backend);
+
+        outer->getResult(0).replaceAllUsesWith(fused->getResult(0));
+        view.noteValue(yId, fused->getResult(0));
+        outer->erase();
+        omul->erase();
+        square->erase();
+        sinNode->erase();
+        imul->erase();
+        view.dropTensor(sinId);
+        view.dropTensor(sqId);
+        view.dropTensor(omulId);
+        view.dropTensor(imulId);
+        changed = true;
+        break;
+      }
+    }
+
     for (bool changed = true; changed;) {
       changed = false;
       for (mlir::Operation &node : body) {
@@ -3181,9 +3532,10 @@ public:
       // Only the fused glue regions need per-result classes. Other
       // multi-result nodes keep the planner's per-tensor assignment: leave them
       // untouched so their printed plans and slot allocation stay identical.
-      // The MOSS-Image Forward glue regions carry their own second result
-      // (the updated residual); every earlier fused region keeps the
-      // planner's per-tensor assignment so dense plans stay byte-identical.
+      // The MOSS-Image and CosyVoice3 Flow Forward glue regions carry their
+      // own second result (the updated residual); every earlier fused region
+      // keeps the planner's per-tensor assignment so dense plans stay
+      // byte-identical.
       bool is_moss_glue = false;
       if (node.getName().getStringRef() ==
           boomOpName(planner::OpKind::FusedRegion)) {
@@ -3193,7 +3545,8 @@ public:
               region &&
               (*region == planner::device_glue::kRmsModulate ||
                *region == planner::device_glue::kGatedAddRmsModulate ||
-               *region == planner::device_glue::kRmsRope);
+               *region == planner::device_glue::kRmsRope ||
+               *region == planner::device_glue::kAddLayerNormModulate);
         }
       }
       if (!is_moss_glue && (node.getNumResults() != 1 || rids.size() != 1)) {

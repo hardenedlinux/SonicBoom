@@ -44,6 +44,16 @@ inline constexpr const char *kAddRmsNorm = "add_rms_norm";
 inline constexpr const char *kAddLayerNorm = "add_layer_norm";
 inline constexpr const char *kElementwiseChain = "elementwise_chain";
 
+// CosyVoice3 Flow/HiFT Forward regions (Round 34 Part 3b):
+//   snake                    (x, a, ai) -> y
+//       y = x + (sin(x * a)^2) * ai
+//   add_layer_norm_modulate  (a, b, scale, one, shift) -> (y[, sum])
+//       sum = a + b
+//       n = layer_norm(sum, axis, epsilon)
+//       y = (n * (scale + one)) + shift
+inline constexpr const char *kSnake = "snake";
+inline constexpr const char *kAddLayerNormModulate = "add_layer_norm_modulate";
+
 // MOSS-Image DiT Forward regions (Round 33 Part 3b-2). Operands and results
 // follow the reference op order:
 //   rms_modulate            (x, w, scale, shift) -> y
