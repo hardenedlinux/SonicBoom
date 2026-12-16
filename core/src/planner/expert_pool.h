@@ -55,9 +55,11 @@
 // asks the kernel to drop them after each copy, while the default leaves that
 // to normal page reclaim (no per-copy madvise) -- while "full" pins every
 // expert's bytes in place (register_host_experts) for one direct DMA per
-// upload. SONICBOOM_STAGE_RING_MB
-// sizes the staging ring (default 128 MiB); SONICBOOM_EXPERT_STAGE_KB still
-// overrides it (the tests use 64 KiB). The arrays are zeroed once at creation;
+// upload. SONICBOOM_EXPERT_STAGE_KB and SONICBOOM_STAGE_RING_MB size the
+// staging ring explicitly (KB wins; the tests use 64 KiB). With neither set,
+// ring mode derives the ring from the L3 cache size (clamped to [8, 32] MiB and
+// aligned down to 2 MiB, 16 MiB when the cache size cannot be read); full pin
+// mode keeps the fixed 16 MiB default. The arrays are zeroed once at creation;
 // a slot's read-ahead tail is still zeroed when it is filled, because a
 // smaller matrix may follow a larger one there.
 //
@@ -117,6 +119,10 @@ class ExpertPool {
     uint64_t placed_upload = 0;
     uint64_t placed_cpu = 0;
     uint64_t solve_us = 0;
+    // The resolved staging ring (Round 33 Part 2a): size in MiB and where it
+    // came from ("env", "l3-auto", or "default"). Reporting only.
+    uint64_t stage_ring_mb = 0;
+    const char* stage_ring_source = "default";
   };
 
   // SONICBOOM_EXPERT_PIN. `Ring` (default): the experts stay in the loader's

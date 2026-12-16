@@ -17,6 +17,7 @@
 #include "expert_pool.h"
 
 #include "device_pool.h"
+#include "expert_stage_ring.h"
 #include "memory_budget.h"
 
 #ifdef SONICBOOM_USE_CUDA
@@ -255,35 +256,32 @@ std::expected<ExpertPool::HostPin, std::string> host_pin_mode() {
       env);
 }
 
-// The staging ring's size. SONICBOOM_STAGE_RING_MB names it in MiB; the older
-// SONICBOOM_EXPERT_STAGE_KB test/tuning hook still overrides. The default is
-// 128 MiB in ring mode (a pinned ring large enough to hold several nodes'
-// misses); full mode keeps the pre-round-31 16 MiB, which only serves ranges
-// the driver refused to pin.
+// The staging ring's size. Explicit overrides keep their precedence:
+// SONICBOOM_EXPERT_STAGE_KB first, then SONICBOOM_STAGE_RING_MB. With neither
+// set and ring pinning, a deterministic L3 fit is read from the CPU cache
+// topology (clamped to [8, 32] MiB, 2 MiB aligned, 16 MiB on failure); full
+// mode keeps the pre-round-31 16 MiB default, which only serves ranges the
+// driver refused to pin. The source ("env", "l3-auto", "default") is recorded
+// in the pool stats.
+std::expected<stage_ring::Resolution, std::string> staging_resolution(
+    ExpertPool::HostPin pin) {
+  stage_ring::Resolution out;
+  std::string error;
+  const bool ring = pin == ExpertPool::HostPin::Ring;
+  const char* kb_env = std::getenv("SONICBOOM_EXPERT_STAGE_KB");
+  const char* mb_env = std::getenv("SONICBOOM_STAGE_RING_MB");
+  const bool have_override = (kb_env && *kb_env) || (mb_env && *mb_env);
+  std::optional<uint64_t> l3;
+  if (!have_override && ring) l3 = stage_ring::read_l3_cache_bytes();
+  if (!stage_ring::resolve(ring, kb_env, mb_env, l3, out, error))
+    return std::unexpected(error);
+  return out;
+}
+
 std::expected<uint64_t, std::string> staging_bytes(ExpertPool::HostPin pin) {
-  if (const char* kb_env = std::getenv("SONICBOOM_EXPERT_STAGE_KB");
-      kb_env && *kb_env) {
-    char* end = nullptr;
-    const unsigned long long kb = std::strtoull(kb_env, &end, 10);
-    if (end == kb_env || *end != '\0' || kb == 0)
-      return std::unexpected(
-          std::string("expert pool: SONICBOOM_EXPERT_STAGE_KB is not a "
-                      "positive size in KiB: ") +
-          kb_env);
-    return uint64_t(kb) * 1024ull;
-  }
-  if (const char* mb_env = std::getenv("SONICBOOM_STAGE_RING_MB");
-      mb_env && *mb_env) {
-    char* end = nullptr;
-    const unsigned long long mb = std::strtoull(mb_env, &end, 10);
-    if (end == mb_env || *end != '\0' || mb == 0)
-      return std::unexpected(
-          std::string("expert pool: SONICBOOM_STAGE_RING_MB is not a "
-                      "positive size in MiB: ") +
-          mb_env);
-    return uint64_t(mb) << 20;
-  }
-  return pin == ExpertPool::HostPin::Ring ? (128ull << 20) : (16ull << 20);
+  auto res = staging_resolution(pin);
+  if (!res) return std::unexpected(res.error());
+  return res->bytes;
 }
 
 // The pinned-region share (SONICBOOM_EXPERT_PIN_FRAC), a fraction in [0, 1);
@@ -426,12 +424,15 @@ void print_stats_at_exit() {
   const uint64_t slot_bytes = snap.slot_bytes;
   std::fprintf(stderr,
                "expert pool: slots=%llu slot_bytes=%llu total_bytes=%llu "
-               "hit_rate=%.4f upload_bw_gbs=%.3f\n",
+               "hit_rate=%.4f upload_bw_gbs=%.3f stage_ring_mb=%llu "
+               "stage_ring_source=%s\n",
                static_cast<unsigned long long>(snap.slots),
                static_cast<unsigned long long>(slot_bytes),
                static_cast<unsigned long long>(snap.slots) *
                    static_cast<unsigned long long>(slot_bytes),
-               ro.hit_rate, ro.upload_bw / 1e9);
+               ro.hit_rate, ro.upload_bw / 1e9,
+               static_cast<unsigned long long>(s.stage_ring_mb),
+               s.stage_ring_source ? s.stage_ring_source : "default");
   std::fprintf(stderr,
                "expert pool: nodes=%llu hits=%llu misses=%llu uploaded=%llu "
                "bytes\n",
@@ -759,9 +760,12 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   if (!pin_mode) return std::unexpected(pin_mode.error());
   pool->host_pin_ = *pin_mode;
   pool->ring_advise_ = ring_advise();
-  auto stage_bytes = staging_bytes(pool->host_pin_);
-  if (!stage_bytes) return std::unexpected(stage_bytes.error());
-  pool->staging_ = device::staging_create(*stage_bytes);
+  auto stage_res = staging_resolution(pool->host_pin_);
+  if (!stage_res) return std::unexpected(stage_res.error());
+  const uint64_t stage_bytes = stage_res->bytes;
+  pool->stats_.stage_ring_mb = stage_bytes >> 20;
+  pool->stats_.stage_ring_source = stage_res->source;
+  pool->staging_ = device::staging_create(stage_bytes);
   if (!pool->staging_ && stats_enabled())
     std::fprintf(stderr,
                  "expert pool: pinned staging unavailable, uploads stay "
@@ -808,12 +812,13 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   if (stats_enabled())
     std::fprintf(stderr,
                  "expert pool: %llu slots x %llu bytes, %llu MiB; host pin %s, "
-                 "staging ring %llu MiB\n",
+                 "staging ring %llu MiB (%s)\n",
                  static_cast<unsigned long long>(pool->n_slots_),
                  static_cast<unsigned long long>(slot_bytes),
                  static_cast<unsigned long long>(pool_bytes >> 20),
                  pool->host_pin_ == HostPin::Full ? "full" : "ring",
-                 static_cast<unsigned long long>(*stage_bytes >> 20));
+                 static_cast<unsigned long long>(stage_bytes >> 20),
+                 stage_res->source);
   note_host_faults_at_start();
   pool->register_host_experts();
   // A resident pool is complete before it is handed out: every block that

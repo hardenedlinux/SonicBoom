@@ -100,6 +100,12 @@ endforeach()
 
 # The `.def` conformance suite reads its corpus and the reference parser from
 # the source tree and needs no model or GPU: a quick, CPU-only test.
+# MoE staging-ring sizing policy (Round 33 Part 2a): env precedence, L3 sysfs
+# parsing, clamp/alignment and fallback. Header-only policy, CPU-only.
+add_executable(test_expert_stage_ring test_expert_stage_ring.cpp)
+target_link_libraries(test_expert_stage_ring PRIVATE sonicboom)
+boom_add_cpp_test(test_expert_stage_ring)
+
 add_executable(test_model_def test_model_def.cpp)
 target_link_libraries(test_model_def PRIVATE sonicboom)
 target_compile_definitions(test_model_def PRIVATE
