@@ -85,6 +85,27 @@ bool env_is(const char* name, const char* value) {
   return got != nullptr && std::strcmp(got, value) == 0;
 }
 
+// Cross-step LICM (Round 33 Part 3b-1): cache the step-invariant 4-axis RoPE
+// tables and the text refinement output across denoising forwards. Default on;
+// SONICBOOM_MOSS_LICM=0 (or off/false) disables both caches for A/B.
+bool licm_enabled() {
+  const char* env = std::getenv("SONICBOOM_MOSS_LICM");
+  if (env == nullptr || *env == '\0') return true;
+  return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+           std::strcmp(env, "false") == 0);
+}
+
+uint64_t text_hash(std::span<const float> text, int64_t text_len) {
+  uint64_t h = 1469598103934665603ull;
+  const auto* bytes = reinterpret_cast<const unsigned char*>(text.data());
+  const size_t n = size_t(text_len) * sizeof(float);
+  for (size_t i = 0; i < n; ++i) {
+    h ^= uint64_t(bytes[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
 // Convert a row range of a BF16 matrix to Q8_0. Row ranges are disjoint, so
 // conversion fans out across cores with no synchronization: this is the 15 s
 // single-threaded phase of the load.
@@ -170,6 +191,51 @@ struct CudaDiffusionTransformer::Impl {
   };
   DevBuf d_x, d_y, d_qkv, d_q, d_k, d_v, d_attn, d_proj, d_ug, d_act, d_tx,
       d_textin, d_hidden, d_out, d_mod, d_headmod, d_rcos, d_rsin;
+  const void* active_rcos = nullptr;
+  const void* active_rsin = nullptr;
+
+  // Step-invariant caches (Round 33 Part 3b-1). The RoPE tables live in the
+  // existing d_rcos/d_rsin scratch; the key and pointer identity say whether
+  // the resident copy still matches this forward. The text refinement cache
+  // keeps up to two device outputs (cond and uncond under CFG).
+  struct RopeCacheEntry {
+    bool valid = false;
+    int64_t h = 0, w = 0, text_len = 0;
+    void* rcos = nullptr;
+    void* rsin = nullptr;
+    size_t bytes = 0;
+  };
+  RopeCacheEntry rope_cache[2];
+  int rope_cache_next = 0;
+  void clear_rope_cache() {
+    for (RopeCacheEntry& e : rope_cache) {
+      cdit::device_free(e.rcos);
+      cdit::device_free(e.rsin);
+      e = RopeCacheEntry{};
+    }
+    rope_cache_next = 0;
+    active_rcos = nullptr;
+    active_rsin = nullptr;
+  }
+  struct TextCacheEntry {
+    bool valid = false;
+    uint64_t hash = 0;
+    int64_t text_len = 0;
+    int64_t rope_offset = 0;
+    void* data = nullptr;
+    size_t bytes = 0;
+  };
+  TextCacheEntry text_cache[2];
+  int text_cache_next = 0;
+
+  void clear_text_cache() {
+    for (TextCacheEntry& e : text_cache) {
+      cdit::device_free(e.data);
+      e = TextCacheEntry{};
+    }
+    text_cache_next = 0;
+  }
+
 
   // Device-resident weights hold ~5.4 GiB at Q8_0, which does not leave room
   // for the VAE decoder's peak at 512x512 on an 8 GiB part. decode() in the
@@ -206,6 +272,8 @@ struct CudaDiffusionTransformer::Impl {
                       &d_out, &d_mod, &d_headmod, &d_rcos, &d_rsin})
       b->release();
     cdit::sdpa_release_scratch();
+    clear_text_cache();
+    clear_rope_cache();
     weights_resident = false;
   }
 
@@ -818,7 +886,6 @@ struct CudaDiffusionTransformer::Impl {
 
   bool ensure_buffers(int64_t tokens, int64_t text_len) {
     const size_t d = size_t(cfg.dim), f = size_t(cfg.ffn_dim);
-    const size_t half = size_t(cfg.head_dim() / 2);
     const size_t tsz = size_t(tokens);
     return d_x.ensure(tsz * d * 4) && d_y.ensure(tsz * d * 4) &&
            d_qkv.ensure(tsz * 3 * d * 4) && d_q.ensure(tsz * d * 4) &&
@@ -830,8 +897,7 @@ struct CudaDiffusionTransformer::Impl {
            d_textin.ensure(size_t(text_len) * size_t(cfg.text_dim) * 4) &&
            d_hidden.ensure(tsz * size_t(cfg.latent_channels) * 4) &&
            d_out.ensure(tsz * size_t(cfg.latent_channels) * 4) &&
-           d_mod.ensure(6 * d * 4) && d_headmod.ensure(2 * d * 4) &&
-           d_rcos.ensure(tsz * half * 4) && d_rsin.ensure(tsz * half * 4);
+           d_mod.ensure(6 * d * 4) && d_headmod.ensure(2 * d * 4);
   }
 
   bool text_blocks(int64_t text_len, int64_t rope_offset) {
@@ -846,8 +912,8 @@ struct CudaDiffusionTransformer::Impl {
     float* q = static_cast<float*>(d_q.p);
     float* k = static_cast<float*>(d_k.p);
     float* v = static_cast<float*>(d_v.p);
-    const float* rcos = static_cast<const float*>(d_rcos.p) + rope_offset * (hd / 2);
-    const float* rsin = static_cast<const float*>(d_rsin.p) + rope_offset * (hd / 2);
+    const float* rcos = static_cast<const float*>(active_rcos) + rope_offset * (hd / 2);
+    const float* rsin = static_cast<const float*>(active_rsin) + rope_offset * (hd / 2);
     const long htotal = long(n) * heads;
     const long rtotal = long(n) * heads * (hd / 2);
     for (int b = 0; b < 2; ++b) {
@@ -919,8 +985,8 @@ struct CudaDiffusionTransformer::Impl {
     float* k = qkv + long(n) * d;
     float* vv = k + long(n) * d;
     const float* mod = static_cast<const float*>(d_mod.p);
-    const float* rcos = static_cast<const float*>(d_rcos.p);
-    const float* rsin = static_cast<const float*>(d_rsin.p);
+    const float* rcos = static_cast<const float*>(active_rcos);
+    const float* rsin = static_cast<const float*>(active_rsin);
     const long htotal = long(n) * heads;
     const long rtotal = long(n) * heads * (hd / 2);
 
@@ -1027,39 +1093,86 @@ struct CudaDiffusionTransformer::Impl {
     }
 
     // 4-axis half-split RoPE tables, host fp64 -> f32, as the reference.
+    // Step-invariant: the device copy is kept across forwards keyed by
+    // (height, width, text_len) and reused while the scratch pointers and
+    // their capacity are unchanged.
     const int64_t bands = hd / 8;
     const int64_t stride = hd / 2;
-    std::vector<float> rcos(size_t(tokens * stride)),
-        rsin(size_t(tokens * stride));
-    for (int64_t t = 0; t < tokens; ++t) {
-      double coord[4] = {0.0, 0.0, 0.0, 0.0};
-      if (t < hw) {
-        const int64_t ih = t / width, iw = t % width;
-        coord[1] = double(text_len);
-        coord[2] = double(ih) - double(height - 1) / 2.0;
-        coord[3] = double(iw) - double(width - 1) / 2.0;
+    const size_t rope_bytes = size_t(tokens * stride) * 4;
+    const bool licm = licm_enabled();
+    RopeCacheEntry* rope_hit = nullptr;
+    if (licm) {
+      for (RopeCacheEntry& e : rope_cache)
+        if (e.valid && e.h == height && e.w == width &&
+            e.text_len == text_len && e.bytes >= rope_bytes) {
+          rope_hit = &e;
+          break;
+        }
+    }
+    if (rope_hit == nullptr) {
+      RopeCacheEntry& e = rope_cache[rope_cache_next];
+      rope_cache_next ^= 1;
+      if (licm) {
+        if (e.bytes < rope_bytes || e.rcos == nullptr) {
+          cdit::device_free(e.rcos);
+          cdit::device_free(e.rsin);
+          e = RopeCacheEntry{};
+          e.rcos = cdit::device_alloc(rope_bytes);
+          e.rsin = cdit::device_alloc(rope_bytes);
+          if (e.rcos != nullptr && e.rsin != nullptr) e.bytes = rope_bytes;
+        }
+        if (e.rcos == nullptr || e.rsin == nullptr)
+          return fail("rope cache allocation");
       } else {
-        coord[1] = double(t - hw);
+        if (!d_rcos.ensure(rope_bytes) || !d_rsin.ensure(rope_bytes))
+          return fail("rope scratch allocation");
       }
-      for (int64_t axis = 0; axis < 4; ++axis) {
-        for (int64_t j = 0; j < bands; ++j) {
-          const double angle = coord[axis] * double(rope_bands[size_t(j)]);
-          rcos[size_t(t * stride + axis * bands + j)] = float(std::cos(angle));
-          rsin[size_t(t * stride + axis * bands + j)] = float(std::sin(angle));
+      std::vector<float> rcos(size_t(tokens * stride)),
+          rsin(size_t(tokens * stride));
+      for (int64_t t = 0; t < tokens; ++t) {
+        double coord[4] = {0.0, 0.0, 0.0, 0.0};
+        if (t < hw) {
+          const int64_t ih = t / width, iw = t % width;
+          coord[1] = double(text_len);
+          coord[2] = double(ih) - double(height - 1) / 2.0;
+          coord[3] = double(iw) - double(width - 1) / 2.0;
+        } else {
+          coord[1] = double(t - hw);
+        }
+        for (int64_t axis = 0; axis < 4; ++axis) {
+          for (int64_t j = 0; j < bands; ++j) {
+            const double angle = coord[axis] * double(rope_bands[size_t(j)]);
+            rcos[size_t(t * stride + axis * bands + j)] = float(std::cos(angle));
+            rsin[size_t(t * stride + axis * bands + j)] = float(std::sin(angle));
+          }
         }
       }
+      void* rp = licm ? e.rcos : d_rcos.p;
+      void* sp = licm ? e.rsin : d_rsin.p;
+      if (!cdit::upload(rp, rcos.data(), rcos.size() * 4) ||
+          !cdit::upload(sp, rsin.data(), rsin.size() * 4))
+        return fail("rope upload");
+      if (licm) {
+        e.valid = true;
+        e.h = height;
+        e.w = width;
+        e.text_len = text_len;
+        rope_hit = &e;
+      }
+      active_rcos = rp;
+      active_rsin = sp;
+    } else {
+      active_rcos = rope_hit->rcos;
+      active_rsin = rope_hit->rsin;
     }
     if (!cdit::upload(d_mod.p, mod_host.data(), mod_host.size() * 4) ||
-        !cdit::upload(d_headmod.p, headmod_host.data(), headmod_host.size() * 4) ||
-        !cdit::upload(d_rcos.p, rcos.data(), rcos.size() * 4) ||
-        !cdit::upload(d_rsin.p, rsin.data(), rsin.size() * 4) ||
-        !cdit::upload(d_hidden.p, hidden.data(), size_t(channels * hw) * 4) ||
-        !cdit::upload(d_textin.p, text.data(),
-                      size_t(text_len * cfg.text_dim) * 4))
+        !cdit::upload(d_headmod.p, headmod_host.data(),
+                      headmod_host.size() * 4) ||
+        !cdit::upload(d_hidden.p, hidden.data(), size_t(channels * hw) * 4))
       return fail("input upload");
 
     // Video tokens [hw, channels] -> y[0:hw] (a separate buffer: the matmul
-    // reads its input while writing x); text tokens into tx.
+    // reads its input while writing x).
     if (!cdit::video_to_tokens(static_cast<const float*>(d_hidden.p),
                                static_cast<float*>(d_y.p), int(channels), int(hw)))
       return fail("video embed transpose");
@@ -1068,15 +1181,57 @@ struct CudaDiffusionTransformer::Impl {
       return std::unexpected("video_embedder matmul failed");
     if (!add_bias(video_embedder, static_cast<float*>(d_x.p), int(hw)))
       return fail("video_embedder bias");
-    if (!mm(text_proj, static_cast<const float*>(d_textin.p),
-            static_cast<float*>(d_tx.p), int(text_len)))
-      return std::unexpected("text_embedder.proj matmul failed");
-    if (!add_bias(text_proj, static_cast<float*>(d_tx.p), int(text_len)))
-      return fail("text_embedder.proj bias");
-    if (!text_blocks(text_len, hw)) return fail("text blocks");
-    if (!cdit::copy_d2d(static_cast<float*>(d_x.p) + hw * dim, d_tx.p,
-                        size_t(text_len * dim) * 4))
-      return fail("text token copy");
+
+    // Text refinement (proj -> bias -> 2 text blocks) is step-invariant for a
+    // given conditioning and RoPE offset (the video token grid). Cache up to
+    // two device outputs keyed by (text hash, text_len, rope_offset).
+    const size_t text_bytes = size_t(text_len * dim) * 4;
+    const uint64_t t_hash = licm ? text_hash(text, text_len) : 0;
+    TextCacheEntry* hit = nullptr;
+    if (licm) {
+      for (TextCacheEntry& e : text_cache)
+        if (e.valid && e.hash == t_hash && e.text_len == text_len &&
+            e.rope_offset == hw && e.bytes == text_bytes) {
+          hit = &e;
+          break;
+        }
+    }
+    if (hit != nullptr) {
+      if (!cdit::copy_d2d(static_cast<float*>(d_x.p) + hw * dim, hit->data,
+                          text_bytes))
+        return fail("text token copy");
+    } else {
+      if (!cdit::upload(d_textin.p, text.data(),
+                        size_t(text_len * cfg.text_dim) * 4))
+        return fail("text input upload");
+      if (!mm(text_proj, static_cast<const float*>(d_textin.p),
+              static_cast<float*>(d_tx.p), int(text_len)))
+        return std::unexpected("text_embedder.proj matmul failed");
+      if (!add_bias(text_proj, static_cast<float*>(d_tx.p), int(text_len)))
+        return fail("text_embedder.proj bias");
+      if (!text_blocks(text_len, hw)) return fail("text blocks");
+      if (!cdit::copy_d2d(static_cast<float*>(d_x.p) + hw * dim, d_tx.p,
+                          text_bytes))
+        return fail("text token copy");
+      if (licm) {
+        TextCacheEntry& e = text_cache[text_cache_next];
+        text_cache_next ^= 1;
+        if (e.bytes != text_bytes) {
+          cdit::device_free(e.data);
+          e.data = cdit::device_alloc(text_bytes);
+          e.bytes = e.data != nullptr ? text_bytes : 0;
+        }
+        if (e.data != nullptr &&
+            cdit::copy_d2d(e.data, d_tx.p, text_bytes)) {
+          e.valid = true;
+          e.hash = t_hash;
+          e.text_len = text_len;
+          e.rope_offset = hw;
+        } else {
+          e.valid = false;
+        }
+      }
+    }
 
     for (int64_t l = 0; l < cfg.num_layers; ++l) {
       const bool skip =
@@ -1111,6 +1266,8 @@ struct CudaDiffusionTransformer::Impl {
   }
 
   ~Impl() {
+    clear_text_cache();
+    clear_rope_cache();
     for (Task& t : tasks) {
       if (t.dst->loaded) quant::cuda::unregister_weight_device(t.dst->tensor);
     }
