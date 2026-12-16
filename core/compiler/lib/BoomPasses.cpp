@@ -3834,6 +3834,169 @@ public:
   }
 };
 
+// ScheduleExpertOverlapPass (round 33, 2b-1): schedule the shared-expert chain
+// between the expert fetch and the routed experts. The emitter lays a MoE
+// layer out as
+//
+//   moe_route -> expert_fetch -> moe_experts -> shared expert chain -> add(moe, sg)
+//
+// where the shared-expert chain reads the layer's normalized input (not the
+// route, fetch or routed-experts results) and is pure forward arithmetic. The
+// fetch moves the routed experts asynchronously on the copy stream; leaving the
+// shared-expert chain after moe_experts makes it wait behind the compute
+// stream's experts node. Moving the chain between the fetch and moe_experts
+// lets it run while the fetch is in flight. The merge add keeps its operand
+// order and every moved node keeps its relative order and arithmetic, so the
+// plan is bit-identical with or without the pass.
+class ScheduleExpertOverlapPass
+    : public UnitPass<ScheduleExpertOverlapPass> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ScheduleExpertOverlapPass)
+
+  void runOnOperation() override {
+    const unit::Unit unit = unit::Unit::from(getOperation());
+    if (!unit) return signalPassFailure();
+    GraphEditor view(unit);
+    mlir::Block &body = view.body();
+
+    const std::string fetch_name =
+        std::string("boom.") + planner::op_kind_name(planner::OpKind::ExpertFetch);
+    const std::string route_name =
+        std::string("boom.") + planner::op_kind_name(planner::OpKind::MoeRoute);
+    const std::string experts_name =
+        std::string("boom.") + planner::op_kind_name(planner::OpKind::MoeExperts);
+    const std::string add_name =
+        std::string("boom.") + planner::op_kind_name(planner::OpKind::Add);
+
+    // The pass never moves a stateful, ordered or route-dependent node, and
+    // only moves pure forward compute. Ops with the memory-effect interfaces
+    // are classified by unit::removableWhenUnread; the explicit forward ops
+    // below carry no interface but are pure compute kernels.
+    auto pure_forward = [&](mlir::Operation *op) {
+      const llvm::StringRef name = op->getName().getStringRef();
+      if (name == "boom.expert_fetch" || name == "boom.moe_route" ||
+          name == "boom.moe_experts" || name == "boom.kv_append" ||
+          name == "boom.flash_attention" ||
+          name == "boom.flash_masked_attention" ||
+          name == "boom.gdn_scan" || name == "boom.async_weight_prefetch" ||
+          name == "boom.sync_prefetch" || name == "boom.sample_select" ||
+          name == "boom.sample" || name == "boom.argmax" ||
+          name == "boom.pos_inc" || name == "boom.stop_check" ||
+          name == "boom.steer")
+        return false;
+      if (unit::removableWhenUnread(op)) return true;
+      return name == "boom.quantize" ||
+             name == "boom.quantized_matmul" ||
+             name == "boom.quantized_matmul_q8" ||
+             name == "boom.matmul_q8_tc" ||
+             name == "boom.rms_norm_quantize" ||
+             name == "boom.gelu_mul_quantize" ||
+             name == "boom.silu_mul_quantize" ||
+             name == "boom.matvec_f32" ||
+             name == "boom.matvec_bf16" ||
+             name == "boom.scale_by" ||
+             name == "boom.add_bias" ||
+             name == "boom.scale" ||
+             name == "boom.cast_fp16" ||
+             name == "boom.fused_region";
+    };
+
+    auto node_layer = [](mlir::Operation *op) -> std::optional<int64_t> {
+      if (auto a = op->getAttrOfType<mlir::IntegerAttr>("layer"))
+        return a.getInt();
+      return std::nullopt;
+    };
+
+    // The experts nodes present when the pass starts. Moving the shared chain
+    // adds no experts node and leaves every expert node in the body.
+    llvm::SmallVector<mlir::Operation *> experts_ops;
+    for (mlir::Operation &node : body)
+      if (node.getName().getStringRef() == experts_name)
+        experts_ops.push_back(&node);
+
+    for (mlir::Operation *experts : experts_ops) {
+      const auto layer = node_layer(experts);
+      if (!layer) continue;
+
+      // The expert_fetch this experts node is ordered after: the token operand
+      // (the fetch result) names the fetch. Skip graphs without a fetch; the
+      // pass only schedules work around an actual movement.
+      mlir::Operation *fetch = nullptr;
+      for (mlir::Value operand : experts->getOperands()) {
+        mlir::Operation *def = operand.getDefiningOp();
+        if (!def || def->getName().getStringRef() != fetch_name) continue;
+        const auto fetch_layer = node_layer(def);
+        if (!fetch_layer || *fetch_layer != *layer) continue;
+        fetch = def;
+        break;
+      }
+      if (!fetch) continue;
+
+      // Positions in the current body order: an operand is available at the
+      // insertion point if its producer is a block argument, lies before the
+      // experts node, or is itself in the set being moved.
+      llvm::DenseMap<mlir::Operation *, int64_t> pos;
+      int64_t index = 0;
+      for (mlir::Operation &node : body) pos[&node] = index++;
+      if (!pos.count(experts) || !pos.count(fetch)) continue;
+      if (pos.lookup(fetch) > pos.lookup(experts)) continue;
+      const int64_t experts_pos = pos.lookup(experts);
+
+      // The merge Add: the first add after the experts node reading its
+      // result. Everything between the two is the candidate forward work.
+      mlir::Operation *merge = nullptr;
+      for (mlir::Operation *n = experts->getNextNode(); n;
+           n = n->getNextNode()) {
+        if (n->getName().getStringRef() != add_name) continue;
+        for (mlir::Value operand : n->getOperands())
+          if (operand.getDefiningOp() == experts) {
+            merge = n;
+            break;
+          }
+        if (merge) break;
+      }
+      if (!merge) continue;
+
+      llvm::DenseSet<mlir::Operation *> moved;
+      llvm::SmallVector<mlir::Operation *> to_move;
+      for (mlir::Operation *n = experts->getNextNode(); n && n != merge;
+           n = n->getNextNode()) {
+        if (!n->hasAttr("result_ids")) continue;
+        const llvm::StringRef name = n->getName().getStringRef();
+        if (name == route_name || name == fetch_name || name == experts_name)
+          continue;
+        if (!pure_forward(n)) continue;
+        bool available = true;
+        for (mlir::Value operand : n->getOperands()) {
+          mlir::Operation *def = operand.getDefiningOp();
+          if (!def) continue;  // block argument
+          const llvm::StringRef dname = def->getName().getStringRef();
+          if (dname == route_name || dname == fetch_name ||
+              dname == experts_name) {
+            available = false;
+            break;
+          }
+          auto it = pos.find(def);
+          if (it == pos.end() ||
+              (it->second > experts_pos && !moved.count(def))) {
+            available = false;
+            break;
+          }
+        }
+        if (!available) continue;
+        moved.insert(n);
+        to_move.push_back(n);
+      }
+
+      // Move in original relative order: each moveBefore inserts immediately
+      // before the experts node, so forward order preserves the chain's order.
+      for (mlir::Operation *n : to_move) n->moveBefore(experts);
+    }
+
+    view.commitTable();
+  }
+};
+
 //--- the per-pass disable switch --------------------------------------------
 
 // Ablation for one fusion at a time: the passes a run skips, named on the
@@ -3876,6 +4039,7 @@ struct DisabledPasses {
   bool prune_by_demand = false;
   bool dead_node_elimination = false;
   bool merge_expert_fetch = false;
+  bool schedule_expert_overlap = false;
   bool fuse_device_glue = false;
 };
 
@@ -3914,6 +4078,7 @@ constexpr PassName kPassNames[] = {
     {"PruneByDemandPass", &DisabledPasses::prune_by_demand},
     {"DeadNodeEliminationPass", &DisabledPasses::dead_node_elimination},
     {"MergeExpertFetchPass", &DisabledPasses::merge_expert_fetch},
+    {"ScheduleExpertOverlapPass", &DisabledPasses::schedule_expert_overlap},
     {"FuseDeviceGluePass", &DisabledPasses::fuse_device_glue},
 };
 
@@ -4030,6 +4195,10 @@ void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
     // assignment rather than as part of any fold.
     if (!off.merge_expert_fetch)
       pm.addPass(std::make_unique<MergeExpertFetchPass>());
+    // MoE overlap: the shared-expert chain is independent of the routed
+    // experts and runs while the fetch's movement is in flight.
+    if (!off.schedule_expert_overlap)
+      pm.addPass(std::make_unique<ScheduleExpertOverlapPass>());
     // Last: buffer assignment reads the final node set's uses and sizes.
     if (!off.buffer_reuse) pm.addPass(std::make_unique<BufferReusePass>());
     // VS1: the prefetch markers annotate the final node set's layer
@@ -4084,6 +4253,10 @@ void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
     // Transfer CSE: a chunk's fetches merged per layer (2e.1).
     if (!off.merge_expert_fetch)
       pm.addPass(std::make_unique<MergeExpertFetchPass>());
+    // MoE overlap: the shared-expert chain is independent of the routed
+    // experts and runs while the fetch's movement is in flight.
+    if (!off.schedule_expert_overlap)
+      pm.addPass(std::make_unique<ScheduleExpertOverlapPass>());
     // Last: buffer assignment reads the final node set's uses and sizes.
     if (!off.buffer_reuse) pm.addPass(std::make_unique<BufferReusePass>());
     if (!off.async_prefetch) pm.addPass(std::make_unique<AsyncPrefetchPass>());

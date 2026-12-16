@@ -439,6 +439,15 @@ target_link_libraries(test_boom_clo_pipeline PRIVATE sonicboom sonicboom_compile
                                                       MLIRAsmParser)
 boom_add_cpp_test(test_boom_clo_pipeline)
 
+# Round 33 Part 2b-1: ScheduleExpertOverlapPass moves the shared-expert chain
+# between ExpertFetch and MoeExperts, preserves merge-Add operand order, and
+# honours SONICBOOM_IR_PASS_DISABLE. Compiler-side, CPU-only.
+add_executable(test_schedule_expert_overlap test_schedule_expert_overlap.cpp)
+target_link_libraries(test_schedule_expert_overlap PRIVATE sonicboom
+                                                            sonicboom_compiler
+                                                            MLIRAsmParser)
+boom_add_cpp_test(test_schedule_expert_overlap)
+
 # Graph -> Boom IR -> graph smoke test on the six model/mode cases: the
 # emitter's graph comes back structurally identical (tensor table and every
 # node field, in order), and therefore with the same model fingerprint. The

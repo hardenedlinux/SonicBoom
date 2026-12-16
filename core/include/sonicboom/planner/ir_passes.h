@@ -36,6 +36,8 @@
 // SiluMulQuantizePass, BiasIntoGemvPass, ResidualAddIntoGemvPass,
 // FuseResidualEpiloguePass (decode) and
 // RmsNormMmqPass, GeluMulMmqPass, SiluMulMmqPass (prefill), and
+// MergeExpertFetchPass, ScheduleExpertOverlapPass (decode/verify/prefill),
+// FuseDeviceGluePass (forward/training),
 // PruneByDemandPass (the demand-driven pruning of the consumer resolution,
 // which runs before either phase) and DeadNodeEliminationPass (forward); a
 // phase that does not contain a named pass
@@ -47,6 +49,15 @@
 // is reported on stderr with the valid names and disables nothing — a typo must
 // not pass for an ablation. The switch is read in the pipeline itself, where the
 // passes and their names live (BoomPasses.cpp).
+//
+// ScheduleExpertOverlapPass (round 33) runs in decode, verify and prefill
+// after MergeExpertFetchPass and before BufferReusePass. For every per-layer
+// MoE group it moves the pure forward subgraph between MoeExperts and the
+// final merge Add(moe, sg) — the shared-expert chain — to between ExpertFetch
+// and MoeExperts, so the shared expert runs while the fetched routed experts
+// are still being made resident. The merge Add keeps its operand order and
+// every moved node keeps its relative order and arithmetic: the plan is
+// bit-identical with the pass off (SONICBOOM_IR_PASS_DISABLE=ScheduleExpertOverlapPass).
 //
 // A pass failure fails the plan: the IR is not lowered as if the phase had run,
 // because an unfused graph planned as though it were fused is a slower plan
