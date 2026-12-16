@@ -52,14 +52,6 @@ namespace sonicboom::moss {
 // True when a usable CUDA device is present.
 bool dit_cuda_available() noexcept;
 
-// The two CFG condition branches evaluated by one forward_cfg() call. `batched`
-// is true when both ran in one packed DiT pass (weights read once).
-struct DitCfgSample {
-  DitSample cond;
-  DitSample uncond;
-  bool batched = false;
-};
-
 class CudaDiffusionTransformer {
  public:
   static std::expected<std::unique_ptr<CudaDiffusionTransformer>, std::string>

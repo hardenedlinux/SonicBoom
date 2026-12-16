@@ -56,6 +56,14 @@ struct DitSample {
   std::vector<float> values;
 };
 
+// The two CFG condition branches evaluated by one forward_cfg() call. `batched`
+// is true when both ran in one packed DiT pass (weights read once).
+struct DitCfgSample {
+  DitSample cond;
+  DitSample uncond;
+  bool batched = false;
+};
+
 // Optional intermediate dumps for the S3 numerics gate.
 struct DitDebug {
   std::vector<float> residual_after_first_block;  // [L][dim], L = h*w + text
