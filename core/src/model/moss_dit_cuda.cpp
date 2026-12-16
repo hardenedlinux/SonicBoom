@@ -28,9 +28,15 @@
 #include <sonicboom/quant/quantized_tensor.h>
 #include <sonicboom/safetensors/reader.h>
 
+#include <sonicboom/planner/device_glue.h>
+#include <sonicboom/planner/graph.h>
+#include <sonicboom/planner/op_kind.h>
+
+#include "../quant/cuda_resident.h"
 #include "../quant/legacy_quants_q5_0_q8_0.h"
 #include "../safetensors/json.h"
 #include "moss_dit_kernels.h"
+#include "moss_dit_plan.h"
 #include "weight_cache.h"
 
 #include <fcntl.h>
@@ -49,6 +55,7 @@
 #include <optional>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 // The cache lives in its own internal namespace; this TU reaches it by the
@@ -129,6 +136,96 @@ unsigned convert_threads() {
   const unsigned hw = std::thread::hardware_concurrency();
   return std::clamp(hw == 0 ? 1u : hw, 1u, 8u);
 }
+
+// Boom IR / CLO lowering for the DiT (Round 33 Part 3b-2). Default on;
+// SONICBOOM_MOSS_CLO=0 (or off/false) forces the hand-written C++ loop for
+// A/B and numeric comparison.
+bool clo_enabled() {
+  const char* env = std::getenv("SONICBOOM_MOSS_CLO");
+  if (env == nullptr || *env == '\0') return true;
+  return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+           std::strcmp(env, "false") == 0);
+}
+
+bool node_attr_int(const planner::GraphNodeDesc& n, const char* name,
+                   int64_t* out) {
+  for (const sx::Attribute& a : n.attributes)
+    if (a.name == name) {
+      if (const auto* v = std::get_if<int64_t>(&a.value)) {
+        *out = *v;
+        return true;
+      }
+      return false;
+    }
+  return false;
+}
+
+bool node_attr_double(const planner::GraphNodeDesc& n, const char* name,
+                      double* out) {
+  for (const sx::Attribute& a : n.attributes)
+    if (a.name == name) {
+      if (const auto* v = std::get_if<double>(&a.value)) {
+        *out = *v;
+        return true;
+      }
+      if (const auto* v = std::get_if<int64_t>(&a.value)) {
+        *out = double(*v);
+        return true;
+      }
+      return false;
+    }
+  return false;
+}
+
+std::string node_attr_string(const planner::GraphNodeDesc& n, const char* name) {
+  for (const sx::Attribute& a : n.attributes)
+    if (a.name == name) {
+      if (const auto* v = std::get_if<std::string>(&a.value)) return *v;
+      return {};
+    }
+  return {};
+}
+
+uint64_t shape_elements(const std::vector<int64_t>& shape) {
+  uint64_t n = 1;
+  for (int64_t d : shape) n *= uint64_t(d > 0 ? d : 0);
+  return n;
+}
+
+// One operand / result slot of a compiled DiT CLO node.
+enum class CloKind {
+  Buffer, X, Rcos, Rsin, Norm1, Norm2, Qn, Kn,
+  Shift1, Scale1, Gate1, Shift2, Scale2, Gate2,
+  FinalNorm, HeadShift, HeadScale,
+};
+
+struct CloLoc {
+  CloKind kind = CloKind::Buffer;
+  int64_t layer = -1;
+  int cls = -1;
+};
+
+struct CloOutMeta {
+  std::vector<int64_t> shape;
+  uint64_t elements = 0;
+};
+
+struct CloNode {
+  planner::OpKind op = planner::OpKind::Add;
+  std::vector<CloLoc> ins;
+  std::vector<CloLoc> outs;
+  std::vector<uint64_t> in_elements;
+  std::vector<CloOutMeta> out_meta;
+  std::string region;
+  std::string weight;
+  int64_t layer = -1;
+  int64_t heads = 0;
+  int64_t head_dim = 0;
+  int64_t ffn = 0;
+  double eps = 0.0;
+  double scale = 0.0;
+  bool mmq_q8 = false;
+};
 
 }  // namespace
 
@@ -236,7 +333,6 @@ struct CudaDiffusionTransformer::Impl {
     text_cache_next = 0;
   }
 
-
   // Device-resident weights hold ~5.4 GiB at Q8_0, which does not leave room
   // for the VAE decoder's peak at 512x512 on an 8 GiB part. decode() in the
   // pipeline calls release_device() first; the next forward re-uploads from the
@@ -259,7 +355,497 @@ struct CudaDiffusionTransformer::Impl {
     return true;
   }
 
+  // --- Boom IR / CLO executor state (Round 33 Part 3b-2) --------------------
+  struct CloState {
+    bool built = false;
+    int64_t h = 0, w = 0, text_len = 0;
+    std::vector<int64_t> skips;
+    // Per-slot layout inside the shared CLO activation arena. Only one slot
+    // executes at a time, so the arena storage is reused across slots; each
+    // slot keeps its own class offsets/sizes because CFG's two text lengths
+    // have different activation shapes.
+    std::vector<size_t> class_offsets;
+    std::vector<size_t> class_sizes;
+    std::vector<CloNode> nodes;
+    int output_class = -1;
+    DitPlanStats stats;
+  };
+  // Up to two graphs, keyed by geometry and text length: CFG alternates the
+  // positive and negative conditioning lengths within a sampling step, so a
+  // single slot rebuilds and reallocates every forward.
+  CloState clo_slots[2];
+  int clo_next = 0;
+  void* clo_arena = nullptr;
+  size_t clo_arena_bytes = 0;
+
+  static void clo_release_slot(CloState& st) { st = CloState{}; }
+  void clo_release() {
+    for (CloState& st : clo_slots) clo_release_slot(st);
+    cdit::device_free(clo_arena);
+    clo_arena = nullptr;
+    clo_arena_bytes = 0;
+    clo_next = 0;
+  }
+  void* clo_buf_ptr(const CloState& clo, int cls) const {
+    if (clo_arena == nullptr || cls < 0 ||
+        size_t(cls) >= clo.class_offsets.size())
+      return nullptr;
+    return static_cast<std::byte*>(clo_arena) + clo.class_offsets[size_t(cls)];
+  }
+
+  std::expected<void, std::string> clo_build(
+      CloState& clo, int64_t height, int64_t width, int64_t text_len,
+      const std::vector<int64_t>& skip_layers) {
+    clo_release_slot(clo);
+    std::vector<int64_t> skips;
+    for (int64_t l : skip_layers)
+      if (l >= 0 && l < cfg.num_layers &&
+          std::find(skips.begin(), skips.end(), l) == skips.end())
+        skips.push_back(l);
+    std::sort(skips.begin(), skips.end());
+
+    DitPlanConfig pc;
+    pc.dim = cfg.dim;
+    pc.ffn_dim = cfg.ffn_dim;
+    pc.num_heads = cfg.num_heads;
+    pc.head_dim = cfg.head_dim();
+    pc.num_layers = cfg.num_layers;
+    pc.latent_channels = cfg.latent_channels;
+    pc.eps = double(kRmsEps);
+    DitPlanStats stats;
+    auto plan = build_moss_dit_plan(pc, height, width, text_len, skips, &stats);
+    if (!plan) return std::unexpected("MOSS CLO plan: " + plan.error());
+    const planner::Graph& g = *plan;
+
+    // Assign result buffer classes (same integer as BufferReusePass's buf
+    // attributes; when the pass is disabled each result gets its own class).
+    std::unordered_map<uint32_t, int64_t> cls_of;
+    int64_t max_cls = -1;
+    auto attr_cls = [&](const planner::GraphNodeDesc& n, size_t r,
+                        int64_t* out) {
+      const std::string name = r == 0 ? "buf" : "buf_" + std::to_string(r);
+      return node_attr_int(n, name.c_str(), out) && *out >= 0;
+    };
+    for (const auto& n : g.nodes)
+      for (size_t r = 0; r < n.outputs.size(); ++r) {
+        int64_t c = -1;
+        if (attr_cls(n, r, &c)) max_cls = std::max(max_cls, c);
+      }
+    int64_t next_cls = max_cls + 1;
+    for (const auto& n : g.nodes)
+      for (size_t r = 0; r < n.outputs.size(); ++r) {
+        int64_t c = -1;
+        if (!attr_cls(n, r, &c)) c = next_cls++;
+        cls_of[n.outputs[r].value] = c;
+      }
+
+    std::vector<size_t> class_sizes(size_t(next_cls), 0);
+    auto grow_class = [&](int64_t c, size_t bytes) {
+      if (c < 0) return;
+      if (size_t(c) >= class_sizes.size()) class_sizes.resize(size_t(c) + 1, 0);
+      class_sizes[size_t(c)] = std::max(class_sizes[size_t(c)], bytes);
+    };
+
+    // Bind graph inputs by name to the current Impl device buffers.
+    std::unordered_map<uint32_t, CloLoc> loc_of;
+    for (const planner::TensorId id : g.inputs) {
+      const planner::TensorDesc* td = g.find_tensor(id);
+      if (!td) return std::unexpected("MOSS CLO plan: missing input tensor");
+      const std::string& name = td->name;
+      CloLoc loc;
+      auto layer_norm = [&](const char* suffix, CloKind k) -> bool {
+        if (name == suffix) {
+          loc.kind = k;
+          return true;
+        }
+        if (name.size() > 2 && name[0] == 'l') {
+          size_t pos = 1;
+          int64_t l = 0;
+          bool digits = false;
+          while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+            l = l * 10 + (name[pos] - '0');
+            digits = true;
+            ++pos;
+          }
+          if (digits && pos < name.size() && name[pos] == '.' &&
+              name.compare(pos + 1, std::string::npos, suffix) == 0) {
+            loc.kind = k;
+            loc.layer = l;
+            return true;
+          }
+        }
+        return false;
+      };
+      bool ok = false;
+      auto named = [&](const char* n, CloKind k) {
+        if (name == n) {
+          loc.kind = k;
+          return true;
+        }
+        return false;
+      };
+      ok = named("x", CloKind::X) || named("rcos", CloKind::Rcos) ||
+           named("rsin", CloKind::Rsin) || named("final_norm", CloKind::FinalNorm) ||
+           named("head_shift", CloKind::HeadShift) ||
+           named("head_scale", CloKind::HeadScale) ||
+           layer_norm("norm1", CloKind::Norm1) ||
+           layer_norm("scale1", CloKind::Scale1) ||
+           layer_norm("shift1", CloKind::Shift1) ||
+           layer_norm("qn", CloKind::Qn) ||
+           layer_norm("kn", CloKind::Kn) ||
+           layer_norm("gate1", CloKind::Gate1) ||
+           layer_norm("norm2", CloKind::Norm2) ||
+           layer_norm("scale2", CloKind::Scale2) ||
+           layer_norm("shift2", CloKind::Shift2) ||
+           layer_norm("gate2", CloKind::Gate2);
+      if (!ok)
+        return std::unexpected("MOSS CLO plan: unbindable input '" + name + "'");
+      loc_of[id.value] = loc;
+    }
+
+    // Build compiled nodes in graph order, resolving operand locations and
+    // sizing classes (a Quantize output carries the mmq packed byte count).
+    std::unordered_map<uint32_t, bool> q8_mmq;
+    CloNode cn;
+    std::vector<CloNode> nodes;
+    for (const auto& n : g.nodes) {
+      cn = CloNode{};
+      cn.op = n.op;
+      cn.region = node_attr_string(n, "fused_region");
+      cn.weight = node_attr_string(n, "weight");
+      int64_t iv = 0;
+      if (node_attr_int(n, "layer", &iv)) cn.layer = iv;
+      if (node_attr_int(n, "heads", &iv)) cn.heads = iv;
+      if (node_attr_int(n, "head_dim", &iv)) cn.head_dim = iv;
+      if (node_attr_int(n, "ffn", &iv)) cn.ffn = iv;
+      double dv = 0.0;
+      if (node_attr_double(n, "eps", &dv)) cn.eps = dv;
+      if (node_attr_double(n, "scale", &dv)) cn.scale = dv;
+
+      for (const planner::TensorId id : n.inputs) {
+        auto it = loc_of.find(id.value);
+        if (it == loc_of.end())
+          return std::unexpected("MOSS CLO plan: operand not bound");
+        cn.ins.push_back(it->second);
+        const planner::TensorDesc* td = g.find_tensor(id);
+        cn.in_elements.push_back(td ? shape_elements(td->shape) : 0);
+      }
+      for (size_t r = 0; r < n.outputs.size(); ++r) {
+        const planner::TensorId id = n.outputs[r];
+        CloLoc loc;
+        loc.kind = CloKind::Buffer;
+        auto ci = cls_of.find(id.value);
+        if (ci == cls_of.end())
+          return std::unexpected("MOSS CLO plan: result has no class");
+        loc.cls = int(ci->second);
+        cn.outs.push_back(loc);
+        loc_of[id.value] = loc;
+        const planner::TensorDesc* td = g.find_tensor(id);
+        if (!td) return std::unexpected("MOSS CLO plan: missing result tensor");
+        CloOutMeta m;
+        m.shape = td->shape;
+        m.elements = shape_elements(td->shape);
+        cn.out_meta.push_back(m);
+      }
+
+      if (n.op == planner::OpKind::Quantize && !cn.out_meta.empty()) {
+        const auto& sh = cn.out_meta[0].shape;
+        const int64_t dim = sh.empty() ? 0 : sh.back();
+        const uint64_t nrows = dim > 0 ? cn.out_meta[0].elements / uint64_t(dim) : 0;
+        cn.mmq_q8 = dim > 0 && dim % 128 == 0 && nrows > 0;
+        q8_mmq[n.outputs[0].value] = cn.mmq_q8;
+      } else if (n.op == planner::OpKind::QuantizedMatmulQ8 && !n.inputs.empty()) {
+        auto q = q8_mmq.find(n.inputs[0].value);
+        cn.mmq_q8 = q != q8_mmq.end() && q->second;
+      }
+
+      for (size_t r = 0; r < n.outputs.size(); ++r) {
+        const planner::TensorDesc* td = g.find_tensor(n.outputs[r]);
+        size_t bytes = td ? size_t(td->size_bytes) : 0;
+        if (n.op == planner::OpKind::Quantize && cn.mmq_q8 && r == 0) {
+          const int64_t dim = cn.out_meta[0].shape.back();
+          const uint64_t nrows = cn.out_meta[0].elements / uint64_t(dim);
+          const int64_t planes0 = dim / 128;
+          const int64_t planes = planes0 + (planes0 & 1);
+          // mmq_q8_blocks: padded planes + J_max (128) tail guard blocks.
+          bytes = size_t((uint64_t(planes) * nrows + 128) * 144);
+        }
+        grow_class(cls_of[n.outputs[r].value], bytes);
+      }
+      nodes.push_back(cn);
+    }
+
+    std::vector<size_t> class_offsets(class_sizes.size(), 0);
+    size_t arena_need = 0;
+    for (size_t i = 0; i < class_sizes.size(); ++i) {
+      if (class_sizes[i] == 0) continue;
+      arena_need = (arena_need + 255) & ~size_t(255);
+      class_offsets[i] = arena_need;
+      arena_need += class_sizes[i];
+    }
+    if (arena_need == 0)
+      return std::unexpected("MOSS CLO plan: no activation buffers");
+    if (clo_arena == nullptr || arena_need > clo_arena_bytes) {
+      // Grow-only: an existing slot's offsets remain valid in the larger
+      // arena. Free before allocating so the peak stays at one arena.
+      for (CloState& st : clo_slots) st.built = false;
+      cdit::device_free(clo_arena);
+      clo_arena = nullptr;
+      clo_arena_bytes = 0;
+      void* p = cdit::device_alloc(arena_need);
+      if (p == nullptr)
+        return std::unexpected("MOSS CLO buffer allocation failed (" +
+                               std::to_string(arena_need) + " bytes)");
+      clo_arena = p;
+      clo_arena_bytes = arena_need;
+    }
+    clo.class_offsets = std::move(class_offsets);
+    clo.class_sizes = std::move(class_sizes);
+    if (g.outputs.empty())
+      return std::unexpected("MOSS CLO plan: graph has no output");
+    auto oit = cls_of.find(g.outputs[0].value);
+    if (oit == cls_of.end())
+      return std::unexpected("MOSS CLO plan: output has no class");
+    clo.output_class = int(oit->second);
+    clo.nodes = std::move(nodes);
+    clo.stats = stats;
+    clo.h = height;
+    clo.w = width;
+    clo.text_len = text_len;
+    clo.skips = std::move(skips);
+    clo.built = true;
+    std::fprintf(stderr,
+                 "[moss.clo] plan h=%lld w=%lld text=%lld layers=%lld "
+                 "ir_nodes=%lld fused=%lld quantize=%lld q8mm=%lld "
+                 "mm=%lld buffer_classes=%lld act_bytes=%llu buf_bytes=%llu\n",
+                 (long long)height, (long long)width, (long long)text_len,
+                 (long long)stats.layers, (long long)stats.ir_nodes,
+                 (long long)stats.fused_regions,
+                 (long long)stats.quantize_nodes,
+                 (long long)stats.quantized_matmul_q8,
+                 (long long)stats.quantized_matmul,
+                 (long long)stats.buffer_classes,
+                 (unsigned long long)stats.activation_bytes,
+                 (unsigned long long)stats.buffer_class_bytes);
+    return {};
+  }
+
+  const QMat* clo_weight(const CloNode& n) const {
+    if (n.layer < 0 || size_t(n.layer) >= layers.size()) {
+      if (n.weight == "final_linear") return &final_linear;
+      return nullptr;
+    }
+    const VideoLayer& v = layers[size_t(n.layer)];
+    if (n.weight == "q") return &v.q;
+    if (n.weight == "k") return &v.k;
+    if (n.weight == "v") return &v.v;
+    if (n.weight == "o") return &v.o;
+    if (n.weight == "ffn_up_gate") return &v.ffn_up_gate;
+    if (n.weight == "ffn_down") return &v.ffn_down;
+    return nullptr;
+  }
+
+  void* clo_ptr(CloState& clo, const CloLoc& loc) {
+    const int64_t dim = cfg.dim;
+    switch (loc.kind) {
+      case CloKind::Buffer: return clo_buf_ptr(clo, loc.cls);
+      case CloKind::X: return d_x.p;
+      case CloKind::Rcos: return const_cast<void*>(active_rcos);
+      case CloKind::Rsin: return const_cast<void*>(active_rsin);
+      case CloKind::FinalNorm: return d_final_norm;
+      case CloKind::HeadShift: return d_headmod.p;
+      case CloKind::HeadScale:
+        return static_cast<float*>(d_headmod.p) + dim;
+      case CloKind::Norm1:
+        return layers[size_t(loc.layer)].d_norm1;
+      case CloKind::Norm2:
+        return layers[size_t(loc.layer)].d_norm2;
+      case CloKind::Qn: return layers[size_t(loc.layer)].d_qn;
+      case CloKind::Kn: return layers[size_t(loc.layer)].d_kn;
+      case CloKind::Shift1:
+        return static_cast<float*>(d_mod.p) + 0 * dim;
+      case CloKind::Scale1:
+        return static_cast<float*>(d_mod.p) + 1 * dim;
+      case CloKind::Gate1:
+        return static_cast<float*>(d_mod.p) + 2 * dim;
+      case CloKind::Shift2:
+        return static_cast<float*>(d_mod.p) + 3 * dim;
+      case CloKind::Scale2:
+        return static_cast<float*>(d_mod.p) + 4 * dim;
+      case CloKind::Gate2:
+        return static_cast<float*>(d_mod.p) + 5 * dim;
+    }
+    return nullptr;
+  }
+
+  std::expected<void, std::string> clo_forward(CloState& clo,
+                                               int64_t tokens) {
+    using planner::OpKind;
+    using namespace planner::device_glue;
+    for (const CloNode& node : clo.nodes) {
+      void* in[8] = {};
+      void* out[2] = {};
+      if (node.ins.size() > 8 || node.outs.size() > 2)
+        return std::unexpected("MOSS CLO: too many operands/results");
+      for (size_t i = 0; i < node.ins.size(); ++i) in[i] = clo_ptr(clo, node.ins[i]);
+      for (size_t i = 0; i < node.outs.size(); ++i) out[i] = clo_ptr(clo, node.outs[i]);
+      const float* f0 = static_cast<const float*>(in[0]);
+      const float* f1 = node.ins.size() > 1 ? static_cast<const float*>(in[1]) : nullptr;
+      float* o0 = static_cast<float*>(out[0]);
+      bool ok = false;
+      switch (node.op) {
+        case OpKind::Quantize: {
+          const auto& sh = node.out_meta[0].shape;
+          const int64_t dim = sh.empty() ? 0 : sh.back();
+          const int64_t n = dim > 0 ? int64_t(node.out_meta[0].elements / uint64_t(dim)) : 0;
+          if (dim <= 0 || n <= 0) return std::unexpected("MOSS CLO: bad quantize shape");
+          if (node.mmq_q8) {
+            ok = quant::cuda::quantize_mmq_q8_1_dev(
+                f0, static_cast<quant::cuda::BlockQ8_1Mmq*>(out[0]),
+                int(dim), int(n), quant::cuda::MmqDsD4);
+          } else {
+            const uint64_t blocks = node.out_meta[0].elements / 32;
+            if (node.out_meta[0].elements % 32 != 0) return std::unexpected("MOSS CLO: quantize width not multiple of 32");
+            ok = quant::cuda::quantize_q8_1_dev(
+                f0, static_cast<quant::cuda::BlockQ8_1*>(out[0]), int(blocks));
+          }
+          break;
+        }
+        case OpKind::QuantizedMatmulQ8: {
+          const QMat* w = clo_weight(node);
+          if (!w) return std::unexpected("MOSS CLO: unknown weight '" + node.weight + "'");
+          const int64_t n = w->rows ? int64_t(node.out_meta[0].elements / w->rows) : 0;
+          if (n <= 0) return std::unexpected("MOSS CLO: bad q8 matmul shape");
+          if (node.mmq_q8) {
+            ok = quant::cuda::matmul_mmq_q8_dev(
+                w->tensor, static_cast<const quant::cuda::BlockQ8_1Mmq*>(in[0]),
+                o0, int(n));
+          } else {
+            ok = quant::cuda::gemv_q8_1_batched_dev(
+                w->tensor, static_cast<const quant::cuda::BlockQ8_1*>(in[0]),
+                o0, int(n));
+          }
+          break;
+        }
+        case OpKind::QuantizedMatmul: {
+          const QMat* w = clo_weight(node);
+          if (!w) return std::unexpected("MOSS CLO: unknown weight '" + node.weight + "'");
+          const int64_t n = w->rows ? int64_t(node.out_meta[0].elements / w->rows) : 0;
+          if (n <= 0) return std::unexpected("MOSS CLO: bad matmul shape");
+          ok = mm(*w, f0, o0, int(n));
+          break;
+        }
+        case OpKind::RmsNorm: {
+          const int64_t dim = node.out_meta[0].shape.back();
+          const int64_t rows = int64_t(node.out_meta[0].elements / uint64_t(dim));
+          ok = cdit::rms_norm_rows(f0, f1, float(node.eps), o0, int(dim),
+                                   long(rows));
+          break;
+        }
+        case OpKind::RmsNormHeads: {
+          const int64_t hd = node.head_dim > 0 ? node.head_dim : cfg.head_dim();
+          const int64_t rows_heads = int64_t(node.out_meta[0].elements / uint64_t(hd));
+          if (out[0] != in[0]) {
+            if (!cdit::copy_d2d(out[0], in[0], node.out_meta[0].elements * 4))
+              return fail("MOSS CLO rms_norm_heads copy");
+          }
+          ok = cdit::rms_norm_heads(o0, f1, float(node.eps), int(hd),
+                                    long(rows_heads));
+          break;
+        }
+        case OpKind::Rope: {
+          const int64_t heads = node.heads;
+          const int64_t hd = node.head_dim;
+          if (out[0] != in[0]) {
+            if (!cdit::copy_d2d(out[0], in[0], node.out_meta[0].elements * 4))
+              return fail("MOSS CLO rope copy");
+          }
+          const int64_t total = int64_t(node.out_meta[0].elements / 2);
+          ok = cdit::rope_table(o0, static_cast<const float*>(in[1]),
+                                static_cast<const float*>(in[2]), int(heads),
+                                int(hd), long(total));
+          break;
+        }
+        case OpKind::Mul:
+        case OpKind::Add: {
+          const uint64_t total = node.out_meta[0].elements;
+          const float* x = f0;
+          const float* b = f1;
+          uint64_t width = total;
+          if (node.in_elements.size() == 2) {
+            const uint64_t e0 = node.in_elements[0], e1 = node.in_elements[1];
+            if (e0 == total && e1 != total) {
+              width = e1;
+            } else if (e1 == total && e0 != total) {
+              x = f1;
+              b = f0;
+              width = e0;
+            }
+          }
+          if (width == 0) return std::unexpected("MOSS CLO: bad broadcast width");
+          if (node.op == OpKind::Mul)
+            ok = cdit::mul_broadcast(x, b, o0, int(width), long(total));
+          else
+            ok = cdit::add_broadcast(x, b, o0, int(width), long(total));
+          break;
+        }
+        case OpKind::FusedRegion: {
+          const int64_t elems = int64_t(node.out_meta[0].elements);
+          const int64_t dim = node.out_meta[0].shape.back();
+          if (node.region == kRmsModulate) {
+            const int64_t rows = elems / dim;
+            ok = cdit::rms_modulate(
+                f0, f1, float(node.eps),
+                static_cast<const float*>(in[3]),
+                static_cast<const float*>(in[2]), o0, int(dim), long(rows));
+          } else if (node.region == kGatedAddRmsModulate) {
+            const int64_t rows = elems / dim;
+            ok = cdit::gated_add_rms_modulate(
+                f0, f1, static_cast<const float*>(in[2]),
+                static_cast<const float*>(in[3]), float(node.eps),
+                static_cast<const float*>(in[5]),
+                static_cast<const float*>(in[4]), o0,
+                static_cast<float*>(out[1]), int(dim), long(rows));
+          } else if (node.region == kRmsRope) {
+            const int64_t tokens_n =
+                node.heads * node.head_dim > 0
+                    ? elems / (node.heads * node.head_dim)
+                    : 0;
+            ok = cdit::rms_rope(
+                f0, f1, static_cast<const float*>(in[2]),
+                static_cast<const float*>(in[3]), float(node.eps), o0,
+                int(node.heads), int(node.head_dim), long(tokens_n));
+          } else if (node.region == kMossSdpa) {
+            const int64_t tokens_n =
+                tokens > 0 ? node.out_meta[0].shape[0] : 0;
+            ok = cdit::sdpa_full(
+                f0, f1, static_cast<const float*>(in[2]), int(tokens_n),
+                int(node.heads), int(node.head_dim), float(node.scale), o0);
+          } else if (node.region == kMossSituGlu) {
+            ok = cdit::situ_glu_fused(f0, o0, int(node.ffn), long(elems));
+          } else if (node.region == kMossGatedAdd) {
+            ok = cdit::gated_add_out(
+                f0, f1, static_cast<const float*>(in[2]), o0, int(dim),
+                long(elems));
+          } else {
+            return std::unexpected("MOSS CLO: unknown fused_region '" +
+                                   node.region + "'");
+          }
+          break;
+        }
+        default:
+          return std::unexpected(std::string("MOSS CLO: unsupported op ") +
+                                 planner::op_kind_name(node.op));
+      }
+      if (!ok)
+        return fail(("MOSS CLO op " + std::string(planner::op_kind_name(node.op)) +
+                     " failed").c_str());
+    }
+    return {};
+  }
+
   void release_device() {
+    clo_release();
     if (!weights_resident) return;
     for (Task& t : tasks) {
       if (t.dst->loaded) {
@@ -884,9 +1470,27 @@ struct CudaDiffusionTransformer::Impl {
                           long(rows) * long(w.rows));
   }
 
-  bool ensure_buffers(int64_t tokens, int64_t text_len) {
+  bool ensure_buffers(int64_t tokens, int64_t text_len, int64_t hw) {
     const size_t d = size_t(cfg.dim), f = size_t(cfg.ffn_dim);
     const size_t tsz = size_t(tokens);
+    if (clo_enabled()) {
+      // The CLO graph owns the DiT block activations through BufferReusePass;
+      // only the hand-written text refinement path, the input/embedding
+      // handoff and the small modulation buffers stay outside the plan.
+      const size_t tl = size_t(text_len);
+      const size_t ch = size_t(cfg.latent_channels);
+      const size_t hws = size_t(hw);
+      const size_t y_floats = std::max(hws * ch, tl * d);
+      return d_x.ensure(tsz * d * 4) && d_y.ensure(y_floats * 4) &&
+             d_qkv.ensure(tl * 3 * d * 4) && d_q.ensure(tl * d * 4) &&
+             d_k.ensure(tl * d * 4) && d_v.ensure(tl * d * 4) &&
+             d_attn.ensure(tl * d * 4) && d_proj.ensure(tl * d * 4) &&
+             d_ug.ensure(tl * 2 * f * 4) && d_act.ensure(tl * f * 4) &&
+             d_tx.ensure(tl * d * 4) &&
+             d_textin.ensure(tl * size_t(cfg.text_dim) * 4) &&
+             d_hidden.ensure(hws * ch * 4) &&
+             d_mod.ensure(6 * d * 4) && d_headmod.ensure(2 * d * 4);
+    }
     return d_x.ensure(tsz * d * 4) && d_y.ensure(tsz * d * 4) &&
            d_qkv.ensure(tsz * 3 * d * 4) && d_q.ensure(tsz * d * 4) &&
            d_k.ensure(tsz * d * 4) && d_v.ensure(tsz * d * 4) &&
@@ -1049,7 +1653,7 @@ struct CudaDiffusionTransformer::Impl {
         return std::unexpected("forward: skip_layers out of range");
     }
     if (auto r = ensure_resident(); !r) return std::unexpected(r.error());
-    if (!ensure_buffers(tokens, text_len))
+    if (!ensure_buffers(tokens, text_len, hw))
       return fail("device scratch allocation");
 
     // Time embedding: fp64 sinusoid, f32 MLP (Linear -> SiLU -> Linear), all on
@@ -1233,6 +1837,47 @@ struct CudaDiffusionTransformer::Impl {
       }
     }
 
+    if (clo_enabled()) {
+      std::vector<int64_t> skips;
+      for (int64_t l : skip_layers)
+        if (l >= 0 && l < cfg.num_layers &&
+            std::find(skips.begin(), skips.end(), l) == skips.end())
+          skips.push_back(l);
+      std::sort(skips.begin(), skips.end());
+      int slot = -1;
+      for (int i = 0; i < 2; ++i) {
+        CloState& c = clo_slots[i];
+        if (c.built && c.h == height && c.w == width &&
+            c.text_len == text_len && c.skips == skips) {
+          slot = i;
+          break;
+        }
+      }
+      if (slot < 0) {
+        slot = clo_next;
+        clo_next ^= 1;
+        if (auto r = clo_build(clo_slots[slot], height, width, text_len, skips);
+            !r)
+          return std::unexpected(r.error());
+      }
+      CloState& clo = clo_slots[slot];
+      if (auto r = clo_forward(clo, tokens); !r)
+        return std::unexpected(r.error());
+      DitSample sample;
+      sample.height = height;
+      sample.width = width;
+      sample.values.resize(size_t(channels * hw));
+      if (!cdit::tokens_to_video(
+              static_cast<const float*>(
+                  clo_buf_ptr(clo, clo.output_class)),
+              static_cast<float*>(d_hidden.p), int(channels), int(hw)))
+        return fail("latent transpose");
+      if (!cdit::download(sample.values.data(), d_hidden.p,
+                          sample.values.size() * 4))
+        return fail("latent download");
+      return sample;
+    }
+
     for (int64_t l = 0; l < cfg.num_layers; ++l) {
       const bool skip =
           std::find(skip_layers.begin(), skip_layers.end(), l) != skip_layers.end();
@@ -1266,6 +1911,7 @@ struct CudaDiffusionTransformer::Impl {
   }
 
   ~Impl() {
+    clo_release();
     clear_text_cache();
     clear_rope_cache();
     for (Task& t : tasks) {

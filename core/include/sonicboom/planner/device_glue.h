@@ -44,6 +44,26 @@ inline constexpr const char *kAddRmsNorm = "add_rms_norm";
 inline constexpr const char *kAddLayerNorm = "add_layer_norm";
 inline constexpr const char *kElementwiseChain = "elementwise_chain";
 
+// MOSS-Image DiT Forward regions (Round 33 Part 3b-2). Operands and results
+// follow the reference op order:
+//   rms_modulate            (x, w, scale, shift) -> y
+//       y = modulate(rms_norm_rows(x, w), shift, scale)
+//   gated_add_rms_modulate  (x, add, gate, w, scale, shift) -> (x_mid, y)
+//       x_mid = x + add*gate; y = modulate(rms_norm_rows(x_mid, w), shift,
+//       scale)
+//   rms_rope                (x, w, rcos, rsin) -> y
+//       y = rope_table(rms_norm_heads(x, w), rcos, rsin)
+inline constexpr const char *kRmsModulate = "rms_modulate";
+inline constexpr const char *kGatedAddRmsModulate = "gated_add_rms_modulate";
+inline constexpr const char *kRmsRope = "rms_rope";
+// MOSS-Image pre-emitted device regions carried through the Forward phase:
+//   moss_sdpa   (q, k, v) -> y
+//   situ_glu    (up_gate) -> act
+//   gated_add   (x, add, gate) -> y
+inline constexpr const char *kMossSdpa = "moss_sdpa";
+inline constexpr const char *kMossSituGlu = "situ_glu";
+inline constexpr const char *kMossGatedAdd = "gated_add";
+
 // Bounds the pass enforces and every backend validates before running.
 inline constexpr int kMaxOperands = 16;
 inline constexpr int kMaxInstructions = 16;

@@ -5050,6 +5050,22 @@ bool matmul_mmq_dev(const QuantizedTensor& W, const float* X, float* Y, int n,
 // internal quantize. W is the Q*_K weight [cols, rows]; y_q8 is [cols/128][n]
 // (index blk*n + token); Y is [n, rows] position-major (the tensor-core matmul's
 // native output — no transpose, matching matmul_mmq_dev's C.3a path).
+bool quantize_mmq_q8_1_dev(const float* X, BlockQ8_1Mmq* yq, int dim, int n,
+                           int ds) {
+  if (!available() || !X || !yq || dim <= 0 || n <= 0 || dim % 128 != 0)
+    return false;
+  if (ds != MmqDsD4 && ds != MmqDsDS4) return false;
+  // Reuse the upstream quantizer exactly as matmul_mmq_dev does: the weight
+  // type selects the scale layout, and only the layout (D4 vs DS4) matters.
+  const MmqUpType qt = ds == MmqDsDS4 ? MmqUpType::Q4_K : MmqUpType::Q8_0;
+  mmq::zero_pad_planes(reinterpret_cast<const mmq::block_q8_1_mmq*>(yq), dim, n,
+                       cur_stream());
+  if (!mmq_up_quantize(X, reinterpret_cast<int32_t*>(yq), dim, n, qt,
+                       cur_stream()))
+    return false;
+  return cudaGetLastError() == cudaSuccess;
+}
+
 bool matmul_mmq_q8_dev(const QuantizedTensor& W, const BlockQ8_1Mmq* y_q8,
                        float* Y, int n, MmqDecomp decomp,
                        std::span<const float> bias, const float* add) {

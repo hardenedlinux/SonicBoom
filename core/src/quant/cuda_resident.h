@@ -249,6 +249,15 @@ struct BlockQ8_1Mmq {
 };
 static_assert(sizeof(BlockQ8_1Mmq) == 144, "BlockQ8_1Mmq must be 144 bytes");
 
+// Plain f32 activation [n, dim] -> block_q8_1_mmq [dim/128 -> padded][n]
+// (position-major). Same quantizer as the internal quantize in
+// matmul_mmq_dev, exposed so a caller that shares one quantized activation
+// across several projections can hoist it into a Quantize node. `ds` is
+// MmqDsD4 or MmqDsDS4 (must match the consuming weight type). Out-of-bounds
+// only in the tail guard the caller sizes per mmq_q8_blocks (zeroed here).
+bool quantize_mmq_q8_1_dev(const float* X, BlockQ8_1Mmq* yq, int dim, int n,
+                           int ds);
+
 // Activation scale layout for the mmq quantize: D4 = float d4 (Q3_K weights),
 // DS4 = half2 ds4 (Q4_K/Q5_K weights), matching the consuming matmul's weight
 // type. Passed as an int so the header stays CUDA-free.

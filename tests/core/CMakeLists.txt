@@ -461,6 +461,16 @@ target_link_libraries(test_schedule_expert_overlap PRIVATE sonicboom
                                                             MLIRAsmParser)
 boom_add_cpp_test(test_schedule_expert_overlap)
 
+# Round 33 Part 3b-2: MOSS-Image DiT lowering into Boom IR (fused glue,
+# shared QKV Quantize, BufferReusePass savings, pass-disable switches).
+# Compiler-side, CPU-only.
+add_executable(test_moss_dit_plan test_moss_dit_plan.cpp)
+target_include_directories(test_moss_dit_plan PRIVATE
+  ${CMAKE_SOURCE_DIR}/core/src/model)
+target_link_libraries(test_moss_dit_plan PRIVATE sonicboom sonicboom_compiler
+                                                   MLIRAsmParser)
+boom_add_cpp_test(test_moss_dit_plan)
+
 # Graph -> Boom IR -> graph smoke test on the six model/mode cases: the
 # emitter's graph comes back structurally identical (tensor table and every
 # node field, in order), and therefore with the same model fingerprint. The

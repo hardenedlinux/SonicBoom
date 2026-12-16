@@ -66,6 +66,136 @@ __global__ void rms_norm_rows_kernel(const float* __restrict__ x,
   for (int i = tid; i < dim; i += blockDim.x) dst[i] = row[i] * scale * w[i];
 }
 
+// Fused rms_norm_rows + modulate: y = modulate(rms_norm_rows(x, w), shift,
+// scale), one block per row. The reduction and element arithmetic are the
+// reference kernels' order; the normalized row is never rewritten in place.
+__global__ void rms_modulate_kernel(const float* __restrict__ x,
+                                    const float* __restrict__ w, float eps,
+                                    const float* __restrict__ shift,
+                                    const float* __restrict__ scale,
+                                    float* __restrict__ y, int dim) {
+  __shared__ float s[32];
+  const int r = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* row = x + (long)r * dim;
+  float* dst = y + (long)r * dim;
+  float ss = 0.0f;
+  for (int i = tid; i < dim; i += blockDim.x) ss += row[i] * row[i];
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);
+  if ((tid & 31) == 0) s[tid >> 5] = ss;
+  __syncthreads();
+  if (tid == 0) {
+    float sum = 0.0f;
+    for (int i = 0; i < (int)(blockDim.x >> 5); ++i) sum += s[i];
+    s[0] = rsqrtf(sum / (float)dim + eps);
+  }
+  __syncthreads();
+  const float rscale = s[0];
+  for (int i = tid; i < dim; i += blockDim.x) {
+    const float n = row[i] * rscale * w[i];
+    dst[i] = n * (1.0f + scale[i]) + shift[i];
+  }
+}
+
+// Fused gated_add + rms_norm_rows + modulate: xout = x + add*gate and y =
+// modulate(rms_norm_rows(xout, w), shift, scale), one block per row. Both
+// outputs are written; xout is the residual carried to the next block.
+__global__ void gated_add_rms_modulate_kernel(
+    const float* __restrict__ x, const float* __restrict__ add,
+    const float* __restrict__ gate, const float* __restrict__ w, float eps,
+    const float* __restrict__ shift, const float* __restrict__ scale,
+    float* __restrict__ xout, float* __restrict__ y, int dim) {
+  __shared__ float s[32];
+  const int r = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* row_x = x + (long)r * dim;
+  const float* row_add = add + (long)r * dim;
+  float* row_xout = xout + (long)r * dim;
+  float ss = 0.0f;
+  for (int i = tid; i < dim; i += blockDim.x) {
+    const float v = row_x[i] + row_add[i] * gate[i];
+    row_xout[i] = v;
+    ss += v * v;
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);
+  if ((tid & 31) == 0) s[tid >> 5] = ss;
+  __syncthreads();
+  if (tid == 0) {
+    float sum = 0.0f;
+    for (int i = 0; i < (int)(blockDim.x >> 5); ++i) sum += s[i];
+    s[0] = rsqrtf(sum / (float)dim + eps);
+  }
+  __syncthreads();
+  const float rscale = s[0];
+  float* row_y = y + (long)r * dim;
+  for (int i = tid; i < dim; i += blockDim.x) {
+    const float n = row_xout[i] * rscale * w[i];
+    row_y[i] = n * (1.0f + scale[i]) + shift[i];
+  }
+}
+
+// Fused rms_norm_heads + rope_table for one (token, head) row: one warp per
+// (token, head), same per-lane reduction and rotation arithmetic as the two
+// reference kernels.
+__global__ void rms_rope_kernel(const float* __restrict__ x,
+                                const float* __restrict__ w,
+                                const float* __restrict__ rcos,
+                                const float* __restrict__ rsin, float eps,
+                                float* __restrict__ y, int heads, int hd) {
+  const int lane = threadIdx.x & 31;
+  const int bh = blockIdx.x;
+  const int t = bh / heads;
+  const long base = (long)bh * hd;
+  const int half = hd >> 1;
+  float ss = 0.0f;
+  for (int d = lane; d < hd; d += 32) {
+    const float v = x[base + d];
+    ss += v * v;
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);
+  ss = __shfl_sync(0xffffffffu, ss, 0);
+  const float inv = rsqrtf(ss / (float)hd + eps);
+  for (int i = lane; i < half; i += 32) {
+    const float na = x[base + i] * inv * w[i];
+    const float nb = x[base + i + half] * inv * w[i + half];
+    const float c = rcos[(long)t * half + i];
+    const float s = rsin[(long)t * half + i];
+    y[base + i] = na * c - nb * s;
+    y[base + i + half] = nb * c + na * s;
+  }
+}
+
+__global__ void mul_broadcast_kernel(const float* __restrict__ x,
+                                     const float* __restrict__ b,
+                                     float* __restrict__ y, int width,
+                                     long total) {
+  const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  y[i] = x[i] * b[i % width];
+}
+
+__global__ void add_broadcast_kernel(const float* __restrict__ x,
+                                     const float* __restrict__ b,
+                                     float* __restrict__ y, int width,
+                                     long total) {
+  const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  y[i] = x[i] + b[i % width];
+}
+
+__global__ void gated_add_out_kernel(const float* __restrict__ x,
+                                     const float* __restrict__ add,
+                                     const float* __restrict__ gate,
+                                     float* __restrict__ y, int dim,
+                                     long total) {
+  const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  y[i] = x[i] + add[i] * gate[i % dim];
+}
+
 // Per-head RMSNorm over rows of `heads` heads; one warp per (row, head).
 __global__ void rms_norm_heads_kernel(float* __restrict__ v,
                                       const float* __restrict__ w, float eps,
@@ -406,6 +536,55 @@ bool rms_norm_heads(float* v, const float* w, float eps, int head_dim,
                     long rows_heads) {
   if (rows_heads <= 0) return true;
   rms_norm_heads_kernel<<<(unsigned)rows_heads, 32>>>(v, w, eps, head_dim);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool rms_modulate(const float* x, const float* w, float eps, const float* shift,
+                  const float* scale, float* y, int dim, long rows) {
+  if (rows <= 0) return true;
+  rms_modulate_kernel<<<(unsigned)rows, kThreads>>>(x, w, eps, shift, scale, y,
+                                                    dim);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool gated_add_rms_modulate(const float* x, const float* add, const float* gate,
+                            const float* w, float eps, const float* shift,
+                            const float* scale, float* xout, float* y, int dim,
+                            long rows) {
+  if (rows <= 0) return true;
+  gated_add_rms_modulate_kernel<<<(unsigned)rows, kThreads>>>(
+      x, add, gate, w, eps, shift, scale, xout, y, dim);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool rms_rope(const float* x, const float* w, const float* rcos,
+              const float* rsin, float eps, float* y, int heads, int head_dim,
+              long tokens) {
+  if (tokens <= 0 || heads <= 0) return true;
+  const unsigned blocks = (unsigned)(tokens * (long)heads);
+  rms_rope_kernel<<<blocks, 32>>>(x, w, rcos, rsin, eps, y, heads, head_dim);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool mul_broadcast(const float* x, const float* b, float* y, int width,
+                   long total) {
+  if (total <= 0) return true;
+  mul_broadcast_kernel<<<grid_for(total), kThreads>>>(x, b, y, width, total);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool add_broadcast(const float* x, const float* b, float* y, int width,
+                   long total) {
+  if (total <= 0) return true;
+  add_broadcast_kernel<<<grid_for(total), kThreads>>>(x, b, y, width, total);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool gated_add_out(const float* x, const float* add, const float* gate,
+                   float* y, int dim, long total) {
+  if (total <= 0) return true;
+  gated_add_out_kernel<<<grid_for(total), kThreads>>>(x, add, gate, y, dim,
+                                                      total);
   return cudaGetLastError() == cudaSuccess;
 }
 

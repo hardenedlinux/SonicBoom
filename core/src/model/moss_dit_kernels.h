@@ -53,6 +53,23 @@ bool rms_norm_rows(const float* x, const float* w, float eps, float* y,
                    int dim, long rows);
 bool rms_norm_heads(float* v, const float* w, float eps, int head_dim,
                     long rows_heads);
+// Fused DiT glue (Round 33 Part 3b-2), same arithmetic and reduction order as
+// the reference op sequence they replace.
+bool rms_modulate(const float* x, const float* w, float eps, const float* shift,
+                  const float* scale, float* y, int dim, long rows);
+bool gated_add_rms_modulate(const float* x, const float* add, const float* gate,
+                            const float* w, float eps, const float* shift,
+                            const float* scale, float* xout, float* y, int dim,
+                            long rows);
+bool rms_rope(const float* x, const float* w, const float* rcos,
+              const float* rsin, float eps, float* y, int heads, int head_dim,
+              long tokens);
+bool mul_broadcast(const float* x, const float* b, float* y, int width,
+                   long total);
+bool add_broadcast(const float* x, const float* b, float* y, int width,
+                   long total);
+bool gated_add_out(const float* x, const float* add, const float* gate,
+                   float* y, int dim, long total);
 bool modulate(float* y, const float* shift, const float* scale, int dim,
               long total);
 bool gated_add(float* x, const float* add, const float* gate, int dim,
