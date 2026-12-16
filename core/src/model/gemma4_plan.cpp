@@ -6722,24 +6722,36 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
   // hold; tier 4 is the expert pool, which yields whole 64-slot blocks now so
   // both fit. The math is advisory to the result — only where bytes live moves.
   if (model_has_routed_experts(m) && m.config.sliding_window == 0) {
+    // Resolve the pool before sampling free memory: expert_pool_for() creates
+    // the pool lazily, and its allocation must be inside held_bytes, not
+    // counted a second time as free memory it no longer holds.
+    uint64_t pool_held = 0;
+    uint64_t slot_bytes = 0;
+    uint64_t max_experts = 0;
+    uint64_t total_keys = 0;
+    if (auto pool = planner::expert_pool_for(m.weights); pool && *pool) {
+      pool_held = (*pool)->allocated_bytes();
+      slot_bytes = (*pool)->total_slot_bytes();
+      max_experts = (*pool)->max_experts_per_block();
+      total_keys = (*pool)->total_keys();
+    }
     uint64_t free_now = 0;
     if (planner::device::free_bytes(&free_now)) {
-      uint64_t pool_held = 0;
-      uint64_t slot_bytes = 0;
-      uint64_t max_experts = 0;
-      uint64_t total_keys = 0;
-      if (auto pool = planner::expert_pool_for(m.weights); pool && *pool) {
-        pool_held = (*pool)->allocated_bytes();
-        slot_bytes = (*pool)->total_slot_bytes();
-        max_experts = (*pool)->max_experts_per_block();
-        total_keys = (*pool)->total_keys();
-      }
       const uint64_t hidden = m.config.embedding_length;
       const uint64_t ffn = std::max<uint64_t>(
           m.config.feed_forward_length,
           uint64_t(m.config.expert_ff) + uint64_t(m.config.shared_expert_ff));
       const uint64_t manual = moe_prefill_chunk_override();
       const uint64_t non_expert = planner::non_expert_weight_bytes(m.weights);
+      const uint64_t verify_bytes =
+          slot_bytes * planner::kExpertPoolBlockSlots;
+      // make_room() must leave room for everything tiers 1-3 reserve out of
+      // the budget, not only the KV growth and segment workspace: the
+      // non-expert weights are uploaded lazily after this point, and the
+      // margin and verify runtime stay reserved. Otherwise a large initial
+      // pool passes the allocation check and is over-committed later.
+      const uint64_t yield_need = non_expert + planner::kMemorySafetyMargin +
+                                  kv_growth + verify_bytes;
       if (manual != 0) {
         chunk = manual;
         const uint64_t chunk_bytes =
@@ -6750,7 +6762,8 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
                      (unsigned long long)n_ctx, (unsigned long long)chunk,
                      (unsigned long long)(kv_want >> 20),
                      (unsigned long long)(chunk_bytes >> 20));
-        planner::expert_pool_make_room(m.weights, kv_growth + chunk_bytes);
+        planner::expert_pool_make_room(m.weights,
+                                       yield_need + chunk_bytes);
       } else {
         planner::LlmMemoryInputs in;
         in.free_bytes = free_now;
@@ -6790,7 +6803,8 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
                      plan.fits ? "" : "(tight)");
         const uint64_t chunk_bytes =
             planner::prefill_chunk_bytes(chunk, hidden, ffn);
-        planner::expert_pool_make_room(m.weights, kv_growth + chunk_bytes);
+        planner::expert_pool_make_room(m.weights,
+                                       yield_need + chunk_bytes);
       }
     }
   }
