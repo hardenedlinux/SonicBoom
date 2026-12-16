@@ -3181,10 +3181,22 @@ public:
       // Only the fused glue regions need per-result classes. Other
       // multi-result nodes keep the planner's per-tensor assignment: leave them
       // untouched so their printed plans and slot allocation stay identical.
-      const bool is_fused_region =
-          node.getName().getStringRef() ==
-          boomOpName(planner::OpKind::FusedRegion);
-      if (!is_fused_region && (node.getNumResults() != 1 || rids.size() != 1)) {
+      // The MOSS-Image Forward glue regions carry their own second result
+      // (the updated residual); every earlier fused region keeps the
+      // planner's per-tensor assignment so dense plans stay byte-identical.
+      bool is_moss_glue = false;
+      if (node.getName().getStringRef() ==
+          boomOpName(planner::OpKind::FusedRegion)) {
+        if (auto attrs = node.getAttrOfType<mlir::ArrayAttr>("node_attrs")) {
+          const auto region = nodeAttrString(attrs, "fused_region");
+          is_moss_glue =
+              region &&
+              (*region == planner::device_glue::kRmsModulate ||
+               *region == planner::device_glue::kGatedAddRmsModulate ||
+               *region == planner::device_glue::kRmsRope);
+        }
+      }
+      if (!is_moss_glue && (node.getNumResults() != 1 || rids.size() != 1)) {
         ++pos;
         continue;
       }
