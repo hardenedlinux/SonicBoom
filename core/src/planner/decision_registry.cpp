@@ -474,6 +474,12 @@ constexpr KnobRow kKnobRows[] = {
      "blocks at request boundaries (a named SONICBOOM_EXPERT_POOL_MB is taken "
      "whole)",
      "residency cannot change the arithmetic", 0, 0},
+    {"expert-pool.init-frac", "SONICBOOM_EXPERT_POOL_INIT_FRAC", "0.75",
+     "(0, 1]",
+     "share of an auto-sized streaming expert pool's budget allocated at "
+     "creation, aligned down to 64-slot blocks and clamped to the block floor; "
+     "rebalance() grows the rest",
+     "residency cannot change the arithmetic", 0, 0},
     {"kv.pages", "SONICBOOM_KV_PAGES", "on", "on|off",
      "allocate a session's global KV layers in 256-position pages sized to "
      "the request and grow them at request boundaries",

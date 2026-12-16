@@ -17,6 +17,7 @@
 #include "expert_pool.h"
 
 #include "device_pool.h"
+#include "expert_pool_policy.h"
 #include "expert_stage_ring.h"
 #include "memory_budget.h"
 
@@ -671,30 +672,41 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
     return std::unexpected(std::string(msg));
   }
 
-  // Storage pruning: an auto-sized pool starts at one 64-slot block (raised to
-  // cover the block floor) and grows at request boundaries; a named budget is
-  // taken whole at creation. SONICBOOM_EXPERT_POOL_GROW=off keeps the whole
-  // budget too, so the ablation can compare the two.
+  // Storage pruning: an auto-sized pool starts at a share of its budget
+  // (SONICBOOM_EXPERT_POOL_INIT_FRAC, default 0.75, aligned down to whole
+  // 64-slot blocks and clamped to the block floor) and grows at request
+  // boundaries; a named budget is taken whole at creation.
+  // SONICBOOM_EXPERT_POOL_GROW=off keeps the whole budget too, so the
+  // ablation can compare the two.
   const char* grow_env = std::getenv("SONICBOOM_EXPERT_POOL_GROW");
   const bool grow_on =
       !grow_env || !*grow_env ||
       (std::strcmp(grow_env, "0") != 0 && std::strcmp(grow_env, "off") != 0);
   pool->growable_ = !pool->resident_ && grow_on && !(mb_env && *mb_env);
-  const uint64_t block = 64;
-  const uint64_t start = std::max<uint64_t>(max_experts, block);
-  pool->n_slots_ =
-      pool->resident_
-          ? pool->total_keys_
-          : (pool->growable_
-                 ? std::min(pool->max_slots_, (start + block - 1) / block * block)
-                 : pool->max_slots_);
+  const auto init_frac = expert_pool_policy::parse_init_frac(
+      std::getenv("SONICBOOM_EXPERT_POOL_INIT_FRAC"));
+  if (!init_frac) return std::unexpected(init_frac.error());
   // What make_room() may not go below: a whole block, or the experts one block
   // may select at once, whichever is larger; never more than the budget. A
   // resident pool keeps the same floor: when a later KV set genuinely cannot
   // be allocated, the pool yields whole blocks and the key that lost its slot
   // streams again (the arithmetic is unchanged; see make_room()).
   pool->floor_slots_ =
-      std::min(pool->max_slots_, (start + block - 1) / block * block);
+      expert_pool_policy::pool_floor_slots(pool->max_slots_, max_experts);
+  pool->n_slots_ =
+      pool->resident_
+          ? pool->total_keys_
+          : (pool->growable_
+                 ? expert_pool_policy::initial_pool_slots(
+                       pool->max_slots_, max_experts, *init_frac)
+                 : pool->max_slots_);
+  std::fprintf(stderr,
+               "expert pool: init_slots=%llu max_slots=%llu floor_slots=%llu "
+               "init_frac=%.3f\n",
+               static_cast<unsigned long long>(pool->n_slots_),
+               static_cast<unsigned long long>(pool->max_slots_),
+               static_cast<unsigned long long>(pool->floor_slots_),
+               *init_frac);
 
   // Hot-expert placement: the reserved region is a share of the slots, but
   // the cache region must still hold every expert one block may select at

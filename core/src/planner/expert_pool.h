@@ -263,10 +263,12 @@ class ExpertPool {
   bool prefetch_enabled() const noexcept { return prefetch_staging_ != nullptr; }
 
   // Storage pruning (SONICBOOM_EXPERT_POOL_GROW, default on): an auto-sized
-  // pool starts at its floor (one 64-slot block, raised to cover every expert
-  // one block may select at once) and grows at request boundaries toward its
-  // computed budget while the routing misses more than a quarter of the
-  // entries it selects between boundaries. Growth copies the resident slots
+  // pool starts at SONICBOOM_EXPERT_POOL_INIT_FRAC of its computed budget
+  // (default 0.75, aligned down to whole 64-slot blocks, clamped to the block
+  // floor: one 64-slot block raised to cover every expert one block may
+  // select at once) and grows at request boundaries toward the full budget
+  // while the routing misses more than a quarter of the entries it selects
+  // between boundaries. Growth copies the resident slots
   // (where a matrix is found does not change a result) and is capped by the
   // budget `create()` computed, and by the memory the device can spare beyond
   // the 1024 MB margin and the KV set's predicted growth (the caller passes

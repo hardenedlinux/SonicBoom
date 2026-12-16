@@ -106,6 +106,12 @@ add_executable(test_expert_stage_ring test_expert_stage_ring.cpp)
 target_link_libraries(test_expert_stage_ring PRIVATE sonicboom)
 boom_add_cpp_test(test_expert_stage_ring)
 
+# Expert pool sizing policy (Round 34 Part 1a): INIT_FRAC parsing, 64-slot
+# alignment and clamping. Header-only policy, CPU-only.
+add_executable(test_expert_pool_policy test_expert_pool_policy.cpp)
+target_link_libraries(test_expert_pool_policy PRIVATE sonicboom)
+boom_add_cpp_test(test_expert_pool_policy)
+
 add_executable(test_model_def test_model_def.cpp)
 target_link_libraries(test_model_def PRIVATE sonicboom)
 target_compile_definitions(test_model_def PRIVATE
