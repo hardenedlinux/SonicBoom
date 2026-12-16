@@ -437,6 +437,16 @@ std::expected<MossLatent, std::string> MossPipeline::sample(
   static const std::vector<int64_t> kNoSkip;
   const auto start = std::chrono::steady_clock::now();
   int64_t forwards = 0;
+  // Cross-step residual cache (Round 34 Part 2c): the primary forward of each
+  // step sees (step, steps); secondary SLG passes run with the context cleared.
+  auto set_dit_step = [&](int64_t index) {
+#if defined(SONICBOOM_USE_CUDA)
+    if (impl_->dit_cuda)
+      impl_->dit_cuda->set_step(index, index >= 0 ? steps : 0);
+#else
+    (void)index;
+#endif
+  };
 
   for (int64_t step = 0; step < steps; ++step) {
     NvtxRange step_range("moss.step");
@@ -452,12 +462,14 @@ std::expected<MossLatent, std::string> MossPipeline::sample(
           (skip_active && !cfg.uncond_skip_layers.empty())
               ? cfg.uncond_skip_layers
               : kNoSkip;
+      set_dit_step(step);
       auto cfg_out = [&] {
         NvtxRange forward_range("moss.dit_forward");
         return impl_->forward_cfg(
             current.values, current.height, current.width, timestep,
             cond.text, cond.text_len, cond.negative, cond.negative_len, skip);
       }();
+      set_dit_step(-1);
       if (!cfg_out) return std::unexpected(cfg_out.error());
       ++forwards;
       ++forwards;
@@ -468,11 +480,13 @@ std::expected<MossLatent, std::string> MossPipeline::sample(
         pred[i] =
             cfg_out->uncond.values[i] + scale * (pred[i] - cfg_out->uncond.values[i]);
     } else {
+      set_dit_step(step);
       auto cond_out = [&] {
         NvtxRange forward_range("moss.dit_forward");
         return impl_->forward(current.values, current.height, current.width,
                               timestep, cond.text, cond.text_len, kNoSkip);
       }();
+      set_dit_step(-1);
       if (!cond_out) return std::unexpected(cond_out.error());
       ++forwards;
       pred = cond_out->values;

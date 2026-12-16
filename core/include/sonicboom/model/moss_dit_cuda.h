@@ -110,6 +110,14 @@ class CudaDiffusionTransformer {
       std::span<const float> uncond_text, int64_t uncond_len,
       const std::vector<int64_t>& uncond_skip_layers = {});
 
+  // Cross-step residual cache context (Round 34 Part 2c): the pipeline
+  // announces each denoising step (index, total) before the primary forward;
+  // index 0 starts a fresh sampling run and index < 0 clears the context so
+  // secondary passes (SLG skip layers) bypass the cache. Only the CUDA CLO
+  // path consumes it; SONICBOOM_MOSS_STEP_CACHE=off|balanced|fast selects the
+  // policy.
+  void set_step(int64_t index, int64_t total_steps);
+
  private:
   struct Impl;
   explicit CudaDiffusionTransformer(std::unique_ptr<Impl> impl);

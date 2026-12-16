@@ -212,6 +212,34 @@ bool cfg_batch_enabled() {
            std::strcmp(env, "false") == 0);
 }
 
+// Cross-step residual cache (Round 34 Part 2c). SONICBOOM_MOSS_STEP_CACHE =
+// off (default) | balanced | fast. Middle steps whose cumulative relative L1
+// input change stays under the tier threshold reuse the last full step's
+// 42-layer residual delta and run only the final head (norm + modulate +
+// final_linear).
+enum class StepCacheTier { Off, Balanced, Fast };
+
+StepCacheTier step_cache_tier() {
+  const char* env = std::getenv("SONICBOOM_MOSS_STEP_CACHE");
+  if (env == nullptr || *env == '\0') return StepCacheTier::Off;
+  if (std::strcmp(env, "balanced") == 0) return StepCacheTier::Balanced;
+  if (std::strcmp(env, "fast") == 0) return StepCacheTier::Fast;
+  if (std::strcmp(env, "off") != 0 && std::strcmp(env, "0") != 0)
+    std::fprintf(stderr,
+                 "sonicboom: SONICBOOM_MOSS_STEP_CACHE=%s is not "
+                 "off|balanced|fast; using off\n",
+                 env);
+  return StepCacheTier::Off;
+}
+
+double step_cache_threshold(StepCacheTier t) {
+  switch (t) {
+    case StepCacheTier::Balanced: return 0.04;
+    case StepCacheTier::Fast: return 0.07;
+    default: return 0.0;
+  }
+}
+
 bool node_attr_int(const planner::GraphNodeDesc& n, const char* name,
                    int64_t* out) {
   for (const sx::Attribute& a : n.attributes)
@@ -441,6 +469,14 @@ struct CudaDiffusionTransformer::Impl {
     std::vector<size_t> class_sizes;
     std::vector<CloNode> nodes;
     int output_class = -1;
+    // Step-cache split: nodes [0, final_begin) are the 42 DiT blocks and
+    // mutate the residual stream into `residual_class`; nodes
+    // [final_begin, end) are the final head (final_norm -> modulate ->
+    // final_linear, plus the CFG row gather). final_begin == -1 when the split
+    // point was not found (the step cache stays inactive for this graph).
+    int final_begin = -1;
+    int residual_class = -1;
+    uint64_t residual_elements = 0;
     DitPlanStats stats;
   };
   // Up to four graphs, keyed by geometry and text lengths: CFG alternates the
@@ -463,6 +499,66 @@ struct CudaDiffusionTransformer::Impl {
     uint64_t free_at = 0;
   };
   CfgDenied cfg_denied;
+
+  // Cross-step residual cache (Round 34 Part 2c). Each slot holds one
+  // conditioning branch's slice of the token stream: the batched CFG graph has
+  // a cond slice (rows [0, cond_tokens)) and an uncond slice (rows
+  // [cond_tokens, total)), while sequential forward() calls get one slot per
+  // conditioning keyed by the text hash. A skipped step rebuilds
+  // x_after = x_in + delta from the last full step and runs only the final
+  // head; a full step refreshes delta = x_after_blocks - x_before_blocks.
+  struct StepSlot {
+    bool valid = false;
+    bool cfg_batch = false;
+    int64_t h = 0, w = 0, text_len = 0, text_len2 = 0;
+    uint64_t text_key = 0;
+    std::vector<int64_t> skips;
+    int64_t row_offset = 0, rows = 0, dim = 0;
+    std::vector<float> xin_prev;  // layer-0 input at the previous step
+    std::vector<float> delta;     // residual delta from the last full step
+    bool have_prev = false;
+    bool have_delta = false;
+    double acc = 0.0;  // cumulative relative L1 input change since last full
+  };
+  static constexpr int kStepSlots = 4;
+  StepSlot step_slots[kStepSlots];
+  int step_next = 0;
+  std::vector<float> step_scratch_xin, step_scratch_xafter;
+  // Set by the pipeline around the primary forward of each denoising step.
+  // index < 0 disables the cache (secondary passes such as SLG skip layers).
+  int64_t step_index = -1;
+  int64_t step_total = 0;
+  void reset_step_slots() {
+    for (StepSlot& s : step_slots) s = StepSlot{};
+    step_next = 0;
+  }
+  StepSlot* find_step_slot(bool cfg_batch, int64_t h, int64_t w, int64_t text_len,
+                           int64_t text_len2, uint64_t text_key, int64_t dim,
+                           int64_t row_offset, int64_t rows,
+                           const std::vector<int64_t>& skips) {
+    for (StepSlot& s : step_slots) {
+      if (s.valid && s.cfg_batch == cfg_batch && s.h == h && s.w == w &&
+          s.text_len == text_len && s.text_len2 == text_len2 &&
+          s.text_key == text_key && s.dim == dim &&
+          s.row_offset == row_offset && s.rows == rows && s.skips == skips)
+        return &s;
+    }
+    StepSlot& s = step_slots[step_next];
+    step_next = (step_next + 1) % kStepSlots;
+    s = StepSlot{};
+    s.valid = true;
+    s.cfg_batch = cfg_batch;
+    s.h = h;
+    s.w = w;
+    s.text_len = text_len;
+    s.text_len2 = text_len2;
+    s.text_key = text_key;
+    s.dim = dim;
+    s.row_offset = row_offset;
+    s.rows = rows;
+    s.skips = skips;
+    return &s;
+  }
 
   static void clo_release_slot(CloState& st) { st = CloState{}; }
   void clo_release() {
@@ -718,6 +814,34 @@ struct CudaDiffusionTransformer::Impl {
       nodes[i].mmq_ds4 = it != q8_ds.end() && it->second == 2;
     }
 
+    // Locate the step-cache split point: the final head begins at the CFG row
+    // gather (batched graph) or directly at the final_norm rms_norm node; its
+    // first operand is the residual stream the 42 blocks produce.
+    int final_begin = -1;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      bool reads_final_norm = false;
+      for (const CloLoc& loc : nodes[i].ins)
+        if (loc.kind == CloKind::FinalNorm) reads_final_norm = true;
+      if (reads_final_norm) {
+        final_begin = int(i);
+        break;
+      }
+    }
+    if (final_begin > 0 &&
+        nodes[size_t(final_begin) - 1].op == planner::OpKind::FusedRegion &&
+        nodes[size_t(final_begin) - 1].region ==
+            planner::device_glue::kMossGatherRows)
+      --final_begin;
+    int residual_class = -1;
+    uint64_t residual_elements = 0;
+    if (final_begin > 0 && !nodes[size_t(final_begin)].ins.empty() &&
+        nodes[size_t(final_begin)].ins[0].kind == CloKind::Buffer) {
+      residual_class = nodes[size_t(final_begin)].ins[0].cls;
+      residual_elements = nodes[size_t(final_begin)].in_elements[0];
+    } else {
+      final_begin = -1;
+    }
+
     std::vector<size_t> class_offsets(class_sizes.size(), 0);
     size_t arena_need = 0;
     for (size_t i = 0; i < class_sizes.size(); ++i) {
@@ -774,6 +898,9 @@ struct CudaDiffusionTransformer::Impl {
     if (oit == cls_of.end())
       return std::unexpected("MOSS CLO plan: output has no class");
     clo.output_class = int(oit->second);
+    clo.final_begin = final_begin;
+    clo.residual_class = residual_class;
+    clo.residual_elements = residual_elements;
     clo.nodes = std::move(nodes);
     clo.stats = stats;
     clo.h = height;
@@ -879,11 +1006,16 @@ struct CudaDiffusionTransformer::Impl {
     return nullptr;
   }
 
-  std::expected<void, std::string> clo_forward(CloState& clo,
-                                               int64_t tokens) {
+  // Run the compiled node range [begin, end). The step cache runs the block
+  // phase [0, final_begin) and the final head [final_begin, end) separately.
+  std::expected<void, std::string> clo_forward_range(CloState& clo,
+                                                     size_t begin, size_t end,
+                                                     int64_t tokens) {
     using planner::OpKind;
     using namespace planner::device_glue;
-    for (const CloNode& node : clo.nodes) {
+    if (end > clo.nodes.size()) end = clo.nodes.size();
+    for (size_t ni = begin; ni < end; ++ni) {
+      const CloNode& node = clo.nodes[ni];
       void* in[8] = {};
       void* out[2] = {};
       if (node.ins.size() > 8 || node.outs.size() > 2)
@@ -1080,7 +1212,33 @@ struct CudaDiffusionTransformer::Impl {
     return {};
   }
 
+  std::expected<void, std::string> clo_forward(CloState& clo,
+                                               int64_t tokens) {
+    return clo_forward_range(clo, 0, clo.nodes.size(), tokens);
+  }
+
+  // Deterministic relative L1 difference of two equal-length host vectors.
+  static double rel_l1(const float* cur, const float* prev, size_t n) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const double a = double(cur[i]);
+      const double b = double(prev[i]);
+      num += std::fabs(a - b);
+      den += std::fabs(b);
+    }
+    return num / (den + 1e-12);
+  }
+
+  void set_step(int64_t index, int64_t total) {
+    if (index == 0) reset_step_slots();
+    step_index = index;
+    step_total = total;
+  }
+
   void release_device() {
+    reset_step_slots();
+    step_index = -1;
+    step_total = 0;
     clo_release();
     if (!weights_resident) return;
     for (Task& t : tasks) {
@@ -2163,8 +2321,82 @@ struct CudaDiffusionTransformer::Impl {
       }
       CloState& clo = clo_slots[slot];
       if (auto r = ensure_workspace(); !r) return std::unexpected(r.error());
-      if (auto r = clo_forward(clo, tokens); !r)
-        return std::unexpected(r.error());
+      const StepCacheTier tier = step_cache_tier();
+      const size_t residual_elements = size_t(clo.residual_elements);
+      const bool cache_ctx =
+          tier != StepCacheTier::Off && step_index >= 0 && step_total >= 1 &&
+          clo.final_begin > 0 && clo.residual_class >= 0 &&
+          residual_elements == size_t(tokens) * size_t(dim);
+      bool step_skip = false;
+      StepSlot* slotp = nullptr;
+      if (cache_ctx) {
+        slotp = find_step_slot(false, height, width, text_len, 0,
+                               text_hash(text, text_len), dim, 0, tokens,
+                               skips);
+        step_scratch_xin.resize(residual_elements);
+        if (!cdit::download(step_scratch_xin.data(), d_x.p,
+                            residual_elements * 4))
+          return fail("step cache input download");
+        double rel = 0.0;
+        if (slotp->have_prev && slotp->xin_prev.size() == residual_elements)
+          rel = rel_l1(step_scratch_xin.data(), slotp->xin_prev.data(),
+                       residual_elements);
+        const double cand = slotp->acc + rel;
+        const bool middle = step_index >= 2 && step_index < step_total - 2;
+        const double thr = step_cache_threshold(tier);
+        if (middle && slotp->have_delta &&
+            slotp->delta.size() == residual_elements && cand < thr) {
+          step_skip = true;
+          slotp->acc = cand;
+        } else {
+          slotp->acc = 0.0;
+        }
+        std::fprintf(stderr,
+                     "[moss.step_cache] step=%lld/%lld branch=cond "
+                     "rel=%.6f acc=%.6f threshold=%.4f action=%s\n",
+                     (long long)step_index, (long long)step_total, rel, cand,
+                     thr, step_skip ? "skip" : "full");
+        slotp->xin_prev.swap(step_scratch_xin);
+        slotp->have_prev = true;
+      }
+      if (step_skip) {
+        step_scratch_xafter.resize(residual_elements);
+        for (size_t i = 0; i < residual_elements; ++i)
+          step_scratch_xafter[i] = slotp->xin_prev[i] + slotp->delta[i];
+        void* residual = clo_buf_ptr(clo, clo.residual_class);
+        if (residual == nullptr)
+          return std::unexpected("MOSS step cache: residual buffer missing");
+        if (!cdit::upload(residual, step_scratch_xafter.data(),
+                          residual_elements * 4))
+          return fail("step cache residual upload");
+        if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                       clo.nodes.size(), tokens);
+            !r)
+          return std::unexpected(r.error());
+      } else if (slotp != nullptr) {
+        if (auto r = clo_forward_range(clo, 0, size_t(clo.final_begin),
+                                       tokens);
+            !r)
+          return std::unexpected(r.error());
+        void* residual = clo_buf_ptr(clo, clo.residual_class);
+        if (residual == nullptr)
+          return std::unexpected("MOSS step cache: residual buffer missing");
+        step_scratch_xafter.resize(residual_elements);
+        if (!cdit::download(step_scratch_xafter.data(), residual,
+                            residual_elements * 4))
+          return fail("step cache residual download");
+        slotp->delta.resize(residual_elements);
+        for (size_t i = 0; i < residual_elements; ++i)
+          slotp->delta[i] = step_scratch_xafter[i] - slotp->xin_prev[i];
+        slotp->have_delta = true;
+        if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                       clo.nodes.size(), tokens);
+            !r)
+          return std::unexpected(r.error());
+      } else {
+        if (auto r = clo_forward(clo, tokens); !r)
+          return std::unexpected(r.error());
+      }
       DitSample sample;
       sample.height = height;
       sample.width = width;
@@ -2330,8 +2562,109 @@ struct CudaDiffusionTransformer::Impl {
     }
     CloState& clo = clo_slots[slot];
     if (auto r = ensure_workspace(); !r) return std::unexpected(r.error());
-    if (auto r = clo_forward(clo, total_tokens); !r)
-      return std::unexpected(r.error());
+    const StepCacheTier tier = step_cache_tier();
+    const size_t total_elements = size_t(total_tokens) * size_t(dim);
+    const size_t cond_elems = size_t(cond_tokens) * size_t(dim);
+    const size_t uncond_elems = size_t(uncond_tokens) * size_t(dim);
+    const bool cache_ctx =
+        tier != StepCacheTier::Off && step_index >= 0 && step_total >= 1 &&
+        clo.final_begin > 0 && clo.residual_class >= 0 &&
+        clo.residual_elements == uint64_t(total_elements);
+    bool step_skip = false;
+    StepSlot* cond_slot = nullptr;
+    StepSlot* uncond_slot = nullptr;
+    if (cache_ctx) {
+      cond_slot = find_step_slot(true, height, width, cond_len, uncond_len, 0,
+                                 dim, 0, cond_tokens, skips);
+      uncond_slot = find_step_slot(true, height, width, cond_len, uncond_len,
+                                   0, dim, cond_tokens, uncond_tokens, skips);
+      step_scratch_xin.resize(total_elements);
+      if (!cdit::download(step_scratch_xin.data(), d_x.p,
+                          total_elements * 4))
+        return fail("step cache input download");
+      double rel_c = 0.0, rel_u = 0.0;
+      if (cond_slot->have_prev && cond_slot->xin_prev.size() == cond_elems)
+        rel_c = rel_l1(step_scratch_xin.data(), cond_slot->xin_prev.data(),
+                       cond_elems);
+      if (uncond_slot->have_prev &&
+          uncond_slot->xin_prev.size() == uncond_elems)
+        rel_u = rel_l1(step_scratch_xin.data() + cond_elems,
+                       uncond_slot->xin_prev.data(), uncond_elems);
+      const double cand_c = cond_slot->acc + rel_c;
+      const double cand_u = uncond_slot->acc + rel_u;
+      const bool middle = step_index >= 2 && step_index < step_total - 2;
+      const double thr = step_cache_threshold(tier);
+      if (middle && cond_slot->have_delta &&
+          cond_slot->delta.size() == cond_elems && uncond_slot->have_delta &&
+          uncond_slot->delta.size() == uncond_elems && cand_c < thr &&
+          cand_u < thr) {
+        step_skip = true;
+        cond_slot->acc = cand_c;
+        uncond_slot->acc = cand_u;
+      } else {
+        cond_slot->acc = 0.0;
+        uncond_slot->acc = 0.0;
+      }
+      std::fprintf(stderr,
+                   "[moss.step_cache] step=%lld/%lld branch=cfg "
+                   "rel_cond=%.6f rel_uncond=%.6f acc_cond=%.6f "
+                   "acc_uncond=%.6f threshold=%.4f action=%s\n",
+                   (long long)step_index, (long long)step_total, rel_c, rel_u,
+                   cand_c, cand_u, thr, step_skip ? "skip" : "full");
+      cond_slot->xin_prev.assign(step_scratch_xin.begin(),
+                                 step_scratch_xin.begin() + cond_elems);
+      uncond_slot->xin_prev.assign(step_scratch_xin.begin() + cond_elems,
+                                   step_scratch_xin.end());
+      cond_slot->have_prev = true;
+      uncond_slot->have_prev = true;
+    }
+    if (step_skip) {
+      step_scratch_xafter.resize(total_elements);
+      for (size_t i = 0; i < cond_elems; ++i)
+        step_scratch_xafter[i] = cond_slot->xin_prev[i] + cond_slot->delta[i];
+      for (size_t i = 0; i < uncond_elems; ++i)
+        step_scratch_xafter[cond_elems + i] =
+            uncond_slot->xin_prev[i] + uncond_slot->delta[i];
+      void* residual = clo_buf_ptr(clo, clo.residual_class);
+      if (residual == nullptr)
+        return std::unexpected("MOSS step cache: residual buffer missing");
+      if (!cdit::upload(residual, step_scratch_xafter.data(),
+                        total_elements * 4))
+        return fail("step cache residual upload");
+      if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                     clo.nodes.size(), total_tokens);
+          !r)
+        return std::unexpected(r.error());
+    } else if (cond_slot != nullptr) {
+      if (auto r = clo_forward_range(clo, 0, size_t(clo.final_begin),
+                                     total_tokens);
+          !r)
+        return std::unexpected(r.error());
+      void* residual = clo_buf_ptr(clo, clo.residual_class);
+      if (residual == nullptr)
+        return std::unexpected("MOSS step cache: residual buffer missing");
+      step_scratch_xafter.resize(total_elements);
+      if (!cdit::download(step_scratch_xafter.data(), residual,
+                          total_elements * 4))
+        return fail("step cache residual download");
+      cond_slot->delta.resize(cond_elems);
+      for (size_t i = 0; i < cond_elems; ++i)
+        cond_slot->delta[i] =
+            step_scratch_xafter[i] - cond_slot->xin_prev[i];
+      uncond_slot->delta.resize(uncond_elems);
+      for (size_t i = 0; i < uncond_elems; ++i)
+        uncond_slot->delta[i] =
+            step_scratch_xafter[cond_elems + i] - uncond_slot->xin_prev[i];
+      cond_slot->have_delta = true;
+      uncond_slot->have_delta = true;
+      if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                     clo.nodes.size(), total_tokens);
+          !r)
+        return std::unexpected(r.error());
+    } else {
+      if (auto r = clo_forward(clo, total_tokens); !r)
+        return std::unexpected(r.error());
+    }
     const float* op =
         static_cast<const float*>(clo_buf_ptr(clo, clo.output_class));
     DitCfgSample out;
@@ -2460,6 +2793,10 @@ std::expected<DitCfgSample, std::string> CudaDiffusionTransformer::forward_cfg(
   return impl_->forward_cfg(hidden, height, width, timestep, cond_text,
                             cond_len, uncond_text, uncond_len,
                             uncond_skip_layers);
+}
+
+void CudaDiffusionTransformer::set_step(int64_t index, int64_t total_steps) {
+  impl_->set_step(index, total_steps);
 }
 
 }  // namespace sonicboom::moss
