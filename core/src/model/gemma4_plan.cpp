@@ -3320,6 +3320,12 @@ static void spec_measure_cost_curve(const Gemma4Model& m, uint64_t n_ctx,
       for (size_t i = 0; i < price_states->size(); ++i)
         price_snap.push_back(price_states->state(i).save());
     }
+    // The embedding reads its token from the persistent device slot (not the
+    // host graph input), and a runtime without a captured graph has not seeded
+    // that slot yet: a fresh runtime's slot is fresh zeroed memory, a rebuilt
+    // session's is recycled pool memory. Seed it before the step so the price
+    // feeds the same first token on every session.
+    if (!rt.cuda->seed_token(feed[0])) return -1.0;
     const auto t0 = std::chrono::steady_clock::now();
     double us = -1.0;
     // The plain step is priced on the same first token the verify's first row
