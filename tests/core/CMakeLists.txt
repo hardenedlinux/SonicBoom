@@ -321,6 +321,19 @@ if(SONICBOOM_USE_CUDA)
   boom_add_cpp_test(test_capi_expert_unpin)
   set_tests_properties(test_capi_expert_unpin PROPERTIES
     SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
+  # Nonzero-temperature sampled decode on a recurrent + MoE model (Qwen3.6,
+  # qwen35moe, CUDA): the full 64-token budget is emitted, the same seed
+  # reproduces the stream token for token, and greedy stays deterministic.
+  # Skips (77) without a CUDA device or the model file.
+  add_executable(test_capi_sampling_moe test_capi_sampling_moe.c)
+  target_link_libraries(test_capi_sampling_moe PRIVATE sonicboom m
+                                                        CUDA::cudart)
+  target_compile_definitions(test_capi_sampling_moe PRIVATE
+    SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+  boom_add_cpp_test(test_capi_sampling_moe)
+  set_tests_properties(test_capi_sampling_moe PROPERTIES
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 endif()
 
 # The per-task cycle a local assistant (Khala) runs: load, session, prefill,

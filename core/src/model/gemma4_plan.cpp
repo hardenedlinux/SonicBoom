@@ -5495,18 +5495,30 @@ static std::unique_ptr<SampledRuntime> build_sampled_runtime(
 // pays the capture, which is why the session warm-up builds it ahead of the
 // first request.
 static SampledRuntime* get_sampled_runtime(const Gemma4Model& m, uint64_t n_ctx,
-                                           const planner::KvCacheSession& session,
+                                           planner::KvCacheSession& session,
                                            bool gather = false) {
   if (!ensure_device_ready(m)) return nullptr;
   if (!session.caches || session.cache_id == 0 ||
       m.config.vocab_size == 0)
     return nullptr;
+  // A recurrent model's sampled runtime must scan the SAME device state set
+  // the prefill/decode runtime advanced. Publish that set onto the session
+  // before the build (so build_sampled_runtime adopts it instead of a fresh
+  // zeroed set at position 0), and adopt it into an already-built runtime
+  // (e.g. one warmed before the first prefill) when the two differ.
+  (void)kv_session_publish_states(m, session);
   const DecodeKey key{&m, n_ctx, session.cache_id, session_style_id(&session)};
   auto& reg = gather ? g_sampled_grammar_runtimes : g_sampled_runtimes;
   {
     std::lock_guard<std::mutex> lk(g_registry_mutex);
     auto it = reg.find(key);
-    if (it != reg.end()) return it->second.get();
+    if (it != reg.end()) {
+      SampledRuntime* rt = it->second.get();
+      if (session.states &&
+          rt->cuda->states().get() != session.states.get())
+        rt->cuda->share_caches(session);
+      return rt;
+    }
   }
 
   auto rt = build_sampled_runtime(m, n_ctx, session, gather);
@@ -5813,7 +5825,14 @@ int64_t sampled_step_cuda(const Gemma4Model& m, uint64_t token,
     if (!rt->cuda->upload_sample(sampling, history)) return -1;
     std::vector<sx::Bytes> in{encode_i64(token), encode_i64(position)};
     rt->add_steer(in);
-    if (!rt->exec->execute(rt->plan, rt->snap, in)) return -1;
+    if (auto res = rt->exec->execute(rt->plan, rt->snap, in); !res) {
+      std::fprintf(stderr,
+                   "[sampled] decode step execute failed at position %llu: "
+                   "%s\n",
+                   static_cast<unsigned long long>(position),
+                   res.error().message.c_str());
+      return -1;
+    }
   }
   std::vector<nn::Candidate> cands(nn::kSampleCandidates);
   int count = 0;

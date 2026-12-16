@@ -3870,7 +3870,16 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
             const uint64_t fed = session->token;  // this step writes fed's KV
             const int64_t next = model::sampled_step_cuda(
                 m, fed, session->pos, session->kv, sp, history, mask);
-            if (next < 0 || uint64_t(next) >= m.config.vocab_size) break;
+            if (next < 0 || uint64_t(next) >= m.config.vocab_size) {
+              std::fprintf(stderr,
+                           "[sampled] decode step stopped at position %llu "
+                           "after %u token(s): sampled_step_cuda returned %lld "
+                           "(vocab %u)\n",
+                           static_cast<unsigned long long>(session->pos), n,
+                           static_cast<long long>(next),
+                           static_cast<unsigned>(m.config.vocab_size));
+              break;
+            }
             // The step wrote `fed`'s KV at session->pos, so a later prefill can
             // reuse this generation like any greedy one.
             session->kv.filled_tokens.push_back(fed);
