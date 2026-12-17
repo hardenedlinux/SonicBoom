@@ -1324,6 +1324,286 @@ public:
   }
 };
 
+// fuse_sibling_linear_pass: merge linear projections that share one input
+// activation into a single `gemm` node with one result per projection. A
+// traced forward graph writes each linear over a flattened activation as a
+// `reshape` followed by a `gemm`; the pass resolves the gemm's A operand
+// through those reshape views, groups the gemms by the tensor whose bytes they
+// read, and merges each group of up to three (the DiT q/k/v projections, for
+// example) into one node. The device executor launches one tile union for all
+// of the group's N tiles, so the activation is read by one kernel and the
+// small projections no longer each start one. The reshape views feeding the
+// merged members become dead and are dropped with their tensors.
+class FuseSiblingLinearPass
+    : public UnitPass<FuseSiblingLinearPass> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseSiblingLinearPass)
+
+  void runOnOperation() override {
+    const unit::Unit unit = unit::Unit::from(getOperation());
+    if (!unit) return signalPassFailure();
+    GraphEditor view(unit);
+    mlir::OpBuilder builder(view.ctx());
+    const mlir::Location loc = unit.loc();
+
+    const std::string gemmName = boomOpName(planner::OpKind::Gemm);
+    const std::string reshapeName = boomOpName(planner::OpKind::Reshape);
+
+    auto is_reshape = [&](mlir::Operation *op) {
+      if (!op || op->getName().getStringRef() != reshapeName) return false;
+      return op->getNumOperands() == 1 && op->getNumResults() == 1;
+    };
+    auto root_of = [&](mlir::Value v) {
+      for (int guard = 0; guard < 32; ++guard) {
+        mlir::Operation *op = v.getDefiningOp();
+        if (!is_reshape(op)) break;
+        v = op->getOperand(0);
+      }
+      return v;
+    };
+    auto desc_of = [&](mlir::Value v) -> std::optional<boom::TensorDescAttr> {
+      if (!v) return std::nullopt;
+      const int64_t id = view.idOf(v);
+      if (!view.hasTensor(id)) return std::nullopt;
+      return view.desc(id);
+    };
+    auto numel = [](llvm::ArrayRef<int64_t> sh) -> int64_t {
+      int64_t n = 1;
+      for (int64_t d : sh) {
+        if (d < 0) return -1;
+        n *= d;
+      }
+      return n;
+    };
+
+    // A member is a plain NT float32 gemm whose A bytes the reshape chain
+    // resolves to `a_root`; returns its (M, K) when it matches, nullopt when
+    // the node is not a plain sibling candidate.
+    auto member_mk = [&](mlir::Operation *node,
+                         mlir::Value a_root)
+        -> std::optional<std::pair<int64_t, int64_t>> {
+      if (node->getNumOperands() < 2 || node->getNumOperands() > 3)
+        return std::nullopt;
+      if (node->getNumResults() != 1) return std::nullopt;
+      auto attrs = node->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+      if (!attrs) return std::nullopt;
+      if (nodeAttrInt(attrs, "sibling_count")) return std::nullopt;
+      if (nodeAttrInt(attrs, "transA").value_or(0) != 0) return std::nullopt;
+      if (nodeAttrInt(attrs, "transB").value_or(0) != 1) return std::nullopt;
+      if (nodeAttrFloat(attrs, "alpha").value_or(1.0) != 1.0)
+        return std::nullopt;
+      if (nodeAttrFloat(attrs, "beta").value_or(1.0) != 1.0)
+        return std::nullopt;
+      // Only the plain attribute record is carried into the merged node; any
+      // attribute that names an operand or result position is not safe to
+      // copy over unchanged.
+      for (mlir::Attribute entry : attrs) {
+        auto na = mlir::cast<boom::NodeAttr>(entry);
+        const llvm::StringRef name = na.getName();
+        if (name == "transA" || name == "transB" || name == "alpha" ||
+            name == "beta")
+          continue;
+        return std::nullopt;
+      }
+      const auto a_desc = desc_of(a_root);
+      const auto w_desc = desc_of(node->getOperand(1));
+      const auto o_desc = desc_of(node->getResult(0));
+      if (!a_desc || !w_desc || !o_desc) return std::nullopt;
+      if (a_desc->getDtype() != "float32" ||
+          w_desc->getDtype() != "float32" || o_desc->getDtype() != "float32")
+        return std::nullopt;
+      const auto w_shape = w_desc->getShape();
+      const auto o_shape = o_desc->getShape();
+      if (w_shape.size() != 2 || o_shape.size() != 2) return std::nullopt;
+      const int64_t M = o_shape[0];
+      const int64_t N = o_shape[1];
+      const int64_t K = w_shape[1];
+      if (w_shape[0] != N || M <= 0 || N <= 0 || K <= 0)
+        return std::nullopt;
+      if (numel(a_desc->getShape()) != M * K) return std::nullopt;
+      if (node->getNumOperands() == 3) {
+        const auto b_desc = desc_of(node->getOperand(2));
+        if (!b_desc || b_desc->getDtype() != "float32") return std::nullopt;
+        if (numel(b_desc->getShape()) != N) return std::nullopt;
+      }
+      return std::make_pair(M, K);
+    };
+
+    // Body positions and, per candidate, the latest position of an operand's
+    // producer (so a member whose weight is not yet defined at the head is
+    // never moved ahead of its producer).
+    llvm::DenseMap<mlir::Operation *, int64_t> pos;
+    llvm::DenseMap<mlir::Operation *, int64_t> need_pos;
+    {
+      int64_t i = 0;
+      for (mlir::Operation &node : view.body()) {
+        pos[&node] = i;
+        int64_t need = -1;
+        for (mlir::Value opnd : node.getOperands()) {
+          if (mlir::Operation *d = opnd.getDefiningOp()) {
+            auto it = pos.find(d);
+            if (it != pos.end()) need = std::max(need, it->second);
+          }
+        }
+        need_pos[&node] = need;
+        ++i;
+      }
+    }
+
+    // Group the gemm candidates by the activation tensor they read, in body
+    // order, and within a root by (M, K) so only compatible members merge.
+    llvm::SmallVector<mlir::Value> roots;
+    llvm::DenseMap<int64_t, llvm::SmallVector<mlir::Operation *>> by_root;
+    llvm::DenseMap<mlir::Operation *, int64_t> root_last_operand;
+    for (mlir::Operation &node : view.body()) {
+      if (node.getName().getStringRef() != gemmName) continue;
+      if (node.getNumOperands() < 2 || node.getNumResults() != 1) continue;
+      mlir::Value root = root_of(node.getOperand(0));
+      if (!desc_of(root)) continue;
+      const int64_t rid = view.idOf(root);
+      auto [it, inserted] = by_root.try_emplace(rid);
+      if (inserted) roots.push_back(root);
+      it->second.push_back(&node);
+      // Latest producer position among the member's non-A operands: a member
+      // can only move to the head if its weight/bias is already defined there.
+      int64_t latest = -1;
+      for (std::size_t oi = 1; oi < node.getNumOperands(); ++oi) {
+        if (mlir::Operation *d = node.getOperand(oi).getDefiningOp()) {
+          auto p = pos.find(d);
+          if (p != pos.end()) latest = std::max(latest, p->second);
+        }
+      }
+      root_last_operand[&node] = latest;
+    }
+
+    llvm::DenseSet<mlir::Operation *> consumed;
+    for (mlir::Value root : roots) {
+      const int64_t rid = view.idOf(root);
+      auto &all = by_root.find(rid)->second;
+      struct Bucket {
+        int64_t m;
+        int64_t k;
+        llvm::SmallVector<mlir::Operation *> ops;
+      };
+      llvm::SmallVector<Bucket> buckets;
+      for (mlir::Operation *node : all) {
+        auto mk = member_mk(node, root);
+        if (!mk) continue;
+        Bucket *b = nullptr;
+        for (Bucket &cand : buckets)
+          if (cand.m == mk->first && cand.k == mk->second) {
+            b = &cand;
+            break;
+          }
+        if (!b) {
+          buckets.push_back({mk->first, mk->second, {}});
+          b = &buckets.back();
+        }
+        b->ops.push_back(node);
+      }
+
+      for (Bucket &b : buckets) {
+        for (std::size_t start = 0; start + 1 < b.ops.size(); ++start) {
+          mlir::Operation *head = b.ops[start];
+          if (consumed.count(head)) continue;
+          const int64_t head_pos = pos.lookup(head);
+          llvm::SmallVector<mlir::Operation *> members{head};
+          for (std::size_t probe = start + 1;
+               probe < b.ops.size() && members.size() < 3; ++probe) {
+            mlir::Operation *cand = b.ops[probe];
+            if (consumed.count(cand)) continue;
+            if (root_last_operand.lookup(cand) >= head_pos) continue;
+            members.push_back(cand);
+          }
+          if (members.size() < 2) continue;
+
+          // The views feeding the merged members become dead once the fused
+          // node reads the root directly; record them before erasing.
+          struct DeadView {
+            mlir::Operation *op;
+            mlir::Value result;
+            mlir::Value src;
+          };
+          llvm::SmallVector<DeadView> dead_views;
+          llvm::DenseSet<mlir::Operation *> seen_views;
+          for (mlir::Operation *m : members) {
+            mlir::Value v = m->getOperand(0);
+            for (int guard = 0; guard < 32; ++guard) {
+              mlir::Operation *d = v.getDefiningOp();
+              if (!is_reshape(d)) break;
+              if (seen_views.insert(d).second)
+                dead_views.push_back({d, d->getResult(0), d->getOperand(0)});
+              v = d->getOperand(0);
+            }
+          }
+
+          auto headAttrs = head->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+          llvm::SmallVector<mlir::Attribute> nodeAttrs(headAttrs.getValue());
+          llvm::SmallVector<mlir::Value> operands;
+          operands.push_back(root);
+          for (mlir::Operation *m : members)
+            operands.push_back(m->getOperand(1));
+          llvm::SmallVector<int64_t> bias_index(members.size(), -1);
+          for (std::size_t k = 0; k < members.size(); ++k) {
+            if (members[k]->getNumOperands() == 3) {
+              bias_index[k] = static_cast<int64_t>(operands.size());
+              operands.push_back(members[k]->getOperand(2));
+            }
+          }
+          nodeAttrs.push_back(boom::NodeAttr::get(
+              view.ctx(), "sibling_count",
+              builder.getI64IntegerAttr(int64_t(members.size()))));
+          for (std::size_t k = 0; k < members.size(); ++k)
+            nodeAttrs.push_back(boom::NodeAttr::get(
+                view.ctx(), "sbias" + std::to_string(k),
+                builder.getI64IntegerAttr(bias_index[k])));
+
+          llvm::SmallVector<int64_t> resultIds;
+          llvm::SmallVector<mlir::Type> resultTypes;
+          for (mlir::Operation *m : members) {
+            resultIds.push_back(GraphEditor::resultIds(*m).front());
+            resultTypes.push_back(m->getResult(0).getType());
+          }
+
+          builder.setInsertionPoint(head);
+          mlir::Operation *node = buildNode(
+              builder, loc, planner::op_kind_name(planner::OpKind::Gemm),
+              GraphEditor::nodeId(*head),
+              head->getAttrOfType<mlir::StringAttr>("node_name").getValue(),
+              builder.getArrayAttr(nodeAttrs), resultIds, operands,
+              resultTypes,
+              head->getAttrOfType<mlir::StringAttr>("backend"));
+
+          for (std::size_t k = 0; k < members.size(); ++k) {
+            view.noteValue(resultIds[k], node->getResult(k));
+            members[k]->getResult(0).replaceAllUsesWith(node->getResult(k));
+            consumed.insert(members[k]);
+          }
+          for (mlir::Operation *m : members) m->erase();
+
+          llvm::DenseSet<mlir::Operation *> dropped;
+          for (const DeadView &dv : dead_views) {
+            if (dropped.count(dv.op)) continue;
+            if (!dv.op->getResult(0).use_empty()) continue;
+            const int64_t tid = view.idOf(dv.result);
+            if (!view.hasTensor(tid)) continue;
+            const auto desc = view.desc(tid);
+            if (desc.getIsOutput() || desc.getIsInput() ||
+                desc.getIsConstant())
+              continue;
+            // An ancestor view is only dead if this one is gone; the list is
+            // ordered nearest first per member.
+            view.dropTensor(tid);
+            dv.op->erase();
+            dropped.insert(dv.op);
+          }
+        }
+      }
+    }
+    view.commitTable();
+  }
+};
+
 // fuse_glue_regions_pass (Stage 5): a maximal glue region becomes one node the
 // compiler lowers to a device kernel through MLIR (linalg/gpu -> NVVM -> PTX;
 // see compiler/GlueCodegen.h).
@@ -4821,6 +5101,7 @@ struct DisabledPasses {
   bool residual_add_into_gemv = false;
   bool residual_epilogue = false;
   bool sibling_gemv = false;
+  bool sibling_linear = false;
   bool rms_norm_mmq = false;
   bool gelu_mul_mmq = false;
   bool silu_mul_mmq = false;
@@ -4860,6 +5141,7 @@ constexpr PassName kPassNames[] = {
     {"ResidualAddIntoGemvPass", &DisabledPasses::residual_add_into_gemv},
     {"FuseResidualEpiloguePass", &DisabledPasses::residual_epilogue},
     {"FuseSiblingGemvPass", &DisabledPasses::sibling_gemv},
+    {"FuseSiblingLinearPass", &DisabledPasses::sibling_linear},
     {"FuseGlueRegionsPass", &DisabledPasses::fuse_glue_regions},
     {"FuseAddRmsNormMmqPass", &DisabledPasses::fuse_add_rms_norm_mmq},
     {"FuseRmsNormAddPass", &DisabledPasses::fuse_rms_norm_add},
@@ -5089,6 +5371,8 @@ void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
     if (fuse_device_glue && !off.fuse_device_glue)
       pm.addPass(std::make_unique<FuseDeviceGluePass>());
     if (!off.quantize_once) pm.addPass(std::make_unique<QuantizeOncePass>());
+    if (!off.sibling_linear)
+      pm.addPass(std::make_unique<FuseSiblingLinearPass>());
     if (!off.buffer_reuse) pm.addPass(std::make_unique<BufferReusePass>());
     return;
   }

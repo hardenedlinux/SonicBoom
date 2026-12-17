@@ -1280,7 +1280,7 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       // Strict keeps the reference kernel (double accumulation, one thread per
       // output).
       const bool ok =
-          s.tf32 && !s.inference
+          s.tf32
               ? detail::graph_gemm(buf(n.outputs[0]), buf(n.inputs[0]),
                                    buf(n.inputs[1]), 0, a[0], a[1], b[1],
                                    /*trans_a=*/false, /*trans_b=*/false, 1.0f,
@@ -1332,17 +1332,81 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       return true;
     }
     case OpKind::Gemm: {
+      const std::int64_t sibling = int_attr(n, "sibling_count", 1);
+      if (sibling > 1) {
+        if (sibling > 3)
+          return fail("gemm sibling_count supports at most 3");
+        if (n.outputs.size() != static_cast<std::size_t>(sibling))
+          return fail("gemm sibling result count does not match");
+        if (n.inputs.size() < 1 + static_cast<std::size_t>(sibling))
+          return fail("gemm sibling inputs are missing weights");
+        const auto out0 = shape(n.outputs[0]);
+        if (out0.size() != 2)
+          return fail("gemm requires a rank-2 output");
+        const auto w0 = shape(n.inputs[1]);
+        if (w0.size() != 2)
+          return fail("gemm requires a rank-2 weight");
+        const std::int64_t M = out0[0];
+        const std::int64_t K = w0[1];
+        const float alpha = float_attr(n, "alpha", 1.0f);
+        const float beta = float_attr(n, "beta", 1.0f);
+        std::int64_t N[3] = {0, 0, 0};
+        std::uint64_t C[3] = {0, 0, 0};
+        std::uint64_t B[3] = {0, 0, 0};
+        std::uint64_t bias[3] = {0, 0, 0};
+        bool bias_full[3] = {false, false, false};
+        bool all_f32 = true;
+        for (std::int64_t k = 0; k < sibling; ++k) {
+          const auto w = shape(n.inputs[static_cast<std::size_t>(1 + k)]);
+          const auto out = shape(n.outputs[static_cast<std::size_t>(k)]);
+          if (w.size() != 2 || out.size() != 2 || w[1] != K ||
+              out[0] != M || out[1] != w[0])
+            return fail("gemm sibling shapes do not match");
+          N[k] = out[1];
+          C[k] = buf(n.outputs[static_cast<std::size_t>(k)]);
+          B[k] = buf(n.inputs[static_cast<std::size_t>(1 + k)]);
+          all_f32 = all_f32 &&
+                    !b_bf16(n.inputs[static_cast<std::size_t>(1 + k)]);
+          const std::int64_t bi =
+              int_attr(n, "sbias" + std::to_string(k), -1);
+          if (bi >= 0 && static_cast<std::size_t>(bi) < n.inputs.size()) {
+            bias[k] = buf(n.inputs[static_cast<std::size_t>(bi)]);
+            const std::int64_t bn =
+                numel(n.inputs[static_cast<std::size_t>(bi)]);
+            bias_full[k] = bn == M * N[k];
+          }
+        }
+        if (all_f32 && s.tf32) {
+          if (!detail::graph_gemm_sibling(
+                  static_cast<int>(sibling), C[0], C[1], C[2], buf(n.inputs[0]),
+                  B[0], B[1], B[2], bias[0], bias[1], bias[2], M, K, N[0],
+                  N[1], N[2], alpha, beta, bias_full[0] ? 1 : 0,
+                  bias_full[1] ? 1 : 0, bias_full[2] ? 1 : 0, true))
+            return fail("kernel launch failed");
+          return true;
+        }
+        for (std::int64_t k = 0; k < sibling; ++k) {
+          if (!detail::graph_gemm(C[k], buf(n.inputs[0]), B[k], bias[k], M, K,
+                                  N[k], false, true, alpha, beta,
+                                  bias_full[k], s.tf32, false))
+            return fail("kernel launch failed");
+        }
+        return true;
+      }
       if (n.inputs.size() < 2 || n.inputs.size() > 3)
         return fail("gemm expects 2 or 3 inputs");
       const auto a = shape(n.inputs[0]);
       const auto b = shape(n.inputs[1]);
       const auto out = shape(n.outputs[0]);
-      if (a.size() != 2 || b.size() != 2 || out.size() != 2)
-        return fail("gemm requires rank-2 A, B and output");
+      if (a.empty() || b.size() != 2 || out.size() != 2)
+        return fail("gemm requires a ranked A, rank-2 B and output");
       const bool trans_a = int_attr(n, "transA", 0) != 0;
       const bool trans_b = int_attr(n, "transB", 0) != 0;
       const std::int64_t M = out[0], N = out[1];
-      const std::int64_t K = trans_a ? a[0] : a[1];
+      const std::int64_t K = a.size() == 2 ? (trans_a ? a[0] : a[1])
+                                           : (trans_b ? b[1] : b[0]);
+      if (numel(n.inputs[0]) != M * K)
+        return fail("gemm A element count does not match M*K");
       std::uint64_t bias = 0;
       bool bias_full = false;
       if (n.inputs.size() == 3) {
@@ -1440,6 +1504,9 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       if (!arity(1, 1)) return false;
       if (numel(n.inputs[0]) != numel(n.outputs[0]))
         return fail("element count differs");
+      // A row-major reshape is a flat reinterpretation: when the compiler
+      // aliased the result onto its operand's buffer there is nothing to copy.
+      if (buf(n.outputs[0]) == buf(n.inputs[0])) return true;
       if (!detail::dev_copy(buf(n.outputs[0]), buf(n.inputs[0]),
                             numel(n.inputs[0])))
         return fail("copy failed");
@@ -2326,21 +2393,80 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
     return true;
   }
   case OpKind::Gemm: {
+    const std::int64_t sibling = int_attr(n, "sibling_count", 1);
+    if (sibling > 1) {
+      if (sibling > 3)
+        return fail("gemm sibling_count supports at most 3");
+      if (n.outputs.size() != static_cast<std::size_t>(sibling))
+        return fail("gemm sibling result count does not match sibling_count");
+      if (n.inputs.size() < 1 + static_cast<std::size_t>(sibling))
+        return fail("gemm sibling inputs are missing their weights");
+      if (shape(n.inputs[0]).empty())
+        return fail("gemm requires a ranked A");
+      if (shape(n.inputs[1]).size() != 2)
+        return fail("gemm requires rank-2 B");
+      if (int_attr(n, "transA", 0) != 0 || int_attr(n, "transB", 0) == 0)
+        return fail("fused sibling gemm requires transA=0 and transB=1");
+      const auto& b0 = shape(n.inputs[1]);
+      const std::int64_t K = b0[1];
+      const auto& out0 = shape(n.outputs[0]);
+      if (out0.size() != 2)
+        return fail("gemm requires a rank-2 output");
+      const std::int64_t M = out0[0];
+      if (M <= 0 || K <= 0)
+        return fail("gemm dimensions must be positive");
+      for (std::int64_t k = 0; k < sibling; ++k) {
+        const auto& w = shape(n.inputs[static_cast<std::size_t>(1 + k)]);
+        const auto& out = shape(n.outputs[static_cast<std::size_t>(k)]);
+        if (w.size() != 2 || w[1] != K)
+          return fail("gemm sibling weights must share their K");
+        if (out.size() != 2 || out[0] != M || out[1] != w[0])
+          return fail(
+              "gemm sibling output shape does not match its weight");
+      }
+      if (numel(n.inputs[0]) != M * K)
+        return fail("gemm A element count does not match M*K");
+      for (std::int64_t k = 0; k < sibling; ++k) {
+        const std::int64_t bi =
+            int_attr(n, "sbias" + std::to_string(k), -1);
+        if (bi < 0) continue;
+        if (static_cast<std::size_t>(bi) >= n.inputs.size())
+          return fail("gemm sibling bias index out of range");
+        const std::int64_t bn = numel(n.inputs[static_cast<std::size_t>(bi)]);
+        const std::int64_t N =
+            shape(n.outputs[static_cast<std::size_t>(k)])[1];
+        if (bn != N && bn != M * N)
+          return fail("gemm bias must have N or M*N elements");
+      }
+      return true;
+    }
     if (n.inputs.size() < 2 || n.inputs.size() > 3)
       return fail("gemm expects 2 or 3 inputs");
-    if (shape(n.inputs[0]).size() != 2 || shape(n.inputs[1]).size() != 2)
-      return fail("gemm requires rank-2 A and B");
+    if (shape(n.inputs[0]).empty() || shape(n.inputs[1]).size() != 2)
+      return fail("gemm requires a ranked A and rank-2 B");
     const auto& a = shape(n.inputs[0]);
     const auto& b = shape(n.inputs[1]);
     const bool trans_a = int_attr(n, "transA", 0) != 0;
     const bool trans_b = int_attr(n, "transB", 0) != 0;
-    const std::int64_t M = trans_a ? a[1] : a[0];
-    const std::int64_t K = trans_a ? a[0] : a[1];
+    const auto& out = shape(n.outputs[0]);
+    if (out.size() != 2) return fail("gemm requires a rank-2 output");
+    const std::int64_t M = out[0];
+    const std::int64_t N = out[1];
+    std::int64_t K;
+    if (a.size() == 2) {
+      K = trans_a ? a[0] : a[1];
+      if (M != (trans_a ? a[1] : a[0]))
+        return fail("gemm output M does not match A");
+    } else {
+      if (trans_a)
+        return fail("gemm requires rank-2 A when transA is set");
+      K = trans_b ? b[1] : b[0];
+      if (numel(n.inputs[0]) != M * K)
+        return fail("gemm A element count does not match M*K");
+    }
     if (K != (trans_b ? b[1] : b[0]))
       return fail("gemm inner dimensions do not match");
-    const std::int64_t N = trans_b ? b[0] : b[1];
-    const auto& out = shape(n.outputs[0]);
-    if (out.size() != 2 || out[0] != M || out[1] != N)
+    if (N != (trans_b ? b[0] : b[1]))
       return fail("gemm output shape does not match A x B");
     if (n.inputs.size() == 3) {
       const std::int64_t bn = numel(n.inputs[2]);
@@ -3469,8 +3595,20 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
         return std::unexpected("tensor '" + g.tensors[rid.value].name +
                                "' has no storage");
       int64_t slot = -1;
-      if (r == 0 && int_attr(n, "inplace", 0) == 1 && !n.inputs.empty() &&
-          slot_of[n.inputs[0].value] >= 0 &&
+      if (r == 0 && n.op == OpKind::Reshape && n.inputs.size() == 1 &&
+          n.outputs.size() == 1) {
+        // Every tensor in a Forward graph is row-major contiguous, so a
+        // reshape is a flat reinterpretation of the same bytes. Aliasing the
+        // result onto the operand's slot removes the device-to-device copy;
+        // the liveness update below keeps the slot reserved for both.
+        const TensorId in = n.inputs[0];
+        if (slot_of[in.value] >= 0 && !external[in.value] &&
+            !g.tensors[in.value].is_constant &&
+            g.tensors[in.value].size_bytes == bytes)
+          slot = slot_of[in.value];
+      }
+      if (slot < 0 && r == 0 && int_attr(n, "inplace", 0) == 1 &&
+          !n.inputs.empty() && slot_of[n.inputs[0].value] >= 0 &&
           slot_live_until[slot_of[n.inputs[0].value]] <= here)
         slot = slot_of[n.inputs[0].value];
       auto take_free = [&](std::vector<int64_t>& pool) -> int64_t {

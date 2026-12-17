@@ -97,6 +97,18 @@ bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
                 std::int64_t k, std::int64_t n, bool trans_a, bool trans_b,
                 float alpha, float beta, bool bias_full, bool use_tf32,
                 bool b_bf16 = false);
+// Fused sibling NT GEMM: two or three float32 projections of one A[m, k]
+// onto independent transposed weights Bk[nk, k] into independent results
+// Ck[m, nk] in one launch (the FuseSiblingLinearPass form). Each member is
+// computed with the same tile geometry and K order as graph_gemm, so its
+// output is bit-identical to the standalone launch.
+bool graph_gemm_sibling(int sibling_count, DevBuf c0, DevBuf c1, DevBuf c2,
+                        DevBuf a, DevBuf b0, DevBuf b1, DevBuf b2,
+                        DevBuf bias0, DevBuf bias1, DevBuf bias2,
+                        std::int64_t m, std::int64_t k, std::int64_t n0,
+                        std::int64_t n1, std::int64_t n2, float alpha,
+                        float beta, int bias_full0, int bias_full1,
+                        int bias_full2, bool use_tf32);
 
 // One-time kernel setup that must not run inside a stream capture (the
 // shared-memory opt-in of the tensor-core tiles). The graph compiler calls

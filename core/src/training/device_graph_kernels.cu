@@ -2219,6 +2219,30 @@ bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
   return launch_gemm<false, false>(c, a, b, bias, m, k, n, alpha, beta, bf);
 }
 
+bool graph_gemm_sibling(int sibling_count, DevBuf c0, DevBuf c1, DevBuf c2,
+                        DevBuf a, DevBuf b0, DevBuf b1, DevBuf b2,
+                        DevBuf bias0, DevBuf bias1, DevBuf bias2,
+                        std::int64_t m, std::int64_t k, std::int64_t n0,
+                        std::int64_t n1, std::int64_t n2, float alpha,
+                        float beta, int bias_full0, int bias_full1,
+                        int bias_full2, bool use_tf32) {
+  if (!use_tf32 || sibling_count < 2 || sibling_count > 3) return false;
+  if (m <= 0 || k <= 0 || n0 <= 0 || n1 <= 0) return false;
+  if (sibling_count == 3 && n2 <= 0) return false;
+  // The tile copies A and each B row in 4-float groups along K.
+  if (k % 4 != 0) return false;
+  constexpr std::int64_t kMax = std::numeric_limits<int>::max();
+  if (m > kMax || k > kMax || n0 > kMax || n1 > kMax || n2 > kMax)
+    return false;
+  auto fptr = [](DevBuf b) { return b == 0 ? nullptr : ptr<const float>(b); };
+  return tf32::launch_sibling_nt_default(
+      ptr<float>(c0), ptr<float>(c1), ptr<float>(c2), ptr<const float>(a),
+      fptr(b0), fptr(b1), fptr(b2), fptr(bias0), fptr(bias1), fptr(bias2),
+      static_cast<int>(m), static_cast<int>(k), static_cast<int>(n0),
+      static_cast<int>(n1), static_cast<int>(n2), alpha, beta, bias_full0,
+      bias_full1, bias_full2, cur_stream());
+}
+
 bool graph_bmm_f32(DevBuf c, DevBuf a, DevBuf b, std::int64_t batch,
                    std::int64_t m, std::int64_t k, std::int64_t n,
                    bool trans_b) {
