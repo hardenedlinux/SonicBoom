@@ -40,6 +40,7 @@ Options:
                    `boom eval --engine graph' for the traced device graphs
   --n-ctx N        context length in tokens (default 2048)
   --temp X         sampling temperature; 0 is greedy (default 0.8)
+  --min-p X        minimum relative probability cutoff, 0 disables (default 0)
   --seed N         sampling seed (default 0)
   --max-tokens N   maximum tokens per reply (default 512)
   --system TEXT    system message for the conversation
@@ -55,7 +56,8 @@ Commands while chatting: /exit or /quit ends the session.
 
 (define %spec
   '(("model" #t) ("tokenizer" #t) ("engine" #t) ("n-ctx" #t) ("temp" #t)
-    ("temperature" #t) ("seed" #t) ("max-tokens" #t) ("system" #t)))
+    ("temperature" #t) ("min-p" #t) ("seed" #t) ("max-tokens" #t)
+    ("system" #t)))
 
 (define (engine-mode opts)
   (let ((v (opt-value opts "engine")))
@@ -95,11 +97,14 @@ PyTorch: none"
              (n-ctx (opt-integer opts "n-ctx" 2048))
              (temperature (opt-number opts "temp"
                                       (opt-number opts "temperature" 0.8)))
+             (min-p (opt-number opts "min-p" 0.0))
              (seed (opt-integer opts "seed" 0))
              (max-tokens (opt-integer opts "max-tokens" 512))
              (system-text (opt-string opts "system" #f)))
         (unless (> n-ctx 0) (die "--n-ctx must be positive"))
         (unless (> max-tokens 0) (die "--max-tokens must be positive"))
+        (unless (and (>= min-p 0.0) (<= min-p 1.0))
+          (die "--min-p must be in [0, 1]"))
         (engine-mode opts)
         (let* ((tokenizer (or (resolve-tokenizer model-path
                                                  (opt-value opts "tokenizer"))
@@ -142,6 +147,7 @@ PyTorch: none"
                                        (display chunk)
                                        (force-output)))
                                    #:temperature temperature
+                                   #:min-p min-p
                                    #:seed seed)
                   (newline)
                   (when (> temperature 0.0)
