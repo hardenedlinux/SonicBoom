@@ -145,7 +145,11 @@ void GdnState::reset() noexcept {
 }
 
 GdnStateSnapshot GdnState::save() const {
-  return GdnStateSnapshot{.hist = hist_, .mem = mem_, .pos = pos_};
+  GdnStateSnapshot snapshot;
+  snapshot.hist = hist_;
+  snapshot.mem = mem_;
+  snapshot.pos = pos_;
+  return snapshot;
 }
 
 std::expected<void, std::string> GdnState::restore(
