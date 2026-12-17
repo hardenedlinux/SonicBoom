@@ -520,7 +520,14 @@ PyTorch: none"
                                                          '* '*)))
                (boom_image_write_png . ,(foreign-proc "boom_image_write_png" int
                                                     (list '* '* uint32 uint32
-                                                          '*))))))
+                                                          '*)))
+               ;; text-to-speech (CosyVoice3) — see capi.h boom_tts_*
+               (boom_tts_model_load . ,(foreign-proc "boom_tts_model_load" int
+                                                  (list '* '* '*)))
+               (boom_tts_model_free . ,(foreign-proc "boom_tts_model_free" void
+                                                  (list '*)))
+               (boom_tts_synthesize_wav . ,(foreign-proc "boom_tts_synthesize_wav" int
+                                                      (list '* '* int64 '* '* '*))))))
         (%procs table)
         table)))
 

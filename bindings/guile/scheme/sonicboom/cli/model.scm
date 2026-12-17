@@ -328,19 +328,29 @@ pass --tokenizer FILE or --gguf FILE" model-path))
 (define (dir-exists? p)
   (and (file-exists? p) (file-is-directory? p)))
 
+;; A TTS model directory is recognized by its configuration.json recording
+;; the text-to-speech task; the directory name plays no part.
+(define (tts-model-dir? path)
+  (let ((cfg (string-append path "/configuration.json")))
+    (and (file-exists? cfg)
+         (let* ((obj (json-parse-string (read-text-file cfg)))
+                (task (and (list? obj) (assoc-ref obj "task"))))
+           (and (string? task) (string=? task "text-to-speech"))))))
+
 (define (detect-model-kind path)
   "Classify a model file or directory from its authoritative metadata.
 
 A directory carrying model_index.json, or both transformer/ and vae/, is an
 image model; its architecture is recognized through the C API's
 boom_image_model_arch and a directory that fails to load is an error. A
-GGUF file is an LLM after its header's general.architecture has been read. A
-directory with model.safetensors and config.json is a merged safetensors LLM
-('llm-weights). Anything else is an explicit error; a file name is never
-guessed from.
+directory whose configuration.json records the text-to-speech task is a TTS
+model ('tts). A GGUF file is an LLM after its header's general.architecture
+has been read. A directory with model.safetensors and config.json is a
+merged safetensors LLM ('llm-weights). Anything else is an explicit error; a
+file name is never guessed from.
 Args:
   path: the model file or directory to classify.
-Returns: one of the symbols 'image, 'llm, 'llm-weights.
+Returns: one of the symbols 'image, 'tts, 'llm, 'llm-weights.
 PyTorch: none"
   (cond
    ((not (file-exists? path))
@@ -354,13 +364,16 @@ PyTorch: none"
         (unless (string=? arch "moss-image")
           (die "~a: unsupported image model architecture: ~a" path arch))
         'image))
+     ((tts-model-dir? path)
+      'tts)
      ((and (file-exists? (string-append path "/model.safetensors"))
            (file-exists? (string-append path "/config.json")))
       'llm-weights)
      (else
       (die "unrecognized model directory ~a (expected an image model with \
-model_index.json or transformer/+vae/, or a merged model with \
-model.safetensors and config.json)" path))))
+model_index.json or transformer/+vae/, a TTS model with configuration.json \
+declaring the text-to-speech task, or a merged model with model.safetensors \
+and config.json)" path))))
    ((ends-with? path ".gguf")
     (gguf-arch (read-gguf-metadata path))
     'llm)

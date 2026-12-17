@@ -607,7 +607,7 @@ if(GUILE_EXECUTABLE)
       guile-compile guile-trace-grad guile-trace-lower guile-train-tiny
       test_adamw_lr_input
       guile-nn-trace guile-serve-http guile-serve-units guile-cpp-e2e
-      guile-cli-image)
+      guile-cli-image guile-cli-tts)
     if(TEST ${_quick_test})
       set_tests_properties(${_quick_test} PROPERTIES LABELS quick)
     endif()
@@ -704,6 +704,39 @@ if(GUILE_EXECUTABLE)
   set_tests_properties(boom-cli-help-lists-image PROPERTIES
     LABELS quick
     PASS_REGULAR_EXPRESSION "image +generate images"
+    ENVIRONMENT_MODIFICATION
+      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+
+  # guile-cli-tts checks `boom tts' help and detect-model-kind's TTS
+  # metadata path (configuration.json task text-to-speech); no model is
+  # loaded, no device is needed.
+  add_test(
+    NAME guile-cli-tts
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test-cli-tts.scm)
+  set_tests_properties(guile-cli-tts PROPERTIES LABELS quick)
+
+  # boom-cli-tts-help runs the build-tree `boom help tts' the way a user
+  # does; the same wrapper resolution as boom-cli-smoke.
+  add_test(
+    NAME boom-cli-tts-help
+    COMMAND ${BOOM_BUILD_BIN} help tts)
+  set_tests_properties(boom-cli-tts-help PROPERTIES
+    LABELS quick
+    PASS_REGULAR_EXPRESSION "Usage: boom tts"
+    ENVIRONMENT_MODIFICATION
+      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+
+  add_test(
+    NAME boom-cli-help-lists-tts
+    COMMAND ${BOOM_BUILD_BIN} --help)
+  set_tests_properties(boom-cli-help-lists-tts PROPERTIES
+    LABELS quick
+    PASS_REGULAR_EXPRESSION "tts +synthesize speech"
     ENVIRONMENT_MODIFICATION
       "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
 

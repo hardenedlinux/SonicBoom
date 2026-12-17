@@ -24,6 +24,7 @@ Run `boom --help` for the command list, `boom help COMMAND` or
 | `chat`    | interactive chat with a GGUF model |
 | `serve`   | OpenAI-compatible HTTP server |
 | `image`   | generate an image from a diffusion model directory |
+| `tts`     | synthesize speech from a TTS model directory |
 | `prep`    | tokenize ChatML JSONL into training shards |
 | `train`   | LoRA fine-tune, then export merged weights or an adapter |
 | `export`  | merge a checkpoint into base weights or write an adapter |
@@ -229,11 +230,38 @@ Paths are classified from authoritative metadata, never from a file name:
 | Path | Kind |
 |------|------|
 | directory with `model_index.json`, or both `transformer/` and `vae/` | `image` (architecture recognized through `boom_image_model_arch`) |
+| directory whose `configuration.json` records the `text-to-speech` task | `tts` |
 | `.gguf` file | `llm` (its `general.architecture` header is read) |
 | directory with `model.safetensors` and `config.json` | `llm-weights` |
 
-Anything else is an explicit error. `boom image` requires `image`; `boom serve`
-uses the same detection to decide which endpoints to mount.
+Anything else is an explicit error. `boom image` requires `image`; `boom tts`
+requires `tts`; `boom serve` uses the same detection to decide which endpoints
+to mount.
+
+## `boom tts`
+
+Synthesizes speech from a TTS model directory (CosyVoice3: `configuration.json`,
+`flow.safetensors`, `hift.safetensors`, `llm.safetensors`, and the
+`CosyVoice-BlankEN/` tokenizer) through the Guile binding and the stable C ABI
+(`boom_tts_*`); no external tool is launched. The directory is recognized from
+its metadata (see above), never from its name. The model definitions, the
+builtin voice and the pipeline orchestration are embedded in the library.
+
+| Option | Meaning |
+|--------|---------|
+| `--model DIR` | TTS model directory (required) |
+| `--text TEXT` | text to speak (required) |
+| `--out PATH` | output WAV file, 24 kHz mono PCM16 (required) |
+| `--seed N` | sampling seed (default 0) |
+
+```
+boom tts --model models/Fun-CosyVoice3-0.5B --text "你好，世界。" \
+         --seed 0 --out hello.wav
+```
+
+The output is deterministic: the same text and seed produce byte-identical
+WAV files. Synthesis runs on a CUDA device; a CPU-only library reports the
+unsupported status.
 
 ## `boom eval`
 
