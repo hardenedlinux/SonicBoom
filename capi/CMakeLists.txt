@@ -7,7 +7,34 @@
 # library that FFI consumers load. This header/source pair exposes no C++,
 # MLIR, LLVM, ATen, or c10 types across the boundary.
 
-add_library(sonicboom_capi OBJECT src/capi.cpp src/capi_image.cpp)
+# The CosyVoice3 model definitions, flow weights map, tokenizer special-token
+# list and builtin voice are embedded into the library from
+# models_def/cosyvoice3/ (see cmake/EmbedTtsData.cmake), so boom_tts_* needs
+# only the model directory at runtime.
+set(SONICBOOM_TTS_DEF_DIR "${CMAKE_SOURCE_DIR}/models_def/cosyvoice3")
+set(SONICBOOM_TTS_EMBEDDED_HEADER "${CMAKE_BINARY_DIR}/generated/tts_embedded.h")
+add_custom_command(
+  OUTPUT ${SONICBOOM_TTS_EMBEDDED_HEADER}
+  COMMAND ${CMAKE_COMMAND}
+    -DINPUT_DIR=${SONICBOOM_TTS_DEF_DIR}
+    -DOUTPUT=${SONICBOOM_TTS_EMBEDDED_HEADER}
+    -P ${CMAKE_SOURCE_DIR}/cmake/EmbedTtsData.cmake
+  DEPENDS
+    ${SONICBOOM_TTS_DEF_DIR}/flow.def
+    ${SONICBOOM_TTS_DEF_DIR}/weights.map
+    ${SONICBOOM_TTS_DEF_DIR}/hift.def
+    ${SONICBOOM_TTS_DEF_DIR}/lm.def
+    ${SONICBOOM_TTS_DEF_DIR}/tokenizer-specials.txt
+    ${SONICBOOM_TTS_DEF_DIR}/voice/prompt_text.i32
+    ${SONICBOOM_TTS_DEF_DIR}/voice/prompt_speech_tokens.i32
+    ${SONICBOOM_TTS_DEF_DIR}/voice/prompt_speech_feat.f32
+    ${SONICBOOM_TTS_DEF_DIR}/voice/spk_embedding.f32
+    ${CMAKE_SOURCE_DIR}/cmake/EmbedTtsData.cmake
+  COMMENT "Embedding CosyVoice3 model definitions and builtin voice"
+  VERBATIM)
+add_custom_target(tts_embedded DEPENDS ${SONICBOOM_TTS_EMBEDDED_HEADER})
+
+add_library(sonicboom_capi OBJECT src/capi.cpp src/capi_image.cpp src/capi_tts.cpp)
 
 # SONICBOOM_SANITIZE: this is SonicBoom-owned code (the object library is
 # folded into libsonicboom.so, whose link carries the same flags).
@@ -28,7 +55,7 @@ target_include_directories(sonicboom_capi
 # are resolved in the top-level CMakeLists.txt and compiled in as string
 # literals; see capi.h. The platform comes from the compiler's own target, so it
 # follows a cross build rather than the builder's uname.
-add_dependencies(sonicboom_capi sonicboom_build_tag)
+add_dependencies(sonicboom_capi sonicboom_build_tag tts_embedded)
 target_include_directories(sonicboom_capi PRIVATE
   ${CMAKE_BINARY_DIR}/generated)
 if(CMAKE_SYSTEM_PROCESSOR)

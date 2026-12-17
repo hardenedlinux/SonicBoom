@@ -1491,6 +1491,44 @@ boom_status boom_gguf_quantize_remap(const char *safetensors_path,
                                      const char *vocab_remap_json,
                                      boom_error **err_out);
 
+
+/* --- Text-to-speech (CosyVoice3) -------------------------------------------
+ *
+ * Synthesize 24 kHz mono speech from text with a CosyVoice3 model directory.
+ * The directory is recognized from its authoritative metadata: configuration.json
+ * declaring "task": "text-to-speech", the flow/hift/llm weight stores
+ * (safetensors) and the CosyVoice-BlankEN tokenizer directory. The model
+ * definitions (Flow DiT, HiFT vocoder, speech-token LM), the flow weights map,
+ * the tokenizer special-token list and the builtin voice are compiled into the
+ * library; nothing outside the model directory is read.
+ *
+ * Synthesis uses the builtin voice (builtin-zh-01) and the official CosyVoice3
+ * sampler (RAS: top_p 0.8, top_k 25, win 10, tau_r 0.1) driven by a
+ * deterministic PRNG seeded from `seed`. The flow starting noise and the HiFT
+ * excitation noise are drawn from the same stream, so the same seed and inputs
+ * produce a byte-identical WAV. The stages run as `.def` device graphs and
+ * require a CUDA build (a CPU-only build answers BOOM_ERR_UNSUPPORTED). */
+typedef struct boom_tts_model boom_tts_model;
+
+/* Load a text-to-speech model directory. On success *model_out receives a new
+ * handle (release with boom_tts_model_free). A directory whose
+ * configuration.json does not declare task "text-to-speech", or that lacks a
+ * required weight store or tokenizer file, is refused by name. */
+boom_status boom_tts_model_load(const char *model_dir,
+                                boom_tts_model **model_out,
+                                boom_error **err_out);
+
+/* Release a TTS model handle. NULL is safe. */
+void boom_tts_model_free(boom_tts_model *model);
+
+/* Synthesize `text` with the builtin voice and write a 24 kHz mono 16-bit PCM
+ * WAV to `wav_path`. `seed` seeds every random draw (sampling, flow noise,
+ * HiFT excitation noise). On success *samples_out (when non-NULL) receives the
+ * number of audio samples written. */
+boom_status boom_tts_synthesize_wav(boom_tts_model *model, const char *text,
+                                    int64_t seed, const char *wav_path,
+                                    size_t *samples_out, boom_error **err_out);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -28,6 +28,8 @@ lives entirely in the `.def` text files.
 | `convert_flow_pt.py` | offline `flow.pt` → safetensors weight-store conversion |
 | `convert_hift_pt.py` | offline `hift.pt` → safetensors weight-store conversion |
 | `convert_llm_pt.py` | offline `llm.pt` → safetensors weight-store conversion |
+| `tokenizer-specials.txt` | extra special tokens the CosyVoice tokenizer appends (one per line) |
+| `voice/` | builtin voice `builtin-zh-01`: prompt text/speech tokens, prompt mel, speaker embedding, metadata |
 
 `flow.def` is byte-for-byte what `boom_model_def_canonicalize` emits for this
 model (validated by full expansion, including all 22 blocks), so its SHA-256
@@ -181,7 +183,7 @@ Inputs and output:
 
 | input | dtype | shape | meaning |
 | --- | --- | --- | --- |
-| `hidden` | float32 | `[T, 896]` | input embeddings (sos + text embeddings + task id template + generated speech embeddings), rows `0..L-1` valid |
+| `hidden` | float32 | `[T, 896]` | input embeddings (sos + prompt-text embeddings + text embeddings + task id + prompt speech-token embeddings + generated speech embeddings), rows `0..L-1` valid |
 | `mask` | float32 | `[T, T]` | additive causal mask (0 on `j <= i && j < L`, −1e9 otherwise) |
 | `pos_cos`, `pos_sin` | float32 | `[T, 64]` | RoPE cos/sin, halves duplicated (`cat(freqs, freqs)`) |
 | `select` | float32 | `[1, T]` | one-hot at row `L-1`: selects the last valid row |
@@ -197,3 +199,32 @@ this graph. Validated against the PyTorch CPU reference fixtures: the greedy
 token stream matches all 89 tokens plus the stop token 6562 under the default
 TF32 forward profile, and the first decoder row matches to 5e-6 relative L2
 (strict) / 1e-3 (TF32) with matching argmax.
+
+## Builtin voice and embedded TTS data
+
+`voice/` holds the prompt side of the builtin voice `builtin-zh-01`, produced
+once by the official frontend from `asset/zero_shot_prompt.wav` of the
+CosyVoice repository (sha256
+`c7b31d6dbe7cc6a716dded00550db5b50940bf209e424e4ad207b12e657c8ff6`), prompt
+text `You are a helpful assistant.<|endofprompt|>希望你以后能够做的比我还好呦。`
+(22 tokens), 87 prompt speech tokens, 174 prompt mel frames and a 192-d
+speaker embedding. It is the same entry the reference fixtures call
+`builtin-zh-01`.
+
+| file | shape | sha256 |
+| --- | --- | --- |
+| `voice/prompt_text.i32` | (22,) | `50ceb58558280850236693fd18f432863d5f79b01b558bf3360392b144a18af1` |
+| `voice/prompt_speech_tokens.i32` | (87,) | `2a404d932260f43f89cb1cef39093ec723b765b04a48030e34e8236dafcdf7a4` |
+| `voice/prompt_speech_feat.f32` | (174, 80) | `2b942fba28fd46edc7e454f03e7ebca3d2a4be4e29b0be0f9fdadac16c114cac` |
+| `voice/spk_embedding.f32` | (192,) | `661dec10603100646bc68c986b964da16801d17e2eb281defe4a789ea256abe9` |
+| `voice/builtin-voice.json` | — | shapes and provenance metadata |
+
+The C ABI's `boom_tts_*` surface runs the whole pipeline (LM, Flow solver,
+HiFT) from a model directory. The three `.def` files, `weights.map`,
+`tokenizer-specials.txt` and the `voice/` tensors are embedded into
+`libsonicboom.so` by `cmake/EmbedTtsData.cmake` at build time; the caller
+passes only the model directory (identified by its `configuration.json`
+declaring `"task": "text-to-speech"`). The LM input follows the official
+CosyVoice3 zero-shot voice mode: `sos`, prompt-text embeddings, target-text
+embeddings, `task_id`, then the prompt speech-token embeddings; the Flow
+prompt uses the same 87 prompt speech tokens and 174 prompt mel frames.

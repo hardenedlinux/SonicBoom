@@ -1,0 +1,59 @@
+{
+  "voice_id": "builtin-zh-01",
+  "prompt_wav": "asset/zero_shot_prompt.wav",
+  "prompt_wav_sha256": "c7b31d6dbe7cc6a716dded00550db5b50940bf209e424e4ad207b12e657c8ff6",
+  "prompt_text": "You are a helpful assistant.<|endofprompt|>希望你以后能够做的比我还好呦。",
+  "prompt_text_len": 22,
+  "token_len": 87,
+  "mel_frames": 174,
+  "spk_embedding_dim": 192,
+  "sample_rate": 24000,
+  "spk2info": {
+    "file": "spk2info.pt",
+    "sha256": "26dee73a387638c3ad10bfb330f25edc70b9e6b0a403c4f52fde09bfe439e70a",
+    "bytes": 59791
+  },
+  "tensors": {
+    "prompt_text": {
+      "file": "prompt_text.i32",
+      "shape": [
+        1,
+        22
+      ],
+      "dtype": "<class 'numpy.int32'>",
+      "bytes": 88,
+      "sha256": "50ceb58558280850236693fd18f432863d5f79b01b558bf3360392b144a18af1"
+    },
+    "prompt_speech_tokens": {
+      "file": "prompt_speech_tokens.i32",
+      "shape": [
+        1,
+        87
+      ],
+      "dtype": "<class 'numpy.int32'>",
+      "bytes": 348,
+      "sha256": "2a404d932260f43f89cb1cef39093ec723b765b04a48030e34e8236dafcdf7a4"
+    },
+    "prompt_speech_feat": {
+      "file": "prompt_speech_feat.f32",
+      "shape": [
+        1,
+        174,
+        80
+      ],
+      "dtype": "<class 'numpy.float32'>",
+      "bytes": 55680,
+      "sha256": "2b942fba28fd46edc7e454f03e7ebca3d2a4be4e29b0be0f9fdadac16c114cac"
+    },
+    "spk_embedding": {
+      "file": "spk_embedding.f32",
+      "shape": [
+        1,
+        192
+      ],
+      "dtype": "<class 'numpy.float32'>",
+      "bytes": 768,
+      "sha256": "661dec10603100646bc68c986b964da16801d17e2eb281defe4a789ea256abe9"
+    }
+  }
+}
