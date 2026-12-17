@@ -17,6 +17,7 @@
 #include <sonicboom/quant/dequant.h>
 
 #include "foreign_dequant.h"
+#include "ggml_derived/iq_quants.h"
 #include "legacy_quants_q5_0_q8_0.h"
 
 #include <bit>
@@ -227,6 +228,36 @@ void dequantize_q4_0(std::span<const std::byte> blocks, uint64_t n_blocks,
   ggml_derived::dequantize_q4_0(blocks, n_blocks, out);
 }
 
+void dequantize_iq3_xxs(std::span<const std::byte> blocks, uint64_t n_blocks,
+                        float* out) {
+  const std::byte* p = blocks.data();
+  for (uint64_t b = 0; b < n_blocks; ++b) {
+    ggml_derived::dequantize_iq3_xxs_block(p, out);
+    out += 256;
+    p += 98;
+  }
+}
+
+void dequantize_iq3_s(std::span<const std::byte> blocks, uint64_t n_blocks,
+                      float* out) {
+  const std::byte* p = blocks.data();
+  for (uint64_t b = 0; b < n_blocks; ++b) {
+    ggml_derived::dequantize_iq3_s_block(p, out);
+    out += 256;
+    p += 110;
+  }
+}
+
+void dequantize_iq2_s(std::span<const std::byte> blocks, uint64_t n_blocks,
+                      float* out) {
+  const std::byte* p = blocks.data();
+  for (uint64_t b = 0; b < n_blocks; ++b) {
+    ggml_derived::dequantize_iq2_s_block(p, out);
+    out += 256;
+    p += 82;
+  }
+}
+
 void dequantize_q6_K(std::span<const std::byte> blocks, uint64_t n_blocks,
                      float* out) {
   const std::byte* p = blocks.data();
@@ -281,6 +312,15 @@ bool dequantize_f32(const QuantizedTensor& t, float* out, uint64_t out_capacity)
     case QuantType::Q4_0:
       dequantize_q4_0(t.data(), t.num_blocks(), out);
       return true;
+    case QuantType::IQ3_XXS:
+      dequantize_iq3_xxs(t.data(), t.num_blocks(), out);
+      return true;
+    case QuantType::IQ3_S:
+      dequantize_iq3_s(t.data(), t.num_blocks(), out);
+      return true;
+    case QuantType::IQ2_S:
+      dequantize_iq2_s(t.data(), t.num_blocks(), out);
+      return true;
   }
   return false;
 }
@@ -319,6 +359,15 @@ bool dequantize_row_f32(const QuantizedTensor& t, uint64_t row, float* out,
       return true;
     case QuantType::Q4_0:
       dequantize_q4_0(blocks, blocks_per_row, out);
+      return true;
+    case QuantType::IQ3_XXS:
+      dequantize_iq3_xxs(blocks, blocks_per_row, out);
+      return true;
+    case QuantType::IQ3_S:
+      dequantize_iq3_s(blocks, blocks_per_row, out);
+      return true;
+    case QuantType::IQ2_S:
+      dequantize_iq2_s(blocks, blocks_per_row, out);
       return true;
   }
   return false;

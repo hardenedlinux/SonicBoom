@@ -51,6 +51,9 @@ enum class QuantType : uint8_t {
   Q5_0,
   Q8_0,
   Q4_0,
+  IQ3_XXS,
+  IQ3_S,
+  IQ2_S,
 };
 
 // True for the 32-element legacy formats, whose activation type is q8_0 rather
@@ -72,7 +75,8 @@ struct QuantTypeInfo {
 const QuantTypeInfo* quant_type_info(QuantType type);
 
 // Map a ggml type id to a supported quantized format, or nullopt when the id
-// is not a supported quantized type (e.g. f32/f16/bf16 or an iq_* id).
+// is not a supported quantized type (e.g. f32/f16/bf16 or an unsupported iq_*
+// id).
 std::optional<QuantType> quant_type_from_ggml(uint32_t ggml_type_id);
 
 // A read-only view over a quantized weight tensor's serialized bytes.

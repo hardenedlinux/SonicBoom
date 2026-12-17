@@ -27,8 +27,29 @@ core/src/quant/mmvq_q8_1.cuh
       - gemv_q4_K_q8_1           ← ggml/src/ggml-cuda/mmvq.cu
       - gemv_q5_K_q8_1           ← ggml/src/ggml-cuda/mmvq.cu
       - gemv_q6_K_q8_1           ← ggml/src/ggml-cuda/mmvq.cu
+      - vec_dot_iq2_s_q8_1 / vec_dot_iq3_xxs_q8_1 / vec_dot_iq3_s_q8_1
+                                 ← ggml/src/ggml-cuda/vecdotq.cuh
+      - unpack_ksigns            ← ggml/src/ggml-cuda/vecdotq.cuh
+      - gemv_iq2_s_q8_1 / gemv_iq3_xxs_q8_1 / gemv_iq3_s_q8_1
+                                 ← ggml/src/ggml-cuda/mmvq.cu
       - get_int_b2 / get_int_b4, block_q8_1 layout
     (Adaptation: block_q8_1 keeps `d` as fp32; llama.cpp packs d+s into a half2.)
+
+core/src/quant/ggml_derived/iq_tables.h
+core/src/quant/ggml_derived/iq_tables_device.cuh
+    IQ lookup tables (host and CUDA device copies). Transcribed verbatim from:
+      - kmask_iq2xs, ksigns_iq2xs, ksigns64,
+        iq2s_grid, iq3xxs_grid, iq3s_grid
+                                 ← ggml/src/ggml-common.h
+
+core/src/quant/ggml_derived/iq_quants.h
+    IQ2_S / IQ3_XXS / IQ3_S scalar reference. Ported from:
+      - block_iq2_s, block_iq3_xxs, block_iq3_s
+                                 ← ggml/src/ggml-common.h
+      - dequantize_row_iq2_s / iq3_xxs / iq3_s
+                                 ← ggml/src/ggml-quants.c
+      - ggml_vec_dot_iq2_s / iq3_xxs / iq3_s_q8_K_generic
+                                 ← ggml/src/ggml-cpu/quants.c
 
 core/src/quant/mmq.cuh
     Q3_K / Q4_K / Q5_K / Q6_K int8-tensor-core "mmq" matmul (CUDA, Ampere). Ported from:

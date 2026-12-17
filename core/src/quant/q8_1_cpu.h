@@ -60,6 +60,12 @@ float gemv_row_q5_K_q8_1(const uint8_t* wrow, int blocks_per_row,
                          const Q8_1Block* xq);
 float gemv_row_q3_K_q8_1(const uint8_t* wrow, int blocks_per_row,
                          const Q8_1Block* xq);
+float gemv_row_iq3_xxs_q8_1(const uint8_t* wrow, int blocks_per_row,
+                            const Q8_1Block* xq);
+float gemv_row_iq3_s_q8_1(const uint8_t* wrow, int blocks_per_row,
+                          const Q8_1Block* xq);
+float gemv_row_iq2_s_q8_1(const uint8_t* wrow, int blocks_per_row,
+                          const Q8_1Block* xq);
 
 // The full matrix: dst[row] for every row, blocks_per_row blocks each.
 void gemv_q4_K_q8_1(const uint8_t* w, int blocks_per_row, const Q8_1Block* xq,
@@ -70,6 +76,12 @@ void gemv_q5_K_q8_1(const uint8_t* w, int blocks_per_row, const Q8_1Block* xq,
                     float* dst, int rows);
 void gemv_q3_K_q8_1(const uint8_t* w, int blocks_per_row, const Q8_1Block* xq,
                     float* dst, int rows);
+void gemv_iq3_xxs_q8_1(const uint8_t* w, int blocks_per_row,
+                       const Q8_1Block* xq, float* dst, int rows);
+void gemv_iq3_s_q8_1(const uint8_t* w, int blocks_per_row, const Q8_1Block* xq,
+                     float* dst, int rows);
+void gemv_iq2_s_q8_1(const uint8_t* w, int blocks_per_row, const Q8_1Block* xq,
+                     float* dst, int rows);
 
 // Multithreaded variants. Rows are independent, so the row range is split
 // deterministically; every row is computed by the scalar (or AVX2) sequence

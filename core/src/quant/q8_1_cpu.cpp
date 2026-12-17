@@ -18,6 +18,8 @@
 
 #include <sonicboom/thread_pool.h>
 
+#include "ggml_derived/iq_tables.h"
+
 #include <cmath>
 #include <cstring>
 
@@ -84,6 +86,19 @@ inline int vsub4(int a, int b) {
   for (int sh = 0; sh < 32; sh += 8)
     r |= int(uint8_t(s8(a, sh) - s8(b, sh))) << sh;
   return r;
+}
+// __vcmpne4(x, 0): 0xFF in each byte of x that is nonzero, 0 otherwise.
+inline int vcmpne4(int x) {
+  uint32_t r = 0;
+  for (int sh = 0; sh < 32; sh += 8)
+    if ((uint32_t(x) >> sh) & 0xffu) r |= 0xffu << sh;
+  return int(r);
+}
+// unpack_ksigns: the 7-bit sign selector's 8th sign is the popcount parity.
+inline uint32_t unpack_ksigns(uint8_t v) {
+  const uint32_t p = uint32_t(__builtin_popcount(unsigned(v))) & 1u;
+  const uint32_t s = uint32_t(v) ^ (p << 7);
+  return s * 0x01010101u;
 }
 
 // --- per-slice dots, ported from mmvq_q8_1.cuh -----------------------------
@@ -263,21 +278,134 @@ float vec_dot_q6_K_q8_1(const uint8_t* wb, const Q8_1Block* yb, int iqs) {
   return d * sum;
 }
 
+// --- IQ q8_1 dot mirrors ---------------------------------------------------
+
+float vec_dot_iq2_s_q8_1(const uint8_t* wb, const Q8_1Block* yb, int iqs) {
+  const uint8_t* qs = wb + 2;
+  const uint8_t* qh = wb + 66;
+  const uint8_t* scales = wb + 74;
+
+  const int qs_packed = get_int_b2(qs, iqs / 2);
+  const uint8_t* qs_p = reinterpret_cast<const uint8_t*>(&qs_packed);
+  const int qh_i = qh[iqs / 2];
+  const int signs_packed_32 = get_int_b2(qs, 256 / 32 + iqs / 2);
+  const uint8_t* signs_packed_8 =
+      reinterpret_cast<const uint8_t*>(&signs_packed_32);
+
+  const int ls0 = scales[iqs / 2] & 0x0F;
+  const int ls1 = scales[iqs / 2] >> 4;
+
+  int sumi0 = 0, sumi1 = 0;
+  for (int l0 = 0; l0 < 8; l0 += 2) {
+    const uint64_t g =
+        ggml_derived::iq2s_grid[qs_p[l0 / 2] | ((qh_i << (8 - l0)) & 0x300)];
+    const int grid_pos0 = int(uint32_t(g));
+    const int grid_pos1 = int(uint32_t(g >> 32));
+    const uint8_t sb = signs_packed_8[l0 / 2];
+    const int signs0 = vcmpne4(((sb & 0x03) << 7) | ((sb & 0x0C) << 21));
+    const int signs1 = vcmpne4(((sb & 0x30) << 3) | ((sb & 0xC0) << 17));
+    const int grid_l = vsub4(grid_pos0 ^ signs0, signs0);
+    const int grid_h = vsub4(grid_pos1 ^ signs1, signs1);
+    const int u0 = ld_i32(yb[iqs / 2].qs + 4 * (l0 + 0));
+    const int u1 = ld_i32(yb[iqs / 2].qs + 4 * (l0 + 1));
+    if (l0 < 4) {
+      sumi0 = dp4a(grid_l, u0, sumi0);
+      sumi0 = dp4a(grid_h, u1, sumi0);
+    } else {
+      sumi1 = dp4a(grid_l, u0, sumi1);
+      sumi1 = dp4a(grid_h, u1, sumi1);
+    }
+  }
+  const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+  const float d = half_at(wb) * yb[iqs / 2].d;
+  return d * float(sumi);
+}
+
+float vec_dot_iq3_xxs_q8_1(const uint8_t* wb, const Q8_1Block* yb, int iqs) {
+  const uint8_t* qs = wb + 2;
+  const int q3_packed0 = get_int_b2(qs, iqs);
+  const int q3_packed1 = get_int_b2(qs, iqs + 1);
+  const uint8_t* q3_0 = reinterpret_cast<const uint8_t*>(&q3_packed0);
+  const uint8_t* q3_1 = reinterpret_cast<const uint8_t*>(&q3_packed1);
+  const uint32_t aux32 =
+      uint32_t(get_int_b2(qs, 256 / 16 + iqs / 2));
+
+  int sumi = 0;
+  for (int l0 = 0; l0 < 8; l0 += 2) {
+    const uint32_t grid_pos_x =
+        ggml_derived::iq3xxs_grid[(l0 < 4) ? q3_0[l0 + 0] : q3_1[l0 - 4 + 0]];
+    const uint32_t grid_pos_y =
+        ggml_derived::iq3xxs_grid[(l0 < 4) ? q3_0[l0 + 1] : q3_1[l0 - 4 + 1]];
+    const uint32_t signs = unpack_ksigns(uint8_t(aux32 >> (7 * l0 / 2)));
+    const int signs0 = vcmpne4(int(signs & 0x08040201u));
+    const int grid_l = vsub4(int(grid_pos_x) ^ signs0, signs0);
+    const int u0 = ld_i32(yb[iqs / 2].qs + 4 * (l0 + 0));
+    const int signs1 = vcmpne4(int(signs & 0x80402010u));
+    const int grid_h = vsub4(int(grid_pos_y) ^ signs1, signs1);
+    const int u1 = ld_i32(yb[iqs / 2].qs + 4 * (l0 + 1));
+    sumi = dp4a(grid_l, u0, sumi);
+    sumi = dp4a(grid_h, u1, sumi);
+  }
+  const int ls = int(aux32 >> 28);
+  sumi = (ls * sumi + sumi / 2) / 2;
+  const float d = half_at(wb) * yb[iqs / 2].d;
+  return d * float(sumi);
+}
+
+float vec_dot_iq3_s_q8_1(const uint8_t* wb, const Q8_1Block* yb, int iqs) {
+  const uint8_t* qs = wb + 2;
+  const uint8_t* qh = wb + 66;
+  const uint8_t* signs = wb + 74;
+  const uint8_t* scales = wb + 106;
+
+  const int qs_packed0 = get_int_b2(qs, iqs + 0);
+  const int qs_packed1 = get_int_b2(qs, iqs + 1);
+  const uint8_t* qs_0 = reinterpret_cast<const uint8_t*>(&qs_packed0);
+  const uint8_t* qs_1 = reinterpret_cast<const uint8_t*>(&qs_packed1);
+  const int qh_i = qh[iqs / 2];
+  const int signs_packed_32 = get_int_b2(signs, iqs / 2);
+  const uint8_t* signs_packed_8 =
+      reinterpret_cast<const uint8_t*>(&signs_packed_32);
+
+  int sumi = 0;
+  for (int l0 = 0; l0 < 8; l0 += 2) {
+    const uint8_t qidx0 = (l0 < 4) ? qs_0[l0 + 0] : qs_1[l0 - 4 + 0];
+    const uint8_t qidx1 = (l0 < 4) ? qs_0[l0 + 1] : qs_1[l0 - 4 + 1];
+    const uint32_t grid_pos_x =
+        ggml_derived::iq3s_grid[qidx0 | ((qh_i << (8 - l0)) & 0x100)];
+    const uint32_t grid_pos_y =
+        ggml_derived::iq3s_grid[qidx1 | ((qh_i << (7 - l0)) & 0x100)];
+    const uint8_t sb = signs_packed_8[l0 / 2];
+    const int signs0 = vcmpne4(((sb & 0x03) << 7) | ((sb & 0x0C) << 21));
+    const int signs1 = vcmpne4(((sb & 0x30) << 3) | ((sb & 0xC0) << 17));
+    const int grid_l = vsub4(int(grid_pos_x) ^ signs0, signs0);
+    const int grid_h = vsub4(int(grid_pos_y) ^ signs1, signs1);
+    const int u0 = ld_i32(yb[iqs / 2].qs + 4 * (l0 + 0));
+    const int u1 = ld_i32(yb[iqs / 2].qs + 4 * (l0 + 1));
+    sumi = dp4a(grid_l, u0, sumi);
+    sumi = dp4a(grid_h, u1, sumi);
+  }
+  sumi *= 1 + 2 * ((scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+  const float d = half_at(wb) * yb[iqs / 2].d;
+  return d * float(sumi);
+}
+
 // --- warp-per-row mirror ---------------------------------------------------
 
 // One row: lane l computes its slices and accumulates over the row's blocks in
 // the kernel's lane-dependent stride; the 32 lane sums are then reduced by the
 // __shfl_down tree, each step a single rounded add. `iqs_of_lane` is the
 // kernel's slice mapping: `lane & 15` for Q3_K, `2 * (lane & 15)` for
-// Q4_K/Q5_K.
+// Q4_K/Q5_K, `2 * (lane & 7)` for the IQ formats.
 template <typename Iqs, typename Dot>
 float gemv_row(const uint8_t* wrow, int blocks_per_row, const Q8_1Block* xq,
-               int block_bytes, Iqs iqs_of_lane, Dot dot) {
+               int block_bytes, Iqs iqs_of_lane, Dot dot, int lane_shift = 4,
+               int block_step = 2) {
   float sum[32];
   for (int lane = 0; lane < 32; ++lane) {
     const int iqs = iqs_of_lane(lane);
     float s = 0.0f;
-    for (int b = lane >> 4; b < blocks_per_row; b += 2)
+    for (int b = lane >> lane_shift; b < blocks_per_row; b += block_step)
       s += dot(wrow + size_t(b) * block_bytes,
                xq + size_t(b) * (QK_K / QK8_1), iqs);
     sum[lane] = s;
@@ -290,16 +418,17 @@ float gemv_row(const uint8_t* wrow, int blocks_per_row, const Q8_1Block* xq,
 template <typename Iqs, typename Dot>
 void gemv_rows(const uint8_t* w, int blocks_per_row, const Q8_1Block* xq,
                float* dst, int rows, int block_bytes, Iqs iqs_of_lane,
-               Dot dot) {
+               Dot dot, int lane_shift = 4, int block_step = 2) {
   const size_t row_bytes = size_t(blocks_per_row) * block_bytes;
   for (int row = 0; row < rows; ++row)
     dst[row] = gemv_row(w + size_t(row) * row_bytes, blocks_per_row, xq,
-                        block_bytes, iqs_of_lane, dot);
+                        block_bytes, iqs_of_lane, dot, lane_shift, block_step);
 }
 
 int q3_iqs(int lane) { return lane & 15; }
 int q4_iqs(int lane) { return 2 * (lane & 15); }
 int q5_iqs(int lane) { return 2 * (lane & 15); }
+int iq_iqs(int lane) { return 2 * (lane & 7); }
 
 #if defined(SB_Q8_1_AVX2)
 
@@ -499,6 +628,24 @@ float gemv_row_q6_K_q8_1(const uint8_t* wrow, int blocks_per_row,
   return sum[0];
 }
 
+// The IQ q8_1 kernels use VDR = 2 with QI = 16: lane l owns slices
+// iqs = 2 * (l & 7) and blocks b = (l >> 3), b += 4.
+float gemv_row_iq3_xxs_q8_1(const uint8_t* wrow, int blocks_per_row,
+                            const Q8_1Block* xq) {
+  return gemv_row(wrow, blocks_per_row, xq, 98, iq_iqs, vec_dot_iq3_xxs_q8_1,
+                  3, 4);
+}
+float gemv_row_iq3_s_q8_1(const uint8_t* wrow, int blocks_per_row,
+                          const Q8_1Block* xq) {
+  return gemv_row(wrow, blocks_per_row, xq, 110, iq_iqs, vec_dot_iq3_s_q8_1,
+                  3, 4);
+}
+float gemv_row_iq2_s_q8_1(const uint8_t* wrow, int blocks_per_row,
+                          const Q8_1Block* xq) {
+  return gemv_row(wrow, blocks_per_row, xq, 82, iq_iqs, vec_dot_iq2_s_q8_1, 3,
+                  4);
+}
+
 void gemv_q4_K_q8_1(const uint8_t* w, int blocks_per_row, const Q8_1Block* xq,
                     float* dst, int rows) {
   const size_t row_bytes = size_t(blocks_per_row) * 144;
@@ -522,6 +669,21 @@ void gemv_q6_K_q8_1(const uint8_t* w, int blocks_per_row, const Q8_1Block* xq,
   for (int row = 0; row < rows; ++row)
     dst[row] = gemv_row_q6_K_q8_1(w + size_t(row) * row_bytes, blocks_per_row,
                                   xq);
+}
+void gemv_iq3_xxs_q8_1(const uint8_t* w, int blocks_per_row,
+                       const Q8_1Block* xq, float* dst, int rows) {
+  gemv_rows(w, blocks_per_row, xq, dst, rows, 98, iq_iqs, vec_dot_iq3_xxs_q8_1,
+            3, 4);
+}
+void gemv_iq3_s_q8_1(const uint8_t* w, int blocks_per_row, const Q8_1Block* xq,
+                     float* dst, int rows) {
+  gemv_rows(w, blocks_per_row, xq, dst, rows, 110, iq_iqs, vec_dot_iq3_s_q8_1,
+            3, 4);
+}
+void gemv_iq2_s_q8_1(const uint8_t* w, int blocks_per_row, const Q8_1Block* xq,
+                     float* dst, int rows) {
+  gemv_rows(w, blocks_per_row, xq, dst, rows, 82, iq_iqs, vec_dot_iq2_s_q8_1, 3,
+            4);
 }
 
 void gemv_q4_K_q8_1_mt(const uint8_t* w, int blocks_per_row,

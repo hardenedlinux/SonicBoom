@@ -58,6 +58,15 @@ bool matvec_q8_1_mirror(const quant::QuantizedTensor& w,
     case quant::QuantType::Q3_K:
       quant::cpu::gemv_q3_K_q8_1(wp, bpr, xq, y, int(rows));
       return true;
+    case quant::QuantType::IQ3_XXS:
+      quant::cpu::gemv_iq3_xxs_q8_1(wp, bpr, xq, y, int(rows));
+      return true;
+    case quant::QuantType::IQ3_S:
+      quant::cpu::gemv_iq3_s_q8_1(wp, bpr, xq, y, int(rows));
+      return true;
+    case quant::QuantType::IQ2_S:
+      quant::cpu::gemv_iq2_s_q8_1(wp, bpr, xq, y, int(rows));
+      return true;
     case quant::QuantType::Q5_0:
     case quant::QuantType::Q8_0:
     case quant::QuantType::Q4_0:

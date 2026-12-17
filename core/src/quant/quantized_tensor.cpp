@@ -31,6 +31,11 @@ static constexpr QuantTypeInfo kTypeInfo[] = {
     {"q5_0", 6, 32, 22, QuantType::Q5_0},
     {"q8_0", 8, 32, 34, QuantType::Q8_0},
     {"q4_0", 2, 32, 18, QuantType::Q4_0},
+    // The IQ formats use 256-element super-blocks: iq3_xxs = 98 bytes,
+    // iq3_s = 110 bytes, iq2_s = 82 bytes (d + qs[64] + qh[8] + scales[8]).
+    {"iq3_xxs", 18, 256, 98, QuantType::IQ3_XXS},
+    {"iq3_s", 21, 256, 110, QuantType::IQ3_S},
+    {"iq2_s", 22, 256, 82, QuantType::IQ2_S},
 };
 
 const QuantTypeInfo* quant_type_info(QuantType type) {

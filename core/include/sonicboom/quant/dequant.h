@@ -64,5 +64,8 @@ void dequantize_q6_K(std::span<const std::byte> blocks, uint64_t n_blocks, float
 void dequantize_q5_0(std::span<const std::byte> blocks, uint64_t n_blocks, float* out);
 void dequantize_q8_0(std::span<const std::byte> blocks, uint64_t n_blocks, float* out);
 void dequantize_q4_0(std::span<const std::byte> blocks, uint64_t n_blocks, float* out);
+void dequantize_iq3_xxs(std::span<const std::byte> blocks, uint64_t n_blocks, float* out);
+void dequantize_iq3_s(std::span<const std::byte> blocks, uint64_t n_blocks, float* out);
+void dequantize_iq2_s(std::span<const std::byte> blocks, uint64_t n_blocks, float* out);
 
 } // namespace sonicboom::quant

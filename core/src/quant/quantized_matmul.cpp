@@ -20,6 +20,7 @@
 
 #include <sonicboom/quant/dequant.h>
 
+#include "ggml_derived/iq_quants.h"
 #include "legacy_quants_q5_0_q8_0.h"
 #include "vec_dot_qK_q8K.h"
 
@@ -58,6 +59,9 @@ namespace {
 // ggml-derived scalar q8_K reference (moved to vec_dot_qK_q8K.h,
 // which carries the ggml MIT copyright + permission notice).
 using ggml_derived::Q8KBlock;
+using ggml_derived::dot_iq2_s_block;
+using ggml_derived::dot_iq3_s_block;
+using ggml_derived::dot_iq3_xxs_block;
 using ggml_derived::dot_q3_K_block;
 using ggml_derived::dot_q4_K_block;
 using ggml_derived::dot_q5_K_block;
@@ -111,6 +115,9 @@ void dequantize_block(QuantType type, std::span<const std::byte> block,
     case QuantType::Q5_0: dequantize_q5_0(block, 1, out); break;
     case QuantType::Q8_0: dequantize_q8_0(block, 1, out); break;
     case QuantType::Q4_0: dequantize_q4_0(block, 1, out); break;
+    case QuantType::IQ3_XXS: dequantize_iq3_xxs(block, 1, out); break;
+    case QuantType::IQ3_S: dequantize_iq3_s(block, 1, out); break;
+    case QuantType::IQ2_S: dequantize_iq2_s(block, 1, out); break;
   }
 }
 
@@ -457,6 +464,9 @@ BlockDotFn block_dot_for(QuantType type) {
       case QuantType::Q4_K: return dot_q4_K_block_avx2;
       case QuantType::Q5_K: return dot_q5_K_block_avx2;
       case QuantType::Q6_K: return dot_q6_K_block;
+      case QuantType::IQ3_XXS: return dot_iq3_xxs_block;
+      case QuantType::IQ3_S: return dot_iq3_s_block;
+      case QuantType::IQ2_S: return dot_iq2_s_block;
       case QuantType::Q5_0:
       case QuantType::Q8_0:
       case QuantType::Q4_0:
@@ -471,6 +481,9 @@ BlockDotFn block_dot_for(QuantType type) {
     case QuantType::Q4_K: return dot_q4_K_block;
     case QuantType::Q5_K: return dot_q5_K_block;
     case QuantType::Q6_K: return dot_q6_K_block;
+    case QuantType::IQ3_XXS: return dot_iq3_xxs_block;
+    case QuantType::IQ3_S: return dot_iq3_s_block;
+    case QuantType::IQ2_S: return dot_iq2_s_block;
     case QuantType::Q5_0:
     case QuantType::Q8_0:
     case QuantType::Q4_0:
@@ -513,6 +526,10 @@ bool matmul_f32_q8_K(const QuantizedTensor& W, std::span<const float> X,
 
   const BlockDotFn block_dot = block_dot_for(W.type());
   if (block_dot == nullptr) return false;
+  // ggml's IQ q8_K dots apply a fixed post-scale to the row total.
+  const float post_scale = W.type() == QuantType::IQ2_S     ? 0.125f
+                           : W.type() == QuantType::IQ3_XXS ? 0.25f
+                                                            : 1.0f;
 
   const uint32_t bytes_per_block = W.bytes_per_block();
   const uint64_t blocks_per_row = cols / W.block_size();  // exact (valid())
@@ -545,7 +562,7 @@ bool matmul_f32_q8_K(const QuantizedTensor& W, std::span<const float> X,
           block_dot(block_ptr, act_blocks[b], sums, sumf);
         }
         for (int l = 0; l < 8; ++l) sumf += sums[l];
-        Y[c * rows + r] = sumf;
+        Y[c * rows + r] = post_scale * sumf;
       }
     });
   }
