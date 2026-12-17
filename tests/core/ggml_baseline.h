@@ -350,6 +350,16 @@ static_assert(sizeof(block_iq2_s) == 82, "iq2_s block size");
 static_assert(sizeof(block_iq3_xxs) == 98, "iq3_xxs block size");
 static_assert(sizeof(block_iq3_s) == 110, "iq3_s block size");
 
+// iq4_nl (4.5 bpw): 32-element block, fp16 d + 16 packed nibble bytes.
+typedef struct {
+  ggml_half d;
+  uint8_t qs[16];
+} block_iq4_nl;
+static_assert(sizeof(block_iq4_nl) == 18, "iq4_nl block size");
+inline constexpr int8_t kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
 inline constexpr uint8_t kmask_iq2xs[8] = {
 1, 2, 4, 8, 16, 32, 64, 128
 };
@@ -845,6 +855,19 @@ static inline void dequantize_row_iq3_s(const block_iq3_s* x, float* y, int64_t 
       qs += 8;
       signs += 4;
     }
+  }
+}
+
+static inline void dequantize_row_iq4_nl(const block_iq4_nl* x, float* y, int64_t k) {
+  const int64_t nb = k / 32;
+  for (int i = 0; i < nb; i++) {
+    const float d = baseline_half_to_float(x[i].d);
+    const uint8_t* qs = x[i].qs;
+    for (int j = 0; j < 16; ++j) {
+      y[j] = d * kvalues_iq4nl[qs[j] & 0xf];
+      y[j + 16] = d * kvalues_iq4nl[qs[j] >> 4];
+    }
+    y += 32;
   }
 }
 

@@ -36,6 +36,8 @@ static constexpr QuantTypeInfo kTypeInfo[] = {
     {"iq3_xxs", 18, 256, 98, QuantType::IQ3_XXS},
     {"iq3_s", 21, 256, 110, QuantType::IQ3_S},
     {"iq2_s", 22, 256, 82, QuantType::IQ2_S},
+    // iq4_nl is a 32-element block: fp16 d + 16 packed nibble bytes (18 B).
+    {"iq4_nl", 20, 32, 18, QuantType::IQ4_NL},
 };
 
 const QuantTypeInfo* quant_type_info(QuantType type) {

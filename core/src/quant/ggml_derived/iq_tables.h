@@ -461,4 +461,10 @@ inline constexpr uint32_t iq3s_grid[512] = {
     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
 };
 
+// Non-linear 4-bit value table for iq4_nl (ggml/src/ggml-common.h, upstream
+// commit 43fe9c64281ef735046adc025e9e7559a1f659a5).
+inline constexpr int8_t kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
 } // namespace sonicboom::quant::ggml_derived

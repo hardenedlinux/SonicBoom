@@ -436,6 +436,26 @@ void test_differential_random() {
       if (mine[j] != ref[j]) ++mismatches;
   }
 
+  // IQ4_NL (32-element blocks)
+  for (int i = 0; i < kBlocks; ++i) {
+    for (int blocks : {1, 8}) {
+      std::vector<std::byte> b(size_t(blocks) * 18);
+      for (size_t j = 2; j < b.size(); j += 18) {
+        for (int k = 0; k < 16; ++k) b[j + k] = std::byte(rand_byte());
+        uint16_t d = rand_finite_half();
+        b[j - 2] = std::byte(d & 0xFF);
+        b[j - 1] = std::byte(d >> 8);
+      }
+      std::vector<float> mine(blocks * 32), ref(blocks * 32);
+      sbquant::dequantize_iq4_nl(b, blocks, mine.data());
+      baseline::dequantize_row_iq4_nl(
+          reinterpret_cast<const baseline::block_iq4_nl*>(b.data()), ref.data(),
+          blocks * 32);
+      for (int j = 0; j < blocks * 32; ++j)
+        if (mine[j] != ref[j]) ++mismatches;
+    }
+  }
+
   // IQ2_S / IQ3_XXS / IQ3_S
   for (int i = 0; i < kBlocks; ++i) {
     {
@@ -573,7 +593,22 @@ void test_differential_model() {
             reinterpret_cast<const baseline::block_iq2_s*>(sub.data()), ref.data(),
             int64_t(n_blocks * 256));
         break;
+      case sbquant::QuantType::IQ4_NL: {
+        const uint64_t n_elems = n_blocks * 32;
+        sbquant::dequantize_iq4_nl(sub, n_blocks, mine.data());
+        baseline::dequantize_row_iq4_nl(
+            reinterpret_cast<const baseline::block_iq4_nl*>(sub.data()), ref.data(),
+            int64_t(n_elems));
+        for (uint64_t i = 0; i < n_elems; ++i)
+          if (mine[i] != ref[i]) ++mismatches;
+        tensors_checked += 1;
+        blocks_checked += int(n_blocks);
+        return;
+      }
     }
+
+    for (uint64_t i = 0; i < n_blocks * 256; ++i)
+      if (mine[i] != ref[i]) ++mismatches;
 
     for (uint64_t i = 0; i < n_blocks * 256; ++i)
       if (mine[i] != ref[i]) ++mismatches;
@@ -661,6 +696,35 @@ void test_legacy_quanttype_reference() {
           reinterpret_cast<const baseline::block_q8_0*>(bytes.data()), ref.data(),
           int64_t(n));
     check(got == ref, "legacy QuantType path matches ggml baseline bit-exactly");
+  }
+
+  // IQ4_NL (ggml id 20): 32-element blocks, 18 B, non-linear 4-bit table.
+  {
+    const uint64_t n_blocks = 4;
+    std::vector<std::byte> bytes(n_blocks * 18);
+    for (auto& v : bytes) v = std::byte(uint8_t(rng()));
+    for (uint64_t b = 0; b < n_blocks; ++b) {
+      const uint16_t d = 0x2C00;
+      bytes[b * 18 + 0] = std::byte(d & 0xff);
+      bytes[b * 18 + 1] = std::byte(d >> 8);
+    }
+    const uint64_t n = n_blocks * 32;
+    auto mapped = sbquant::quantized_tensor_from_gguf(20, {n}, bytes);
+    check(bool(mapped) && mapped->valid(),
+          "iq4_nl ggml id maps to a valid QuantType tensor");
+    if (mapped) {
+      check(mapped->type() == sbquant::QuantType::IQ4_NL,
+            "iq4_nl ggml id maps to QuantType::IQ4_NL");
+      check(mapped->block_size() == 32, "iq4_nl block covers 32 elements");
+      check(mapped->bytes_per_block() == 18, "iq4_nl bytes per block");
+      std::vector<float> got(n), ref(n);
+      check(sbquant::dequantize_f32(*mapped, got.data(), got.size()),
+            "iq4_nl QuantType path dequantizes");
+      baseline::dequantize_row_iq4_nl(
+          reinterpret_cast<const baseline::block_iq4_nl*>(bytes.data()), ref.data(),
+          int64_t(n));
+      check(got == ref, "iq4_nl QuantType path matches ggml baseline bit-exactly");
+    }
   }
 
   // IQ3_XXS (18, 98 B), IQ3_S (21, 110 B), IQ2_S (22, 82 B).

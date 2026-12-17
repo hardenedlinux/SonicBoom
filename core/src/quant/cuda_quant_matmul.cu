@@ -179,6 +179,14 @@ __device__ inline float dequant_q4_0_value(const uint8_t* blk, int l) {
   return half_to_float(ld_u16(blk)) * float(nib - 8);
 }
 
+// IQ4_NL is 18 bytes {fp16 d; uint8 qs[16]}: low nibble qs[j] is element j
+// (0..15), high nibble element j+16, each indexing the non-linear table.
+__device__ inline float dequant_iq4_nl_value(const uint8_t* blk, int l) {
+  const int byte = blk[2 + (l & 15)];
+  const int nib = (l < 16) ? (byte & 0x0F) : (byte >> 4);
+  return half_to_float(ld_u16(blk)) * float(ggml_derived::kvalues_iq4nl[nib]);
+}
+
 // IQ block element dequantizers, the scalar reference arithmetic of
 // core/src/quant/ggml_derived/iq_quants.h. Layouts:
 //   iq2_s   82 B: d@0, qs[64]@2 (32 grid + 32 sign bytes), qh[8]@66,
@@ -1081,6 +1089,16 @@ __global__ void gather_iq2_s_row(const uint8_t* __restrict__ w, int64_t row_host
   out[i] = dequant_iq2_s_value(w + ((size_t)row * blocks_per_row + b) * 82, i & 255);
 }
 
+__global__ void gather_iq4_nl_row(const uint8_t* __restrict__ w, int64_t row_host,
+                                  const float* __restrict__ row_dev,
+                                  float* __restrict__ out, int blocks_per_row) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= blocks_per_row * 32) return;
+  const int64_t row = row_dev ? (int64_t)row_dev[0] : row_host;
+  const int b = i >> 5;
+  out[i] = dequant_iq4_nl_value(w + ((size_t)row * blocks_per_row + b) * 18, i & 31);
+}
+
 // Launch the single-row gather kernel for `row` of a device-resident packed
 // tensor. `w` points at the packed tensor start on the device. The row is either
 // `row_host` (a host value baked into the launch) or, when `row_dev` is non-null,
@@ -1130,6 +1148,10 @@ bool launch_gather_row(const uint8_t* w, int64_t row_host, const float* row_dev,
     case QuantType::IQ2_S:
       BOOM_NOTE_LAUNCH(gather_iq2_s_row, grid, 256, 0, cur_stream());
       gather_iq2_s_row<<<grid, 256, 0, cur_stream()>>>(w, row_host, row_dev, out, blocks_per_row);
+      break;
+    case QuantType::IQ4_NL:
+      BOOM_NOTE_LAUNCH(gather_iq4_nl_row, grid, 256, 0, cur_stream());
+      gather_iq4_nl_row<<<grid, 256, 0, cur_stream()>>>(w, row_host, row_dev, out, blocks_per_row);
       break;
     default:
       return false;
@@ -1340,6 +1362,21 @@ __global__ void gather_iq2_s_batched(const uint8_t* __restrict__ w,
   out[(size_t)c * width + k] = dequant_iq2_s_value(blk, k & 255);
 }
 
+__global__ void gather_iq4_nl_batched(const uint8_t* __restrict__ w,
+                                      const uint64_t* __restrict__ rows,
+                                      float* __restrict__ out, int blocks_per_row,
+                                      int n) {
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  const int width = blocks_per_row * 32;
+  if (k >= width) return;
+  const int c = blockIdx.y;
+  if (c >= n) return;
+  const int64_t row = (int64_t)rows[c];
+  const int b = k >> 5;
+  const uint8_t* blk = w + ((size_t)row * blocks_per_row + b) * 18;
+  out[(size_t)c * width + k] = dequant_iq4_nl_value(blk, k & 31);
+}
+
 // Launch the batched gather for n token ids (`rows`, device uint64_t[n]) of a
 // device-resident packed tensor `w`. grid.y == n (one column per token),
 // grid.x covers the width. Shared by the resident and mapped variants.
@@ -1386,6 +1423,10 @@ bool launch_gather_batched(const uint8_t* w, const uint64_t* rows, QuantType typ
     case QuantType::IQ2_S:
       BOOM_NOTE_LAUNCH(gather_iq2_s_batched, grid, 256, 0, cur_stream());
       gather_iq2_s_batched<<<grid, 256, 0, cur_stream()>>>(w, rows, out, blocks_per_row, n);
+      break;
+    case QuantType::IQ4_NL:
+      BOOM_NOTE_LAUNCH(gather_iq4_nl_batched, grid, 256, 0, cur_stream());
+      gather_iq4_nl_batched<<<grid, 256, 0, cur_stream()>>>(w, rows, out, blocks_per_row, n);
       break;
     default:
       return false;
@@ -1811,6 +1852,8 @@ void launch_gemv(QuantType qt, const uint8_t* wp, const float* xp, float* yp,
         BOOM_NOTE_LAUNCH(gemv_iq2_s_coop, grid, block, 0, cur_stream());
         gemv_iq2_s_coop<<<grid, block, 0, cur_stream()>>>(wp, xp, yp, blocks_per_row, num_rows);
         break;
+      case QuantType::IQ4_NL:
+        break;  // no fp32 gemv kernel: iq4_nl is only used as an embedding table
     }
   } else {
     // Zero-fill on the current stream so the base (atomic-accumulate) gemv is
@@ -1861,6 +1904,8 @@ void launch_gemv(QuantType qt, const uint8_t* wp, const float* xp, float* yp,
         BOOM_NOTE_LAUNCH(gemv_iq2_s_base, grid, block, 0, cur_stream());
         gemv_iq2_s_base<<<grid, block, 0, cur_stream()>>>(wp, xp, yp, blocks_per_row, num_blocks);
         break;
+      case QuantType::IQ4_NL:
+        break;  // no fp32 gemv kernel
     }
   }
 }
@@ -2697,6 +2742,8 @@ static void launch_gemv_q8_1_rows(QuantType qt, const uint8_t* wp,
       q8_1::gemv_iq2_s_q8_1<<<grid, block, 0, cur_stream()>>>(
           wp, xq, yp, blocks_per_row, num_rows, bias, add);
       break;
+    case QuantType::IQ4_NL:
+      break;  // no q8_1 gemv kernel
   }
 }
 
@@ -3434,6 +3481,7 @@ bool verify_wp_routed(QuantType qt) {
     case QuantType::IQ3_XXS:
     case QuantType::IQ3_S:
     case QuantType::IQ2_S:
+    case QuantType::IQ4_NL:
       return false;
   }
   return false;
@@ -4027,6 +4075,7 @@ static int sibling_slot_type(QuantType t) {
     case QuantType::IQ3_XXS: return q8_1::kSlotIQ3_XXS;
     case QuantType::IQ3_S: return q8_1::kSlotIQ3_S;
     case QuantType::IQ2_S: return q8_1::kSlotIQ2_S;
+    case QuantType::IQ4_NL: return -1;
   }
   return -1;
 }
@@ -4752,6 +4801,7 @@ static std::optional<MmqUpType> mmq_up_type_of(QuantType t) {
     case QuantType::IQ3_XXS:
     case QuantType::IQ3_S:
     case QuantType::IQ2_S:
+    case QuantType::IQ4_NL:
       return std::nullopt;
   }
   return std::nullopt;

@@ -118,6 +118,7 @@ void dequantize_block(QuantType type, std::span<const std::byte> block,
     case QuantType::IQ3_XXS: dequantize_iq3_xxs(block, 1, out); break;
     case QuantType::IQ3_S: dequantize_iq3_s(block, 1, out); break;
     case QuantType::IQ2_S: dequantize_iq2_s(block, 1, out); break;
+    case QuantType::IQ4_NL: dequantize_iq4_nl(block, 1, out); break;
   }
 }
 
@@ -470,6 +471,7 @@ BlockDotFn block_dot_for(QuantType type) {
       case QuantType::Q5_0:
       case QuantType::Q8_0:
       case QuantType::Q4_0:
+      case QuantType::IQ4_NL:
         // Not K-quants: they have their own matvec (block_dot_q8 path above)
         // and no block-dot entry here.
         return nullptr;
@@ -487,6 +489,7 @@ BlockDotFn block_dot_for(QuantType type) {
     case QuantType::Q5_0:
     case QuantType::Q8_0:
     case QuantType::Q4_0:
+    case QuantType::IQ4_NL:
       return nullptr;
   }
   return nullptr;

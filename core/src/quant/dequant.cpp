@@ -258,6 +258,24 @@ void dequantize_iq2_s(std::span<const std::byte> blocks, uint64_t n_blocks,
   }
 }
 
+// iq4_nl: 32-element block { fp16 d; uint8 qs[16] }. The low nibble of qs[j]
+// is element j (0..15), the high nibble element j+16; each nibble indexes the
+// 16-entry non-linear value table kvalues_iq4nl (ggml dequantize_row_iq4_nl).
+void dequantize_iq4_nl(std::span<const std::byte> blocks, uint64_t n_blocks,
+                       float* out) {
+  const std::byte* p = blocks.data();
+  for (uint64_t b = 0; b < n_blocks; ++b) {
+    const uint8_t* qs = reinterpret_cast<const uint8_t*>(p) + 2;
+    const float d = half_to_float(load_u16_le(p));
+    for (int j = 0; j < 16; ++j) {
+      out[j] = d * float(ggml_derived::kvalues_iq4nl[qs[j] & 0x0F]);
+      out[j + 16] = d * float(ggml_derived::kvalues_iq4nl[qs[j] >> 4]);
+    }
+    out += 32;
+    p += 18;
+  }
+}
+
 void dequantize_q6_K(std::span<const std::byte> blocks, uint64_t n_blocks,
                      float* out) {
   const std::byte* p = blocks.data();
@@ -321,6 +339,9 @@ bool dequantize_f32(const QuantizedTensor& t, float* out, uint64_t out_capacity)
     case QuantType::IQ2_S:
       dequantize_iq2_s(t.data(), t.num_blocks(), out);
       return true;
+    case QuantType::IQ4_NL:
+      dequantize_iq4_nl(t.data(), t.num_blocks(), out);
+      return true;
   }
   return false;
 }
@@ -368,6 +389,9 @@ bool dequantize_row_f32(const QuantizedTensor& t, uint64_t row, float* out,
       return true;
     case QuantType::IQ2_S:
       dequantize_iq2_s(blocks, blocks_per_row, out);
+      return true;
+    case QuantType::IQ4_NL:
+      dequantize_iq4_nl(blocks, blocks_per_row, out);
       return true;
   }
   return false;

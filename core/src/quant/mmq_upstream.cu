@@ -1601,6 +1601,7 @@ void mmq_up_warm(const QuantizedTensor * const * weights, size_t count,
                 case QuantType::IQ3_XXS:
                 case QuantType::IQ3_S:
                 case QuantType::IQ2_S:
+                case QuantType::IQ4_NL:
                     return std::nullopt;
             }
             return std::nullopt;

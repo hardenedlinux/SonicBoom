@@ -54,6 +54,7 @@ enum class QuantType : uint8_t {
   IQ3_XXS,
   IQ3_S,
   IQ2_S,
+  IQ4_NL,
 };
 
 // True for the 32-element legacy formats, whose activation type is q8_0 rather
