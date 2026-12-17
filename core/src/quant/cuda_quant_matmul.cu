@@ -751,11 +751,16 @@ const void* mapped_table_dev(const QuantizedTensor& W) {
       cudaHostUnregister(const_cast<void*>(g_ple_mapped.host));
     g_ple_mapped = {};
     void* h = const_cast<void*>(src);
-    if (cudaHostRegister(h, bytes, cudaHostRegisterMapped) != cudaSuccess)
+    if (cudaHostRegister(h, bytes, cudaHostRegisterMapped) != cudaSuccess) {
+      // Clear the sticky error so an unrelated later cudaGetLastError() (or a
+      // kernel launch that checks it) does not report this refusal.
+      (void)cudaGetLastError();
       return nullptr;
+    }
     void* dev = nullptr;
     if (cudaHostGetDevicePointer(&dev, h, 0) != cudaSuccess) {
       cudaHostUnregister(h);
+      (void)cudaGetLastError();
       return nullptr;
     }
     g_ple_mapped = {dev, src, bytes, planner::device::current_owner()};
@@ -6256,7 +6261,11 @@ bool matmul_f32_weight_dev(const QuantizedTensor& W, const void* d_w,
   // dp4a/cuBLAS paths below instead of failing the whole call on
   // matmul_mmq_dev's precondition. A K that is not a multiple of 256 (Qwen
   // 0.5B's 896) stays on MMQ: zero_pad_planes covers its tail plane.
-  const bool mmq_type = cols >= 256 && cols % mmq::QK8_1_MMQ == 0;
+  // The MMQ kernel has no packed-format implementation for IQ3_XXS/IQ3_S/
+  // IQ2_S/IQ4_NL (mmq_up_type_of is nullopt), so those types skip it and fall
+  // through to the cuBLAS/gemv paths below instead of failing the call.
+  const bool mmq_type = cols >= 256 && cols % mmq::QK8_1_MMQ == 0 &&
+                        mmq_up_type_of(W.type()).has_value();
   if (!identity && q8_1_enabled() && mmq_enabled() && n >= mmq_min_n() &&
       mmq_type)
     return matmul_mmq_weight_dev(W, d_w, X, Y, n, {}, nullptr);
