@@ -53,6 +53,20 @@ uint64_t align_up(uint64_t n) {
   return rem == 0 ? n : n + (kSlotAlignment - rem);
 }
 
+// Copy `tail` zero bytes to a slot's read-ahead tail. A mixed-type slot can
+// have a tail many multiples of kSlotAlignment (a narrower member in a slot
+// sized for the widest type), so the zero source is chunked, not assumed to
+// be at least `tail` bytes long.
+template <typename Put>
+bool put_zero_tail(Put&& put, uint64_t base, uint64_t tail) {
+  static const std::byte zeros[kSlotAlignment] = {};
+  for (uint64_t off = 0; off < tail; off += kSlotAlignment) {
+    const uint64_t chunk = std::min<uint64_t>(kSlotAlignment, tail - off);
+    if (!put(zeros, base + off, chunk)) return false;
+  }
+  return true;
+}
+
 // Round 31 Part 4: a small deterministic max-flow, used by the placement
 // solver's graph cut. One block's graph has one node per expert plus a source
 // and a sink; the capacities are the unary device/host costs and the Potts
@@ -859,7 +873,6 @@ std::expected<void, std::string> ExpertPool::preload_all() {
     if (staging_) return device::staging_upload(staging_, host, handle, bytes);
     return device::upload(host, handle, bytes);
   };
-  static const std::byte zeros[kSlotAlignment] = {};
   for (uint32_t layer = 0; layer < blocks_.size(); ++layer) {
     const BlockInfo& info = blocks_[layer];
     for (uint32_t e = 0; e < info.experts; ++e) {
@@ -879,7 +892,7 @@ std::expected<void, std::string> ExpertPool::preload_all() {
                           "resident pool"));
         if (advise) (void)device::release_mapped_pages(t.data().data(), bytes);
         const uint64_t tail = stride_[role] - bytes;
-        if (tail > 0 && !put(zeros, base + bytes, tail))
+        if (tail > 0 && !put_zero_tail(put, base + bytes, tail))
           return std::unexpected(
               std::string("expert pool: cannot zero a slot's read-ahead tail"));
       }
@@ -1555,13 +1568,10 @@ std::expected<void, std::string> ExpertPool::select(
         if (advise) (void)device::release_mapped_pages(t.data().data(), bytes);
         // Keep the kernel's read-ahead tail zero.
         const uint64_t tail = stride_[role] - bytes;
-        if (tail > 0) {
-          static const std::byte zeros[kSlotAlignment] = {};
-          if (!put(zeros, base + bytes, tail)) {
-            owner_[victim] = -1;
-            return std::unexpected(
-                "expert pool: cannot zero a slot's read-ahead tail");
-          }
+        if (tail > 0 && !put_zero_tail(put, base + bytes, tail)) {
+          owner_[victim] = -1;
+          return std::unexpected(
+              "expert pool: cannot zero a slot's read-ahead tail");
         }
         stats_.bytes += bytes;
       }
@@ -1839,9 +1849,10 @@ std::expected<void, std::string> ExpertPool::prefetch(
       if (advise) (void)device::release_mapped_pages(t.data().data(), bytes);
       const uint64_t tail = stride_[role] - bytes;
       if (tail > 0) {
-        static const std::byte zeros[kSlotAlignment] = {};
-        if (!device::staging_upload(prefetch_staging_, zeros, base + bytes,
-                                    tail))
+        auto stage_put = [this](const void* h, uint64_t a, uint64_t n) {
+          return device::staging_upload(prefetch_staging_, h, a, n);
+        };
+        if (!put_zero_tail(stage_put, base + bytes, tail))
           return fail("cannot zero a slot's read-ahead tail");
       }
       stats_.prefetch_bytes += bytes;
@@ -2105,12 +2116,9 @@ std::expected<void, std::string> ExpertPool::rebalance(uint64_t kv_reserve_bytes
         return std::unexpected(
             "expert pool: cannot copy a pinned expert to the device");
       const uint64_t tail = stride_[role] - bytes;
-      if (tail > 0) {
-        static const std::byte zeros[kSlotAlignment] = {};
-        if (!put(zeros, base + bytes, tail))
-          return std::unexpected(
-              "expert pool: cannot zero a pinned slot's read-ahead tail");
-      }
+      if (tail > 0 && !put_zero_tail(put, base + bytes, tail))
+        return std::unexpected(
+            "expert pool: cannot zero a pinned slot's read-ahead tail");
       stats_.bytes += bytes;
       stats_.pin_bytes += bytes;
     }
