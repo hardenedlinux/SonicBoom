@@ -1,0 +1,162 @@
+(model-def
+  :version 1
+  :name "cosyvoice3-lm"
+  :params ((T 64))
+  :inputs
+    ( (hidden float32 (T 896)) (mask float32 (T T)) (pos_cos float32 (T 64))
+      (pos_sin float32 (T 64)) (select float32 (1 T))
+    )
+  :outputs ((logits float32 (1 6761)))
+  :ops
+    (
+      (define-op rope (a c s h)
+        (let
+          ( (lo (slice a :starts (0 0 0) :ends (T h 32) :axes (0 1 2)))
+            (hi (slice a :starts (0 0 32) :ends (T h 64) :axes (0 1 2)))
+            (rot
+              (concat (mul hi (weight "sb.neg_one" float32 (1))) lo :axis 2)
+            )
+          ) (add (mul a c) (mul rot s))
+        )
+      )
+    )
+  :body
+    (
+      (let
+        ( (pc (reshape pos_cos :dims (T 1 64)))
+          (ps (reshape pos_sin :dims (T 1 64)))
+          (m3 (reshape mask :dims (1 T T)))
+        )
+        (let
+          (
+            (h
+              (repeat (i 0 24) (acc hidden)
+                (let
+                  (
+                    (xn
+                      (rms_norm acc
+                        (weight
+                          "llm.model.model.layers.{i}.input_layernorm.weight"
+                          float32 (896)
+                        ) :axis 1 :epsilon 1e-06
+                      )
+                    )
+                    (q
+                      (gemm xn
+                        (weight
+                          "llm.model.model.layers.{i}.self_attn.q_proj.weight"
+                          float32 (896 896)
+                        )
+                        (weight
+                          "llm.model.model.layers.{i}.self_attn.q_proj.bias"
+                          float32 (896)
+                        ) :transB 1
+                      )
+                    )
+                    (k
+                      (gemm xn
+                        (weight
+                          "llm.model.model.layers.{i}.self_attn.k_proj.weight"
+                          float32 (128 896)
+                        )
+                        (weight
+                          "llm.model.model.layers.{i}.self_attn.k_proj.bias"
+                          float32 (128)
+                        ) :transB 1
+                      )
+                    )
+                    (v
+                      (gemm xn
+                        (weight
+                          "llm.model.model.layers.{i}.self_attn.v_proj.weight"
+                          float32 (128 896)
+                        )
+                        (weight
+                          "llm.model.model.layers.{i}.self_attn.v_proj.bias"
+                          float32 (128)
+                        ) :transB 1
+                      )
+                    ) (qh (rope (reshape q :dims (T 14 64)) pc ps 14))
+                    (kh (rope (reshape k :dims (T 2 64)) pc ps 2))
+                    (v3 (reshape v :dims (T 2 64)))
+                    (q4 (permute qh :dims (1 0 2)))
+                    (k4
+                      (repeat_interleave (permute kh :dims (1 0 2)) :repeats
+                        7 :axis 0
+                      )
+                    )
+                    (v4
+                      (repeat_interleave (permute v3 :dims (1 0 2)) :repeats
+                        7 :axis 0
+                      )
+                    ) (kt (permute k4 :dims (0 2 1)))
+                    (sc
+                      (mul (add (bmm q4 kt) m3)
+                        (weight "sb.attn.scale" float32 (1))
+                      )
+                    ) (pr (softmax sc :axis 2))
+                    (at
+                      (reshape (permute (bmm pr v4) :dims (1 0 2)) :dims
+                        (T 896)
+                      )
+                    )
+                    (h1
+                      (add acc
+                        (gemm at
+                          (weight
+                            "llm.model.model.layers.{i}.self_attn.o_proj.weight"
+                            float32 (896 896)
+                          ) :transB 1
+                        )
+                      )
+                    )
+                    (mn
+                      (rms_norm h1
+                        (weight
+                          "llm.model.model.layers.{i}.post_attention_layernorm.weight"
+                          float32 (896)
+                        ) :axis 1 :epsilon 1e-06
+                      )
+                    )
+                    (gt
+                      (gemm mn
+                        (weight
+                          "llm.model.model.layers.{i}.mlp.gate_proj.weight"
+                          float32 (4864 896)
+                        ) :transB 1
+                      )
+                    )
+                    (up
+                      (gemm mn
+                        (weight
+                          "llm.model.model.layers.{i}.mlp.up_proj.weight"
+                          float32 (4864 896)
+                        ) :transB 1
+                      )
+                    )
+                    (dn
+                      (gemm (mul (silu gt) up)
+                        (weight
+                          "llm.model.model.layers.{i}.mlp.down_proj.weight"
+                          float32 (896 4864)
+                        ) :transB 1
+                      )
+                    )
+                  ) (add h1 dn)
+                )
+              )
+            )
+            (fin
+              (rms_norm h
+                (weight "llm.model.model.norm.weight" float32 (896)) :axis 1
+                :epsilon 1e-06
+              )
+            ) (sel (matmul select fin))
+          )
+          (gemm sel (weight "llm_decoder.weight" float32 (6761 896)) :transB
+            1
+          )
+        )
+      )
+    )
+)

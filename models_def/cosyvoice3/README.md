@@ -1,10 +1,10 @@
-# CosyVoice3 Flow as a `.def` model
+# CosyVoice3 as `.def` models
 
 This directory holds the first real user of the language-neutral model
-definition format: the Flow (conditional flow-matching DiT) stage of
-**Fun-CosyVoice3-0.5B**, written as `flow.def` with its state-dict mapping in
-`weights.map`. No C++ code in SonicBoom refers to this model; the topology
-lives entirely in these two text files.
+definition format: the Flow (conditional flow-matching DiT), HiFT and LM
+stages of **Fun-CosyVoice3-0.5B**, written as `flow.def`, `hift.def` and
+`lm.def`. No C++ code in SonicBoom refers to these models; the topology
+lives entirely in the `.def` text files.
 
 - Upstream code: `FunAudioLLM/CosyVoice`, commit
   `074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc`
@@ -22,8 +22,12 @@ lives entirely in these two text files.
 | file | what it is |
 | --- | --- |
 | `flow.def` | the canonical `.def` text, produced by `boom_model_def_canonicalize` |
-| `weights.map` | state-dict name → logical weight name, one per line |
+| `hift.def` | the canonical HiFT vocoder `.def` text |
+| `lm.def` | the canonical Qwen2 backbone + speech head `.def` text |
+| `weights.map` | state-dict name → logical weight name, one per line (for `flow.def`) |
 | `convert_flow_pt.py` | offline `flow.pt` → safetensors weight-store conversion |
+| `convert_hift_pt.py` | offline `hift.pt` → safetensors weight-store conversion |
+| `convert_llm_pt.py` | offline `llm.pt` → safetensors weight-store conversion |
 
 `flow.def` is byte-for-byte what `boom_model_def_canonicalize` emits for this
 model (validated by full expansion, including all 22 blocks), so its SHA-256
@@ -142,3 +146,54 @@ for step in 1..10:
 This is `solve_euler` in `cosyvoice/flow/flow_matching.py` with
 `n_timesteps = 10`, `inference_cfg_rate = 0.7` and the cosine scheduler,
 reproducing its float32 operation order.
+
+## The LM stage
+
+`lm.def` is one forward of the Qwen2 causal backbone (24 layers, 896 hidden,
+14 heads, 2 KV heads, head dim 64, RoPE theta 1e6) with the speech-token
+decoder head, written as a single bucket-parameterised graph. It is
+byte-for-byte what `boom_model_def_canonicalize` emits; its SHA-256 is
+`77c5c0e286d3c4de79c8ce01bf100ca66507a9d3297dfa8dda04e1bdced96b79`.
+
+The weights are the `llm.pt` state dict copied unchanged (state-dict names are
+the `.def` weight names, so no `weights.map` is needed), plus two scalar
+constants used by the definition (`sb.neg_one` for the RoPE `rotate_half`
+sign, `sb.attn.scale` = 1/8). The `llm.pt` checkpoint shares storage between
+`embed_tokens.weight` and `lm_head.weight`; the converter clones every tensor
+so the store holds both independently. The `lm_head` is kept though the
+speech decoder uses only `llm_decoder.weight`.
+
+```sh
+/home/alexon/Project/venv-cosyvoice/bin/python \
+    models_def/cosyvoice3/convert_llm_pt.py \
+    ~/Project/CosyVoice/pretrained_models/Fun-CosyVoice3-0.5B/llm.pt \
+    llm.safetensors
+```
+
+Recorded hashes for this release:
+
+```text
+input   llm.pt          sha256 69f43bd545131c30e98947fb360ea8b4dc9916d8e83dded7757c7ea4f5a24970  (293 tensors)
+output  llm.safetensors sha256 27718be55e61c83e4796dd386d144c046df6269a94f4afa2d0fca8959bc97cc1  (295 tensors)
+```
+
+Inputs and output:
+
+| input | dtype | shape | meaning |
+| --- | --- | --- | --- |
+| `hidden` | float32 | `[T, 896]` | input embeddings (sos + text embeddings + task id template + generated speech embeddings), rows `0..L-1` valid |
+| `mask` | float32 | `[T, T]` | additive causal mask (0 on `j <= i && j < L`, −1e9 otherwise) |
+| `pos_cos`, `pos_sin` | float32 | `[T, 64]` | RoPE cos/sin, halves duplicated (`cat(freqs, freqs)`) |
+| `select` | float32 | `[1, T]` | one-hot at row `L-1`: selects the last valid row |
+
+The single output is `logits` float32 `[1, 6761]`, the speech decoder head at
+the last valid position. `T` is a bucket parameter (default 64); the caller
+selects a bucket with `((T N))` and grows the valid row count `L` one step at
+a time. Because attention is causal and every other op is row-wise or an
+ascending GEMM, any CPU/GPU row prefix is independent of the bucket tail.
+The official LM loop (RAS sampling over `llm_decoder` logits, stop tokens
+6561..6760, min/max length 2×/20× the text length) runs on the host around
+this graph. Validated against the PyTorch CPU reference fixtures: the greedy
+token stream matches all 89 tokens plus the stop token 6562 under the default
+TF32 forward profile, and the first decoder row matches to 5e-6 relative L2
+(strict) / 1e-3 (TF32) with matching argmax.
