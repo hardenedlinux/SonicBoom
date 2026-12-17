@@ -17,6 +17,7 @@
 #include <sonicboom/gguf/reader.h>
 
 #include <bit>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -348,7 +349,7 @@ std::expected<Reader, Error> Reader::parse(std::span<const std::byte> data) {
 // Reader
 // ---------------------------------------------------------------------------
 
-std::expected<Reader, Error> Reader::load(const std::filesystem::path& path) {
+std::expected<Reader, Error> Reader::load_one(const std::filesystem::path& path) {
   std::ifstream f(path, std::ios::binary);
   if (!f)
     return std::unexpected(Error{ErrorCategory::Io,
@@ -377,13 +378,21 @@ std::expected<Reader, Error> Reader::load(const std::filesystem::path& path) {
   return r;
 }
 
+std::expected<Reader, Error> Reader::load(const std::filesystem::path& path) {
+  auto r = load_one(path);
+  if (!r) return r;
+  if (auto merged = merge_shards(*r, path, false); !merged)
+    return std::unexpected(merged.error());
+  return r;
+}
+
 Reader::Mapping::~Mapping() {
 #if defined(__linux__)
   if (base && bytes) ::munmap(base, size_t(bytes));
 #endif
 }
 
-std::expected<Reader, Error> Reader::map(const std::filesystem::path& path) {
+std::expected<Reader, Error> Reader::map_one(const std::filesystem::path& path) {
 #if defined(__linux__)
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0)
@@ -422,15 +431,134 @@ std::expected<Reader, Error> Reader::map(const std::filesystem::path& path) {
 #endif
 }
 
+std::expected<Reader, Error> Reader::map(const std::filesystem::path& path) {
+  auto r = map_one(path);
+  if (!r) return r;
+  if (auto merged = merge_shards(*r, path, true); !merged)
+    return std::unexpected(merged.error());
+  return r;
+}
+
+namespace {
+
+// Split GGUF shard numbering: `<base>-00001-of-00002.gguf`. Parses the shard
+// number and count out of `filename` and returns the path prefix before the
+// number; false when the filename does not follow the convention.
+bool split_filename(const std::string& filename, std::string& base,
+                    uint32_t& no, uint32_t& count) {
+  const std::string marker = "-of-";
+  const size_t pos = filename.rfind(marker);
+  if (pos == std::string::npos || pos < 6) return false;
+  if (filename.size() < pos + marker.size() + 5 + 5) return false;
+  const size_t tail = pos + marker.size();
+  if (filename.compare(tail + 5, 5, ".gguf") != 0) return false;
+  // `-ddddd-of-ddddd.gguf`
+  if (filename[pos - 6] != '-') return false;
+  auto digits = [&](size_t at, uint32_t& out) {
+    uint32_t v = 0;
+    for (size_t i = 0; i < 5; ++i) {
+      const char ch = filename[at + i];
+      if (ch < '0' || ch > '9') return false;
+      v = v * 10 + uint32_t(ch - '0');
+    }
+    out = v;
+    return true;
+  };
+  if (!digits(pos - 5, no) || !digits(tail, count)) return false;
+  base = filename.substr(0, pos - 6);
+  return count > 0 && no >= 1 && no <= count;
+}
+
+}  // namespace
+
+std::expected<void, Error> Reader::merge_shards(Reader& r,
+                                                const std::filesystem::path& path,
+                                                bool use_map) {
+  uint32_t count = 0;
+  if (const Value* sc = r.find("split.count")) {
+    if (sc->type == ValueType::UInt16 || sc->type == ValueType::UInt32 ||
+        sc->type == ValueType::UInt64)
+      count = uint32_t(sc->u);
+    else if (sc->type == ValueType::Int16 || sc->type == ValueType::Int32 ||
+             sc->type == ValueType::Int64)
+      count = uint32_t(sc->i);
+  }
+  std::string base;
+  uint32_t name_no = 0, name_count = 0;
+  const std::string filename = path.filename().string();
+  const bool named = split_filename(filename, base, name_no, name_count);
+  if (count <= 1) count = named ? name_count : 0;
+  if (count <= 1) return {};
+  uint32_t self = named ? name_no - 1 : 0;
+  if (const Value* sn = r.find("split.no")) {
+    if (sn->type == ValueType::UInt16 || sn->type == ValueType::UInt32 ||
+        sn->type == ValueType::UInt64)
+      self = uint32_t(sn->u);
+    else if (sn->type == ValueType::Int16 || sn->type == ValueType::Int32 ||
+             sn->type == ValueType::Int64)
+      self = uint32_t(sn->i);
+  }
+  if (self >= count) self = 0;
+  if (!named) {
+    // Metadata declares a split but the file is not named in the convention;
+    // there is no way to locate the siblings.
+    return std::unexpected(Error{ErrorCategory::Io,
+                                 "split GGUF without shard numbering: " +
+                                     path.string(),
+                                 std::nullopt});
+  }
+  const std::filesystem::path dir = path.parent_path();
+  for (uint32_t i = 0; i < count; ++i) {
+    if (i == self) continue;
+    char suffix[64];
+    std::snprintf(suffix, sizeof(suffix), "-%05u-of-%05u.gguf", i + 1, count);
+    const std::filesystem::path sib = dir / (base + suffix);
+    auto s = use_map ? map_one(sib) : load_one(sib);
+    if (!s)
+      return std::unexpected(Error{ErrorCategory::Io,
+                                   "cannot open split shard " + sib.string() +
+                                       ": " + s.error().message,
+                                   std::nullopt});
+    const uint32_t shard_index = uint32_t(r.extra_shards_.size()) + 1;
+    ExtraShard es;
+    es.data = s->data_;
+    es.data_section_offset = s->data_section_offset_;
+    es.mapping = std::move(s->mapping_);
+    es.owned = std::move(s->owned_);
+    for (TensorInfo& t : s->tensors_) {
+      t.shard = shard_index;
+      r.tensors_.push_back(std::move(t));
+    }
+    r.extra_shards_.push_back(std::move(es));
+  }
+  return {};
+}
+
 bool Reader::advise(std::span<const std::byte> bytes, int advice) const noexcept {
 #if defined(__linux__)
-  if (!mapping_ || bytes.empty()) return false;
+  if (bytes.empty()) return false;
+  const uintptr_t lo = reinterpret_cast<uintptr_t>(bytes.data());
+  const uintptr_t hi = lo + bytes.size();
+  bool mapped = false;
+  auto within = [&](const Mapping* m) {
+    if (!m || !m->base) return false;
+    const uintptr_t b = reinterpret_cast<uintptr_t>(m->base);
+    return lo >= b && hi <= b + m->bytes;
+  };
+  if (within(mapping_.get())) {
+    mapped = true;
+  } else {
+    for (const auto& s : extra_shards_)
+      if (within(s.mapping.get())) {
+        mapped = true;
+        break;
+      }
+  }
+  if (!mapped) return false;
   const long pg = ::sysconf(_SC_PAGESIZE);
   if (pg <= 0) return false;
-  const uintptr_t base = reinterpret_cast<uintptr_t>(bytes.data());
-  const uintptr_t first = base & ~(uintptr_t(pg) - 1);
-  const uintptr_t last = (base + bytes.size() + uintptr_t(pg) - 1) &
-                         ~(uintptr_t(pg) - 1);
+  const uintptr_t first = lo & ~(uintptr_t(pg) - 1);
+  const uintptr_t last = (hi + uintptr_t(pg) - 1) & ~(uintptr_t(pg) - 1);
   if (last <= first) return false;
   return ::madvise(std::bit_cast<void*>(first), last - first, advice) == 0;
 #else
@@ -486,11 +614,24 @@ const TensorInfo* Reader::tensor(std::string_view name) const {
 
 std::optional<std::span<const std::byte>> Reader::tensor_data(const TensorInfo& t) const {
   if (!t.byte_size.has_value()) return std::nullopt;
-  uint64_t start = data_section_offset_ + t.offset;
-  if (start > data_.size()) return std::nullopt;
-  uint64_t remaining = data_.size() - start;
+  std::span<const std::byte> data = data_;
+  uint64_t data_offset = data_section_offset_;
+  if (t.shard != 0) {
+    if (t.shard > extra_shards_.size()) return std::nullopt;
+    data = extra_shards_[t.shard - 1].data;
+    data_offset = extra_shards_[t.shard - 1].data_section_offset;
+  }
+  uint64_t start = data_offset + t.offset;
+  if (start > data.size()) return std::nullopt;
+  uint64_t remaining = data.size() - start;
   if (*t.byte_size > remaining) return std::nullopt;
-  return std::span<const std::byte>(data_.data() + start, size_t(*t.byte_size));
+  return std::span<const std::byte>(data.data() + start, size_t(*t.byte_size));
+}
+
+std::span<const std::byte> Reader::storage(const TensorInfo& t) const noexcept {
+  if (t.shard == 0) return data_;
+  if (t.shard > extra_shards_.size()) return {};
+  return extra_shards_[t.shard - 1].data;
 }
 
 std::optional<std::span<const std::byte>> Reader::tensor_data(std::string_view name) const {

@@ -130,6 +130,7 @@ struct TensorInfo {
   uint64_t n_elements = 0;           // product of dims
   uint64_t offset = 0;               // byte offset relative to the data section
   std::optional<uint64_t> byte_size; // computed; nullopt for unknown types
+  uint32_t shard = 0;                // split shard this tensor lives in (0 = main)
 };
 
 // ---------------------------------------------------------------------------
@@ -138,7 +139,10 @@ struct TensorInfo {
 
 class Reader {
 public:
-  // Load a GGUF file, reading the whole file into memory.
+  // Load a GGUF file, reading the whole file into memory. A split GGUF
+  // (`split.count` > 1, sibling files named `*-0000N-of-0000M.gguf`) opens its
+  // sibling shards too: their tensor directories are merged into one lookup and
+  // each TensorInfo records the shard it lives in.
   static std::expected<Reader, Error> load(const std::filesystem::path& path);
 
   // Load a GGUF file through a read-only file mapping: the tensor bytes stay
@@ -194,9 +198,21 @@ public:
   // when it must not claim a page the mapping does not own.
   std::span<const std::byte> storage() const noexcept { return data_; }
 
+  // The owning extent of the shard a tensor lives in (the main file for shard
+  // 0, a sibling shard's mapping otherwise).
+  std::span<const std::byte> storage(const TensorInfo& t) const noexcept;
+
   // True when the bytes come from a read-only file mapping (map()) rather than
   // a heap buffer. Such bytes must not be written or pinned+mapped in place.
-  bool is_mapped() const noexcept { return mapping_ != nullptr; }
+  bool is_mapped() const noexcept {
+    if (mapping_ != nullptr) return true;
+    for (const auto& s : extra_shards_)
+      if (s.mapping != nullptr) return true;
+    return false;
+  }
+
+  // True when this Reader merged sibling shards of a split GGUF file.
+  bool is_split() const noexcept { return !extra_shards_.empty(); }
 
   // Page advice on a range of a mapped file. Each returns false when the
   // reader is not mapped or the advice was refused; an advisory failure is
@@ -211,9 +227,6 @@ public:
 private:
   Reader() = default;
 
-  // Shared parse entry point used by both load (file) and from_bytes (memory).
-  static std::expected<Reader, Error> parse(std::span<const std::byte> data);
-
   // The mapping that owns data_ on the map() path; null otherwise. A small
   // owner so the defaulted move leaves exactly one Reader holding it.
   struct Mapping {
@@ -221,12 +234,34 @@ private:
     uint64_t bytes = 0;
     ~Mapping();
   };
+  // One sibling shard of a split file: its own storage and data-section start.
+  struct ExtraShard {
+    std::vector<std::byte> owned;
+    std::unique_ptr<Mapping> mapping;
+    std::span<const std::byte> data;
+    uint64_t data_section_offset = 0;
+  };
+
+  // Shared parse entry point used by both load (file) and from_bytes (memory).
+  static std::expected<Reader, Error> parse(std::span<const std::byte> data);
+
+  // Single-file openers; the public load()/map() merge sibling shards on top.
+  static std::expected<Reader, Error> load_one(const std::filesystem::path& path);
+  static std::expected<Reader, Error> map_one(const std::filesystem::path& path);
+
+  // Merge sibling shards of a split GGUF (`split.count` from metadata, or from
+  // the `-0000N-of-0000M.gguf` filename) when `use_map` selects the opener.
+  static std::expected<void, Error> merge_shards(Reader& r,
+                                                 const std::filesystem::path& path,
+                                                 bool use_map);
+
   bool advise(std::span<const std::byte> bytes, int advice) const noexcept;
 
   std::vector<std::byte> owned_;        // file-backed storage (load path)
   std::unique_ptr<Mapping> mapping_;    // file's read-only mapping (map path)
   std::span<const std::byte> data_;     // view into owned_, mapping_, or caller buffer
   uint64_t data_section_offset_ = 0;    // where tensor data begins (aligned)
+  std::vector<ExtraShard> extra_shards_;
   uint64_t alignment_ = 32;
   uint32_t version_ = 0;
   std::vector<std::pair<std::string, Value>> metadata_;
