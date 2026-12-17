@@ -180,7 +180,19 @@ inline void add_new_bigram(const Vocab& v, const std::vector<Symbol>& symbols,
 // use: ▁-escaped for the SPM-style vocabularies, byte-level encoded for the
 // GPT-2-style ones.
 inline void tokenize_word(const Vocab& v, const std::string& word,
-                          std::vector<int32_t>& out, bool byte_encoded) {
+                          std::vector<int32_t>& out, bool byte_encoded,
+                          bool ignore_merges = false) {
+  // ignore_merges (tiktoken / HF BPE): a piece that is already a vocabulary
+  // entry is emitted as that one token, skipping the merge loop. The qwen4
+  // vocabulary has pieces no merge sequence builds, so they need this rule.
+  if (ignore_merges) {
+    auto it = v.token_to_id.find(word);
+    if (it != v.token_to_id.end()) {
+      out.push_back(it->second);
+      return;
+    }
+  }
+
   std::vector<Symbol> symbols;
   symbols.reserve(word.size());
   BigramQueue queue;

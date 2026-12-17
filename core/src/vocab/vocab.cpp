@@ -72,7 +72,8 @@ std::expected<Vocab, std::string> load_vocab(const gguf::Reader& reader) {
     // are cut. Two patterns are implemented. llama.cpp groups these four names
     // onto the qwen2 pattern, so an alias is the same tokenizer, not a
     // different one (DeepSeek-R1-Distill-Qwen names it 'deepseek-r1-qwen');
-    // 'qwen35' spells its letter arms \p{L}\p{M} and is its own pattern.
+    // 'qwen35' spells its letter arms \p{L}\p{M} and is its own pattern;
+    // 'qwen4' is the qwen35 split plus ignore_merges.
     const Value* pre = reader.find("tokenizer.ggml.pre");
     const std::string pre_s = pre ? pre->s : std::string();
     if (pre_s == "qwen2" || pre_s == "deepseek-r1-qwen" || pre_s == "kormo" ||
@@ -80,10 +81,12 @@ std::expected<Vocab, std::string> load_vocab(const gguf::Reader& reader) {
       v.kind = TokenizerKind::Gpt2Qwen2;
     } else if (pre_s == "qwen35") {
       v.kind = TokenizerKind::Gpt2Qwen35;
+    } else if (pre_s == "qwen4") {
+      v.kind = TokenizerKind::Gpt2Qwen4;
     } else {
       return std::unexpected("unsupported gpt2 pre-tokenizer '" + pre_s +
                              "' (expected 'qwen2' or an alias of it, or "
-                             "'qwen35')");
+                             "'qwen35', or 'qwen4')");
     }
   } else {
     return std::unexpected("unsupported tokenizer model '" + model->s +
@@ -168,12 +171,16 @@ std::vector<int32_t> tokenize(const Vocab& v, std::string_view text,
   if (v.kind == TokenizerKind::Gpt2Qwen35)
     return ggml_gpt2::tokenize(v, text, parse_special, add_special,
                                /*marks=*/true);
+  if (v.kind == TokenizerKind::Gpt2Qwen4)
+    return ggml_gpt2::tokenize(v, text, parse_special, add_special,
+                               /*marks=*/true, /*ignore_merges=*/true);
   return ggml_bpe::tokenize(v, text, parse_special, add_special);
 }
 
 std::string detokenize(const Vocab& v, const int32_t* tokens, size_t n) {
   if (v.kind == TokenizerKind::Gpt2Qwen2 ||
-      v.kind == TokenizerKind::Gpt2Qwen35) {
+      v.kind == TokenizerKind::Gpt2Qwen35 ||
+      v.kind == TokenizerKind::Gpt2Qwen4) {
     return ggml_gpt2::detokenize(v, tokens, n);
   }
   return ggml_bpe::detokenize(v, tokens, n);

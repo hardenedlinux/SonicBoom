@@ -29,6 +29,8 @@
 //   Gemma4     — SPM-style BPE over ▁-escaped text (tokenizer.ggml.model=gemma4)
 //   Gpt2Qwen2  — byte-level BPE with the qwen2 pre-tokenizer regex
 //                (tokenizer.ggml.model=gpt2, tokenizer.ggml.pre=qwen2)
+//   Gpt2Qwen4  — the qwen35 split plus ignore_merges: a byte-level piece that
+//                is itself a vocabulary token is emitted whole (pre=qwen4)
 //
 // Everything else about the two — merge ranks, token types, special-token
 // handling, the bos/eos contract — is the same data, which is why the kind is
@@ -73,6 +75,7 @@ enum class TokenizerKind : uint8_t {
   Gemma4 = 0,    // SPM-style BPE: ▁-escaped input, <0xNN> byte fallback
   Gpt2Qwen2 = 1, // byte-level BPE with the qwen2 pre-tokenizer regex
   Gpt2Qwen35 = 2, // byte-level BPE with the qwen35 regex (\p{M} joins a word)
+  Gpt2Qwen4 = 3,  // qwen35 pre-tokenizer with ignore_merges (qwen4 GGUF)
 };
 
 struct Vocab {

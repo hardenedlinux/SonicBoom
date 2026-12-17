@@ -380,10 +380,46 @@ void run_qwen() {
   std::cout << "  Qwen2: " << g_qwen_samples << " samples, " << differing
             << " of them with special markers\n";
 }
+// qwen4 pre-tokenizer: the qwen35 split plus ignore_merges. A byte-level
+// piece that is itself a vocabulary entry is emitted as that one token even
+// when no merge sequence builds it; the qwen2 / qwen35 kinds still run the
+// merge loop. Synthetic vocabulary, no model file needed.
+void run_qwen4() {
+  sbvocab::Vocab v;
+  v.kind = sbvocab::TokenizerKind::Gpt2Qwen4;
+  v.escape_whitespaces = false;
+  v.clean_spaces = false;
+  for (const char* piece : {"a", "b", "c", "abc"}) v.tokens.emplace_back(piece);
+  v.type.assign(v.tokens.size(), sbvocab::TokenType::Normal);
+  for (size_t i = 0; i < v.tokens.size(); ++i)
+    v.token_to_id[v.tokens[i]] = static_cast<int32_t>(i);
+
+  // No merge ranks: ordinary byte-level BPE leaves "abc" as a,b,c; qwen4's
+  // ignore_merges emits token "abc" whole.
+  const std::vector<int32_t> q4 = sbvocab::tokenize(v, "abc");
+  check(q4 == std::vector<int32_t>{3},
+        "qwen4 ignore_merges did not emit the whole vocabulary piece");
+
+  sbvocab::Vocab v2 = v;
+  v2.kind = sbvocab::TokenizerKind::Gpt2Qwen2;
+  const std::vector<int32_t> q2 = sbvocab::tokenize(v2, "abc");
+  check(q2 == std::vector<int32_t>{0, 1, 2},
+        "qwen2 tokenization unexpectedly applied ignore_merges");
+
+  sbvocab::Vocab v3 = v;
+  v3.kind = sbvocab::TokenizerKind::Gpt2Qwen35;
+  const std::vector<int32_t> q35 = sbvocab::tokenize(v3, "abc");
+  check(q35 == std::vector<int32_t>{0, 1, 2},
+        "qwen35 tokenization unexpectedly applied ignore_merges");
+
+  const std::string back = sbvocab::detokenize(v, q4.data(), q4.size());
+  check(back == "abc", "qwen4 detokenize round-trip failed");
+}
 }  // namespace
 
 int main() {
   // Independent of the Gemma half: each runs when its own GGUF is present.
+  run_qwen4();
   run_qwen();
 
   const std::string path = find_model();

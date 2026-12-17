@@ -202,10 +202,11 @@ inline std::vector<std::string> pre_split(std::string_view span, bool marks) {
 // One span -> tokens: the pre-tokenizer's split, then byte-level encode each
 // word, then run it through the shared BPE merge.
 inline void tokenize_span(const Vocab& v, std::string_view span,
-                          std::vector<int32_t>& out, bool marks) {
+                          std::vector<int32_t>& out, bool marks,
+                          bool ignore_merges = false) {
   for (const std::string& word : pre_split(span, marks)) {
     ggml_bpe::tokenize_word(v, ggml_unicode::byte_encode(word), out,
-                            /*byte_encoded=*/true);
+                            /*byte_encoded=*/true, ignore_merges);
   }
 }
 
@@ -215,12 +216,13 @@ inline void tokenize_span(const Vocab& v, std::string_view span,
 inline std::vector<int32_t> tokenize(const Vocab& v, std::string_view text,
                                      bool parse_special = false,
                                      bool add_special = true,
-                                     bool marks = false) {
+                                     bool marks = false,
+                                     bool ignore_merges = false) {
   std::vector<int32_t> out;
   if (add_special && v.add_bos && v.bos >= 0) out.push_back(v.bos);
 
   if (!parse_special) {
-    tokenize_span(v, text, out, marks);
+    tokenize_span(v, text, out, marks, ignore_merges);
   } else {
     const std::vector<int32_t> specials = ggml_bpe::special_token_ids(v);
     size_t start = 0, i = 0;
@@ -239,12 +241,13 @@ inline std::vector<int32_t> tokenize(const Vocab& v, std::string_view text,
         continue;
       }
       if (i > start)
-        tokenize_span(v, text.substr(start, i - start), out, marks);
+        tokenize_span(v, text.substr(start, i - start), out, marks,
+                              ignore_merges);
       out.push_back(hit);
       i += v.tokens[hit].size();
       start = i;
     }
-    if (start < text.size()) tokenize_span(v, text.substr(start), out, marks);
+    if (start < text.size()) tokenize_span(v, text.substr(start), out, marks, ignore_merges);
   }
 
   if (add_special && v.add_eos && v.eos >= 0) out.push_back(v.eos);
