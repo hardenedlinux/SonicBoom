@@ -927,7 +927,7 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
           !attr_i(*node, "heads_per_ngram", hpn_i) ||
           !attr_i(*node, "kernel", kernel_i) || dim_i <= 0 || streams_i <= 0 ||
           head_dim_i <= 0 || ngram_i < 2 || hpn_i <= 0 || kernel_i <= 0 ||
-          inputs.size() < 4) {
+          inputs.size() < 3) {
         ok = false;
         break;
       }
@@ -1142,7 +1142,7 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
           !attr_i(*node, "idx_pool", idx_pool_i) ||
           !attr_i(*node, "idx_rot_dims", idx_rot_i) || idx_heads_i <= 0 ||
           idx_klen_i <= 0 || idx_topk_i <= 0 || idx_pool_i <= 0 ||
-          inputs.size() < 7) {
+          inputs.size() < 5) {
         ok = false;
         break;
       }

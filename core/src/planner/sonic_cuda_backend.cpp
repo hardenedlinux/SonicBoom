@@ -27,8 +27,10 @@
 #include <sonicboom/nn/rope.h>
 #include <sonicboom/nn/cuda_elementwise.h>
 #include <sonicboom/nn/cuda_moe.h>
+#include <sonicboom/nn/cuda_qwen4.h>
 #include <sonicboom/numerics.h>
 #include <sonicboom/planner/plan_record.h>
+#include <sonicboom/quant/dequant.h>
 #include <sonicboom/quant/quantized_matmul_cuda.h>
 #include <sonicboom/quant/quantized_tensor.h>
 #include <sonicboom/runtime_features.h>
@@ -3623,6 +3625,570 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
                                 int(rows), out);
       if (!r) return std::unexpected(fail(r.error()));
       ok = true;
+      break;
+    }
+    case OpKind::HcInit: {
+      // Expand the embedding [rows, dim] into the hyper-connection residual
+      // streams [rows, streams*dim], stream-major within each row.
+      int64_t dim_i = 0, streams_i = 0;
+      if (!attr_i(*node, "dim", dim_i) ||
+          !attr_i(*node, "streams", streams_i) || dim_i <= 0 ||
+          streams_i <= 0 || in.empty() || !in[0].on_device) {
+        ok = false;
+        break;
+      }
+      const uint64_t dim = uint64_t(dim_i), streams = uint64_t(streams_i);
+      const uint64_t x_bytes = in[0].device.size_bytes;
+      if (x_bytes == 0 || x_bytes % (dim * sizeof(float)) != 0) {
+        ok = false;
+        break;
+      }
+      const uint64_t rows = x_bytes / (dim * sizeof(float));
+      if (out_bytes != rows * streams * dim * sizeof(float) ||
+          rows * streams > 0x7fffffffULL || dim > 0x7fffffffULL ||
+          streams > 0x7fffffffULL) {
+        ok = false;
+        break;
+      }
+      ok = nn::cuda::hc_init_dev(dev(in[0]), out, int(rows), int(dim),
+                                 int(streams));
+      break;
+    }
+    case OpKind::HcMix: {
+      // The hyper-connection mixer: grouped RMSNorm over the streams, the
+      // low-rank gate and the stream mean. A mixer with `has_inject` also
+      // writes the [rows, streams] injection logits as its second result
+      // (extra_handle), mirroring the CPU reference's out2.
+      int64_t dim_i = 0, streams_i = 0, rank_i = 0, has_inject = 0;
+      int64_t slot_down_i = 0, slot_up_i = 0, slot_inject_i = 0;
+      if (!attr_i(*node, "dim", dim_i) ||
+          !attr_i(*node, "streams", streams_i) ||
+          !attr_i(*node, "rank", rank_i) ||
+          !attr_i(*node, "slot_down", slot_down_i) ||
+          !attr_i(*node, "slot_up", slot_up_i) ||
+          !attr_i(*node, "has_inject", has_inject) || dim_i <= 0 ||
+          streams_i <= 0 || rank_i <= 0 || in.empty() || !in[0].on_device) {
+        ok = false;
+        break;
+      }
+      const uint64_t dim = uint64_t(dim_i), streams = uint64_t(streams_i);
+      const uint64_t rank = uint64_t(rank_i), hc_dim = streams * dim;
+      const uint64_t rows = row_count();
+      if (rows == 0 ||
+          in[0].device.size_bytes != rows * hc_dim * sizeof(float) ||
+          out_bytes != rows * dim * sizeof(float) ||
+          rows * hc_dim > 0x7fffffffULL || rows * rank > 0x7fffffffULL ||
+          hc_dim > 0x7fffffffULL || rank > 0x7fffffffULL ||
+          dim > 0x7fffffffULL) {
+        ok = false;
+        break;
+      }
+      const std::span<const float> norm = fweight(slot);
+      if (norm.size() < hc_dim) {
+        ok = false;
+        break;
+      }
+      const quant::QuantizedTensor& down =
+          qweight(static_cast<model::WeightSlot>(slot_down_i));
+      const quant::QuantizedTensor& up =
+          qweight(static_cast<model::WeightSlot>(slot_up_i));
+      const bool inject = has_inject != 0;
+      const quant::QuantizedTensor* inject_w = nullptr;
+      if (inject) {
+        if (!attr_i(*node, "slot_inject", slot_inject_i) ||
+            node->outputs.size() < 2) {
+          ok = false;
+          break;
+        }
+        inject_w = &qweight(static_cast<model::WeightSlot>(slot_inject_i));
+        const auto* res_td = graph_.find_tensor(node->outputs[1]);
+        if (!res_td) {
+          ok = false;
+          break;
+        }
+        extra_bytes = res_td->dynamic_stride_bytes != 0
+                          ? res_td->dynamic_stride_bytes * segment_extent_ +
+                                res_td->dynamic_base_bytes
+                          : res_td->size_bytes;
+        extra_alloc = res_td->dynamic_stride_bytes != 0 ? res_td->size_bytes
+                                                        : extra_bytes;
+        if (extra_bytes < rows * streams * sizeof(float)) {
+          ok = false;
+          break;
+        }
+        extra_handle = device::acquire(extra_alloc);
+        if (!extra_handle) {
+          ok = false;
+          break;
+        }
+      }
+      // Scratch: the per-stream normalized input, the low-rank projection and
+      // the gate logits.
+      const uint64_t xn_bytes = rows * hc_dim * sizeof(float);
+      const uint64_t lo_bytes = rows * rank * sizeof(float);
+      const uint64_t gate_bytes = rows * hc_dim * sizeof(float);
+      const uint64_t bufs[3] = {device::acquire(xn_bytes),
+                                device::acquire(lo_bytes),
+                                device::acquire(gate_bytes)};
+      const uint64_t bsz[3] = {xn_bytes, lo_bytes, gate_bytes};
+      if (!bufs[0] || !bufs[1] || !bufs[2]) {
+        for (int i = 0; i < 3; ++i) device::release(bufs[i], bsz[i]);
+        ok = false;
+        break;
+      }
+      const int rws = int(rows), hc = int(hc_dim), rk = int(rank);
+      const float alpha = 1.0f / float(streams);
+      float* xn_p = dev_mut(bufs[0]);
+      float* lo_p = dev_mut(bufs[1]);
+      float* gate_p = dev_mut(bufs[2]);
+      ok = nn::cuda::hc_group_norm_dev(norm.first(hc_dim), dev(in[0]), eps,
+                                       xn_p, rws, int(streams), int(dim)) &&
+           quant::cuda::matmul_f32_dev(down, xn_p, lo_p, rws) &&
+           nn::cuda::scale_dev(lo_p, alpha, lo_p, rws * rk) &&
+           nn::cuda::silu_dev(lo_p, lo_p, rws * rk) &&
+           quant::cuda::matmul_f32_dev(up, lo_p, gate_p, rws) &&
+           nn::cuda::sigmoid_dev(gate_p, gate_p, rws * hc) &&
+           nn::cuda::hc_mix_reduce_dev(xn_p, gate_p, out, rws, int(dim),
+                                       int(streams), alpha) &&
+           (!inject || quant::cuda::matmul_f32_dev(
+                           *inject_w, xn_p, dev_mut(extra_handle), rws));
+      for (int i = 0; i < 3; ++i) device::release(bufs[i], bsz[i]);
+      break;
+    }
+    case OpKind::HcCombine: {
+      // The hyper-connection combine: each stream advances by the block output
+      // weighted by 2*sigmoid(inject_s / streams).
+      int64_t dim_i = 0, streams_i = 0;
+      if (!attr_i(*node, "dim", dim_i) ||
+          !attr_i(*node, "streams", streams_i) || dim_i <= 0 ||
+          streams_i <= 0 || in.size() < 3 || !in[0].on_device ||
+          !in[1].on_device || !in[2].on_device) {
+        ok = false;
+        break;
+      }
+      const uint64_t dim = uint64_t(dim_i), streams = uint64_t(streams_i);
+      const uint64_t hc_dim = streams * dim, rows = row_count();
+      if (rows == 0 ||
+          in[0].device.size_bytes != rows * hc_dim * sizeof(float) ||
+          in[1].device.size_bytes != rows * dim * sizeof(float) ||
+          in[2].device.size_bytes != rows * streams * sizeof(float) ||
+          out_bytes != rows * hc_dim * sizeof(float) ||
+          rows * hc_dim > 0x7fffffffULL || dim > 0x7fffffffULL ||
+          streams > 0x7fffffffULL) {
+        ok = false;
+        break;
+      }
+      ok = nn::cuda::hc_combine_dev(dev(in[0]), dev(in[1]), dev(in[2]), out,
+                                    int(rows), int(dim), int(streams),
+                                    1.0f / float(streams));
+      break;
+    }
+    case OpKind::PleLayer: {
+      // The per-layer token-embedding block: the n-gram hash gather from the
+      // host table (one row per head dequantized on the host, never uploaded
+      // whole), the gated per-stream value, the dilated causal convolution
+      // over the state history and the state advance. CUDA twin of the CPU
+      // reference.
+      int64_t slot_value_i = 0, slot_nk_i = 0, slot_nq_i = 0, slot_nc_i = 0,
+              slot_conv_i = 0;
+      int64_t state_index = -1, dim_i = 0, streams_i = 0, head_dim_i = 0;
+      int64_t ngram_i = 0, hpn_i = 0, kernel_i = 0, eos_i = 0;
+      if (!attr_i(*node, "eos", eos_i) || eos_i < 0 ||
+          !attr_i(*node, "slot_value", slot_value_i) ||
+          !attr_i(*node, "slot_norm_key", slot_nk_i) ||
+          !attr_i(*node, "slot_norm_query", slot_nq_i) ||
+          !attr_i(*node, "slot_norm_conv", slot_nc_i) ||
+          !attr_i(*node, "slot_conv", slot_conv_i) ||
+          !attr_i(*node, "state", state_index) || state_index < 0 ||
+          !attr_i(*node, "dim", dim_i) ||
+          !attr_i(*node, "streams", streams_i) ||
+          !attr_i(*node, "head_dim", head_dim_i) ||
+          !attr_i(*node, "ngram", ngram_i) ||
+          !attr_i(*node, "heads_per_ngram", hpn_i) ||
+          !attr_i(*node, "kernel", kernel_i) || dim_i <= 0 || streams_i <= 0 ||
+          head_dim_i <= 0 || ngram_i < 2 || hpn_i <= 0 || kernel_i <= 0 ||
+          in.size() < 3) {
+        ok = false;
+        break;
+      }
+      if (!states_ || size_t(state_index) >= states_->size() ||
+          states_->kind(size_t(state_index)) != StateKind::Ple ||
+          !in[0].on_device || in[1].on_device || in[2].on_device) {
+        ok = false;
+        break;
+      }
+      PleStateDev& ps = states_->ple(size_t(state_index));
+      const uint64_t pd = uint64_t(dim_i), streams = uint64_t(streams_i);
+      const uint64_t hc_dim = streams * pd;
+      const uint64_t head_dim = uint64_t(head_dim_i);
+      const uint64_t ngram = uint64_t(ngram_i);
+      const uint64_t hpn = uint64_t(hpn_i);
+      const uint64_t n_heads = (ngram - 1) * hpn;
+      const uint64_t emb_dim = n_heads * head_dim;
+      const uint64_t kernel = uint64_t(kernel_i), dilation = ngram;
+      const uint64_t hist_rows = (kernel - 1) * dilation;
+      const uint64_t prev_ids = ngram - 1;
+      const uint64_t rows = row_count();
+      if (rows == 0 ||
+          in[0].device.size_bytes != rows * hc_dim * sizeof(float) ||
+          out_bytes != rows * hc_dim * sizeof(float) ||
+          in[1].host.size() < rows * sizeof(uint64_t) ||
+          in[2].host.size() < sizeof(uint64_t) ||
+          rows * emb_dim > 0x7fffffffULL || rows * hc_dim > 0x7fffffffULL ||
+          rows * pd > 0x7fffffffULL || rows * streams > 0x7fffffffULL ||
+          hc_dim > 0x7fffffffULL || emb_dim > 0x7fffffffULL ||
+          pd > 0x7fffffffULL || kernel * hc_dim > 0x7fffffffULL) {
+        ok = false;
+        break;
+      }
+      uint64_t start = 0;
+      std::memcpy(&start, in[2].host.data(), sizeof(start));
+      if (cfg.ple_layer_multipliers.size() < ngram ||
+          cfg.ple_head_vocab_sizes.size() < n_heads ||
+          cfg.ple_head_offsets.size() < n_heads) {
+        ok = false;
+        break;
+      }
+      if (!ps.valid() || ps.dims().channels != hc_dim ||
+          ps.dims().hist_rows() != hist_rows ||
+          ps.dims().prev_ids != prev_ids || ps.ids_count() != prev_ids ||
+          ps.hist_floats() != hist_rows * hc_dim) {
+        ok = false;
+        break;
+      }
+      if (ps.pos() != start)
+        return std::unexpected(fail(
+            "ple_state: layer " + std::to_string(layer) +
+            " runs from position " + std::to_string(start) +
+            ", but its state is at position " + std::to_string(ps.pos())));
+      const std::span<const uint16_t> key_w =
+          model::weight_bf16(model_->weights, {slot, weight_layer});
+      const std::span<const uint16_t> value_w = model::weight_bf16(
+          model_->weights,
+          {static_cast<model::WeightSlot>(slot_value_i), weight_layer});
+      const std::span<const float> key_norm_w =
+          fweight(static_cast<model::WeightSlot>(slot_nk_i));
+      const std::span<const float> query_norm_w =
+          fweight(static_cast<model::WeightSlot>(slot_nq_i));
+      const std::span<const float> conv_norm_w =
+          fweight(static_cast<model::WeightSlot>(slot_nc_i));
+      const std::span<const float> conv_w =
+          fweight(static_cast<model::WeightSlot>(slot_conv_i));
+      if (key_norm_w.size() < hc_dim || query_norm_w.size() < hc_dim ||
+          conv_norm_w.size() < hc_dim || conv_w.size() < kernel * hc_dim) {
+        ok = false;
+        break;
+      }
+      const quant::QuantizedTensor& table = model_->weights.ple_table;
+      const uint64_t eos = uint64_t(eos_i);
+      std::vector<uint32_t> ids(static_cast<size_t>(prev_ids));
+      if (!device::download(ps.ids_buf().id, ids.data(),
+                            prev_ids * sizeof(uint32_t))) {
+        ok = false;
+        break;
+      }
+      std::vector<uint64_t> ctx(ngram), idx(n_heads);
+      std::vector<float> emb(size_t(rows * emb_dim));
+      for (uint64_t r = 0; r < rows && ok; ++r) {
+        uint64_t tok = 0;
+        std::memcpy(&tok, in[1].host.data() + r * sizeof(uint64_t),
+                    sizeof(uint64_t));
+        // The n-gram window: the preceding tokens oldest-first; an EOS among
+        // them resets the older entries (the token's own EOS does not).
+        ctx[0] = tok;
+        bool cut = false;
+        for (uint64_t s = 1; s < ngram; ++s) {
+          const uint64_t t = ids[prev_ids - s];
+          if (cut || t == eos) {
+            cut = true;
+            ctx[s] = eos;
+          } else {
+            ctx[s] = t;
+          }
+        }
+        for (uint64_t n = 2; n <= ngram; ++n) {
+          uint64_t mixed = ctx[0] * cfg.ple_layer_multipliers[0];
+          for (uint64_t j = 1; j < n; ++j)
+            mixed ^= ctx[j] * cfg.ple_layer_multipliers[j];
+          const uint64_t base = (n - 2) * hpn;
+          for (uint64_t g = 0; g < hpn; ++g) {
+            const uint64_t h = base + g;
+            idx[h] = mixed % cfg.ple_head_vocab_sizes[h] +
+                     cfg.ple_head_offsets[h];
+          }
+        }
+        for (uint64_t h = 0; h < n_heads; ++h)
+          if (!quant::dequantize_row_f32(
+                  table, idx[h],
+                  emb.data() + r * emb_dim + h * head_dim, head_dim)) {
+            ok = false;
+            break;
+          }
+        for (uint64_t j = 0; j + 1 < prev_ids; ++j) ids[j] = ids[j + 1];
+        ids[prev_ids - 1] = uint32_t(tok);
+      }
+      if (!ok) break;
+      const uint64_t emb_bytes = rows * emb_dim * sizeof(float);
+      const uint64_t key_bytes = rows * hc_dim * sizeof(float);
+      const uint64_t val_bytes = rows * pd * sizeof(float);
+      const uint64_t sig_bytes = rows * streams * sizeof(float);
+      const uint64_t norm_bytes = rows * hc_dim * sizeof(float);
+      const uint64_t bufs[5] = {device::acquire(emb_bytes),
+                                device::acquire(key_bytes),
+                                device::acquire(val_bytes),
+                                device::acquire(sig_bytes),
+                                device::acquire(norm_bytes)};
+      const uint64_t bsz[5] = {emb_bytes, key_bytes, val_bytes, sig_bytes,
+                               norm_bytes};
+      bool alloc_ok = true;
+      for (int i = 0; i < 5; ++i)
+        if (!bufs[i]) alloc_ok = false;
+      if (!alloc_ok) {
+        for (int i = 0; i < 5; ++i) device::release(bufs[i], bsz[i]);
+        ok = false;
+        break;
+      }
+      float* emb_p = dev_mut(bufs[0]);
+      float* key_p = dev_mut(bufs[1]);
+      float* val_p = dev_mut(bufs[2]);
+      float* sig_p = dev_mut(bufs[3]);
+      float* norm_p = dev_mut(bufs[4]);
+      float* hist_p = hist_rows > 0 ? dev_mut(ps.hist_buf().id) : nullptr;
+      const float inv_sqrt_d = 1.0f / std::sqrt(float(pd));
+      ok = device::upload(emb.data(), bufs[0], emb_bytes) &&
+           nn::cuda::cast_bf16_dev(emb_p, int(rows * emb_dim)) &&
+           nn::cuda::matvec_bf16_dev(key_w, int(emb_dim), emb_p, key_p,
+                                     int(hc_dim), int(rows)) &&
+           nn::cuda::matvec_bf16_dev(value_w, int(emb_dim), emb_p, val_p,
+                                     int(pd), int(rows)) &&
+           nn::cuda::ple_norm_gate_dev(
+               key_p, dev(in[0]), val_p, key_norm_w.first(hc_dim),
+               query_norm_w.first(hc_dim), conv_norm_w.first(hc_dim), eps,
+               inv_sqrt_d, sig_p, norm_p, int(rows), int(pd), int(streams)) &&
+           nn::cuda::ple_conv_out_dev(
+               dev(in[0]), val_p, sig_p, norm_p, hist_p,
+               conv_w.first(kernel * hc_dim), out, int(rows), int(pd),
+               int(streams), int(kernel), int(dilation)) &&
+           (hist_rows == 0 ||
+            nn::cuda::ple_hist_update_dev(hist_p, norm_p, int(rows),
+                                          int(hist_rows), int(hc_dim))) &&
+           device::upload(ids.data(), ps.ids_buf().id,
+                          prev_ids * sizeof(uint32_t));
+      for (int i = 0; i < 5; ++i) device::release(bufs[i], bsz[i]);
+      if (!ok) break;
+      const auto cr = ps.commit(uint32_t(layer), start, rows);
+      if (!cr) return std::unexpected(fail(cr.error()));
+      break;
+    }
+    case OpKind::QsaAttention: {
+      // Indexer-selected grouped attention: the indexer's key/query
+      // projections, the pooled key ring and selection, then dense GQA over
+      // the selected cells. The op appends its K/V rows to the block's cache
+      // as it goes.
+      int64_t kv_src_i = layer, state_index = -1;
+      int64_t slot_qp_i = 0, slot_kp_i = 0, slot_qn_i = 0, slot_kn_i = 0;
+      int64_t idx_heads_i = 0, idx_klen_i = 0, idx_topk_i = 0, idx_pool_i = 0,
+              idx_rot_i = 0;
+      if (!attr_i(*node, "kv_source_layer", kv_src_i) ||
+          !attr_i(*node, "state", state_index) || state_index < 0 ||
+          !attr_i(*node, "slot_q_proj", slot_qp_i) ||
+          !attr_i(*node, "slot_k_proj", slot_kp_i) ||
+          !attr_i(*node, "slot_q_norm", slot_qn_i) ||
+          !attr_i(*node, "slot_k_norm", slot_kn_i) ||
+          !attr_i(*node, "idx_heads", idx_heads_i) ||
+          !attr_i(*node, "idx_key_length", idx_klen_i) ||
+          !attr_i(*node, "idx_top_k", idx_topk_i) ||
+          !attr_i(*node, "idx_pool", idx_pool_i) ||
+          !attr_i(*node, "idx_rot_dims", idx_rot_i) || idx_heads_i <= 0 ||
+          idx_klen_i <= 0 || idx_topk_i <= 0 || idx_pool_i <= 0 ||
+          idx_rot_i < 0 || in.size() < 5) {
+        ok = false;
+        break;
+      }
+      if (!states_ || size_t(state_index) >= states_->size() ||
+          states_->kind(size_t(state_index)) != StateKind::Qsa ||
+          layer < 0 || !caches_) {
+        ok = false;
+        break;
+      }
+      const uint32_t cache_layer =
+          kv_src_i >= 0 ? uint32_t(kv_src_i) : uint32_t(layer);
+      if (cache_layer >= caches_->size()) {
+        ok = false;
+        break;
+      }
+      KvCacheDev& cache = (*caches_)[cache_layer];
+      QsaStateDev& qs = states_->qsa(size_t(state_index));
+      if (!cache.k_buf || !cache.v_buf) {
+        ok = false;
+        break;
+      }
+      const model::LayerConfig& qlc = cfg.layer_config(uint32_t(layer));
+      const uint64_t rows = row_count();
+      const uint64_t qd = cfg.embedding_length;
+      const uint64_t key_len = uint64_t(idx_klen_i);
+      const uint64_t idx_heads = uint64_t(idx_heads_i);
+      const uint64_t pool = uint64_t(idx_pool_i);
+      const uint64_t top_k = uint64_t(idx_topk_i);
+      const uint64_t rot = uint64_t(idx_rot_i);
+      const uint64_t q_width = uint64_t(qlc.n_heads_q) * qlc.head_dim;
+      const uint64_t kv_width = cache.n_heads_kv * cache.head_dim;
+      if (rows == 0 || !in[0].on_device || !in[1].on_device ||
+          !in[2].on_device || !in[3].on_device || in[4].on_device ||
+          in[0].device.size_bytes != rows * qd * sizeof(float) ||
+          in[1].device.size_bytes != rows * q_width * sizeof(float) ||
+          in[2].device.size_bytes != rows * kv_width * sizeof(float) ||
+          in[3].device.size_bytes != rows * kv_width * sizeof(float) ||
+          out_bytes != rows * q_width * sizeof(float) ||
+          in[4].host.size() < sizeof(uint64_t)) {
+        ok = false;
+        break;
+      }
+      uint64_t start = 0;
+      std::memcpy(&start, in[4].host.data(), sizeof(start));
+      const uint64_t max_pools = qs.dims().max_pools();
+      if (!qs.valid() || qs.dims().key_length != key_len ||
+          qs.dims().heads != idx_heads || qs.dims().pool != pool ||
+          max_pools == 0 || qs.pooled_floats() < max_pools * key_len ||
+          qs.raw_floats() < pool * key_len) {
+        ok = false;
+        break;
+      }
+      if (qs.pos() != start)
+        return std::unexpected(fail(
+            "qsa_state: layer " + std::to_string(layer) +
+            " runs from position " + std::to_string(start) +
+            ", but its state is at position " + std::to_string(qs.pos())));
+      if (cache.n_slots == 0 || start > UINT64_MAX - rows ||
+          (start + rows - 1) / pool >= max_pools) {
+        ok = false;
+        break;
+      }
+      const std::span<const uint16_t> q_proj = model::weight_bf16(
+          model_->weights,
+          {static_cast<model::WeightSlot>(slot_qp_i), weight_layer});
+      const std::span<const uint16_t> k_proj = model::weight_bf16(
+          model_->weights,
+          {static_cast<model::WeightSlot>(slot_kp_i), weight_layer});
+      const std::span<const float> q_norm_w =
+          fweight(static_cast<model::WeightSlot>(slot_qn_i));
+      const std::span<const float> k_norm_w =
+          fweight(static_cast<model::WeightSlot>(slot_kn_i));
+      if (q_norm_w.size() < key_len || k_norm_w.size() < key_len) {
+        ok = false;
+        break;
+      }
+      double attn_scale = 1.0;
+      attr_f(*node, "scale", attn_scale);
+      const uint64_t cap = top_k / pool;
+      const uint64_t nv_max =
+          std::min<uint64_t>((start + rows) / pool, max_pools);
+      bool ranking = false;
+      for (uint64_t r = 0; r < rows && !ranking; ++r) {
+        const uint64_t nv =
+            std::min<uint64_t>((start + r + 1) / pool, max_pools);
+        if (nv > std::min<uint64_t>(nv, cap)) ranking = true;
+      }
+      const uint64_t max_sel = std::min<uint64_t>(max_pools, cap);
+      const uint64_t sel_stride = max_sel > 0 ? max_sel : 1;
+      uint64_t pad = 1;
+      while (pad < nv_max && pad < (1ULL << 20)) pad <<= 1;
+      const uint64_t max_cells = sel_stride * pool + pool;
+      if (pad < nv_max || qlc.head_dim == 0 || (qlc.head_dim % 32) != 0 ||
+          qlc.head_dim > 512 || qlc.n_heads_q == 0 ||
+          cache.n_heads_kv == 0 ||
+          (qlc.n_heads_q % cache.n_heads_kv) != 0 ||
+          uint64_t(qlc.head_dim) != cache.head_dim || rows > 0x7fffffffULL ||
+          key_len > 0x7fffffffULL || idx_heads > 0x7fffffffULL ||
+          pool > 0x7fffffffULL || max_pools > 0x7fffffffULL ||
+          sel_stride > 0x7fffffffULL || max_cells > 0x7fffffffULL ||
+          pad > 0x7fffffffULL || qd > 0x7fffffffULL ||
+          kv_width > 0x7fffffffULL || q_width > 0x7fffffffULL ||
+          rows * qd > 0x7fffffffULL || rows * key_len > 0x7fffffffULL ||
+          rows * idx_heads * key_len > 0x7fffffffULL ||
+          idx_heads * key_len > 0x7fffffffULL ||
+          max_cells * 4 * sizeof(float) > 96 * 1024) {
+        ok = false;
+        break;
+      }
+      const uint64_t h_bytes = rows * qd * sizeof(float);
+      const uint64_t kraw_bytes = rows * key_len * sizeof(float);
+      const uint64_t qidx_bytes = rows * idx_heads * key_len * sizeof(float);
+      const uint64_t pos_bytes = sizeof(uint64_t);
+      const uint64_t sel_bytes = rows * sel_stride * sizeof(int32_t);
+      const uint64_t nsel_bytes = rows * sizeof(int32_t);
+      const uint64_t sc_bytes = ranking ? rows * pad * sizeof(float) : 0;
+      const uint64_t kid_bytes = ranking ? rows * pad * sizeof(int32_t) : 0;
+      const uint64_t bufs[9] = {device::acquire(h_bytes),
+                                device::acquire(kraw_bytes),
+                                device::acquire(qidx_bytes),
+                                device::acquire(qidx_bytes),
+                                device::acquire(pos_bytes),
+                                device::acquire(sel_bytes),
+                                device::acquire(nsel_bytes),
+                                ranking ? device::acquire(sc_bytes) : 0,
+                                ranking ? device::acquire(kid_bytes) : 0};
+      const uint64_t bsz[9] = {h_bytes, kraw_bytes, qidx_bytes, qidx_bytes,
+                               pos_bytes, sel_bytes, nsel_bytes, sc_bytes,
+                               kid_bytes};
+      bool alloc_ok = true;
+      for (int i = 0; i < 9; ++i)
+        if (bsz[i] != 0 && bufs[i] == 0) alloc_ok = false;
+      if (!alloc_ok) {
+        for (int i = 0; i < 9; ++i)
+          if (bufs[i]) device::release(bufs[i], bsz[i]);
+        ok = false;
+        break;
+      }
+      float* h_p = dev_mut(bufs[0]);
+      ok = device::upload(&start, bufs[4], pos_bytes) &&
+           device::device_copy(in[0].device.handle, bufs[0], h_bytes) &&
+           nn::cuda::cast_bf16_dev(h_p, int(rows * qd)) &&
+           nn::cuda::matvec_bf16_dev(k_proj, int(qd), h_p, dev_mut(bufs[1]),
+                                     int(key_len), int(rows)) &&
+           nn::cuda::matvec_bf16_dev(q_proj, int(qd), h_p, dev_mut(bufs[2]),
+                                     int(idx_heads * key_len), int(rows)) &&
+           nn::cuda::qsa_pool_update_dev(
+               dev_mut(bufs[1]), dev_mut(qs.raw_buf().id),
+               dev_mut(qs.pooled_buf().id), k_norm_w.first(key_len), eps,
+               start, int(rows), int(key_len), int(pool), int(max_pools),
+               qlc.rope_base, int(rot)) &&
+           nn::cuda::rms_norm_heads_dev(q_norm_w.first(key_len),
+                                        dev_mut(bufs[2]), eps,
+                                        dev_mut(bufs[3]), int(key_len),
+                                        int(idx_heads), nullptr, int(rows)) &&
+           nn::cuda::rope_neox_heads_batched_dev_pos(
+               dev_mut(bufs[3]), int(key_len), int(idx_heads), int(rows),
+               reinterpret_cast<const uint64_t*>(uintptr_t(bufs[4])),
+               qlc.rope_base, 1.0f, std::span<const float>{}, rot, 1.0f) &&
+           nn::cuda::qsa_select_dev(
+               dev_mut(bufs[3]), dev_mut(qs.pooled_buf().id),
+               ranking ? dev_mut(bufs[7]) : nullptr,
+               ranking ? reinterpret_cast<int*>(dev_mut(bufs[8])) : nullptr,
+               reinterpret_cast<int*>(dev_mut(bufs[5])),
+               reinterpret_cast<int*>(dev_mut(bufs[6])), start, int(rows),
+               int(idx_heads), int(key_len), int(pool), int(top_k),
+               int(max_pools), int(nv_max), int(sel_stride), int(pad)) &&
+           nn::cuda::kv_append_batched_dev(
+               dev_mut(cache.k_buf.id), dev_mut(cache.v_buf.id), dev(in[2]),
+               dev(in[3]), start, cache.n_slots, int(kv_width), int(rows),
+               cache.f16(), cache.q8(), int(cache.head_dim)) &&
+           nn::cuda::qsa_attention_dev(
+               dev(in[1]),
+               reinterpret_cast<const void*>(uintptr_t(cache.k_buf.id)),
+               reinterpret_cast<const void*>(uintptr_t(cache.v_buf.id)),
+               cache.f16(), cache.q8(), int(cache.head_dim),
+               reinterpret_cast<const int*>(dev_mut(bufs[5])),
+               reinterpret_cast<const int*>(dev_mut(bufs[6])), out, start,
+               int(rows), int(qlc.n_heads_q), int(cache.n_heads_kv),
+               int(pool), int(sel_stride), int(max_cells), cache.n_slots,
+               float(attn_scale));
+      for (int i = 0; i < 9; ++i)
+        if (bufs[i]) device::release(bufs[i], bsz[i]);
+      if (ok) {
+        const auto cr = qs.commit(uint32_t(layer), start, rows);
+        if (!cr) return std::unexpected(fail(cr.error()));
+      }
       break;
     }
     default:

@@ -263,6 +263,10 @@ if(SONICBOOM_USE_CUDA)
     # Gated DeltaNet scan: the convolution/normalization/gates pass and the
     # sequential memory pass (CUDA twin of nn/gdn.cpp).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nn/cuda_gdn.cu
+    # Qwen4 (qwen4exp) operator families: hyper-connections, the PLE
+    # in-memory n-gram layer and the QSA indexer + selected attention
+    # (CUDA twins of the CPU references in planner/sonic_backend.cpp).
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nn/cuda_qwen4.cu
     # SonicBoom-owned prefill attention (boom_fattn), the prefill attention
     # implementation. Plain device code, no device lambdas, so it needs no
     # per-source flags.
