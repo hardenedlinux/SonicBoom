@@ -165,7 +165,7 @@ public:
 
   // The final hyper-connection mixer as a prefill segment's result norm.
   mlir::Value final_hyper_norm(mlir::Value residual) {
-    return hc_mix(*r.head_hc, -1, residual, "result_norm", nullptr);
+    return hc_mix(r.head_hc.value(), -1, residual, "result_norm", nullptr);
   }
 
 protected:
@@ -579,7 +579,7 @@ protected:
   // The PLE block: the n-gram table gather, gate and dilated convolution of
   // one block, updating the residual in place and advancing its state.
   mlir::Value ple_layer(uint32_t l, mlir::Value residual) {
-    const PleSpec& p = *r.ple;
+    const PleSpec& p = r.ple.value();
     Attrs a = {layer_a(l), slot_a(WeightSlot::PleKey),
                attr_i("slot_value", int64_t(WeightSlot::PleValue)),
                attr_i("slot_norm_key", int64_t(WeightSlot::PleNormKey)),
@@ -769,7 +769,7 @@ protected:
   // state and selects the cells; the op appends its own K/V to the cache.
   mlir::Value attend_qsa(const SelfAttention& at, uint32_t l, mlir::Value h,
                          mlir::Value q, mlir::Value k, mlir::Value v) override {
-    const QsaIndexer& ix = *at.indexer;
+    const QsaIndexer& ix = at.indexer.value();
     Attrs a = {layer_a(l), attr_i("kv_source_layer", int64_t(at.cache)),
                attr_i("state", int64_t(ix.state)),
                attr_i("slot_q_proj", int64_t(WeightSlot::IndexerQProj)),
@@ -942,7 +942,7 @@ protected:
   // emitted for its cache) and attends with the indexer's selection.
   mlir::Value attend_qsa(const SelfAttention& at, uint32_t l, mlir::Value h,
                          mlir::Value q, mlir::Value k, mlir::Value v) override {
-    const QsaIndexer& ix = *at.indexer;
+    const QsaIndexer& ix = at.indexer.value();
     Attrs a = {layer_a(l), batch_a(),
                attr_i("kv_source_layer", int64_t(at.cache)),
                attr_i("state", int64_t(ix.state)),

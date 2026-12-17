@@ -247,7 +247,7 @@ class QsaState {
 class StateSet {
  public:
   StateSet() = default;
-  explicit StateSet(std::vector<StateDims> dims);
+  explicit StateSet(const std::vector<StateDims>& dims);
 
   size_t size() const noexcept { return slots_.size(); }
   StateKind kind(size_t index) const noexcept { return slots_[index].kind; }

@@ -145,7 +145,7 @@ void GdnState::reset() noexcept {
 }
 
 GdnStateSnapshot GdnState::save() const {
-  return GdnStateSnapshot{hist_, mem_, pos_};
+  return GdnStateSnapshot{.hist = hist_, .mem = mem_, .pos = pos_};
 }
 
 std::expected<void, std::string> GdnState::restore(
@@ -327,7 +327,7 @@ std::vector<StateDims> state_dims_for_config(const model::Gemma4Config& mc,
   return out;
 }
 
-StateSet::StateSet(std::vector<StateDims> dims) {
+StateSet::StateSet(const std::vector<StateDims>& dims) {
   slots_.reserve(dims.size());
   for (const StateDims& d : dims) {
     Slot slot;
