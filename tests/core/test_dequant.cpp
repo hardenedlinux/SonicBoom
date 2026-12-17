@@ -436,10 +436,50 @@ void test_differential_random() {
       if (mine[j] != ref[j]) ++mismatches;
   }
 
+  // IQ2_S / IQ3_XXS / IQ3_S
+  for (int i = 0; i < kBlocks; ++i) {
+    {
+      std::vector<std::byte> b(82);
+      for (int j = 2; j < 82; ++j) b[j] = std::byte(rand_byte());
+      uint16_t d = rand_finite_half();
+      b[0] = std::byte(d & 0xFF); b[1] = std::byte(d >> 8);
+      std::vector<float> mine(256), ref(256);
+      sbquant::dequantize_iq2_s(b, 1, mine.data());
+      baseline::dequantize_row_iq2_s(
+          reinterpret_cast<const baseline::block_iq2_s*>(b.data()), ref.data(), 256);
+      for (int j = 0; j < 256; ++j)
+        if (mine[j] != ref[j]) ++mismatches;
+    }
+    {
+      std::vector<std::byte> b(98);
+      for (int j = 2; j < 98; ++j) b[j] = std::byte(rand_byte());
+      uint16_t d = rand_finite_half();
+      b[0] = std::byte(d & 0xFF); b[1] = std::byte(d >> 8);
+      std::vector<float> mine(256), ref(256);
+      sbquant::dequantize_iq3_xxs(b, 1, mine.data());
+      baseline::dequantize_row_iq3_xxs(
+          reinterpret_cast<const baseline::block_iq3_xxs*>(b.data()), ref.data(), 256);
+      for (int j = 0; j < 256; ++j)
+        if (mine[j] != ref[j]) ++mismatches;
+    }
+    {
+      std::vector<std::byte> b(110);
+      for (int j = 2; j < 110; ++j) b[j] = std::byte(rand_byte());
+      uint16_t d = rand_finite_half();
+      b[0] = std::byte(d & 0xFF); b[1] = std::byte(d >> 8);
+      std::vector<float> mine(256), ref(256);
+      sbquant::dequantize_iq3_s(b, 1, mine.data());
+      baseline::dequantize_row_iq3_s(
+          reinterpret_cast<const baseline::block_iq3_s*>(b.data()), ref.data(), 256);
+      for (int j = 0; j < 256; ++j)
+        if (mine[j] != ref[j]) ++mismatches;
+    }
+  }
+
   check(mismatches == 0, "differential: bit-exact vs ggml baseline (random blocks)");
   if (mismatches != 0)
     std::cerr << "  differential mismatches: " << mismatches << " / "
-              << (3 * kBlocks * 256) << "\n";
+              << (6 * kBlocks * 256) << "\n";
 }
 
 // --- real-model differential (skipped when model absent) -------------------
@@ -515,6 +555,24 @@ void test_differential_model() {
         // The sampled tensors are K-quants; these types have no reference path
         // here, so skip rather than compare two untouched buffers.
         return;
+      case sbquant::QuantType::IQ3_XXS:
+        sbquant::dequantize_iq3_xxs(sub, n_blocks, mine.data());
+        baseline::dequantize_row_iq3_xxs(
+            reinterpret_cast<const baseline::block_iq3_xxs*>(sub.data()), ref.data(),
+            int64_t(n_blocks * 256));
+        break;
+      case sbquant::QuantType::IQ3_S:
+        sbquant::dequantize_iq3_s(sub, n_blocks, mine.data());
+        baseline::dequantize_row_iq3_s(
+            reinterpret_cast<const baseline::block_iq3_s*>(sub.data()), ref.data(),
+            int64_t(n_blocks * 256));
+        break;
+      case sbquant::QuantType::IQ2_S:
+        sbquant::dequantize_iq2_s(sub, n_blocks, mine.data());
+        baseline::dequantize_row_iq2_s(
+            reinterpret_cast<const baseline::block_iq2_s*>(sub.data()), ref.data(),
+            int64_t(n_blocks * 256));
+        break;
     }
 
     for (uint64_t i = 0; i < n_blocks * 256; ++i)
@@ -603,6 +661,42 @@ void test_legacy_quanttype_reference() {
           reinterpret_cast<const baseline::block_q8_0*>(bytes.data()), ref.data(),
           int64_t(n));
     check(got == ref, "legacy QuantType path matches ggml baseline bit-exactly");
+  }
+
+  // IQ3_XXS (18, 98 B), IQ3_S (21, 110 B), IQ2_S (22, 82 B).
+  struct IqCase { uint32_t id; size_t bpb; sbquant::QuantType qt; int which; };
+  for (const IqCase c : {IqCase{18, 98, sbquant::QuantType::IQ3_XXS, 0},
+                         IqCase{21, 110, sbquant::QuantType::IQ3_S, 1},
+                         IqCase{22, 82, sbquant::QuantType::IQ2_S, 2}}) {
+    const uint64_t n_blocks = 4;
+    std::vector<std::byte> bytes(n_blocks * c.bpb);
+    for (auto& v : bytes) v = std::byte(uint8_t(rng()));
+    for (uint64_t b = 0; b < n_blocks; ++b) {
+      const uint16_t d = 0x2C00;
+      bytes[b * c.bpb + 0] = std::byte(d & 0xff);
+      bytes[b * c.bpb + 1] = std::byte(d >> 8);
+    }
+    const uint64_t n = n_blocks * 256;
+    auto mapped = sbquant::quantized_tensor_from_gguf(c.id, {n}, bytes);
+    check(bool(mapped) && mapped->valid(), "IQ ggml id maps to a valid QuantType tensor");
+    if (!mapped) continue;
+    check(mapped->type() == c.qt, "IQ ggml id maps to the right QuantType");
+    check(mapped->block_size() == 256, "IQ block covers 256 elements");
+    check(mapped->bytes_per_block() == uint32_t(c.bpb), "IQ bytes per block");
+    check(mapped->num_blocks() == n_blocks, "IQ block count");
+    std::vector<float> got(n), ref(n);
+    check(sbquant::dequantize_f32(*mapped, got.data(), got.size()),
+          "IQ QuantType path dequantizes");
+    if (c.which == 0)
+      baseline::dequantize_row_iq3_xxs(
+          reinterpret_cast<const baseline::block_iq3_xxs*>(bytes.data()), ref.data(), int64_t(n));
+    else if (c.which == 1)
+      baseline::dequantize_row_iq3_s(
+          reinterpret_cast<const baseline::block_iq3_s*>(bytes.data()), ref.data(), int64_t(n));
+    else
+      baseline::dequantize_row_iq2_s(
+          reinterpret_cast<const baseline::block_iq2_s*>(bytes.data()), ref.data(), int64_t(n));
+    check(got == ref, "IQ QuantType path matches ggml baseline bit-exactly");
   }
 }
 
