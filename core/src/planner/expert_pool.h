@@ -442,9 +442,40 @@ class ExpertPool {
   // evicted before any selection used it is wasted upload.
   void note_evicted(int64_t key);
 
+  uint64_t protected_count_ = 0;
+  uint64_t placement_nodes_ = 0;  // nodes recorded since the last boundary
+  uint64_t n_slots_ = 0;
+  // Hot-expert placement: the reserved slot count and, per slot, whether it
+  // holds a pinned key (only then is it skipped by the victim search). A
+  // reserved slot holding an ordinary key is cache; rebalance() is what
+  // evicts it. Slot pins are re-established from the use counts at every
+  // request boundary, never from timing.
+  uint64_t pin_slots_ = 0;
+  double pin_frac_ = 0.0;    // re-applied when the pool grows
+  // Storage pruning: the budget's slot count, whether the pool grows toward it
+  // lazily, and the selection entries/misses since the last request boundary
+  // (the pressure a growth decision reads). Counters, not timings: a given
+  // routing history sizes the pool the same way.
+  uint64_t max_slots_ = 0;
+  // The smallest slot count the pool may be made to hold: a whole block, or
+  // every expert one block may select at once, whichever is larger.
+  uint64_t floor_slots_ = 0;
+  uint64_t entries_since_boundary_ = 0;
+  uint64_t misses_since_boundary_ = 0;
+  // The selection buffer: one int32 slot per selection entry.
+  uint64_t sel_handle_ = 0;
+  uint64_t sel_entries_ = 0;
+  // The pinned staging pipeline; null when it could not be created, in which
+  // case select() falls back to the synchronous copy.
+  device::Staging* staging_ = nullptr;
+  // The second pipeline, for copies issued ahead of their selection node; null
+  // unless SONICBOOM_MOE_PREFETCH is on. ready_ says a fence event has been
+  // recorded on it since the last select().
+  device::Staging* prefetch_staging_ = nullptr;
+  double upload_bw_ = 0.0;
+
   mutable std::mutex mutex_;
   std::vector<BlockInfo> blocks_;
-  uint32_t total_keys_ = 0;
   // Per global key: the host view whose type and shape the kernel reads.
   std::vector<const quant::QuantizedTensor*> gate_of_;
   std::vector<const quant::QuantizedTensor*> up_of_;
@@ -457,74 +488,25 @@ class ExpertPool {
   // Per global key: node-uses since the count last halved. Kept across an
   // eviction, so a key that leaves and comes back returns with its history.
   std::vector<uint32_t> uses_;
-  // Eviction policy and protected-hot state (per global key).
-  expert_pool_policy::EvictPolicy evict_policy_ =
-      expert_pool_policy::EvictPolicy::Protected;
+  // Protected-hot state (per global key).
   std::vector<uint8_t> protected_key_;
   std::vector<uint8_t> prob_hits_;  // hits while in probation, current stay
-  uint64_t protected_count_ = 0;
 
   // Round 31 Part 4 placement statistics (grown only when the solver is on).
   // Per global key: activations observed since the last boundary and the EWMA
   // (alpha 0.25) of its per-boundary activation frequency. `pair_rate_` is the
   // EWMA of how often two keys of a block were selected in the same node,
   // keyed by (low << 32 | high); it feeds the cross-device join penalty.
-  bool placement_enabled_ = false;
   std::vector<uint8_t> label_;  // Placement per global key
   std::vector<uint64_t> act_count_;
   std::vector<double> act_rate_;
   std::unordered_map<uint64_t, uint32_t> pair_count_;  // per boundary
   std::unordered_map<uint64_t, double> pair_rate_;     // across boundaries
-  uint64_t placement_nodes_ = 0;  // nodes recorded since the last boundary
 
   uint64_t handles_[3] = {0, 0, 0};
   uint64_t stride_[3] = {0, 0, 0};
-  uint64_t n_slots_ = 0;
-  // Hot-expert placement: the reserved slot count and, per slot, whether it
-  // holds a pinned key (only then is it skipped by the victim search). A
-  // reserved slot holding an ordinary key is cache; rebalance() is what
-  // evicts it. Slot pins are re-established from the use counts at every
-  // request boundary, never from timing.
-  uint64_t pin_slots_ = 0;
-  double pin_frac_ = 0.0;    // re-applied when the pool grows
-  uint32_t max_experts_ = 0; // the cache-region floor
   std::vector<uint8_t> pinned_;
-  // Storage pruning: the budget's slot count, whether the pool grows toward it
-  // lazily, and the selection entries/misses since the last request boundary
-  // (the pressure a growth decision reads). Counters, not timings: a given
-  // routing history sizes the pool the same way.
-  uint64_t max_slots_ = 0;
-  bool growable_ = false;
-  // True when the pool holds every expert of every block at once; n_slots_ is
-  // then total_keys_, slot i holds key i, and select() finds every key resident.
-  bool resident_ = false;
-  // Fill every slot from its key's host matrices (resident pools only). The
-  // copies run on the staging pipeline and are completed before it returns.
-  std::expected<void, std::string> preload_all();
-  // The smallest slot count the pool may be made to hold: a whole block, or
-  // every expert one block may select at once, whichever is larger.
-  uint64_t floor_slots_ = 0;
-  uint64_t entries_since_boundary_ = 0;
-  uint64_t misses_since_boundary_ = 0;
-  std::expected<void, std::string> grow_to(uint64_t slots);
-  // make_room()'s step: evict the `blocks` 64-slot blocks of the cache region
-  // with the lowest aging use counts, then resize the three arrays to the
-  // smaller count. The arrays are resized beside the old ones when the card
-  // can hold both; otherwise the surviving prefix travels through host memory.
-  std::expected<void, std::string> shrink_blocks(uint64_t blocks);
-  std::expected<void, std::string> resize_arrays(uint64_t target);
-  // The selection buffer: one int32 slot per selection entry.
-  uint64_t sel_handle_ = 0;
-  uint64_t sel_entries_ = 0;
   std::vector<int32_t> sel_host_;
-  // The pinned staging pipeline; null when it could not be created, in which
-  // case select() falls back to the synchronous copy.
-  device::Staging* staging_ = nullptr;
-  // The second pipeline, for copies issued ahead of their selection node; null
-  // unless SONICBOOM_MOE_PREFETCH is on. ready_ says a fence event has been
-  // recorded on it since the last select().
-  device::Staging* prefetch_staging_ = nullptr;
-  bool prefetch_ready_ = false;
   // Per global key: 1 when prefetch() brought it in and no select() has used it
   // yet (so evicting it is a wasted upload).
   std::vector<uint8_t> prefetched_;
@@ -539,18 +521,9 @@ class ExpertPool {
     uint64_t extent_bytes;
   };
   std::vector<HostRegistration> host_registered_;
-  // SONICBOOM_EXPERT_PIN, resolved once at creation.
-  HostPin host_pin_ = HostPin::Ring;
-  // SONICBOOM_RING_ADVISE, resolved once at creation: per-copy madvise of
-  // mapped expert pages (off by default).
-  bool ring_advise_ = false;
-  // SONICBOOM_MOE_PREFETCH=auto with the static gate open: rebalance() applies
-  // the integer precision gate and releases the pipeline for good if it fails.
-  bool prefetch_auto_ = false;
-  // Upload overlap: the policy, the per-entry mark of the last select() (0 when
-  // the entry needs no wait), and the marks themselves, one reused per entry
-  // index and created on first use.
-  bool overlap_ = false;
+  // Upload overlap: the per-entry mark of the last select() (0 when the entry
+  // needs no wait), and the marks themselves, one reused per entry index and
+  // created on first use.
   std::vector<uint64_t> entry_events_;
   std::vector<uint64_t> event_handles_;
   // Upload throughput: the mean bytes/s over the selection calls that moved
@@ -567,12 +540,41 @@ class ExpertPool {
   };
   static constexpr size_t kUploadSamples = 4;
   std::array<UploadSample, kUploadSamples> upload_samples_{};
+  Stats stats_;
+  uint32_t total_keys_ = 0;
+  // Eviction policy (per global key state is above).
+  expert_pool_policy::EvictPolicy evict_policy_ =
+      expert_pool_policy::EvictPolicy::Protected;
+  uint32_t max_experts_ = 0; // the cache-region floor
+  // SONICBOOM_EXPERT_PIN, resolved once at creation.
+  HostPin host_pin_ = HostPin::Ring;
+  bool placement_enabled_ = false;
+  bool growable_ = false;
+  // True when the pool holds every expert of every block at once; n_slots_ is
+  // then total_keys_, slot i holds key i, and select() finds every key resident.
+  bool resident_ = false;
+  bool prefetch_ready_ = false;
+  // SONICBOOM_RING_ADVISE, resolved once at creation: per-copy madvise of
+  // mapped expert pages (off by default).
+  bool ring_advise_ = false;
+  // SONICBOOM_MOE_PREFETCH=auto with the static gate open: rebalance() applies
+  // the integer precision gate and releases the pipeline for good if it fails.
+  bool prefetch_auto_ = false;
+  bool overlap_ = false;
+
+  // Fill every slot from its key's host matrices (resident pools only). The
+  // copies run on the staging pipeline and are completed before it returns.
+  std::expected<void, std::string> preload_all();
+  std::expected<void, std::string> grow_to(uint64_t slots);
+  // make_room()'s step: evict the `blocks` 64-slot blocks of the cache region
+  // with the lowest aging use counts, then resize the three arrays to the
+  // smaller count. The arrays are resized beside the old ones when the card
+  // can hold both; otherwise the surviving prefix travels through host memory.
+  std::expected<void, std::string> shrink_blocks(uint64_t blocks);
+  std::expected<void, std::string> resize_arrays(uint64_t target);
   // Book every completed sample; called at select() entry. The synchronous
   // fallback has no copy stream, so it books its host span instead.
   void collect_upload_samples();
-  double upload_bw_ = 0.0;
-
-  Stats stats_;
 };
 
 // Wall-clock seconds the CUDA backend spent in the mixture-of-experts stages,
