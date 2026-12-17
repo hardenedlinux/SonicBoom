@@ -201,6 +201,16 @@ std::optional<OpKind> op_kind_from_name(std::string_view name) noexcept {
     return OpKind::GdnRecurrence;
   if (name == "gdn_recurrence_bwd")
     return OpKind::GdnRecurrenceBwd;
+  if (name == "hc_init")
+    return OpKind::HcInit;
+  if (name == "hc_mix")
+    return OpKind::HcMix;
+  if (name == "hc_combine")
+    return OpKind::HcCombine;
+  if (name == "ple_layer")
+    return OpKind::PleLayer;
+  if (name == "qsa_attention")
+    return OpKind::QsaAttention;
   return std::nullopt;
 }
 
@@ -298,6 +308,11 @@ const char* op_kind_name(OpKind k) noexcept {
     case OpKind::L2NormBwd: return "l2norm_bwd";
     case OpKind::GdnRecurrence: return "gdn_recurrence";
     case OpKind::GdnRecurrenceBwd: return "gdn_recurrence_bwd";
+    case OpKind::HcInit: return "hc_init";
+    case OpKind::HcMix: return "hc_mix";
+    case OpKind::HcCombine: return "hc_combine";
+    case OpKind::PleLayer: return "ple_layer";
+    case OpKind::QsaAttention: return "qsa_attention";
   }
   return "?";
 }

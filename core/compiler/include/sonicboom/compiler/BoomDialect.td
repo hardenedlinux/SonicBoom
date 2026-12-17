@@ -135,6 +135,13 @@ def Boom_State
 def Boom_StateReadWrite
     : MemoryEffects<[MemRead<Boom_State>, MemWrite<Boom_State>]>;
 
+// An op that touches both the per-layer KV cache and a recurrent state: the
+// Qwen4 indexer attention appends to its KV cache and updates its indexer key
+// state in the same node.
+def Boom_KvStateReadWrite
+    : MemoryEffects<[MemRead<Boom_KvCache>, MemWrite<Boom_KvCache>,
+                     MemRead<Boom_State>, MemWrite<Boom_State>]>;
+
 //===----------------------------------------------------------------------===//
 // Node-parameter attributes
 //===----------------------------------------------------------------------===//

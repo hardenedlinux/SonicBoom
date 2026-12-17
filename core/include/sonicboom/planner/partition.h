@@ -108,6 +108,13 @@ inline BackendTag route_op(OpKind op) noexcept {
     case OpKind::L2NormBwd:
     case OpKind::GdnRecurrence:
     case OpKind::GdnRecurrenceBwd:
+    // Qwen4 hyper-connections, per-layer embedding and indexer attention run
+    // the SonicBoom-owned kernels like the layers around them.
+    case OpKind::HcInit:
+    case OpKind::HcMix:
+    case OpKind::HcCombine:
+    case OpKind::PleLayer:
+    case OpKind::QsaAttention:
     case OpKind::RmsNormBwd:
     case OpKind::RopeBwd:
     case OpKind::SiluMulBwd:

@@ -542,6 +542,25 @@ def Boom_ScaleByOp : Boom_Op<"scale_by",
 def Boom_GdnScanOp : Boom_Op<"gdn_scan",
     "gated DeltaNet state update over a block's recurrent state",
     [Boom_StateReadWrite]>;
+
+// Qwen4 (qwen4exp) hyper-connection, per-layer token embedding and indexer
+// attention ops: the three new families of the `qwen4exp` architecture. See
+// planner/op_kind.h for each op's operands and attributes.
+def Boom_HcInitOp : Boom_Op<"hc_init",
+    "expand the embedding into the hyper-connection residual streams",
+    [NoMemoryEffect, Boom_RowIndependent]>;
+def Boom_HcMixOp : Boom_Op<"hc_mix",
+    "low-rank mix of the hyper-connection residual streams",
+    [NoMemoryEffect, Boom_RowIndependent]>;
+def Boom_HcCombineOp : Boom_Op<"hc_combine",
+    "hyper-connection weighted update of the residual streams",
+    [NoMemoryEffect, Boom_RowIndependent]>;
+def Boom_PleLayerOp : Boom_Op<"ple_layer",
+    "per-layer token embedding lookup, gating and dilated convolution",
+    [Boom_StateReadWrite]>;
+def Boom_QsaAttentionOp : Boom_Op<"qsa_attention",
+    "indexer-selected grouped attention over the KV cache and its key state",
+    [Boom_KvStateReadWrite]>;
 def Boom_ScaleOp : Boom_Op<"scale",
     "multiply by the `scale` attribute",
     [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;

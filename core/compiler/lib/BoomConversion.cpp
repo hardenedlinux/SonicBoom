@@ -110,7 +110,7 @@ std::optional<int64_t> intAttr(llvm::ArrayRef<sx::Attribute> attrs,
 // Stage 6d; BoomVerify.cpp states the same rule on the IR side).
 bool isCacheOp(const GraphNodeDesc &n) {
   return n.op == OpKind::Attention || n.op == OpKind::FlashAttention ||
-         n.op == OpKind::KvAppend ||
+         n.op == OpKind::KvAppend || n.op == OpKind::QsaAttention ||
          (n.op == OpKind::FusedRegion &&
           intAttr(n.attributes, "kv_store").value_or(0) != 0);
 }
@@ -119,7 +119,8 @@ bool isCacheOp(const GraphNodeDesc &n) {
 // names its donor with `kv_source_layer`; every other cache op acts on its own
 // `layer`.
 std::optional<int64_t> cacheLayer(const GraphNodeDesc &n) {
-  if (n.op == OpKind::Attention || n.op == OpKind::FlashAttention)
+  if (n.op == OpKind::Attention || n.op == OpKind::FlashAttention ||
+      n.op == OpKind::QsaAttention)
     if (auto donor = intAttr(n.attributes, "kv_source_layer"))
       return donor;
   return intAttr(n.attributes, "layer");
@@ -128,7 +129,10 @@ std::optional<int64_t> cacheLayer(const GraphNodeDesc &n) {
 // The ops whose state access is a stated effect on the StateResource
 // (BoomDialect.td): they carry the block's `!boom.state` handle as their last
 // operand. Today the scan is the only such op.
-bool isStateOp(const GraphNodeDesc &n) { return n.op == OpKind::GdnScan; }
+bool isStateOp(const GraphNodeDesc &n) {
+  return n.op == OpKind::GdnScan || n.op == OpKind::PleLayer ||
+         n.op == OpKind::QsaAttention;
+}
 
 // The state a state-touching node acts on: its `state` attribute.
 std::optional<int64_t> stateIndex(const GraphNodeDesc &n) {

@@ -195,7 +195,7 @@ broadcastShapes(llvm::ArrayRef<int64_t> a, llvm::ArrayRef<int64_t> b) {
 bool carriesKvHandle(Operation &op) {
   const llvm::StringRef opName = op.getName().getStringRef();
   if (opName == "boom.attention" || opName == "boom.flash_attention" ||
-      opName == "boom.kv_append")
+      opName == "boom.kv_append" || opName == "boom.qsa_attention")
     return true;
   if (opName != "boom.fused_region") return false;
   auto attrs = op.getAttrOfType<mlir::ArrayAttr>("node_attrs");
@@ -211,7 +211,9 @@ bool carriesKvHandle(Operation &op) {
 // they carry the block's `!boom.state` handle as their last operand. Today the
 // scan is the only such op.
 bool carriesStateHandle(Operation &op) {
-  return op.getName().getStringRef() == "boom.gdn_scan";
+  const llvm::StringRef opName = op.getName().getStringRef();
+  return opName == "boom.gdn_scan" || opName == "boom.ple_layer" ||
+         opName == "boom.qsa_attention";
 }
 
 // The integer a node's attribute record carries for `name`, or nullopt. The
@@ -534,10 +536,13 @@ mlir::LogicalResult GraphOp::verify() {
                     "the KV cache";
         if (sawKvHandle)
           return op.emitOpError() << "reads more than one KV cache handle";
-        if (index + 1 != op.getNumOperands())
+        if (index + 1 != op.getNumOperands() &&
+            !(index + 2 == op.getNumOperands() &&
+              llvm::isa<StateType>(op.getOperand(index + 1).getType())))
           return op.emitOpError()
                  << "carries its KV cache handle at operand " << index
-                 << ", but it must be the last operand";
+                 << ", but it must be the last operand (or precede the "
+                    "trailing state handle)";
         sawKvHandle = true;
         auto layerIt = kvLayerOf.find(operand);
         if (layerIt == kvLayerOf.end())
@@ -1027,9 +1032,13 @@ mlir::LogicalResult StepOp::verify() {
                  << " cache handle, but it does not access the KV cache";
         if (sawKvHandle)
           return op.emitOpError() << "reads more than one KV cache handle";
-        if (index + 1 != op.getNumOperands())
+        if (index + 1 != op.getNumOperands() &&
+            !(index + 2 == op.getNumOperands() &&
+              llvm::isa<StateType>(op.getOperand(index + 1).getType())))
           return op.emitOpError() << "carries its KV cache handle at operand "
-                                  << index << ", but it must be the last operand";
+                                  << index
+                                  << ", but it must be the last operand (or "
+                                     "precede the trailing state handle)";
         sawKvHandle = true;
         auto layerIt = kvLayerOf.find(operand);
         if (layerIt == kvLayerOf.end())

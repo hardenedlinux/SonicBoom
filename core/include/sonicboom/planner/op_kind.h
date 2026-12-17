@@ -339,6 +339,39 @@ enum class OpKind : uint8_t {
   L2NormBwd,
   GdnRecurrence,
   GdnRecurrenceBwd,
+
+  // Qwen4 (qwen4exp) hyper-connection, per-layer-embedding and indexer-
+  // attention vocabulary (Round 35). Appended last to keep the numeric values
+  // above stable.
+  //
+  // hc_init: expand the embedding [width] (or [rows, width]) into the `streams`
+  //   hyper-connection residual copies ([streams*width], stream major).
+  //   `dim` (width) and `streams` ride on node_attrs.
+  // hc_mix: low-rank mix of the `streams` residual streams: operands
+  //   [x [streams*width]]; results [mixed [width]] and, when `has_inject` is
+  //   set, [inject_logits [streams]]. The normalisation weight, down and up
+  //   projections are the node's `slot`, `slot_down`, `slot_up` (and
+  //   `slot_inject`) roles; `dim`, `streams`, `rank`, `has_inject` ride on
+  //   node_attrs.
+  // hc_combine: operands [x [streams*width], block_out [width],
+  //   inject_logits [streams]]; result [new_x [streams*width]]: each stream
+  //   advances by the block output weighted by 2*sigmoid(inject_s / streams).
+  // ple_layer: the per-layer token-embedding lookup, gate and dilated
+  //   convolution of one block: operands [hidden [streams*width], token id,
+  //   state handle]; result [hidden_new [streams*width]]. The convolution
+  //   history and the recent token ids live in the block's recurrent state;
+  //   the geometry, `layer`, `state` and weight slots ride on node_attrs.
+  // qsa_attention: indexer-selected grouped attention over the block's KV
+  //   cache: operands [q, k, v, pos, kv handle, state handle] (the state
+  //   handle in the tail position, the kv handle before it); result
+  //   [q_width]. The indexer's raw/pooled key cache lives in the block's
+  //   recurrent state; `layer`, `kv_source_layer`, `state` and the weight
+  //   slots ride on node_attrs.
+  HcInit,
+  HcMix,
+  HcCombine,
+  PleLayer,
+  QsaAttention,
 };
 
 // Map a canonical operator name (e.g. "conv", "rms_norm") to its OpKind;
