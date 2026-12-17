@@ -1055,6 +1055,17 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
       ple_flags[il] = true;
     }
   }
+  {
+    uint32_t ple_count = 0;
+    for (uint32_t l = 0; l < block_count; ++l)
+      if (ple_flags[l]) {
+        ++ple_count;
+        if (!recurrent[l])
+          return std::unexpected("the PLE layer must be a recurrent layer");
+      }
+    if (ple_count > 1)
+      return std::unexpected("the schedule names more than one PLE layer");
+  }
 
   bool any_recurrent = false, any_attention = false;
   for (bool b : recurrent) (b ? any_recurrent : any_attention) = true;
@@ -1087,8 +1098,6 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
   if (per_layer > 0)
     recipe.per_layer_input = PerLayerInput{static_cast<uint32_t>(per_layer)};
   recipe.caches = caches;
-  recipe.states = 0;
-  for (bool b : recurrent) recipe.states += b ? 1 : 0;
 
   // Hyper-connections (Qwen4): hc-mult parallel residual streams mixed through
   // a low-rank gate of rank hc-low-rank.
@@ -1239,10 +1248,15 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
   };
 
   uint32_t next_state = 0;
+  uint32_t qsa_pool = 0;
   recipe.blocks.reserve(block_count);
   for (uint32_t l = 0; l < block_count; ++l) {
     Block block;
     const auto& w = m.weights;
+
+    // State slots are numbered in the order the graph runs: the PLE block of
+    // the layer precedes its mixer, so its state precedes the mixer's.
+    if (ple_flags[l]) recipe.ple->state = next_state++;
 
     if (recurrent[l]) {
       if (!check_form(*gdn_form, l)) return std::unexpected(ctx.err);
@@ -1354,6 +1368,12 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
             ix.rotary_dims % 2 != 0)
           return std::unexpected("indexer-rotary-dims must be an even value "
                                  "in [2, indexer-key-length]");
+        if (qsa_pool == 0)
+          qsa_pool = ix.pool;
+        else if (qsa_pool != ix.pool)
+          return std::unexpected("every QSA indexer layer must share one "
+                                 "compress ratio");
+        ix.state = next_state++;
         const auto& s = at_form->slots;
         if (!check_bf16(ctx, s.at("indexer-q"), WeightSlot::IndexerQProj, l,
                         uint64_t(d) * ix.key_width()) ||
@@ -1539,6 +1559,7 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
     block.per_layer_gate = recipe.per_layer_input.has_value();
     recipe.blocks.push_back(block);
   }
+  recipe.states = next_state;
 
   // The output head. A tied head is the token embedding, whose tensor the
   // engine reads itself; the slot's name is then documentation and need not

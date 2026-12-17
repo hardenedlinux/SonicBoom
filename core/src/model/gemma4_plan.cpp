@@ -1968,6 +1968,10 @@ static void rebalance_pool_at_request(const Gemma4Model& m,
 // model, not into g_spec_mode, keeps the process-wide resolved mode of one
 // model from deciding another model's loop shape.
 static SpecMode spec_mode_for(const Gemma4Model& m) {
+  // A recipe with PLE or QSA state commits those states in place, so a
+  // tentative verify could not be rewound to its accepted prefix: speculation
+  // stays off for it whatever the requested mode.
+  if (has_extended_state(recipe_for(m))) return SpecMode::Off;
   const SpecMode mode = spec_mode();
   if (mode == SpecMode::Undecided && model_has_recurrent_state(m))
     return SpecMode::Auto;
@@ -3318,7 +3322,7 @@ static void spec_measure_cost_curve(const Gemma4Model& m, uint64_t n_ctx,
     if (recurrent) {
       price_snap.clear();
       for (size_t i = 0; i < price_states->size(); ++i)
-        price_snap.push_back(price_states->state(i).save());
+        price_snap.push_back(price_states->save_slot(i));
     }
     // The embedding reads its token from the persistent device slot (not the
     // host graph input), and a runtime without a captured graph has not seeded
@@ -3336,7 +3340,7 @@ static void spec_measure_cost_curve(const Gemma4Model& m, uint64_t n_ctx,
                .count();
     if (recurrent) {
       for (size_t i = 0; i < price_states->size(); ++i)
-        if (!price_states->state(i).restore(price_snap[i])) return -1.0;
+        if (!price_states->restore_slot(i, price_snap[i])) return -1.0;
     }
     return us;
   };
@@ -7276,12 +7280,12 @@ bool verify_resolve_states(const Gemma4Model& m,
   std::lock_guard<std::recursive_mutex> exec_lock(g_exec_mutex);
   auto* set = static_cast<planner::StateSetDev*>(session.states.get());
   for (size_t i = 0; i < set->size(); ++i) {
-    if (set->state(i).pending() == 0) continue;
+    if (set->pending(i) == 0) continue;
     if (keep == 0) {
-      set->state(i).discard();
+      set->discard(i);
       continue;
     }
-    auto r = set->state(i).accept(keep);
+    auto r = set->accept(i, keep);
     if (!r) {
       std::cerr << "[spec] state commit: " << r.error() << "\n";
       return false;
@@ -9069,7 +9073,8 @@ static uint64_t prefill_decode_cuda_impl(
     // turn sweeps only the tokens it added.
     const bool layer_major =
         layer_major_enabled() && n > chunk && !repro_prefill &&
-        model_has_routed_experts(m) && !model_has_shared_kv(m) && !rt->steers;
+        recipe_for(m).hyper_streams == 0 && model_has_routed_experts(m) &&
+        !model_has_shared_kv(m) && !rt->steers;
     if (layer_major) {
       Phase _lm("prefill:layer_major", phase_timing);
       struct ChunkRun {
@@ -9086,11 +9091,18 @@ static uint64_t prefill_decode_cuda_impl(
       }
       const Recipe& recipe = recipe_for(m);
       const uint64_t n_layers = recipe.blocks.size();
-      // The recurrent block each layer owns (-1 for a layer without one).
-      std::vector<int> gdn_state(n_layers, -1);
-      for (uint64_t l = 0; l < n_layers; ++l)
-        if (const auto* g = std::get_if<GatedDeltaNet>(&recipe.blocks[l].mixer))
-          gdn_state[l] = int(g->state);
+      // The state slots each layer owns, in the order the recipe numbers
+      // them: a block's PLE state precedes its mixer's.
+      std::vector<std::vector<int>> layer_slots(n_layers);
+      for (uint64_t l = 0; l < n_layers; ++l) {
+        const Block& blk = recipe.blocks[l];
+        if (blk.ple && recipe.ple) layer_slots[l].push_back(int(recipe.ple->state));
+        if (const auto* g = std::get_if<GatedDeltaNet>(&blk.mixer))
+          layer_slots[l].push_back(int(g->state));
+        else if (const auto* a = std::get_if<SelfAttention>(&blk.mixer);
+                 a && a->indexer)
+          layer_slots[l].push_back(int(a->indexer->state));
+      }
       // Checkpoints at the absolute chunk-grid ends (the positions the reuse
       // rule resumes at; a short tail end is skipped, as in the chunk-major
       // path). A checkpoint is one consistent state of every recurrent block
@@ -9119,7 +9131,9 @@ static uint64_t prefill_decode_cuda_impl(
       constexpr uint64_t kBoundaryBudgetBytes = 512ull << 20;
       uint64_t boundary_bytes = 0;
       auto snapshot_bytes = [](const planner::GdnStateSnapshot& s) {
-        return 4ull * (s.hist.size() + s.mem.size());
+        return 4ull * (s.hist.size() + s.mem.size() + s.ple_hist.size() +
+                       s.qsa_pooled.size() + s.qsa_raw.size()) +
+               8ull * s.ple_ids.size();
       };
       const std::shared_ptr<planner::StateSetDev>& state_set =
           rt->cuda->states();
@@ -9162,21 +9176,26 @@ static uint64_t prefill_decode_cuda_impl(
           // reuse rule resumes on the window-or-default grid, not on the
           // session's planner-chosen segment size, and a short tail end is
           // not a boundary it resumes at.
-          if (state_checkpoints && state_set && gdn_state[l] >= 0 &&
+          if (state_checkpoints && state_set && !layer_slots[l].empty() &&
               end_pos % reuse_checkpoint_grid(m.config) == 0) {
             auto& slots = boundary_states[end_pos];
             if (slots.empty()) slots.resize(recipe.states);
-            auto& slot = slots[size_t(gdn_state[l])];
-            if (!slot) {
-              slot = state_set->state(size_t(gdn_state[l])).save();
-              boundary_bytes += snapshot_bytes(*slot);
-              while (boundary_bytes > kBoundaryBudgetBytes &&
-                     boundary_states.size() > 1) {
-                auto low = boundary_states.begin();
-                for (auto& s : low->second)
-                  if (s) boundary_bytes -= snapshot_bytes(*s);
-                boundary_states.erase(low);
+            bool grew = false;
+            for (int idx : layer_slots[l]) {
+              auto& slot = slots[size_t(idx)];
+              if (!slot) {
+                slot = state_set->save_slot(size_t(idx));
+                boundary_bytes += snapshot_bytes(*slot);
+                grew = true;
               }
+            }
+            while (grew && boundary_bytes > kBoundaryBudgetBytes &&
+                   boundary_states.size() > 1) {
+              auto low = boundary_states.begin();
+              if (low->first == end_pos) break;
+              for (auto& s : low->second)
+                if (s) boundary_bytes -= snapshot_bytes(*s);
+              boundary_states.erase(low);
             }
           }
           if (final_layer && c + 1 != chunks.size())

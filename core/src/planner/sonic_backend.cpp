@@ -141,18 +141,11 @@ void SonicBackend::ensure_caches(uint64_t n_ctx) {
     c.v.assign(total, 0.0f);
   }
 
-  // One zeroed state per recurrent block, in the order the blocks appear: the
-  // state index a gdn_scan node carries numbers them from 0 the same way. A
-  // model with no recurrent block gets an empty set.
-  const model::Gemma4Config& mc = model_.config;
-  size_t n_states = 0;
-  for (bool recurrent : mc.recurrent_layers)
-    n_states += recurrent ? 1 : 0;
-  const nn::GdnDims dims{mc.ssm_group_count, mc.ssm_time_step_rank,
-                         mc.ssm_state_size, mc.ssm_conv_kernel,
-                         mc.rms_epsilon};
+  // One zeroed state per state slot, in the order the blocks appear: the
+  // state index a state op carries numbers them from 0 the same way. A model
+  // with no stateful block gets an empty set.
   states_ = std::make_shared<StateSet>(
-      std::vector<nn::GdnDims>(n_states, dims));
+      state_dims_for_config(model_.config, n_ctx));
 }
 
 std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(

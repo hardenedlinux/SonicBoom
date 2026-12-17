@@ -1125,18 +1125,12 @@ void SonicCudaBackend::bind_model(const model::Gemma4Model& model) {
 
 void SonicCudaBackend::ensure_states() {
   // Allocated once, from the bound model's config: one zeroed device state per
-  // recurrent block, in the order the blocks appear (the same numbering the
-  // CPU backend's StateSet uses). A model with no recurrent block gets an empty
-  // set, so a graph with no GdnScan node never allocates anything.
+  // state slot, in the order the blocks appear (the same numbering the CPU
+  // backend's StateSet uses). A model with no stateful block gets an empty
+  // set, so a graph with no state op never allocates anything.
   if (states_ || !model_) return;
-  const model::Gemma4Config& mc = model_->config;
-  size_t n_states = 0;
-  for (bool recurrent : mc.recurrent_layers) n_states += recurrent ? 1 : 0;
-  const nn::GdnDims dims{mc.ssm_group_count, mc.ssm_time_step_rank,
-                         mc.ssm_state_size, mc.ssm_conv_kernel,
-                         mc.rms_epsilon};
   states_ = std::make_shared<StateSetDev>(
-      std::vector<nn::GdnDims>(n_states, dims));
+      state_dims_for_config(model_->config, n_ctx_));
 }
 
 void SonicCudaBackend::share_caches(const SonicCudaBackend& other) {

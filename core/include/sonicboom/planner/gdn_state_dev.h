@@ -16,11 +16,12 @@
 
 #pragma once
 
-// The device-resident variant of planner/gdn_state.h: the same state, the same
-// operations and the same meanings, with the committed histogram and memory in
-// device buffers and every scan running the CUDA kernel (nn/cuda_gdn.h).
-// Scratch and journal buffers are allocated on the first tentative scan.
-// save()/restore() are whole copies between the device and the host.
+// The device-resident variant of planner/gdn_state.h: the same states, the same
+// operations and the same meanings, with the committed buffers in device
+// buffers. Every GDN scan runs the CUDA kernel (nn/cuda_gdn.h); the PLE and QSA
+// kernels read and update their committed buffers in place. Scratch and journal
+// buffers are allocated on the first tentative scan. save()/restore() are whole
+// copies between the device and the host.
 //
 // This header names only Layer 2 types plus opaque HAL buffers, so it carries no
 // CUDA type; the implementation lives in core/src/planner/gdn_state_dev.cpp and
@@ -131,52 +132,171 @@ class GdnStateDev {
   uint64_t pending_ = 0;
 };
 
-// One device state per recurrent block, in the order the recipe numbers them.
+// The device PLE state: the convolution history (hist_rows * channels floats)
+// and the predecessor token ids (prev_ids uint32, eos for missing positions).
+class PleStateDev {
+ public:
+  PleStateDev() = default;
+  explicit PleStateDev(const PleDims& dims);
+  ~PleStateDev();
+
+  PleStateDev(PleStateDev&& other) noexcept { swap(other); }
+  PleStateDev& operator=(PleStateDev&& other) noexcept {
+    swap(other);
+    return *this;
+  }
+  PleStateDev(const PleStateDev&) = delete;
+  PleStateDev& operator=(const PleStateDev&) = delete;
+
+  void swap(PleStateDev& other) noexcept;
+
+  const PleDims& dims() const noexcept { return dims_; }
+  uint64_t pos() const noexcept { return pos_; }
+  uint64_t pending() const noexcept { return 0; }
+  bool valid() const noexcept {
+    return (hist_floats_ == 0 || static_cast<bool>(hist_)) &&
+           (ids_count_ == 0 || static_cast<bool>(ids_));
+  }
+  hal::Buffer& hist_buf() noexcept { return hist_; }
+  const hal::Buffer& hist_buf() const noexcept { return hist_; }
+  hal::Buffer& ids_buf() noexcept { return ids_; }
+  const hal::Buffer& ids_buf() const noexcept { return ids_; }
+  uint64_t hist_floats() const noexcept { return hist_floats_; }
+  uint64_t ids_count() const noexcept { return ids_count_; }
+
+  // The PLE kernel updated the committed buffers in place for `rows` rows.
+  std::expected<void, std::string> commit(uint32_t layer, uint64_t pos,
+                                          uint64_t rows);
+  std::expected<void, std::string> accept(uint32_t layer, uint64_t keep);
+  std::expected<void, std::string> accept(uint64_t keep) {
+    return accept(0, keep);
+  }
+  void discard() noexcept {}
+
+  // Zero the history and reset the predecessor ids to eos.
+  void reset();
+
+  GdnStateSnapshot save() const;
+  std::expected<void, std::string> restore(const GdnStateSnapshot& snapshot);
+
+ private:
+  std::shared_ptr<hal::Allocator> alloc_;
+  PleDims dims_{};
+  hal::Buffer hist_;
+  hal::Buffer ids_;
+  uint64_t hist_floats_ = 0;
+  uint64_t ids_count_ = 0;
+  uint64_t pos_ = 0;
+};
+
+// The device QSA state: the pooled indexer keys and the raw-key ring.
+class QsaStateDev {
+ public:
+  QsaStateDev() = default;
+  explicit QsaStateDev(const QsaDims& dims);
+  ~QsaStateDev();
+
+  QsaStateDev(QsaStateDev&& other) noexcept { swap(other); }
+  QsaStateDev& operator=(QsaStateDev&& other) noexcept {
+    swap(other);
+    return *this;
+  }
+  QsaStateDev(const QsaStateDev&) = delete;
+  QsaStateDev& operator=(const QsaStateDev&) = delete;
+
+  void swap(QsaStateDev& other) noexcept;
+
+  const QsaDims& dims() const noexcept { return dims_; }
+  uint64_t pos() const noexcept { return pos_; }
+  uint64_t pending() const noexcept { return 0; }
+  bool valid() const noexcept {
+    return (pooled_floats_ == 0 || static_cast<bool>(pooled_)) &&
+           (raw_floats_ == 0 || static_cast<bool>(raw_));
+  }
+  hal::Buffer& pooled_buf() noexcept { return pooled_; }
+  const hal::Buffer& pooled_buf() const noexcept { return pooled_; }
+  hal::Buffer& raw_buf() noexcept { return raw_; }
+  const hal::Buffer& raw_buf() const noexcept { return raw_; }
+  uint64_t pooled_floats() const noexcept { return pooled_floats_; }
+  uint64_t raw_floats() const noexcept { return raw_floats_; }
+
+  // The QSA kernel updated the committed buffers in place for `rows` rows.
+  std::expected<void, std::string> commit(uint32_t layer, uint64_t pos,
+                                          uint64_t rows);
+  std::expected<void, std::string> accept(uint32_t layer, uint64_t keep);
+  std::expected<void, std::string> accept(uint64_t keep) {
+    return accept(0, keep);
+  }
+  void discard() noexcept {}
+
+  // Zero the pooled keys and the raw ring.
+  void reset();
+
+  GdnStateSnapshot save() const;
+  std::expected<void, std::string> restore(const GdnStateSnapshot& snapshot);
+
+ private:
+  std::shared_ptr<hal::Allocator> alloc_;
+  QsaDims dims_{};
+  hal::Buffer pooled_;
+  hal::Buffer raw_;
+  uint64_t pooled_floats_ = 0;
+  uint64_t raw_floats_ = 0;
+  uint64_t pos_ = 0;
+};
+
+// One device state per slot, in the order the recipe numbers them.
 class StateSetDev {
  public:
   StateSetDev() = default;
+  explicit StateSetDev(std::vector<StateDims> dims);
+  // Every slot a GDN state, in the order given.
   explicit StateSetDev(std::vector<nn::GdnDims> dims);
 
-  size_t size() const noexcept { return states_.size(); }
-  GdnStateDev& state(size_t index) { return states_[index]; }
-  const GdnStateDev& state(size_t index) const { return states_[index]; }
+  size_t size() const noexcept { return slots_.size(); }
+  StateKind kind(size_t index) const noexcept { return slots_[index].kind; }
+  GdnStateDev& state(size_t index) { return slots_[index].gdn; }
+  const GdnStateDev& state(size_t index) const { return slots_[index].gdn; }
+  PleStateDev& ple(size_t index) { return slots_[index].ple; }
+  const PleStateDev& ple(size_t index) const { return slots_[index].ple; }
+  QsaStateDev& qsa(size_t index) { return slots_[index].qsa; }
+  const QsaStateDev& qsa(size_t index) const { return slots_[index].qsa; }
   // The committed position every state in the set stands at (the set advances
   // as one); 0 for an empty set. A prefix-reuse caller reads it to tell a live
   // continuation from a history the caller has rewound.
   uint64_t pos() const noexcept;
   bool valid() const noexcept;  // every state's committed buffers exist
+  uint64_t pending(size_t index) const noexcept;
 
   std::expected<void, std::string> commit(
       size_t index, uint32_t layer, uint64_t pos, const nn::GdnWeights& weights,
       const float* qkv, const float* bl, const float* al, int rows,
-      float* out) {
-    return states_[index].commit(layer, pos, weights, qkv, bl, al, rows, out);
-  }
+      float* out);
   std::expected<void, std::string> tentative(
       size_t index, uint32_t layer, uint64_t pos, const nn::GdnWeights& weights,
       const float* qkv, const float* bl, const float* al, int rows,
-      float* out) {
-    return states_[index].tentative(layer, pos, weights, qkv, bl, al, rows,
-                                   out);
-  }
+      float* out);
   std::expected<void, std::string> accept(size_t index, uint32_t layer,
-                                          uint64_t keep) {
-    return states_[index].accept(layer, keep);
-  }
-  std::expected<void, std::string> accept(size_t index, uint64_t keep) {
-    return states_[index].accept(keep);
-  }
-  void discard(size_t index) { states_[index].discard(); }
-  void reset() {
-    for (GdnStateDev& s : states_) s.reset();
-  }
+                                          uint64_t keep);
+  std::expected<void, std::string> accept(size_t index, uint64_t keep);
+  void discard(size_t index);
+  void reset();
 
   std::vector<GdnStateSnapshot> save() const;
   std::expected<void, std::string> restore(
       const std::vector<GdnStateSnapshot>& snapshot);
+  GdnStateSnapshot save_slot(size_t index) const;
+  std::expected<void, std::string> restore_slot(
+      size_t index, const GdnStateSnapshot& snapshot);
 
  private:
-  std::vector<GdnStateDev> states_;
+  struct Slot {
+    StateKind kind = StateKind::Gdn;
+    GdnStateDev gdn;
+    PleStateDev ple;
+    QsaStateDev qsa;
+  };
+  std::vector<Slot> slots_;
 };
 
 // Host checkpoints of a recurrent state set, keyed by the position they follow

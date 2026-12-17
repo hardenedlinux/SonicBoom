@@ -25,6 +25,7 @@
 #include <sonicboom/nn/cuda_gdn.h>
 
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -78,7 +79,10 @@ uint64_t state_ckpt_budget_bytes() {
 uint64_t snapshot_bytes(const std::vector<GdnStateSnapshot>& snap) {
   uint64_t bytes = 0;
   for (const GdnStateSnapshot& s : snap)
-    bytes += (s.hist.size() + s.mem.size()) * sizeof(float);
+    bytes += (s.hist.size() + s.mem.size() + s.ple_hist.size() +
+              s.qsa_pooled.size() + s.qsa_raw.size()) *
+                 sizeof(float) +
+             s.ple_ids.size() * sizeof(uint64_t);
   return bytes;
 }
 
@@ -332,37 +336,377 @@ std::expected<void, std::string> GdnStateDev::restore(
   return {};
 }
 
+PleStateDev::PleStateDev(const PleDims& dims) : dims_(dims) {
+  alloc_ = std::make_shared<hal::DeviceAllocator>();
+  device::PurposeScope purpose("ple");
+  hist_floats_ = uint64_t(dims.hist_rows()) * dims.channels;
+  ids_count_ = dims.prev_ids;
+  if (hist_floats_ != 0) {
+    hist_ = alloc_->allocate(hist_floats_ * sizeof(float));
+    if (hist_) alloc_->fill(hist_, 0, hist_floats_ * sizeof(float));
+  }
+  if (ids_count_ != 0) {
+    ids_ = alloc_->allocate(ids_count_ * sizeof(uint32_t));
+    if (ids_) {
+      std::vector<uint32_t> eos(ids_count_, static_cast<uint32_t>(dims.eos));
+      alloc_->copy_to_device(ids_, eos.data(), ids_count_ * sizeof(uint32_t));
+    }
+  }
+}
+
+PleStateDev::~PleStateDev() {
+  if (!alloc_) return;
+  for (hal::Buffer* buf : {&hist_, &ids_}) {
+    if (*buf) alloc_->deallocate(*buf);
+    *buf = {};
+  }
+}
+
+void PleStateDev::swap(PleStateDev& other) noexcept {
+  std::swap(alloc_, other.alloc_);
+  std::swap(dims_, other.dims_);
+  std::swap(hist_, other.hist_);
+  std::swap(ids_, other.ids_);
+  std::swap(hist_floats_, other.hist_floats_);
+  std::swap(ids_count_, other.ids_count_);
+  std::swap(pos_, other.pos_);
+}
+
+std::expected<void, std::string> PleStateDev::commit(uint32_t layer,
+                                                     uint64_t pos,
+                                                     uint64_t rows) {
+  if (!valid())
+    return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                           " has no device state (allocation failed)");
+  if (pos != pos_)
+    return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                           " runs from position " + std::to_string(pos) +
+                           ", but its state is at position " +
+                           std::to_string(pos_));
+  pos_ += rows;
+  return {};
+}
+
+std::expected<void, std::string> PleStateDev::accept(uint32_t layer,
+                                                     uint64_t) {
+  return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                         " has no tentative PLE path");
+}
+
+void PleStateDev::reset() {
+  pos_ = 0;
+  if (!alloc_) return;
+  if (hist_floats_ != 0) alloc_->fill(hist_, 0, hist_floats_ * sizeof(float));
+  if (ids_count_ != 0) {
+    std::vector<uint32_t> eos(ids_count_, static_cast<uint32_t>(dims_.eos));
+    alloc_->copy_to_device(ids_, eos.data(), ids_count_ * sizeof(uint32_t));
+  }
+}
+
+GdnStateSnapshot PleStateDev::save() const {
+  GdnStateSnapshot snapshot;
+  snapshot.pos = pos_;
+  if (!valid() || !alloc_) return snapshot;
+  snapshot.ple_hist.resize(hist_floats_);
+  snapshot.ple_ids.resize(ids_count_);
+  if (hist_floats_ != 0 &&
+      !alloc_->copy_from_device(snapshot.ple_hist.data(), hist_,
+                                hist_floats_ * sizeof(float))) {
+    snapshot.ple_hist.clear();
+    snapshot.ple_ids.clear();
+    return snapshot;
+  }
+  if (ids_count_ != 0) {
+    std::vector<uint32_t> ids(ids_count_);
+    if (!alloc_->copy_from_device(ids.data(), ids_,
+                                  ids_count_ * sizeof(uint32_t))) {
+      snapshot.ple_hist.clear();
+      snapshot.ple_ids.clear();
+      return snapshot;
+    }
+    for (size_t i = 0; i < ids.size(); ++i) snapshot.ple_ids[i] = ids[i];
+  }
+  return snapshot;
+}
+
+std::expected<void, std::string> PleStateDev::restore(
+    const GdnStateSnapshot& snapshot) {
+  if (snapshot.ple_hist.size() != hist_floats_ ||
+      snapshot.ple_ids.size() != ids_count_)
+    return std::unexpected(
+        "ple_restore: snapshot size does not match the state's geometry (" +
+        std::to_string(snapshot.ple_hist.size()) + " history floats and " +
+        std::to_string(snapshot.ple_ids.size()) + " ids, expected " +
+        std::to_string(hist_floats_) + " and " + std::to_string(ids_count_) +
+        ")");
+  if (!valid() || !alloc_)
+    return std::unexpected(
+        "ple_restore: the device state has no buffers (allocation failed)");
+  std::vector<uint32_t> ids(ids_count_);
+  for (size_t i = 0; i < ids.size(); ++i)
+    ids[i] = static_cast<uint32_t>(snapshot.ple_ids[i]);
+  if ((hist_floats_ != 0 &&
+       !alloc_->copy_to_device(hist_, snapshot.ple_hist.data(),
+                               hist_floats_ * sizeof(float))) ||
+      (ids_count_ != 0 &&
+       !alloc_->copy_to_device(ids_, ids.data(),
+                               ids_count_ * sizeof(uint32_t))))
+    return std::unexpected("ple_restore: the copy to the device failed");
+  pos_ = snapshot.pos;
+  return {};
+}
+
+QsaStateDev::QsaStateDev(const QsaDims& dims) : dims_(dims) {
+  alloc_ = std::make_shared<hal::DeviceAllocator>();
+  device::PurposeScope purpose("qsa");
+  pooled_floats_ = dims.max_pools() * dims.key_length;
+  raw_floats_ = uint64_t(dims.pool) * dims.key_length;
+  if (pooled_floats_ != 0) {
+    pooled_ = alloc_->allocate(pooled_floats_ * sizeof(float));
+    if (pooled_) alloc_->fill(pooled_, 0, pooled_floats_ * sizeof(float));
+  }
+  if (raw_floats_ != 0) {
+    raw_ = alloc_->allocate(raw_floats_ * sizeof(float));
+    if (raw_) alloc_->fill(raw_, 0, raw_floats_ * sizeof(float));
+  }
+}
+
+QsaStateDev::~QsaStateDev() {
+  if (!alloc_) return;
+  for (hal::Buffer* buf : {&pooled_, &raw_}) {
+    if (*buf) alloc_->deallocate(*buf);
+    *buf = {};
+  }
+}
+
+void QsaStateDev::swap(QsaStateDev& other) noexcept {
+  std::swap(alloc_, other.alloc_);
+  std::swap(dims_, other.dims_);
+  std::swap(pooled_, other.pooled_);
+  std::swap(raw_, other.raw_);
+  std::swap(pooled_floats_, other.pooled_floats_);
+  std::swap(raw_floats_, other.raw_floats_);
+  std::swap(pos_, other.pos_);
+}
+
+std::expected<void, std::string> QsaStateDev::commit(uint32_t layer,
+                                                     uint64_t pos,
+                                                     uint64_t rows) {
+  if (!valid())
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " has no device state (allocation failed)");
+  if (pos != pos_)
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " runs from position " + std::to_string(pos) +
+                           ", but its state is at position " +
+                           std::to_string(pos_));
+  pos_ += rows;
+  return {};
+}
+
+std::expected<void, std::string> QsaStateDev::accept(uint32_t layer,
+                                                     uint64_t) {
+  return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                         " has no tentative QSA path");
+}
+
+void QsaStateDev::reset() {
+  pos_ = 0;
+  if (!alloc_) return;
+  if (pooled_floats_ != 0)
+    alloc_->fill(pooled_, 0, pooled_floats_ * sizeof(float));
+  if (raw_floats_ != 0) alloc_->fill(raw_, 0, raw_floats_ * sizeof(float));
+}
+
+GdnStateSnapshot QsaStateDev::save() const {
+  GdnStateSnapshot snapshot;
+  snapshot.pos = pos_;
+  if (!valid() || !alloc_ || dims_.pool == 0) return snapshot;
+  const uint64_t kl = dims_.key_length;
+  const uint64_t pool_rows =
+      std::min<uint64_t>(pos_ / dims_.pool, dims_.max_pools());
+  const uint64_t pending = pos_ % dims_.pool;
+  const uint64_t pooled_n = pool_rows * kl;
+  const uint64_t raw_n = pending * kl;
+  snapshot.qsa_pooled.resize(pooled_n);
+  snapshot.qsa_raw.resize(raw_n);
+  if (pooled_n != 0 &&
+      !alloc_->copy_from_device(snapshot.qsa_pooled.data(), pooled_,
+                                pooled_n * sizeof(float))) {
+    snapshot.qsa_pooled.clear();
+    snapshot.qsa_raw.clear();
+    return snapshot;
+  }
+  if (raw_n != 0 &&
+      !alloc_->copy_from_device(snapshot.qsa_raw.data(), raw_,
+                                raw_n * sizeof(float))) {
+    snapshot.qsa_pooled.clear();
+    snapshot.qsa_raw.clear();
+  }
+  return snapshot;
+}
+
+std::expected<void, std::string> QsaStateDev::restore(
+    const GdnStateSnapshot& snapshot) {
+  if (dims_.pool == 0)
+    return std::unexpected("qsa_restore: the state has no pool geometry");
+  const uint64_t kl = dims_.key_length;
+  const uint64_t pool_rows =
+      std::min<uint64_t>(snapshot.pos / dims_.pool, dims_.max_pools());
+  const uint64_t pending = snapshot.pos % dims_.pool;
+  if (snapshot.qsa_pooled.size() != pool_rows * kl ||
+      snapshot.qsa_raw.size() != pending * kl)
+    return std::unexpected(
+        "qsa_restore: snapshot size does not match the state's position (" +
+        std::to_string(snapshot.qsa_pooled.size()) + " pooled and " +
+        std::to_string(snapshot.qsa_raw.size()) + " raw floats, expected " +
+        std::to_string(pool_rows * kl) + " and " +
+        std::to_string(pending * kl) + ")");
+  if (!valid() || !alloc_)
+    return std::unexpected(
+        "qsa_restore: the device state has no buffers (allocation failed)");
+  if (pooled_floats_ != 0) alloc_->fill(pooled_, 0, pooled_floats_ * sizeof(float));
+  if (raw_floats_ != 0) alloc_->fill(raw_, 0, raw_floats_ * sizeof(float));
+  if ((!snapshot.qsa_pooled.empty() &&
+       !alloc_->copy_to_device(pooled_, snapshot.qsa_pooled.data(),
+                               snapshot.qsa_pooled.size() * sizeof(float))) ||
+      (!snapshot.qsa_raw.empty() &&
+       !alloc_->copy_to_device(raw_, snapshot.qsa_raw.data(),
+                               snapshot.qsa_raw.size() * sizeof(float))))
+    return std::unexpected("qsa_restore: the copy to the device failed");
+  pos_ = snapshot.pos;
+  return {};
+}
+
 StateSetDev::StateSetDev(std::vector<nn::GdnDims> dims) {
-  states_.reserve(dims.size());
-  for (const nn::GdnDims& d : dims) states_.emplace_back(d);
+  slots_.reserve(dims.size());
+  for (const nn::GdnDims& d : dims) {
+    Slot slot;
+    slot.kind = StateKind::Gdn;
+    slot.gdn = GdnStateDev(d);
+    slots_.push_back(std::move(slot));
+  }
+}
+
+StateSetDev::StateSetDev(std::vector<StateDims> dims) {
+  slots_.reserve(dims.size());
+  for (const StateDims& d : dims) {
+    Slot slot;
+    slot.kind = d.kind;
+    if (d.kind == StateKind::Gdn) slot.gdn = GdnStateDev(d.gdn);
+    else if (d.kind == StateKind::Ple) slot.ple = PleStateDev(d.ple);
+    else slot.qsa = QsaStateDev(d.qsa);
+    slots_.push_back(std::move(slot));
+  }
 }
 
 uint64_t StateSetDev::pos() const noexcept {
-  return states_.empty() ? 0 : states_.front().pos();
+  if (slots_.empty()) return 0;
+  const Slot& s = slots_.front();
+  if (s.kind == StateKind::Gdn) return s.gdn.pos();
+  if (s.kind == StateKind::Ple) return s.ple.pos();
+  return s.qsa.pos();
 }
 
 bool StateSetDev::valid() const noexcept {
-  for (const GdnStateDev& s : states_) {
-    if (!s.valid()) return false;
+  for (const Slot& s : slots_) {
+    if (s.kind == StateKind::Gdn) {
+      if (!s.gdn.valid()) return false;
+    } else if (s.kind == StateKind::Ple) {
+      if (!s.ple.valid()) return false;
+    } else if (!s.qsa.valid()) {
+      return false;
+    }
   }
   return true;
 }
 
+uint64_t StateSetDev::pending(size_t index) const noexcept {
+  const Slot& s = slots_[index];
+  return s.kind == StateKind::Gdn ? s.gdn.pending() : 0;
+}
+
+std::expected<void, std::string> StateSetDev::commit(
+    size_t index, uint32_t layer, uint64_t pos, const nn::GdnWeights& weights,
+    const float* qkv, const float* bl, const float* al, int rows,
+    float* out) {
+  Slot& s = slots_[index];
+  if (s.kind != StateKind::Gdn)
+    return std::unexpected("gdn_scan: state slot " + std::to_string(index) +
+                           " is not a GDN state");
+  return s.gdn.commit(layer, pos, weights, qkv, bl, al, rows, out);
+}
+
+std::expected<void, std::string> StateSetDev::tentative(
+    size_t index, uint32_t layer, uint64_t pos, const nn::GdnWeights& weights,
+    const float* qkv, const float* bl, const float* al, int rows, float* out) {
+  Slot& s = slots_[index];
+  if (s.kind != StateKind::Gdn)
+    return std::unexpected("gdn_scan: state slot " + std::to_string(index) +
+                           " is not a GDN state");
+  return s.gdn.tentative(layer, pos, weights, qkv, bl, al, rows, out);
+}
+
+std::expected<void, std::string> StateSetDev::accept(size_t index,
+                                                     uint32_t layer,
+                                                     uint64_t keep) {
+  Slot& s = slots_[index];
+  if (s.kind == StateKind::Gdn) return s.gdn.accept(layer, keep);
+  if (s.kind == StateKind::Ple) return s.ple.accept(layer, keep);
+  return s.qsa.accept(layer, keep);
+}
+
+std::expected<void, std::string> StateSetDev::accept(size_t index,
+                                                     uint64_t keep) {
+  Slot& s = slots_[index];
+  if (s.kind == StateKind::Gdn) return s.gdn.accept(keep);
+  if (s.kind == StateKind::Ple) return s.ple.accept(keep);
+  return s.qsa.accept(keep);
+}
+
+void StateSetDev::discard(size_t index) {
+  Slot& s = slots_[index];
+  if (s.kind == StateKind::Gdn) s.gdn.discard();
+}
+
+void StateSetDev::reset() {
+  for (Slot& s : slots_) {
+    if (s.kind == StateKind::Gdn) s.gdn.reset();
+    else if (s.kind == StateKind::Ple) s.ple.reset();
+    else s.qsa.reset();
+  }
+}
+
+GdnStateSnapshot StateSetDev::save_slot(size_t index) const {
+  const Slot& s = slots_[index];
+  if (s.kind == StateKind::Gdn) return s.gdn.save();
+  if (s.kind == StateKind::Ple) return s.ple.save();
+  return s.qsa.save();
+}
+
+std::expected<void, std::string> StateSetDev::restore_slot(
+    size_t index, const GdnStateSnapshot& snapshot) {
+  Slot& s = slots_[index];
+  if (s.kind == StateKind::Gdn) return s.gdn.restore(snapshot);
+  if (s.kind == StateKind::Ple) return s.ple.restore(snapshot);
+  return s.qsa.restore(snapshot);
+}
+
 std::vector<GdnStateSnapshot> StateSetDev::save() const {
   std::vector<GdnStateSnapshot> out;
-  out.reserve(states_.size());
-  for (const GdnStateDev& s : states_) out.push_back(s.save());
+  out.reserve(slots_.size());
+  for (size_t i = 0; i < slots_.size(); ++i) out.push_back(save_slot(i));
   return out;
 }
 
 std::expected<void, std::string> StateSetDev::restore(
     const std::vector<GdnStateSnapshot>& snapshot) {
-  if (snapshot.size() != states_.size())
+  if (snapshot.size() != slots_.size())
     return std::unexpected(
         "gdn_restore: snapshot holds " + std::to_string(snapshot.size()) +
-        " state(s), the state set holds " + std::to_string(states_.size()));
-  for (size_t i = 0; i < states_.size(); ++i) {
-    if (auto r = states_[i].restore(snapshot[i]); !r) return r;
+        " state(s), the state set holds " + std::to_string(slots_.size()));
+  for (size_t i = 0; i < slots_.size(); ++i) {
+    if (auto r = restore_slot(i, snapshot[i]); !r) return r;
   }
   return {};
 }

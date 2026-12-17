@@ -76,6 +76,8 @@ struct QsaIndexer {
   uint32_t rotary_dims = 0; // leading indexer-head values rotated; 0 = all
   // Weight slots are the fixed Qwen4 slots: IndexerQProj/IndexerKProj (bf16
   // [width, ...]) and IndexerQNorm/IndexerKNorm (f32 [key_length]).
+  // Which state it owns: the cached raw pooled-key history of this layer.
+  uint32_t state = 0;
   uint32_t key_width() const noexcept { return heads * key_length; }
 };
 
@@ -217,6 +219,8 @@ struct PleSpec {
   std::vector<uint64_t> layer_multipliers;
   std::vector<uint64_t> head_offsets;
   std::vector<uint64_t> head_vocab_sizes;
+  // Which state it owns: the convolution history and the preceding token ids.
+  uint32_t state = 0;
 };
 
 // One block: norm, mixer, residual; norm, feed-forward, residual.
@@ -290,6 +294,17 @@ inline bool has_routed_experts(const Recipe& recipe) noexcept {
 // change the sequence it measures (§10).
 inline bool has_recurrent_state(const Recipe& recipe) noexcept {
   return recipe.states > 0;
+}
+
+// Whether the recipe carries state beyond the recurrent mixers: the PLE
+// convolution history and the QSA indexer key caches. These states have no
+// tentative/rollback path, so speculative decoding stays off for them.
+inline bool has_extended_state(const Recipe& recipe) noexcept {
+  if (recipe.ple) return true;
+  for (const Block& b : recipe.blocks)
+    if (const auto* a = std::get_if<SelfAttention>(&b.mixer))
+      if (a->indexer) return true;
+  return false;
 }
 
 // The recipe of a loaded model: its architecture's layer kinds, with the
