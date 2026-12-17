@@ -362,11 +362,12 @@ enum class OpKind : uint8_t {
   //   history and the recent token ids live in the block's recurrent state;
   //   the geometry, `layer`, `state` and weight slots ride on node_attrs.
   // qsa_attention: indexer-selected grouped attention over the block's KV
-  //   cache: operands [q, k, v, pos, kv handle, state handle] (the state
-  //   handle in the tail position, the kv handle before it); result
-  //   [q_width]. The indexer's raw/pooled key cache lives in the block's
-  //   recurrent state; `layer`, `kv_source_layer`, `state` and the weight
-  //   slots ride on node_attrs.
+  //   cache: operands [h [width], q, k, v, pos, kv handle, state handle]
+  //   (`h` is the block input the indexer projects its own queries and keys
+  //   from; the state handle in the tail position, the kv handle before it);
+  //   result [q_width]. The indexer's raw/pooled key cache lives in the
+  //   block's recurrent state; `layer`, `kv_source_layer`, `state` and the
+  //   weight slots ride on node_attrs.
   HcInit,
   HcMix,
   HcCombine,

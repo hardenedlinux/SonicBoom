@@ -506,8 +506,14 @@ bool lm_head(const Gemma4Model& m, std::span<const float> hidden,
   // h = rms_norm(hidden, output_norm, eps) — the "result_norm" / "h_nextn" state.
   const bool use_cuda = backend == quant::MatmulBackend::Cuda && quant::cuda_available();
   std::vector<float> h(d);
-  if (!rms_norm_d(use_cuda, hidden, m.weights.output_norm, m.config.rms_epsilon, h))
+  if (m.weights.output_norm.empty()) {
+    // Qwen4 has no separate output norm: the head hyper-connection mixer is
+    // the result norm and the caller hands over its [width] output already.
+    for (uint32_t i = 0; i < d; ++i) h[i] = hidden[i];
+  } else if (!rms_norm_d(use_cuda, hidden, m.weights.output_norm,
+                         m.config.rms_epsilon, h)) {
     return false;
+  }
 
   // logit = W @ h, W = the untied output projection when the file has one
   // (Qwen2's "output.weight") else the weight-tied token embedding (Gemma 4's

@@ -163,6 +163,11 @@ public:
       steer_ = b.input("steer", {int64_t(r.width)}, sx::DType::Float32);
   }
 
+  // The final hyper-connection mixer as a prefill segment's result norm.
+  mlir::Value final_hyper_norm(mlir::Value residual) {
+    return hc_mix(*r.head_hc, -1, residual, "result_norm", nullptr);
+  }
+
 protected:
   compiler::BoomBuilder& b;
   const Recipe& r;
@@ -201,6 +206,11 @@ protected:
   // `k` and `v` are null for a layer that does not own it.
   virtual mlir::Value attend(const SelfAttention& at, uint32_t layer,
                              mlir::Value q, mlir::Value k, mlir::Value v) = 0;
+  // QSA attention: the indexer-selected attention. `h` is the block input the
+  // indexer's own projections read; the op appends its K and V to the cache.
+  virtual mlir::Value attend_qsa(const SelfAttention& at, uint32_t layer,
+                                 mlir::Value h, mlir::Value q, mlir::Value k,
+                                 mlir::Value v) = 0;
   // The recurrent scan of a gated DeltaNet block: the phase supplies the
   // position its rows start at and the row marking.
   virtual mlir::Value recur(const GatedDeltaNet& gdn, uint32_t layer,
@@ -303,6 +313,12 @@ protected:
                : embd;
     if (r.per_layer_input)
       per_layer_preamble();
+    if (r.hyper_streams != 0) {
+      Attrs hc_a = {attr_i("dim", int64_t(r.width)),
+                    attr_i("streams", int64_t(r.hyper_streams))};
+      return node(OpKind::HcInit, {inp_}, "hc_init",
+                  uint64_t(r.hyper_streams) * r.width, hc_a);
+    }
     return inp_;
   }
 
@@ -350,7 +366,8 @@ protected:
       const mlir::Value vc = pointwise(OpKind::CastFp16, {v}, "vc" + s, kvw, l);
       k = rope(k, "kr" + s, kvw, l, at.rotary_dims);
       const mlir::Value kc = pointwise(OpKind::CastFp16, {k}, "kc" + s, kvw, l);
-      attn = attend(at, l, q, kc, vc);
+      attn = at.indexer ? attend_qsa(at, l, h, q, kc, vc)
+                        : attend(at, l, q, kc, vc);
     } else {
       attn = attend(at, l, q, {}, {});
     }
@@ -391,7 +408,9 @@ protected:
     const mlir::Value ds = recur(gdn, l, dq, db, da);
     const mlir::Value dno = norm_heads(ds, "dno" + s, vd, l, WeightSlot::GdnNorm,
                                        int64_t(gdn.head_dim));
-    const mlir::Value dzs = pointwise(OpKind::Silu, {dz}, "dzs" + s, vd, l);
+    const mlir::Value dzs =
+        pointwise(gdn.output_gate_sigmoid ? OpKind::Sigmoid : OpKind::Silu, {dz},
+                  "dzs" + s, vd, l);
     const mlir::Value dm = pointwise(OpKind::Mul, {dno, dzs}, "dm" + s, vd, l);
     return mixer_projection(dm, "dp" + s, gdn.out, l);
   }
@@ -512,28 +531,121 @@ protected:
     return pointwise(OpKind::Add, {moe, sg}, "ffo" + s, d, l);
   }
 
+  // ---- hyper-connections (Qwen4) -------------------------------------------
+
+  // The block's hyper-connection mix: grouped RMSNorm of the streams, the
+  // low-rank gate and the stream mean. Returns the mixed [width] activation and,
+  // when the mixer scatters into the streams, its inject logits [streams].
+  // `layer` < 0 names the model's head mixer (its slots are model-wide).
+  mlir::Value hc_mix(const HyperMixer& hm, int64_t layer, mlir::Value x,
+                     const std::string& name, mlir::Value* inject_logits) {
+    const uint32_t d = r.width;
+    Attrs a;
+    if (layer >= 0) a.push_back(layer_a(uint32_t(layer)));
+    a.push_back(slot_a(hm.norm));
+    a.push_back(attr_i("slot_down", int64_t(hm.down.weight)));
+    a.push_back(attr_i("slot_up", int64_t(hm.up.weight)));
+    if (hm.has_inject)
+      a.push_back(attr_i("slot_inject", int64_t(hm.inject.weight)));
+    a.push_back(attr_i("dim", int64_t(d)));
+    a.push_back(attr_i("streams", int64_t(hm.streams)));
+    a.push_back(attr_i("rank", int64_t(hm.down.out)));
+    a.push_back(attr_i("has_inject", hm.has_inject ? int64_t(1) : int64_t(0)));
+    rows(a);
+    if (hm.has_inject) {
+      const std::vector<mlir::Value> res =
+          b.nodes(OpKind::HcMix, {x}, {name, name + "_inject"},
+                  {shape(d), shape(hm.streams)},
+                  {sx::DType::Float32, sx::DType::Float32}, a);
+      if (res.size() != 2) return mlir::Value{};
+      if (inject_logits) *inject_logits = res[1];
+      return res[0];
+    }
+    return node(OpKind::HcMix, {x}, name, d, a);
+  }
+
+  // The hyper-connection combine: each stream advances by the sub-layer output
+  // scaled by its own 2*sigmoid(inject_s / streams) weight.
+  mlir::Value hc_combine(const HyperMixer& hm, uint32_t l, mlir::Value x,
+                         mlir::Value block_out, mlir::Value inject,
+                         const std::string& name) {
+    Attrs a = {layer_a(l), attr_i("dim", int64_t(r.width)),
+               attr_i("streams", int64_t(hm.streams))};
+    rows(a);
+    return node(OpKind::HcCombine, {x, block_out, inject}, name,
+                uint64_t(hm.streams) * r.width, a);
+  }
+
+  // The PLE block: the n-gram table gather, gate and dilated convolution of
+  // one block, updating the residual in place and advancing its state.
+  mlir::Value ple_layer(uint32_t l, mlir::Value residual) {
+    const PleSpec& p = *r.ple;
+    Attrs a = {layer_a(l), slot_a(WeightSlot::PleKey),
+               attr_i("slot_value", int64_t(WeightSlot::PleValue)),
+               attr_i("slot_norm_key", int64_t(WeightSlot::PleNormKey)),
+               attr_i("slot_norm_query", int64_t(WeightSlot::PleNormQuery)),
+               attr_i("slot_norm_conv", int64_t(WeightSlot::PleNormConv)),
+               attr_i("slot_conv", int64_t(WeightSlot::PleConv1d)),
+               attr_i("state", int64_t(p.state)),
+               attr_i("dim", int64_t(r.width)),
+               attr_i("streams", int64_t(r.hyper_streams)),
+               attr_i("head_dim", int64_t(p.head_dim)),
+               attr_i("ngram", int64_t(p.ngram_size)),
+               attr_i("heads_per_ngram", int64_t(p.heads_per_ngram)),
+               attr_i("kernel", int64_t(p.conv_kernel)),
+               attr_i("eos", int64_t(p.eos_token_id))};
+    rows(a);
+    return node(OpKind::PleLayer,
+                {residual, tokens(), state_[p.state]},
+                "ple_layer" + std::to_string(l),
+                uint64_t(r.hyper_streams) * r.width, a);
+  }
+
   // ---- the block -----------------------------------------------------------
 
   mlir::Value block(const Block& blk, uint32_t l, mlir::Value residual) {
     const std::string s = std::to_string(l);
     const uint32_t d = r.width;
 
-    const mlir::Value h = norm(residual, "h" + s, d, l, WeightSlot::AttnNorm);
-    const mlir::Value mixed = std::visit(
-        [&](const auto& kind) { return mix(kind, l, h); }, blk.mixer);
-    const mlir::Value o =
-        blk.post_mixer_norm
-            ? norm(mixed, "o" + s, d, l, WeightSlot::PostAttentionNorm)
-            : mixed;
-    const mlir::Value x1 = pointwise(OpKind::Add, {o, residual}, "x1" + s, d, l);
+    // Qwen4: the PLE block runs on the residual before the mixer.
+    if (blk.ple && r.ple) residual = ple_layer(l, residual);
 
-    const mlir::Value f = norm(x1, "f" + s, d, l, WeightSlot::FfnNorm);
-    const mlir::Value fed = std::visit(
-        [&](const auto& kind) { return feed(kind, l, f); }, blk.ffn);
-    const mlir::Value f2 =
-        blk.post_ffn_norm ? norm(fed, "f2" + s, d, l, WeightSlot::PostFfwNorm)
-                          : fed;
-    const mlir::Value x2 = pointwise(OpKind::Add, {f2, x1}, "x2" + s, d, l);
+    mlir::Value x1;
+    if (blk.hc_mixer) {
+      // Hyper-connections: the residual stays `streams` wide; the mixer works
+      // on the mixed [width] activation and the combine scatters its output.
+      mlir::Value inject;
+      const mlir::Value h = hc_mix(*blk.hc_mixer, l, residual, "hcm" + s, &inject);
+      const mlir::Value mixed = std::visit(
+          [&](const auto& kind) { return mix(kind, l, h); }, blk.mixer);
+      x1 = hc_combine(*blk.hc_mixer, l, residual, mixed, inject, "x1" + s);
+    } else {
+      const mlir::Value h = norm(residual, "h" + s, d, l, WeightSlot::AttnNorm);
+      const mlir::Value mixed = std::visit(
+          [&](const auto& kind) { return mix(kind, l, h); }, blk.mixer);
+      const mlir::Value o =
+          blk.post_mixer_norm
+              ? norm(mixed, "o" + s, d, l, WeightSlot::PostAttentionNorm)
+              : mixed;
+      x1 = pointwise(OpKind::Add, {o, residual}, "x1" + s, d, l);
+    }
+
+    mlir::Value x2;
+    if (blk.hc_ffn) {
+      mlir::Value inject;
+      const mlir::Value f = hc_mix(*blk.hc_ffn, l, x1, "hcf" + s, &inject);
+      const mlir::Value fed = std::visit(
+          [&](const auto& kind) { return feed(kind, l, f); }, blk.ffn);
+      x2 = hc_combine(*blk.hc_ffn, l, x1, fed, inject, "x2" + s);
+    } else {
+      const mlir::Value f = norm(x1, "f" + s, d, l, WeightSlot::FfnNorm);
+      const mlir::Value fed = std::visit(
+          [&](const auto& kind) { return feed(kind, l, f); }, blk.ffn);
+      const mlir::Value f2 =
+          blk.post_ffn_norm ? norm(fed, "f2" + s, d, l, WeightSlot::PostFfwNorm)
+                            : fed;
+      x2 = pointwise(OpKind::Add, {f2, x1}, "x2" + s, d, l);
+    }
 
     const mlir::Value x3 = blk.per_layer_gate ? per_layer_gate(l, x2) : x2;
     return blk.output_scale ? scale(x3, "out" + s, d, *blk.output_scale) : x3;
@@ -593,9 +705,13 @@ public:
   // The model's logits: the final norm, the output projection, the softcap
   // when the model caps them.
   mlir::Value head(mlir::Value residual) {
+    // Qwen4's final hyper-connection mixer is the output norm: there is no
+    // separate one.
     const mlir::Value hn =
-        b.node(OpKind::RmsNorm, {residual}, "result_norm", {int64_t(r.width)},
-               {slot_a(WeightSlot::OutputNorm)});
+        r.head_hc ? hc_mix(*r.head_hc, -1, residual, "result_norm", nullptr)
+                  : b.node(OpKind::RmsNorm, {residual}, "result_norm",
+                           {int64_t(r.width)},
+                           {slot_a(WeightSlot::OutputNorm)});
     Attrs a = {slot_a(r.head.weight)};
     family(a, r.head.type, r.width, r.vocab);
     mlir::Value out = b.node(OpKind::QuantizedMatmul, {hn}, "logits",
@@ -647,6 +763,29 @@ protected:
                     {int64_t(at.q_width())}, a);
     return b.node(OpKind::Attention, {q, pos_, kv_[at.cache]}, name,
                   {int64_t(at.q_width())}, a);
+  }
+
+  // QSA: the indexer reads the same block input as Q/K/V, updates its key
+  // state and selects the cells; the op appends its own K/V to the cache.
+  mlir::Value attend_qsa(const SelfAttention& at, uint32_t l, mlir::Value h,
+                         mlir::Value q, mlir::Value k, mlir::Value v) override {
+    const QsaIndexer& ix = *at.indexer;
+    Attrs a = {layer_a(l), attr_i("kv_source_layer", int64_t(at.cache)),
+               attr_i("state", int64_t(ix.state)),
+               attr_i("slot_q_proj", int64_t(WeightSlot::IndexerQProj)),
+               attr_i("slot_k_proj", int64_t(WeightSlot::IndexerKProj)),
+               attr_i("slot_q_norm", int64_t(WeightSlot::IndexerQNorm)),
+               attr_i("slot_k_norm", int64_t(WeightSlot::IndexerKNorm)),
+               attr_i("idx_heads", int64_t(ix.heads)),
+               attr_i("idx_key_length", int64_t(ix.key_length)),
+               attr_i("idx_top_k", int64_t(ix.top_k)),
+               attr_i("idx_pool", int64_t(ix.pool)),
+               attr_i("idx_rot_dims", int64_t(ix.rotary_dims))};
+    if (at.scale != 1.0)
+      a.push_back(attr_f("scale", at.scale));
+    return b.node(OpKind::QsaAttention,
+                  {h, q, k, v, pos_, kv_[at.cache], state_[ix.state]},
+                  "attn" + std::to_string(l), {int64_t(at.q_width())}, a);
   }
 
   // The scan starts at the decode position (the verify row scale deals the
@@ -799,6 +938,30 @@ protected:
                 "attn" + std::to_string(l), at.q_width(), a);
   }
 
+  // QSA: the op appends its own K and V to the cache (so no KvAppend node is
+  // emitted for its cache) and attends with the indexer's selection.
+  mlir::Value attend_qsa(const SelfAttention& at, uint32_t l, mlir::Value h,
+                         mlir::Value q, mlir::Value k, mlir::Value v) override {
+    const QsaIndexer& ix = *at.indexer;
+    Attrs a = {layer_a(l), batch_a(),
+               attr_i("kv_source_layer", int64_t(at.cache)),
+               attr_i("state", int64_t(ix.state)),
+               attr_i("slot_q_proj", int64_t(WeightSlot::IndexerQProj)),
+               attr_i("slot_k_proj", int64_t(WeightSlot::IndexerKProj)),
+               attr_i("slot_q_norm", int64_t(WeightSlot::IndexerQNorm)),
+               attr_i("slot_k_norm", int64_t(WeightSlot::IndexerKNorm)),
+               attr_i("idx_heads", int64_t(ix.heads)),
+               attr_i("idx_key_length", int64_t(ix.key_length)),
+               attr_i("idx_top_k", int64_t(ix.top_k)),
+               attr_i("idx_pool", int64_t(ix.pool)),
+               attr_i("idx_rot_dims", int64_t(ix.rotary_dims))};
+    if (at.scale != 1.0)
+      a.push_back(attr_f("scale", at.scale));
+    return node(OpKind::QsaAttention,
+                {h, q, k, v, start_pos_, kv_[at.cache], state_[ix.state]},
+                "attn" + std::to_string(l), at.q_width(), a);
+  }
+
   // The scan covers this segment's rows, starting at its start position.
   mlir::Value recur(const GatedDeltaNet& gdn, uint32_t l, mlir::Value qkv,
                     mlir::Value bl, mlir::Value al) override {
@@ -920,10 +1083,14 @@ GraphIr emit_prefill_ir(const Recipe& recipe, uint64_t n, bool dynamic_extent,
   compiler::BoomBuilder b(ir.context.get(), "gemma4_prefill", n);
 
   PrefillPhase phase(b, recipe, n, dynamic_extent, steer_layer, stop_layer);
-  const mlir::Value residual = phase.stack();
+  mlir::Value residual = phase.stack();
   // A capture read stops at its layer and appends nothing: the caches are a
   // side effect of a serving segment, and the capture asks for a residual.
   if (stop_layer < 0) phase.append_caches();
+  // Qwen4's final hyper-connection mixer reduces the streams to the width the
+  // output projection reads; the serving segment emits it as its result norm.
+  if (stop_layer < 0 && recipe.head_hc)
+    residual = phase.final_hyper_norm(residual);
   b.set_output(residual);
 
   ir.module = b.finish();
