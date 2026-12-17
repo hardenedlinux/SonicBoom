@@ -477,6 +477,11 @@ way, so the emitter's attributes are bit-identical.
 | `gdn-heads-k`, `gdn-heads-v`, `gdn-head-dim`, `gdn-conv-kernel` (int, 0) | gated DeltaNet geometry |
 | `experts`, `experts-used`, `expert-ff`, `shared-expert-ff` (int, 0) | mixture of experts; no shared expert when `shared-expert-ff` is 0 |
 | `expert-weight-scale` (float, 1.0) | multiplies the router's weights |
+| `gdn-output-gate` (`silu` \| `sigmoid`, silu) | the recurrent output gate's nonlinearity |
+| `hc-mult`, `hc-low-rank` (int, 0) | hyper-connection residual streams and low-rank gate width |
+| `ple-head-dim`, `ple-ngram`, `ple-heads-per-ngram`, `ple-conv-kernel`, `ple-eos-token` (int, 0) | per-layer token embedding geometry |
+| `ple-layer-multipliers`, `ple-head-offsets`, `ple-head-vocab-sizes` (integer list) | PLE hash multipliers and per-head table ranges, from a metadata array |
+| `indexer-heads`, `indexer-key-length`, `indexer-top-k`, `indexer-pool`, `indexer-rotary-dims` (int, 0) | QSA indexer geometry; `indexer-pool` is the key pooling ratio |
 
 The block geometry follows from these numbers exactly as the architecture
 recipes derive it: attention `q.out` is `heads-q*head-dim`, doubled when
@@ -495,7 +500,9 @@ boolean or integer array — or a literal list of `#t`/`#f`. Every block is a
 explicit array wins, and entries past `block-count` are ignored: a file whose
 array covers its multi-token-prediction blocks still describes only the trunk.
 Without an array, block `i` (1-based) is recurrent when `i % n != 0`; with
-neither, every block attends.
+neither, every block attends. `(ple-layers <indices>)` names the blocks that run
+the per-layer token embedding: either an integer metadata array or a literal
+list of block indices (0-based).
 
 ### Block forms
 
@@ -506,11 +513,13 @@ weight the block reads; the logical name is resolved through `weights.map`.
 
 | form | key → weight slot |
 | --- | --- |
-| `attention` | `:norm`→AttnNorm, `:q`→AttnQ, `:k`→AttnK, `:v`→AttnV, `:out`→AttnOutput, `:q-bias`→AttnQBias, `:k-bias`→AttnKBias, `:v-bias`→AttnVBias, `:q-norm`→AttnQNorm, `:k-norm`→AttnKNorm |
+| `attention` | `:norm`→AttnNorm, `:q`→AttnQ, `:k`→AttnK, `:v`→AttnV, `:out`→AttnOutput, `:q-bias`→AttnQBias, `:k-bias`→AttnKBias, `:v-bias`→AttnVBias, `:q-norm`→AttnQNorm, `:k-norm`→AttnKNorm, `:indexer-q`→IndexerQProj, `:indexer-k`→IndexerKProj, `:indexer-q-norm`→IndexerQNorm, `:indexer-k-norm`→IndexerKNorm |
 | `gdn` | `:norm`→AttnNorm, `:qkv`→GdnQkv, `:gate`→GdnGate, `:beta`→GdnBeta, `:alpha`→GdnAlpha, `:out`→GdnOut, `:conv`→GdnConv, `:dt`→GdnDt, `:decay`→GdnA, `:state-norm`→GdnNorm |
 | `ffn-dense` | `:norm`→FfnNorm, `:gate`→FfnGate, `:up`→FfnUp, `:down`→FfnDown |
 | `ffn-moe` | `:norm`→FfnNorm, `:router`→ExpertRouter, `:gate`/`:up`/`:down`→ExpertGate/Up/Down, `:shared-gate`/`:shared-up`/`:shared-down`→SharedGate/Up/Down, `:shared-gate-in`→SharedGateIn |
-| `head` | `:weight`→Output, or TokenEmbd when `tied-head` is set |
+| `hc` | `:attn-norm`→HcAttnNorm, `:attn-down`→HcAttnDown, `:attn-inject`→HcAttnInject, `:attn-up`→HcAttnUp, `:ffn-norm`→HcFfnNorm, `:ffn-down`→HcFfnDown, `:ffn-inject`→HcFfnInject, `:ffn-up`→HcFfnUp (one shared form, applied to every block) |
+| `ple` | `:key`→PleKey, `:value`→PleValue, `:norm-key`→PleNormKey, `:norm-query`→PleNormQuery, `:norm-conv`→PleNormConv, `:conv`→PleConv1d, `:table`→PleTable (model-level) |
+| `head` | `:weight`→Output, or TokenEmbd when `tied-head` is set; optional `:hc-norm`→HeadHcNorm, `:hc-down`→HeadHcDown, `:hc-up`→HeadHcUp (all three together) |
 
 The `gdn` block's `:norm` is the block's pre-mixer norm; `:conv`, `:dt`,
 `:decay` and `:state-norm` are the scan's f32 side inputs. A `qk-norm` config
@@ -520,6 +529,17 @@ projection's output; `shared-expert-ff > 0` needs the four shared
 keys. In a mixture of experts the router and the routed experts are one weight
 per block and one view per expert (the loader splits stacked tensors), so the
 form names them once.
+
+The `hc` form adds hyper-connections around every block: when it is present
+the `:norm` keys of `gdn`, `attention`, `ffn-dense` and `ffn-moe` are optional
+and absent (the block's pre-mixer norm is the hyper-connection norm instead).
+The `attn-down-inject`-style split tensors are named twice in `weights.map`
+(`:attn-down` and `:attn-inject` map to the same GGUF tensor; the loader slices
+each slot by its width). The `indexer-*` keys must be given together, and
+`gdn-output-gate` selects between `silu` and `sigmoid` for the recurrent
+output gate. A `ple` form with `ple-layers` in the schedule needs the `hc`
+form's residual streams; the table slot is the model-level `PleTable` (a
+host-mapped view, never uploaded whole by the engine).
 
 ### The output head and what stays outside
 
@@ -561,7 +581,8 @@ is `models_def/qwen3.6-35b-a3b/`, whose expansion is checked field for field
 against the C++ recipe and whose plans, token streams, pool sizes, speculative
 and prefix-reuse paths are checked identical to the C++ path.
 `models_def/qwen2.5-0.5b-instruct/` covers a dense Qwen2 with bias on the Q/K/V
-projections and the lm head tied to the token embedding. `models_def/qwen2.5-0.5b/`
+projections and the lm head tied to the token embedding. `models_def/qwen4-35b-a3b/` is the Qwen4 definition (`general.architecture =
+qwen4exp`), selected automatically like Qwen3.5's. `models_def/qwen2.5-0.5b/`
 is the engine-bridge definition for the same family: a merged fine-tune's GGUF
 materializes the tied head as `output.weight`, and `SONICBOOM_MODEL_DEF`
 pointing there lets the LLM engine serve it. `test_llm_def` checks both when

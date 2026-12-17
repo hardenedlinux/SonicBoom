@@ -81,6 +81,13 @@ Traits traits_of(const Gemma4Config& cfg) {
       // there is deliberately no C++ recipe. The loader applies that
       // definition on load, so recipe_for() never reaches this case.
       break;
+    case ModelArch::Qwen4Exp:
+      // Qwen4 executes through its model definition
+      // (models_def/qwen4-35b-a3b/model.def), which supplies the whole recipe
+      // including the hyper-connection, PLE and QSA structure; there is
+      // deliberately no C++ recipe. The loader applies that definition on load,
+      // so recipe_for() never reaches this case.
+      break;
   }
   return t;
 }

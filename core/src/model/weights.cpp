@@ -41,6 +41,7 @@ std::span<const float> weight_f32(const Gemma4Weights& weights,
     case WeightSlot::PerLayerProjNorm: return weights.per_layer_proj_norm;
     case WeightSlot::OutputNorm: return weights.output_norm;
     case WeightSlot::RopeFreqs: return weights.rope_freqs;
+    case WeightSlot::HeadHcNorm: return weights.head_hc_norm;
     default: break;
   }
   const BlockWeights* block = block_of(weights, key);
@@ -72,6 +73,14 @@ std::span<const float> weight_f32(const Gemma4Weights& weights,
     case WeightSlot::GdnDt: return block->gdn_dt;
     case WeightSlot::GdnA: return block->gdn_a;
     case WeightSlot::GdnNorm: return block->gdn_norm;
+    case WeightSlot::HcAttnNorm: return block->hc_attn_norm;
+    case WeightSlot::HcFfnNorm: return block->hc_ffn_norm;
+    case WeightSlot::PleNormKey: return block->ple_norm_key;
+    case WeightSlot::PleNormQuery: return block->ple_norm_query;
+    case WeightSlot::PleNormConv: return block->ple_norm_conv;
+    case WeightSlot::PleConv1d: return block->ple_conv1d;
+    case WeightSlot::IndexerQNorm: return block->indexer_q_norm;
+    case WeightSlot::IndexerKNorm: return block->indexer_k_norm;
     default: return {};
   }
 }
@@ -92,6 +101,12 @@ const quant::QuantizedTensor& weight_quant(const Gemma4Weights& weights,
       return key.index == 0 ? weights.per_layer_token_embd : kEmpty;
     case WeightSlot::Output:
       return key.index == 0 ? weights.output : kEmpty;
+    case WeightSlot::PleTable:
+      return key.index == 0 ? weights.ple_table : kEmpty;
+    case WeightSlot::HeadHcDown:
+      return key.index == 0 ? weights.head_hc_down : kEmpty;
+    case WeightSlot::HeadHcUp:
+      return key.index == 0 ? weights.head_hc_up : kEmpty;
     default: break;
   }
   const BlockWeights* block = block_of(weights, key);
@@ -126,8 +141,49 @@ const quant::QuantizedTensor& weight_quant(const Gemma4Weights& weights,
     case WeightSlot::GdnBeta: return block->gdn_beta;
     case WeightSlot::GdnAlpha: return block->gdn_alpha;
     case WeightSlot::GdnOut: return block->gdn_out;
+    case WeightSlot::HcAttnDown: return block->hc_attn_down;
+    case WeightSlot::HcAttnInject: return block->hc_attn_inject;
+    case WeightSlot::HcAttnUp: return block->hc_attn_up;
+    case WeightSlot::HcFfnDown: return block->hc_ffn_down;
+    case WeightSlot::HcFfnInject: return block->hc_ffn_inject;
+    case WeightSlot::HcFfnUp: return block->hc_ffn_up;
     default: return kEmpty;
   }
+}
+
+std::span<const uint16_t> weight_bf16(const Gemma4Weights& weights,
+                                      WeightKey key) noexcept {
+  if (key.index != 0) return {};
+  const BlockWeights* block = block_of(weights, key);
+  if (!block) return {};
+  switch (key.slot) {
+    case WeightSlot::PleKey: return block->ple_key;
+    case WeightSlot::PleValue: return block->ple_value;
+    case WeightSlot::IndexerQProj: return block->indexer_q_proj;
+    case WeightSlot::IndexerKProj: return block->indexer_k_proj;
+    default: return {};
+  }
+}
+
+quant::QuantizedTensor quant_row_slice(const quant::QuantizedTensor& whole,
+                                       uint64_t row_begin, uint64_t n_rows) {
+  const auto& dims = whole.dims();
+  if (dims.size() != 2 || n_rows == 0 || row_begin > dims[1] ||
+      n_rows > dims[1] - row_begin)
+    return {};
+  // One output row is dims[0] elements, a whole number of blocks because the
+  // parent tensor is valid.
+  const uint64_t row_bytes =
+      dims[0] / whole.block_size() * uint64_t(whole.bytes_per_block());
+  const uint64_t offset = row_begin * row_bytes;
+  const uint64_t bytes = n_rows * row_bytes;
+  if (offset + bytes > whole.byte_size()) return {};
+  quant::QuantizedTensor view(
+      whole.type(), {dims[0], n_rows}, whole.data().subspan(offset, bytes),
+      whole.extent(), whole.extent_bytes());
+  view.set_file_backed(whole.file_backed());
+  if (!view.valid()) return {};
+  return view;
 }
 
 std::expected<std::vector<quant::QuantizedTensor>, std::string>

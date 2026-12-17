@@ -36,7 +36,7 @@ enum class AttentionKind : uint8_t { SlidingWindow, Global };
 // from the standard decoder block (SwiGLU SiLU, no Q/K norm, no post-norms,
 // attention scale 1/sqrt(head_dim)). Both are carried by the same config/weight
 // containers; the plan emitter branches on this value.
-enum class ModelArch : uint8_t { Gemma4, Qwen2, Qwen35Moe, Qwen35 };
+enum class ModelArch : uint8_t { Gemma4, Qwen2, Qwen35Moe, Qwen35, Qwen4Exp };
 
 // The per-layer configuration that differs between the two attention kinds.
 // n_heads_q / n_heads_kv are constant (8 / 2); head_dim and rope_base flip
@@ -111,6 +111,38 @@ struct Gemma4Config {
   // The trailing multi-token-prediction blocks. Read only: those blocks are
   // not loaded or executed.
   uint32_t n_layer_nextn = 0;
+
+  // Qwen4 (qwen4exp) structural hyper-parameters. Every field defaults to 0,
+  // so the other architectures are unaffected.
+  //
+  // Hyper-connections: the residual stream is `hc_mult` parallel streams of
+  // `embedding_length` each (the block's residual width is hc_mult *
+  // embedding_length); each sub-layer mixes the streams through a low-rank
+  // gate of rank hc_low_rank and writes its output back to every stream with a
+  // per-stream weight.
+  uint32_t hc_mult = 0;
+  uint32_t hc_low_rank = 0;
+  // Per-layer token-embedding (PLE) table geometry: each token gathers
+  // ple_ngram_size * ple_heads_per_ngram rows of ple_head_dim values from the
+  // shared hash table. ple_layers is one flag per trunk block.
+  uint32_t ple_head_dim = 0;
+  uint32_t ple_ngram_size = 0;
+  uint32_t ple_heads_per_ngram = 0;
+  uint32_t ple_conv_kernel = 0;
+  uint64_t ple_eos_token_id = 0;
+  uint64_t ple_image_token_id = 0;
+  std::vector<bool> ple_layers;
+  std::vector<uint64_t> ple_head_offsets;
+  std::vector<uint64_t> ple_head_vocab_sizes;
+  std::vector<uint64_t> ple_layer_multipliers;
+  // QSA indexer (full-attention layers): the indexer selects the top_k
+  // compressed key blocks of indexer_head_count heads of indexer_key_length.
+  uint32_t indexer_head_count = 0;
+  uint32_t indexer_key_length = 0;
+  uint32_t indexer_top_k = 0;
+  // Per-layer attention compression ratio (from attention.compress_ratios):
+  // 0 on recurrent layers, the indexer k-pool width (4) on QSA layers.
+  std::vector<uint32_t> compress_ratios;
 
   // Structural sanity: non-zero head dims, a consistent block count, an
   // embedding length that matches head_count * head_dim_swa, etc.

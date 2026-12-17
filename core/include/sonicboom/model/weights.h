@@ -109,6 +109,37 @@ enum class WeightSlot : uint8_t {
   GdnDt,
   GdnA,
   GdnNorm,
+  // Qwen4 (qwen4exp) hyper-connection mixers: one set around the attention
+  // sub-layer and one around the feed-forward. The norm is f32 [hc*width];
+  // down/inject/up are quantized projections. The head's mixer is model-level.
+  HcAttnNorm,
+  HcAttnDown,
+  HcAttnInject,
+  HcAttnUp,
+  HcFfnNorm,
+  HcFfnDown,
+  HcFfnInject,
+  HcFfnUp,
+  // Qwen4 PLE (per-layer token embedding): bf16 projections, f32 grouped norms
+  // and the depthwise convolution taps (stored F16, widened to f32 at load).
+  PleKey,
+  PleValue,
+  PleNormKey,
+  PleNormQuery,
+  PleNormConv,
+  PleConv1d,
+  // Qwen4 QSA indexer (full-attention layers): bf16 projections and f32
+  // per-head norms.
+  IndexerQProj,
+  IndexerKProj,
+  IndexerQNorm,
+  IndexerKNorm,
+  // Qwen4 final head hyper-connection mixer (model-level).
+  HeadHcNorm,
+  HeadHcDown,
+  HeadHcUp,
+  // Qwen4 PLE hash table (model-level, borrowed host mapping, never uploaded).
+  PleTable,
 };
 
 // One transformer block's weights (block_count of these, layers 0..41).
@@ -182,6 +213,32 @@ struct BlockWeights {
   std::span<const float> gdn_dt;     // [n_heads_v] (f32)
   std::span<const float> gdn_a;      // [n_heads_v] (f32)
   std::span<const float> gdn_norm;   // [state_size] (f32)
+
+  // Qwen4 hyper-connections (empty for the other architectures). The down,
+  // inject and up projections are quantized; inject is the low-rank head of
+  // the fused down+inject tensor, bound as its own row-sliced view.
+  std::span<const float> hc_attn_norm;      // [hc * width] (f32)
+  quant::QuantizedTensor hc_attn_down;      // [hc * width, low_rank]
+  quant::QuantizedTensor hc_attn_inject;    // [hc * width, hc]
+  quant::QuantizedTensor hc_attn_up;        // [low_rank, hc * width]
+  std::span<const float> hc_ffn_norm;       // [hc * width] (f32)
+  quant::QuantizedTensor hc_ffn_down;       // [hc * width, low_rank]
+  quant::QuantizedTensor hc_ffn_inject;     // [hc * width, hc]
+  quant::QuantizedTensor hc_ffn_up;         // [low_rank, hc * width]
+
+  // Qwen4 PLE (block 1 only): bf16 projections, f32 grouped norms and conv taps.
+  std::span<const uint16_t> ple_key;        // bf16 [width, hc * width]
+  std::span<const uint16_t> ple_value;      // bf16 [width, width]
+  std::span<const float> ple_norm_key;      // [hc * width]
+  std::span<const float> ple_norm_query;    // [hc * width]
+  std::span<const float> ple_norm_conv;     // [hc * width]
+  std::span<const float> ple_conv1d;        // [conv_kernel, hc * width] (f32)
+
+  // Qwen4 QSA indexer (full-attention blocks): bf16 projections, f32 norms.
+  std::span<const uint16_t> indexer_q_proj;  // bf16 [width, heads * key_length]
+  std::span<const uint16_t> indexer_k_proj;  // bf16 [width, key_length]
+  std::span<const float> indexer_q_norm;     // [key_length]
+  std::span<const float> indexer_k_norm;     // [key_length]
 };
 
 struct Gemma4Weights {
@@ -219,6 +276,16 @@ struct Gemma4Weights {
   // (Gemma 4), in which case the emitter falls back to token_embd.
   quant::QuantizedTensor output;                // [embedding_length, vocab]
 
+  // Qwen4 model-level weights; empty for the other architectures.
+  // The PLE hash table stays in its host file mapping (file_backed, extent
+  // recorded): only the 16 rows a token hashes to are read per step, and it is
+  // never uploaded whole to a device.
+  quant::QuantizedTensor ple_table;             // [ple_head_dim, total_rows]
+  // The final head hyper-connection mixer, applied before the output matmul.
+  std::span<const float> head_hc_norm;          // [hc * width]
+  quant::QuantizedTensor head_hc_down;          // [hc * width, low_rank]
+  quant::QuantizedTensor head_hc_up;            // [low_rank, hc * width]
+
   std::vector<BlockWeights> blocks;  // size == block_count
 
   bool empty() const noexcept { return blocks.empty(); }
@@ -247,6 +314,20 @@ std::span<const float> weight_f32(const Gemma4Weights& weights,
 // conditions.
 const quant::QuantizedTensor& weight_quant(const Gemma4Weights& weights,
                                            WeightKey key) noexcept;
+
+// The bf16 weight at `key` (raw halves, row-major [in, out]); empty when the
+// role is not a bf16 role or is not bound. The projections whose file stores
+// bf16 (Qwen4's PLE and indexer projections) are read through this.
+std::span<const uint16_t> weight_bf16(const Gemma4Weights& weights,
+                                      WeightKey key) noexcept;
+
+// A row-sliced view of a quantized tensor: `n_rows` output rows (along dims[1])
+// starting at `row_begin`. Rows are contiguous in the serialized layout
+// (dims[0] is the fastest-moving dimension), so the view borrows the same
+// bytes and preserves the parent's extent and file_backed flag. Returns an
+// invalid (zero-element) view on an out-of-range slice.
+quant::QuantizedTensor quant_row_slice(const quant::QuantizedTensor& whole,
+                                       uint64_t row_begin, uint64_t n_rows);
 
 // Split a stacked expert tensor into one view per expert. `dims` is the whole
 // tensor's shape in GGUF order (fastest-moving first, expert last), `data` its

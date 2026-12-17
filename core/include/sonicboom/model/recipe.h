@@ -62,6 +62,23 @@ struct Projection {
 
 // ---- mixers ----------------------------------------------------------------
 
+// The Qwen4 QSA indexer attached to a full-attention layer. It projects the
+// layer input to a few small query heads and cached key vectors (bf16), pools
+// `pool` consecutive cached keys into one index key (mean, then RMS-norm and
+// RoPE at the block's first position), scores each pooled key by the sum over
+// heads of a rectified dot product scaled by 1/sqrt(key_length), and keeps the
+// top_k/pool blocks plus the incomplete tail for the main attention.
+struct QsaIndexer {
+  uint32_t heads = 0;       // indexer heads
+  uint32_t key_length = 0;  // per-head key/query length
+  uint32_t top_k = 0;       // KV cells budget (a multiple of `pool`)
+  uint32_t pool = 0;        // compress ratio: cells pooled per index key
+  uint32_t rotary_dims = 0; // leading indexer-head values rotated; 0 = all
+  // Weight slots are the fixed Qwen4 slots: IndexerQProj/IndexerKProj (bf16
+  // [width, ...]) and IndexerQNorm/IndexerKNorm (f32 [key_length]).
+  uint32_t key_width() const noexcept { return heads * key_length; }
+};
+
 // Causal self-attention over a KV cache: grouped-query when `heads_kv` is less
 // than `heads_q`, windowed when `window` is not zero.
 struct SelfAttention {
@@ -85,6 +102,10 @@ struct SelfAttention {
   // Multiplies the attention scores; 1.0 when the model applies none (unit-
   // normed Q and K make the dot product a cosine already).
   double scale = 1.0;
+  // Qwen4 QSA: when present, attention only sees the cells the indexer selects
+  // (the top pooled blocks plus the incomplete tail) instead of every cell in
+  // the cache. Absent on every other architecture.
+  std::optional<QsaIndexer> indexer;
 
   // The cache the layer attends over. A layer that owns it appends its own K
   // and V first; one that does not reads what the owner appended and has no
@@ -107,6 +128,10 @@ struct GatedDeltaNet {
   uint32_t conv_kernel = 0;  // convolution taps K
 
   Projection qkv, gate, beta, alpha, out;
+
+  // Qwen4 gates the recurrent output with sigmoid(z) instead of silu(z); the
+  // one numerical difference from Qwen3.6's gated DeltaNet.
+  bool output_gate_sigmoid = false;
 
   // Which state it owns, numbered from 0 over the recurrent blocks in the
   // order they appear in the stack.
@@ -162,6 +187,38 @@ using FeedForward = std::variant<GatedFfn, MoeFfn>;
 
 // ---- the stack -------------------------------------------------------------
 
+// A hyper-connection mixer (Qwen4): the residual stream is `streams` parallel
+// streams of `width` values. Around each sub-layer a grouped RMSNorm gives the
+// normalized streams, a low-rank gate mixes them into one sub-layer input, and
+// the sub-layer output is scattered back into each stream with its own weight.
+// The norm is the f32 gamma [streams * width] the block's slot names; the three
+// projections are quantized:
+//   down   [streams * width -> low_rank]
+//   up     [low_rank -> streams * width]
+//   inject [streams * width -> streams]   (absent on the head's final mixer)
+struct HyperMixer {
+  WeightSlot norm = WeightSlot::None;
+  Projection down;    // in = streams * width, out = low_rank
+  Projection up;      // in = low_rank, out = streams * width
+  Projection inject;  // in = streams * width, out = streams
+  uint32_t streams = 0;
+  bool has_inject = true;
+};
+
+// The per-layer token embedding (Qwen4 PLE) geometry shared by the PLE block:
+// each token gathers ngram_size-1 n-grams of heads_per_ngram rows of head_dim
+// values from the hashed table (WeightSlot::PleTable, borrowed host mapping).
+struct PleSpec {
+  uint32_t head_dim = 0;
+  uint32_t ngram_size = 0;
+  uint32_t heads_per_ngram = 0;
+  uint32_t conv_kernel = 0;
+  uint64_t eos_token_id = 0;
+  std::vector<uint64_t> layer_multipliers;
+  std::vector<uint64_t> head_offsets;
+  std::vector<uint64_t> head_vocab_sizes;
+};
+
 // One block: norm, mixer, residual; norm, feed-forward, residual.
 struct Block {
   Mixer mixer;
@@ -173,6 +230,14 @@ struct Block {
   bool per_layer_gate = false;
   // The whole block's output is multiplied by this.
   std::optional<double> output_scale;
+  // Qwen4 hyper-connections around the mixer and around the feed-forward. When
+  // present the residual add is the hyper-connection combine and the sub-layer
+  // input is the hyper-connection mix; the plain norms/post-norms are absent.
+  std::optional<HyperMixer> hc_mixer;
+  std::optional<HyperMixer> hc_ffn;
+  // This block runs the PLE block (Recipe::ple): its residual is updated with
+  // the gated PLE value and the dilated convolution before the mixer.
+  bool ple = false;
 };
 
 // A second, per-layer token embedding: one row of `layers * width` values per
@@ -195,6 +260,13 @@ struct Recipe {
 
   bool scale_embedding = false;  // token embedding times sqrt(width)
   std::optional<PerLayerInput> per_layer_input;
+  // Qwen4 hyper-connections: the number of parallel residual streams (the
+  // residual width is streams * width; 0 = a plain single stream). The final
+  // head mixer reduces the streams to one before the output projection.
+  uint32_t hyper_streams = 0;
+  std::optional<HyperMixer> head_hc;
+  // Qwen4 per-layer token embedding (PLE); present when a block sets `ple`.
+  std::optional<PleSpec> ple;
 
   uint32_t caches = 0;  // KV caches; a block's mixer names the one it uses
   // Recurrent-block states; a GatedDeltaNet mixer names the one it owns.

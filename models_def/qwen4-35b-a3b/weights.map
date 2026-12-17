@@ -1,0 +1,67 @@
+# Qwen4-35B-A3B: GGUF tensor name -> definition weight name.
+# One mapping per line, state_dict_name<TAB>logical_name. `{i}` is the block
+# index, substituted for every trunk block; a name a block form does not use is
+# never looked up, so all layer kinds' tensors are listed together.
+#
+# The tokenizer, chat template and generation defaults are GGUF metadata, not
+# graph weights; they are not listed here.
+
+# The output head and its final hyper-connection mixer.
+output.weight	output
+output_hc_norm.weight	head-hc-norm
+output_hc_down.weight	head-hc-down
+output_hc_up.weight	head-hc-up
+
+# The per-layer token embedding table (host mapping, never uploaded whole).
+per_layer_token_embd.weight	ple-table
+
+# Hyper-connections around every block's mixer and feed-forward.
+blk.{i}.hc_attn_norm.weight	hc-attn-norm
+blk.{i}.hc_attn_down_inject.weight	hc-attn-down
+blk.{i}.hc_attn_down_inject.weight	hc-attn-inject
+blk.{i}.hc_attn_up.weight	hc-attn-up
+blk.{i}.hc_ffn_norm.weight	hc-ffn-norm
+blk.{i}.hc_ffn_down_inject.weight	hc-ffn-down
+blk.{i}.hc_ffn_down_inject.weight	hc-ffn-inject
+blk.{i}.hc_ffn_up.weight	hc-ffn-up
+
+# Gated DeltaNet blocks.
+blk.{i}.attn_qkv_gate.weight	gdn-qkv
+blk.{i}.attn_qkv_gate.weight	gdn-gate
+blk.{i}.ssm_beta_alpha.weight	gdn-beta
+blk.{i}.ssm_beta_alpha.weight	gdn-alpha
+blk.{i}.ssm_out.weight	gdn-out
+blk.{i}.ssm_conv1d.weight	gdn-conv
+blk.{i}.ssm_dt.bias	gdn-dt
+blk.{i}.ssm_a	gdn-a
+blk.{i}.ssm_norm.weight	gdn-norm
+
+# Full-attention blocks and their QSA indexer.
+blk.{i}.attn_q.weight	attn-q
+blk.{i}.attn_k.weight	attn-k
+blk.{i}.attn_v.weight	attn-v
+blk.{i}.attn_output.weight	attn-output
+blk.{i}.attn_q_norm.weight	attn-q-norm
+blk.{i}.attn_k_norm.weight	attn-k-norm
+blk.{i}.indexer.q_proj.weight	indexer-q
+blk.{i}.indexer.k_proj.weight	indexer-k
+blk.{i}.indexer.q_norm.weight	indexer-q-norm
+blk.{i}.indexer.k_norm.weight	indexer-k-norm
+
+# Per-layer token embedding (block 1).
+blk.{i}.ple_key.weight	ple-key
+blk.{i}.ple_value.weight	ple-value
+blk.{i}.ple_norm_key.weight	ple-norm-key
+blk.{i}.ple_norm_query.weight	ple-norm-query
+blk.{i}.ple_norm_conv.weight	ple-norm-conv
+blk.{i}.ple_conv1d.weight	ple-conv
+
+# Mixture of experts (every block).
+blk.{i}.ffn_gate_inp.weight	expert-router
+blk.{i}.ffn_gate_exps.weight	expert-gate
+blk.{i}.ffn_up_exps.weight	expert-up
+blk.{i}.ffn_down_exps.weight	expert-down
+blk.{i}.ffn_gate_shexp.weight	shared-gate
+blk.{i}.ffn_up_shexp.weight	shared-up
+blk.{i}.ffn_down_shexp.weight	shared-down
+blk.{i}.ffn_gate_inp_shexp.weight	shared-gate-in

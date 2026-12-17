@@ -74,7 +74,7 @@ bool is_keyword(const SExpr& e) {
 
 // ---------------------------------------------------------------- config ----
 
-enum class CfgKind { Int, Float, Bool, Bools, Activation };
+enum class CfgKind { Int, Float, Bool, Bools, Activation, Gate, Indices };
 
 struct CfgName {
   const char* name;
@@ -115,6 +115,22 @@ constexpr CfgName kCfgNames[] = {
     {"expert-ff", CfgKind::Int},
     {"shared-expert-ff", CfgKind::Int},
     {"expert-weight-scale", CfgKind::Float},
+    {"gdn-output-gate", CfgKind::Gate},
+    {"hc-mult", CfgKind::Int},
+    {"hc-low-rank", CfgKind::Int},
+    {"ple-head-dim", CfgKind::Int},
+    {"ple-ngram", CfgKind::Int},
+    {"ple-heads-per-ngram", CfgKind::Int},
+    {"ple-conv-kernel", CfgKind::Int},
+    {"ple-eos-token", CfgKind::Int},
+    {"ple-layer-multipliers", CfgKind::Indices},
+    {"ple-head-offsets", CfgKind::Indices},
+    {"ple-head-vocab-sizes", CfgKind::Indices},
+    {"indexer-heads", CfgKind::Int},
+    {"indexer-key-length", CfgKind::Int},
+    {"indexer-top-k", CfgKind::Int},
+    {"indexer-pool", CfgKind::Int},
+    {"indexer-rotary-dims", CfgKind::Int},
 };
 
 const CfgName* cfg_name(const std::string& name) {
@@ -130,6 +146,8 @@ struct CfgValue {
   bool b = false;
   std::vector<bool> bools;
   Activation act = Activation::Silu;
+  std::string sym;
+  std::vector<uint64_t> indices;
   bool set = false;
 };
 
@@ -170,6 +188,15 @@ constexpr const char* kConfigKeys[] = {
     "gdn-conv-kernel",  "experts",
     "experts-used",     "expert-ff",
     "shared-expert-ff", "expert-weight-scale",
+    "gdn-output-gate",
+    "hc-mult",          "hc-low-rank",
+    "ple-head-dim",     "ple-ngram",
+    "ple-heads-per-ngram", "ple-conv-kernel",
+    "ple-eos-token",
+    "ple-layer-multipliers", "ple-head-offsets", "ple-head-vocab-sizes",
+    "indexer-heads",    "indexer-key-length",
+    "indexer-top-k",    "indexer-pool",
+    "indexer-rotary-dims",
 };
 
 const BlockForm* find_block(const LlmDef& def, const std::string& kind) {
@@ -185,12 +212,20 @@ const char* const kGdnKeys[] = {"norm",  "qkv",  "gate",    "beta",       "alpha
                                 "out",   "conv", "dt",      "decay",      "state-norm"};
 const char* const kAttentionKeys[] = {"norm", "q",   "k",   "v",      "out",
                                       "q-bias", "k-bias", "v-bias",
-                                      "q-norm", "k-norm"};
+                                      "q-norm", "k-norm",
+                                      "indexer-q", "indexer-k",
+                                      "indexer-q-norm", "indexer-k-norm"};
 const char* const kDenseKeys[] = {"norm", "gate", "up", "down"};
 const char* const kMoeKeys[] = {"norm",  "router", "gate", "up", "down",
                                 "shared-gate", "shared-up", "shared-down",
                                 "shared-gate-in"};
-const char* const kHeadKeys[] = {"weight"};
+const char* const kHcKeys[] = {"attn-norm",   "attn-down",  "attn-inject",
+                               "attn-up",     "ffn-norm",   "ffn-down",
+                               "ffn-inject",  "ffn-up"};
+const char* const kPleKeys[] = {"key",       "value",     "norm-key",
+                                "norm-query", "norm-conv", "conv",
+                                "table"};
+const char* const kHeadKeys[] = {"weight", "hc-norm", "hc-down", "hc-up"};
 
 bool key_allowed(const std::string& kind, const std::string& key) {
   const auto has = [&key](const auto& keys) {
@@ -202,13 +237,16 @@ bool key_allowed(const std::string& kind, const std::string& key) {
   if (kind == "attention") return has(kAttentionKeys);
   if (kind == "ffn-dense") return has(kDenseKeys);
   if (kind == "ffn-moe") return has(kMoeKeys);
+  if (kind == "hc") return has(kHcKeys);
+  if (kind == "ple") return has(kPleKeys);
   if (kind == "head") return has(kHeadKeys);
   return false;
 }
 
 bool known_block_kind(const std::string& kind) {
   return kind == "gdn" || kind == "attention" || kind == "ffn-dense" ||
-         kind == "ffn-moe" || kind == "head";
+         kind == "ffn-moe" || kind == "hc" || kind == "ple" ||
+         kind == "head";
 }
 
 // -------------------------------------------------------------- parsing -----
@@ -412,10 +450,21 @@ std::expected<void, std::string> check_value(const CfgEntry& e,
                                v.items[1].text + "'");
       return {};
     }
+    if (kind == CfgKind::Indices) {
+      // A literal index list: a list of non-negative integers.
+      for (const SExpr& x : v.items)
+        if (x.kind != SExpr::Kind::Int || x.i < 0)
+          return std::unexpected(where(x) + "'" + e.name +
+                                 "' expects non-negative integers");
+      return {};
+    }
     return std::unexpected(where(v) +
                            "unsupported value form (expected meta, "
                            "tensor-dim, inv-sqrt or a literal)");
   }
+  if (kind == CfgKind::Indices)
+    return std::unexpected(where(v) + "'" + e.name +
+                           "' expects an index list or (meta \"key\")");
   switch (kind) {
     case CfgKind::Int:
       if (v.kind != SExpr::Kind::Int)
@@ -447,6 +496,15 @@ std::expected<void, std::string> check_value(const CfgEntry& e,
         return std::unexpected(where(v) +
                                "activation must be silu or gelu-fp16");
       break;
+    case CfgKind::Gate:
+      if (v.kind != SExpr::Kind::Symbol ||
+          (v.text != "silu" && v.text != "sigmoid"))
+        return std::unexpected(where(v) +
+                               "gate must be silu or sigmoid");
+      break;
+    case CfgKind::Indices:
+      return std::unexpected(where(v) + "'" + e.name +
+                             "' expects an index list or (meta \"key\")");
   }
   return {};
 }
@@ -454,6 +512,7 @@ std::expected<void, std::string> check_value(const CfgEntry& e,
 std::expected<void, std::string>
 check_schedule_entry(const CfgEntry& e) {
   if (e.name == "interval") return check_value(e, CfgKind::Int);
+  if (e.name == "ple-layers") return check_value(e, CfgKind::Indices);
   if (e.name == "recurrent-layers") {
     if (e.value.is_list() && !e.value.items.empty() &&
         e.value.items[0].kind == SExpr::Kind::Symbol &&
@@ -475,7 +534,8 @@ check_schedule_entry(const CfgEntry& e) {
     return {};
   }
   return std::unexpected(where(e.loc) + "unknown schedule entry '" + e.name +
-                         "' (expected interval or recurrent-layers)");
+                         "' (expected interval, recurrent-layers or "
+                         "ple-layers)");
 }
 
 std::expected<void, std::string> check_shape(const LlmDef& def) {
@@ -648,6 +708,12 @@ std::expected<CfgValue, std::string> eval_entry(const CfgEntry& e,
       case CfgKind::Activation:
         out.act = v.text == "silu" ? Activation::Silu : Activation::GeluFp16;
         break;
+      case CfgKind::Gate:
+        out.sym = v.text;
+        break;
+      case CfgKind::Indices:
+        return std::unexpected(where(v) + "'" + e.name +
+                               "' expects an index list or (meta \"key\")");
     }
     return out;
   }
@@ -657,6 +723,14 @@ std::expected<CfgValue, std::string> eval_entry(const CfgEntry& e,
       (v.items.empty() || v.items[0].kind != SExpr::Kind::Symbol ||
        v.items[0].text != "meta")) {
     for (const SExpr& x : v.items) out.bools.push_back(x.b);
+    return out;
+  }
+  // An index list written out literally: (1) or (0 3 7).
+  if (kind == CfgKind::Indices &&
+      (v.items.empty() || v.items[0].kind != SExpr::Kind::Symbol ||
+       v.items[0].text != "meta")) {
+    for (const SExpr& x : v.items)
+      out.indices.push_back(static_cast<uint64_t>(x.i));
     return out;
   }
 
@@ -708,6 +782,21 @@ std::expected<CfgValue, std::string> eval_entry(const CfgEntry& e,
       case CfgKind::Activation:
         return std::unexpected(where(v) +
                                "activation cannot be read from metadata");
+      case CfgKind::Gate:
+        return std::unexpected(where(v) +
+                               "gate cannot be read from metadata");
+      case CfgKind::Indices:
+        if (mv->type != gguf::ValueType::Array)
+          return std::unexpected(where(v) + "metadata '" + key +
+                                 "' is not an array");
+        for (const gguf::Value& x : mv->elems) {
+          if (auto n = meta_int(x); n && *n >= 0)
+            out.indices.push_back(static_cast<uint64_t>(*n));
+          else
+            return std::unexpected(where(v) + "metadata '" + key +
+                                   "' is not an integer array");
+        }
+        break;
     }
     return out;
   }
@@ -756,6 +845,11 @@ bool cfg_bool(const EvalCtx& ctx, const char* name) {
   auto it = ctx.cfg.find(name);
   return it == ctx.cfg.end() ? false : it->second.b;
 }
+const std::vector<uint64_t>* cfg_indices(const EvalCtx& ctx,
+                                         const char* name) {
+  auto it = ctx.cfg.find(name);
+  return it == ctx.cfg.end() ? nullptr : &it->second.indices;
+}
 
 // ------------------------------------------------------------- expansion ----
 
@@ -797,6 +891,24 @@ bool check_f32(BuildCtx& ctx, const std::string& logical, WeightSlot slot,
   if (span.size() != n) {
     ctx.err = "layer " + std::to_string(layer) + ": slot '" + logical +
               "' has " + std::to_string(span.size()) + " values, expected " +
+              std::to_string(n);
+    return false;
+  }
+  return true;
+}
+
+bool check_bf16(BuildCtx& ctx, const std::string& logical, WeightSlot slot,
+                uint32_t layer, uint64_t n) {
+  if (!check_tensor(ctx, logical, layer)) return false;
+  const auto span = weight_bf16(ctx.m.weights, {slot, layer, 0});
+  if (span.empty()) {
+    ctx.err = "layer " + std::to_string(layer) + ": bf16 slot '" + logical +
+              "' is not bound";
+    return false;
+  }
+  if (span.size() != n) {
+    ctx.err = "layer " + std::to_string(layer) + ": slot '" + logical +
+              "' has " + std::to_string(span.size()) + " bf16 values, expected " +
               std::to_string(n);
     return false;
   }
@@ -930,6 +1042,20 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
     for (uint32_t l = 0; l < block_count; ++l)
       recurrent[l] = (l + 1) % static_cast<uint32_t>(interval) != 0;
 
+  // The PLE schedule: which blocks run the per-layer token embedding.
+  std::vector<bool> ple_flags(block_count, false);
+  for (const CfgEntry& e : def.schedule) {
+    if (e.name != "ple-layers") continue;
+    auto v = eval_entry(e, CfgKind::Indices, ev);
+    if (!v) return std::unexpected(v.error());
+    for (uint64_t il : v->indices) {
+      if (il >= block_count)
+        return std::unexpected("ple-layers names out-of-range block " +
+                               std::to_string(il));
+      ple_flags[il] = true;
+    }
+  }
+
   bool any_recurrent = false, any_attention = false;
   for (bool b : recurrent) (b ? any_recurrent : any_attention) = true;
 
@@ -937,6 +1063,8 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
   const BlockForm* at_form = find_block(def, "attention");
   const BlockForm* moe_form = find_block(def, "ffn-moe");
   const BlockForm* dense_form = find_block(def, "ffn-dense");
+  const BlockForm* hc_form = find_block(def, "hc");
+  const BlockForm* ple_form = find_block(def, "ple");
   const BlockForm* head_form = find_block(def, "head");
   if (any_recurrent && !gdn_form)
     return std::unexpected("the schedule has recurrent layers but there is no "
@@ -961,6 +1089,67 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
   recipe.caches = caches;
   recipe.states = 0;
   for (bool b : recurrent) recipe.states += b ? 1 : 0;
+
+  // Hyper-connections (Qwen4): hc-mult parallel residual streams mixed through
+  // a low-rank gate of rank hc-low-rank.
+  const uint32_t hc_mult = static_cast<uint32_t>(cfg_int(ev, "hc-mult"));
+  const uint32_t hc_rank = static_cast<uint32_t>(cfg_int(ev, "hc-low-rank"));
+  if (hc_form && (hc_mult < 2 || hc_rank == 0))
+    return std::unexpected("the hc block needs hc-mult >= 2 and hc-low-rank");
+  if (!hc_form && (hc_mult != 0 || hc_rank != 0))
+    return std::unexpected("hc-mult/hc-low-rank given without an hc block");
+  recipe.hyper_streams = hc_form ? hc_mult : 0;
+  const uint64_t hc_dim = uint64_t(hc_mult) * d;
+
+  // Per-layer token embedding (Qwen4 PLE): the shared geometry plus the hashed
+  // table view (model-level slot PleTable, never uploaded whole).
+  bool any_ple = false;
+  for (bool b : ple_flags) if (b) any_ple = true;
+  if (any_ple) {
+    if (!ple_form)
+      return std::unexpected("the schedule has PLE layers but there is no ple "
+                             "block");
+    if (!hc_form)
+      return std::unexpected("the ple block needs the hc block's residual "
+                             "streams");
+    PleSpec p;
+    p.head_dim = static_cast<uint32_t>(cfg_int(ev, "ple-head-dim"));
+    p.ngram_size = static_cast<uint32_t>(cfg_int(ev, "ple-ngram"));
+    p.heads_per_ngram = static_cast<uint32_t>(cfg_int(ev, "ple-heads-per-ngram"));
+    p.conv_kernel = static_cast<uint32_t>(cfg_int(ev, "ple-conv-kernel"));
+    if (p.head_dim == 0 || p.ngram_size < 2 || p.heads_per_ngram == 0 ||
+        p.conv_kernel == 0)
+      return std::unexpected("the ple block needs ple-head-dim, ple-ngram >= 2, "
+                             "ple-heads-per-ngram and ple-conv-kernel");
+    p.eos_token_id = static_cast<uint64_t>(cfg_int(ev, "ple-eos-token"));
+    const auto* mult = cfg_indices(ev, "ple-layer-multipliers");
+    const auto* offs = cfg_indices(ev, "ple-head-offsets");
+    const auto* vocs = cfg_indices(ev, "ple-head-vocab-sizes");
+    const uint32_t n_heads = (p.ngram_size - 1) * p.heads_per_ngram;
+    if (!mult || !offs || !vocs ||
+        mult->size() < p.ngram_size - 1 || offs->size() < n_heads ||
+        vocs->size() < n_heads)
+      return std::unexpected("the ple block needs ple-layer-multipliers, "
+                             "ple-head-offsets and ple-head-vocab-sizes of "
+                             "matching lengths");
+    p.layer_multipliers.assign(mult->begin(), mult->begin() + (p.ngram_size - 1));
+    p.head_offsets.assign(offs->begin(), offs->begin() + n_heads);
+    p.head_vocab_sizes.assign(vocs->begin(), vocs->begin() + n_heads);
+    if (!check_tensor(ctx, ple_form->slots.at("table"), 0))
+      return std::unexpected(ctx.err);
+    const quant::QuantizedTensor& tab =
+        weight_quant(m.weights, {WeightSlot::PleTable, 0, 0});
+    if (tab.numel() == 0)
+      return std::unexpected("the ple table slot is not bound");
+    uint64_t rows_needed = 0;
+    for (uint32_t h = 0; h < n_heads; ++h)
+      rows_needed = std::max(rows_needed,
+                             p.head_offsets[h] + p.head_vocab_sizes[h]);
+    const auto& td = tab.dims();
+    if (td.size() != 2 || td[0] != p.head_dim || td[1] < rows_needed)
+      return std::unexpected("the ple table does not cover the head ranges");
+    recipe.ple = p;
+  }
 
   // Attention geometry and flags shared by every attention layer.
   const uint32_t heads_q = static_cast<uint32_t>(cfg_int(ev, "heads-q"));
@@ -1025,6 +1214,30 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
     return true;
   };
 
+  auto build_hc = [&](const BlockForm& form, const std::string& pfx,
+                      WeightSlot norm_slot, WeightSlot down_slot,
+                      WeightSlot inject_slot, WeightSlot up_slot,
+                      uint32_t layer, uint32_t streams, bool has_inject,
+                      HyperMixer& hm) -> bool {
+    hm.streams = streams;
+    hm.has_inject = has_inject;
+    hm.norm = norm_slot;
+    if (!check_f32(ctx, form.slots.at(pfx + "-norm"), norm_slot, layer,
+                   uint64_t(streams) * d))
+      return false;
+    if (!quant_projection(ctx, form.slots.at(pfx + "-down"), down_slot, layer,
+                          streams * d, hc_rank, &hm.down))
+      return false;
+    if (has_inject &&
+        !quant_projection(ctx, form.slots.at(pfx + "-inject"), inject_slot,
+                          layer, streams * d, streams, &hm.inject))
+      return false;
+    if (!quant_projection(ctx, form.slots.at(pfx + "-up"), up_slot, layer,
+                          hc_rank, streams * d, &hm.up))
+      return false;
+    return true;
+  };
+
   uint32_t next_state = 0;
   recipe.blocks.reserve(block_count);
   for (uint32_t l = 0; l < block_count; ++l) {
@@ -1051,11 +1264,23 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
                           &g.out))
         return std::unexpected(ctx.err);
       g.state = next_state++;
+      {
+        auto git = ev.cfg.find("gdn-output-gate");
+        g.output_gate_sigmoid = git != ev.cfg.end() && git->second.sym == "sigmoid";
+      }
       block.mixer = g;
 
-      // The scan's f32 side inputs, read by the emitter from their slots.
-      if (!check_f32(ctx, s.at("norm"), WeightSlot::AttnNorm, l, d) ||
-          !check_f32(ctx, s.at("conv"), WeightSlot::GdnConv, l,
+      // The scan's f32 side inputs, read by the emitter from their slots. With
+      // hyper-connections the block has no plain pre-mixer norm.
+      if (s.count("norm")
+              ? !check_f32(ctx, s.at("norm"), WeightSlot::AttnNorm, l, d)
+              : !hc_form) {
+        if (!s.count("norm"))
+          ctx.err = "layer " + std::to_string(l) +
+                    ": the gdn block needs :norm (or an hc block)";
+        return std::unexpected(ctx.err);
+      }
+      if (!check_f32(ctx, s.at("conv"), WeightSlot::GdnConv, l,
                      uint64_t(gdn_conv) * (2 * key_dim + value_dim)) ||
           !check_f32(ctx, s.at("dt"), WeightSlot::GdnDt, l, gdn_hv) ||
           !check_f32(ctx, s.at("decay"), WeightSlot::GdnA, l, gdn_hv) ||
@@ -1105,12 +1330,59 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
       a.scale = score_scale * static_cast<double>(m.weights.rope_attn_scale);
       a.cache = l < caches ? l : caches - 1;
       a.owns_cache = l < caches;
+      // QSA indexer: all four weights together, or none.
+      if (at_form->slots.count("indexer-q")) {
+        if (!at_form->slots.count("indexer-k") ||
+            !at_form->slots.count("indexer-q-norm") ||
+            !at_form->slots.count("indexer-k-norm"))
+          return std::unexpected("layer " + std::to_string(l) +
+                                 ": indexer-q needs indexer-k, indexer-q-norm "
+                                 "and indexer-k-norm");
+        QsaIndexer ix;
+        ix.heads = static_cast<uint32_t>(cfg_int(ev, "indexer-heads"));
+        ix.key_length = static_cast<uint32_t>(cfg_int(ev, "indexer-key-length"));
+        ix.top_k = static_cast<uint32_t>(cfg_int(ev, "indexer-top-k"));
+        ix.pool = static_cast<uint32_t>(cfg_int(ev, "indexer-pool"));
+        ix.rotary_dims =
+            static_cast<uint32_t>(cfg_int(ev, "indexer-rotary-dims"));
+        if (ix.heads == 0 || ix.key_length == 0 || ix.top_k == 0 ||
+            ix.pool < 2 || ix.top_k % ix.pool != 0)
+          return std::unexpected("the indexer needs indexer-heads, "
+                                 "indexer-key-length, indexer-top-k and "
+                                 "indexer-pool >= 2 dividing indexer-top-k");
+        if (ix.rotary_dims == 0 || ix.rotary_dims > ix.key_length ||
+            ix.rotary_dims % 2 != 0)
+          return std::unexpected("indexer-rotary-dims must be an even value "
+                                 "in [2, indexer-key-length]");
+        const auto& s = at_form->slots;
+        if (!check_bf16(ctx, s.at("indexer-q"), WeightSlot::IndexerQProj, l,
+                        uint64_t(d) * ix.key_width()) ||
+            !check_bf16(ctx, s.at("indexer-k"), WeightSlot::IndexerKProj, l,
+                        uint64_t(d) * ix.key_length) ||
+            !check_f32(ctx, s.at("indexer-q-norm"), WeightSlot::IndexerQNorm, l,
+                       ix.key_length) ||
+            !check_f32(ctx, s.at("indexer-k-norm"), WeightSlot::IndexerKNorm, l,
+                       ix.key_length))
+          return std::unexpected(ctx.err);
+        a.indexer = ix;
+      } else if (at_form->slots.count("indexer-k") ||
+                 at_form->slots.count("indexer-q-norm") ||
+                 at_form->slots.count("indexer-k-norm")) {
+        return std::unexpected("layer " + std::to_string(l) +
+                               ": the indexer weights must be given together");
+      }
       block.mixer = a;
       block.post_mixer_norm = post_mixer_norm;
 
-      if (!check_f32(ctx, at_form->slots.at("norm"), WeightSlot::AttnNorm, l,
-                     d))
+      if (at_form->slots.count("norm")
+              ? !check_f32(ctx, at_form->slots.at("norm"), WeightSlot::AttnNorm,
+                           l, d)
+              : !hc_form) {
+        if (!at_form->slots.count("norm"))
+          ctx.err = "layer " + std::to_string(l) +
+                    ": the attention block needs :norm (or an hc block)";
         return std::unexpected(ctx.err);
+      }
       if (qk_norm) {
         if (!at_form->slots.count("q-norm") ||
             !at_form->slots.count("k-norm"))
@@ -1200,8 +1472,14 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
                        d))
           return std::unexpected(ctx.err);
       }
-      if (!check_f32(ctx, s.at("norm"), WeightSlot::FfnNorm, l, d))
+      if (s.count("norm")
+              ? !check_f32(ctx, s.at("norm"), WeightSlot::FfnNorm, l, d)
+              : !hc_form) {
+        if (!s.count("norm"))
+          ctx.err = "layer " + std::to_string(l) +
+                    ": the ffn-moe block needs :norm (or an hc block)";
         return std::unexpected(ctx.err);
+      }
       block.ffn = moe;
     } else {
       if (!check_form(*dense_form, l)) return std::unexpected(ctx.err);
@@ -1216,8 +1494,45 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
         return std::unexpected(ctx.err);
       dense.activation = activation;
       block.ffn = dense;
-      if (!check_f32(ctx, s.at("norm"), WeightSlot::FfnNorm, l, d))
+      if (s.count("norm")
+              ? !check_f32(ctx, s.at("norm"), WeightSlot::FfnNorm, l, d)
+              : !hc_form) {
+        if (!s.count("norm"))
+          ctx.err = "layer " + std::to_string(l) +
+                    ": the ffn-dense block needs :norm (or an hc block)";
         return std::unexpected(ctx.err);
+      }
+    }
+
+    // Hyper-connections and PLE apply to every block the forms name.
+    if (hc_form) {
+      HyperMixer hm, hf;
+      if (!build_hc(*hc_form, "attn", WeightSlot::HcAttnNorm,
+                    WeightSlot::HcAttnDown, WeightSlot::HcAttnInject,
+                    WeightSlot::HcAttnUp, l, hc_mult, true, hm) ||
+          !build_hc(*hc_form, "ffn", WeightSlot::HcFfnNorm,
+                    WeightSlot::HcFfnDown, WeightSlot::HcFfnInject,
+                    WeightSlot::HcFfnUp, l, hc_mult, true, hf))
+        return std::unexpected(ctx.err);
+      block.hc_mixer = hm;
+      block.hc_ffn = hf;
+    }
+    if (ple_flags[l]) {
+      if (!check_form(*ple_form, l)) return std::unexpected(ctx.err);
+      const auto& s = ple_form->slots;
+      if (!check_bf16(ctx, s.at("key"), WeightSlot::PleKey, l,
+                      uint64_t(d) * hc_dim) ||
+          !check_bf16(ctx, s.at("value"), WeightSlot::PleValue, l,
+                      uint64_t(d) * d) ||
+          !check_f32(ctx, s.at("norm-key"), WeightSlot::PleNormKey, l, hc_dim) ||
+          !check_f32(ctx, s.at("norm-query"), WeightSlot::PleNormQuery, l,
+                     hc_dim) ||
+          !check_f32(ctx, s.at("norm-conv"), WeightSlot::PleNormConv, l,
+                     hc_dim) ||
+          !check_f32(ctx, s.at("conv"), WeightSlot::PleConv1d, l,
+                     uint64_t(recipe.ple->conv_kernel) * hc_dim))
+        return std::unexpected(ctx.err);
+      block.ple = true;
     }
 
     block.post_ffn_norm = post_ffn_norm;
@@ -1246,6 +1561,29 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
   }
   const double softcap = cfg_float(ev, "final-logit-softcap");
   recipe.head.softcap = softcap > 0.0 ? softcap : 0.0;
+
+  // The head's hyper-connection mixer: the final reduction of the hc streams
+  // to one width-d vector (it carries the output norm, so the three weights
+  // are given together and there is no inject projection).
+  const auto& hs = head_form->slots;
+  if (hs.count("hc-norm") || hs.count("hc-down") || hs.count("hc-up")) {
+    if (!hs.count("hc-norm") || !hs.count("hc-down") || !hs.count("hc-up"))
+      return std::unexpected("the head hyper-connection needs hc-norm, hc-down "
+                             "and hc-up together");
+    if (!hc_form)
+      return std::unexpected("the head hyper-connection needs an hc block");
+    HyperMixer hm;
+    hm.streams = hc_mult;
+    hm.has_inject = false;
+    hm.norm = WeightSlot::HeadHcNorm;
+    if (!check_f32(ctx, hs.at("hc-norm"), WeightSlot::HeadHcNorm, 0, hc_dim) ||
+        !quant_projection(ctx, hs.at("hc-down"), WeightSlot::HeadHcDown, 0,
+                          hc_mult * d, hc_rank, &hm.down) ||
+        !quant_projection(ctx, hs.at("hc-up"), WeightSlot::HeadHcUp, 0, hc_rank,
+                          hc_mult * d, &hm.up))
+      return std::unexpected(ctx.err);
+    recipe.head_hc = hm;
+  }
 
   return recipe;
 }
@@ -1283,6 +1621,7 @@ std::string normalize_name(const std::string& s) {
 // models_def/qwen3.5-9b, a name the file's general.name need not carry.
 const char* def_dir_alias(std::string_view arch) {
   if (arch == "qwen35") return "qwen3.5-9b";
+  if (arch == "qwen4exp") return "qwen4-35b-a3b";
   return nullptr;
 }
 
@@ -1378,7 +1717,8 @@ std::expected<void, std::string> maybe_apply_llm_def(const gguf::Reader& r,
   std::string_view value;
   if (const char* env = std::getenv("SONICBOOM_MODEL_DEF"); env && *env)
     value = env;
-  else if (m.config.arch == ModelArch::Qwen35)
+  else if (m.config.arch == ModelArch::Qwen35 ||
+           m.config.arch == ModelArch::Qwen4Exp)
     value = "auto";
   else
     return {};

@@ -1139,6 +1139,211 @@ std::expected<Gemma4Config, std::string> load_qwen35_config(
   return c;
 }
 
+// Qwen4-35B-A3B (qwen4exp): 40 trunk blocks (a trailing MTP block is
+// declared in nextn_predict_layers and left unbound), a 4-stream
+// hyper-connection residual stream around every sub-layer, a 256-expert MoE
+// with a shared expert, gated DeltaNet on three blocks of every four and a
+// QSA-indexed full-attention block on the fourth, and a PLE (per-layer token
+// embedding) hash table read on the declared ple.layers blocks.
+std::expected<Gemma4Config, std::string> load_qwen4exp_config(
+    const gguf::Reader& r) {
+  Gemma4Config c;
+  c.arch = ModelArch::Qwen4Exp;
+
+  const auto block_count = read_u64(r, "qwen4exp.block_count");
+  const auto context_len = read_u64(r, "qwen4exp.context_length");
+  const auto embd_len = read_u64(r, "qwen4exp.embedding_length");
+  const auto ff_res = read_u64_or_arr(r, "qwen4exp.feed_forward_length");
+  const auto expert_ff_res =
+      read_u64_or_arr(r, "qwen4exp.expert_feed_forward_length");
+  const auto shared_ff =
+      read_u64(r, "qwen4exp.expert_shared_feed_forward_length");
+  const auto expert_count = read_u64(r, "qwen4exp.expert_count");
+  const auto expert_used = read_u64(r, "qwen4exp.expert_used_count");
+  const auto weights_scale = read_f64(r, "qwen4exp.expert_weights_scale");
+  const auto head_count = read_u64(r, "qwen4exp.attention.head_count");
+  const auto head_count_kv = read_u64(r, "qwen4exp.attention.head_count_kv");
+  const auto key_len = read_u64(r, "qwen4exp.attention.key_length");
+  const auto value_len = read_u64(r, "qwen4exp.attention.value_length");
+  const auto rms_eps = read_f64(r, "qwen4exp.attention.layer_norm_rms_epsilon");
+  const auto freq_base = read_f64(r, "qwen4exp.rope.freq_base");
+  const auto rope_dims = read_u64(r, "qwen4exp.rope.dimension_count");
+  const auto rope_sections = read_u64_array(r, "qwen4exp.rope.dimension_sections");
+  const auto interval = read_u64(r, "qwen4exp.full_attention_interval");
+  const auto recurrent =
+      read_flag_array(r, "qwen4exp.attention.recurrent_layers");
+  const auto compress = read_u64_array(r, "qwen4exp.attention.compress_ratios");
+  const auto idx_heads = read_u64(r, "qwen4exp.attention.indexer.head_count");
+  const auto idx_key_len = read_u64(r, "qwen4exp.attention.indexer.key_length");
+  const auto idx_top_k = read_u64(r, "qwen4exp.attention.indexer.top_k");
+  const auto ssm_conv = read_u64(r, "qwen4exp.ssm.conv_kernel");
+  const auto ssm_inner = read_u64(r, "qwen4exp.ssm.inner_size");
+  const auto ssm_state = read_u64(r, "qwen4exp.ssm.state_size");
+  const auto ssm_dt = read_u64(r, "qwen4exp.ssm.time_step_rank");
+  const auto ssm_group = read_u64(r, "qwen4exp.ssm.group_count");
+  const auto hc_count = read_u64(r, "qwen4exp.hyper_connection.count");
+  const auto hc_rank = read_u64(r, "qwen4exp.hyper_connection.low_rank");
+  const auto ple_dim =
+      read_u64(r, "qwen4exp.embedding_length_per_layer_input");
+  const auto ple_ngram = read_u64(r, "qwen4exp.ple.ngram_size");
+  const auto ple_heads = read_u64(r, "qwen4exp.ple.heads_per_ngram");
+  const auto ple_conv = read_u64(r, "qwen4exp.ple.conv_kernel");
+  const auto ple_eos = read_u64(r, "qwen4exp.ple.eos_token_id");
+  const auto ple_image = read_u64(r, "qwen4exp.ple.image_token_id");
+  const auto ple_layers = read_u64_array(r, "qwen4exp.ple.layers");
+  const auto ple_mult = read_u64_array(r, "qwen4exp.ple.layer_multipliers");
+  const auto ple_offsets = read_u64_array(r, "qwen4exp.ple.head_offsets");
+  const auto ple_vocab = read_u64_array(r, "qwen4exp.ple.head_vocab_sizes");
+  const auto nextn = read_u64(r, "qwen4exp.nextn_predict_layers");
+
+  auto invalid = [](const char* what) {
+    return std::unexpected(std::string("missing/invalid metadata: ") + what);
+  };
+  if (!ff_res)
+    return std::unexpected(std::string("invalid metadata: ") + ff_res.error());
+  if (!expert_ff_res)
+    return std::unexpected(std::string("invalid metadata: ") +
+                           expert_ff_res.error());
+  const std::optional<uint64_t> ff_len = *ff_res;
+  const std::optional<uint64_t> expert_ff = *expert_ff_res;
+  if (!block_count || *block_count == 0) return invalid("qwen4exp.block_count");
+  if (!context_len || *context_len == 0) return invalid("qwen4exp.context_length");
+  if (!embd_len || *embd_len == 0) return invalid("qwen4exp.embedding_length");
+  if (!head_count || *head_count == 0)
+    return invalid("qwen4exp.attention.head_count");
+  if (!head_count_kv || *head_count_kv == 0)
+    return invalid("qwen4exp.attention.head_count_kv");
+  if (!key_len || *key_len == 0) return invalid("qwen4exp.attention.key_length");
+  if (!value_len || *value_len != *key_len)
+    return invalid("qwen4exp.attention.value_length (must equal key_length)");
+  if (!rms_eps || *rms_eps < 0.0)
+    return invalid("qwen4exp.attention.layer_norm_rms_epsilon");
+  if (!freq_base || *freq_base <= 0.0) return invalid("qwen4exp.rope.freq_base");
+  if (!expert_count || *expert_count == 0) return invalid("qwen4exp.expert_count");
+  if (!expert_used || *expert_used == 0 || *expert_used > *expert_count)
+    return invalid("qwen4exp.expert_used_count");
+  if (!rope_sections || rope_sections->size() != 4)
+    return invalid("qwen4exp.rope.dimension_sections (4 sections)");
+  if (!ssm_conv || *ssm_conv == 0) return invalid("qwen4exp.ssm.conv_kernel");
+  if (!ssm_inner || *ssm_inner == 0) return invalid("qwen4exp.ssm.inner_size");
+  if (!ssm_state || *ssm_state == 0) return invalid("qwen4exp.ssm.state_size");
+  if (!ssm_dt || *ssm_dt == 0) return invalid("qwen4exp.ssm.time_step_rank");
+  if (!ssm_group || *ssm_group == 0) return invalid("qwen4exp.ssm.group_count");
+  if (!hc_count || *hc_count == 0)
+    return invalid("qwen4exp.hyper_connection.count");
+  if (!hc_rank || *hc_rank == 0)
+    return invalid("qwen4exp.hyper_connection.low_rank");
+  if (!ple_dim || *ple_dim == 0) return invalid("qwen4exp.embedding_length_per_layer_input");
+  if (!ple_ngram || *ple_ngram < 2) return invalid("qwen4exp.ple.ngram_size");
+  if (!ple_heads || *ple_heads == 0) return invalid("qwen4exp.ple.heads_per_ngram");
+  if (!ple_conv || *ple_conv == 0) return invalid("qwen4exp.ple.conv_kernel");
+  if (!ple_eos) return invalid("qwen4exp.ple.eos_token_id");
+  if (!ple_layers) return invalid("qwen4exp.ple.layers");
+  if (!ple_mult || ple_mult->size() < *ple_ngram - 1)
+    return invalid("qwen4exp.ple.layer_multipliers");
+  if (!ple_offsets || !ple_vocab ||
+      ple_offsets->size() != (*ple_ngram - 1) * *ple_heads ||
+      ple_vocab->size() != ple_offsets->size())
+    return invalid("qwen4exp.ple.head_offsets/head_vocab_sizes");
+
+  c.block_count = uint32_t(*block_count);
+  c.context_length = *context_len;
+  c.embedding_length = uint32_t(*embd_len);
+  c.head_count = uint32_t(*head_count);
+  c.head_count_kv = uint32_t(*head_count_kv);
+  c.head_dim_global = uint32_t(*key_len);
+  c.head_dim_swa = 0;
+  c.per_layer_input = 0;
+  c.sliding_window = 0;
+  c.rms_epsilon = float(*rms_eps);
+  c.final_logit_softcapping = 0.0f;
+  c.rope_base = float(*freq_base);
+  c.rope_base_swa = 0.0f;
+  c.shared_kv_layers = 0;
+  c.sliding_window_pattern.clear();
+  c.n_expert = uint32_t(*expert_count);
+  c.n_expert_used = uint32_t(*expert_used);
+  if (expert_ff) c.expert_ff = uint32_t(*expert_ff);
+  else if (ff_len && *ff_len % c.n_expert_used == 0)
+    c.expert_ff = uint32_t(*ff_len / c.n_expert_used);
+  if (c.expert_ff == 0) return invalid("qwen4exp.expert_feed_forward_length");
+  c.shared_expert_ff = shared_ff ? uint32_t(*shared_ff) : 0;
+  if (c.shared_expert_ff == 0)
+    return invalid("qwen4exp.expert_shared_feed_forward_length");
+  c.feed_forward_length =
+      ff_len ? uint32_t(*ff_len) : c.expert_ff;
+  c.expert_weights_scale = weights_scale ? float(*weights_scale) : 1.0f;
+  c.full_attention_interval = interval ? uint32_t(*interval) : 4;
+  if (c.full_attention_interval == 0)
+    return invalid("qwen4exp.full_attention_interval");
+  c.ssm_conv_kernel = uint32_t(*ssm_conv);
+  c.ssm_inner_size = uint32_t(*ssm_inner);
+  c.ssm_state_size = uint32_t(*ssm_state);
+  c.ssm_time_step_rank = uint32_t(*ssm_dt);
+  c.ssm_group_count = uint32_t(*ssm_group);
+  c.n_layer_nextn = nextn ? uint32_t(*nextn) : 0;
+  if (c.n_layer_nextn >= c.block_count)
+    return invalid("qwen4exp.nextn_predict_layers (covers the whole trunk)");
+  c.block_count -= c.n_layer_nextn;
+  c.rope_dimension_count = rope_dims ? uint32_t(*rope_dims) : 0;
+  if (c.rope_dimension_count > c.head_dim_global)
+    return invalid("qwen4exp.rope.dimension_count (exceeds head_dim)");
+  for (uint64_t v : *rope_sections)
+    c.rope_dimension_sections.push_back(uint32_t(v));
+
+  if (recurrent) {
+    if (recurrent->size() < c.block_count)
+      return invalid("qwen4exp.attention.recurrent_layers (too short)");
+    c.recurrent_layers.assign(recurrent->begin(),
+                              recurrent->begin() + c.block_count);
+  } else {
+    c.recurrent_layers.resize(c.block_count);
+    for (uint32_t i = 0; i < c.block_count; ++i)
+      c.recurrent_layers[i] = (i + 1) % c.full_attention_interval != 0;
+  }
+  if (compress) {
+    if (compress->size() < c.block_count)
+      return invalid("qwen4exp.attention.compress_ratios (too short)");
+    for (uint32_t i = 0; i < c.block_count; ++i)
+      c.compress_ratios.push_back(uint32_t((*compress)[i]));
+  } else {
+    c.compress_ratios.resize(c.block_count, 0);
+  }
+  if (!idx_heads || !idx_key_len || !idx_top_k)
+    return invalid("qwen4exp.attention.indexer.*");
+  c.indexer_head_count = uint32_t(*idx_heads);
+  c.indexer_key_length = uint32_t(*idx_key_len);
+  c.indexer_top_k = uint32_t(*idx_top_k);
+
+  c.hc_mult = uint32_t(*hc_count);
+  c.hc_low_rank = uint32_t(*hc_rank);
+  c.ple_head_dim = uint32_t(*ple_dim);
+  c.ple_ngram_size = uint32_t(*ple_ngram);
+  c.ple_heads_per_ngram = uint32_t(*ple_heads);
+  c.ple_conv_kernel = uint32_t(*ple_conv);
+  c.ple_eos_token_id = *ple_eos;
+  c.ple_image_token_id = ple_image.value_or(0);
+  c.ple_layers.assign(c.block_count, false);
+  for (uint64_t il : *ple_layers)
+    if (il < c.block_count) c.ple_layers[il] = true;
+  c.ple_layer_multipliers = *ple_mult;
+  c.ple_head_offsets = *ple_offsets;
+  c.ple_head_vocab_sizes = *ple_vocab;
+
+  // token_embd.shape[1] defines vocab_size (shared with the weight binder).
+  {
+    const gguf::TensorInfo* t = r.tensor("token_embd.weight");
+    if (!t || t->dims.size() != 2 || t->dims[0] != c.embedding_length ||
+        t->dims[1] == 0) {
+      return std::unexpected(std::string("token_embd.weight absent or malformed"));
+    }
+    c.vocab_size = t->dims[1];
+  }
+
+  if (!c.valid()) return std::unexpected(std::string("inconsistent config"));
+  return c;
+}
+
 std::expected<ModelArch, std::string> detect_arch(const gguf::Reader& r) {
   const auto a = read_string(r, "general.architecture");
   if (!a) return std::unexpected(std::string("missing general.architecture"));
@@ -1146,6 +1351,7 @@ std::expected<ModelArch, std::string> detect_arch(const gguf::Reader& r) {
   if (*a == "qwen2") return ModelArch::Qwen2;
   if (*a == "qwen35moe") return ModelArch::Qwen35Moe;
   if (*a == "qwen35") return ModelArch::Qwen35;
+  if (*a == "qwen4exp") return ModelArch::Qwen4Exp;
   return std::unexpected("unknown architecture: " + std::string(*a));
 }
 
@@ -1157,6 +1363,7 @@ std::expected<Gemma4Config, std::string> load_config(const gguf::Reader& r) {
     case ModelArch::Qwen2:  return load_qwen2_config(r);
     case ModelArch::Qwen35Moe: return load_qwen35moe_config(r);
     case ModelArch::Qwen35: return load_qwen35_config(r);
+    case ModelArch::Qwen4Exp: return load_qwen4exp_config(r);
   }
   return std::unexpected(std::string("unknown architecture"));
 }
@@ -1564,6 +1771,246 @@ std::expected<Gemma4Model, std::string> load_qwen35(const gguf::Reader& r) {
   return m;
 }
 
+// Qwen4-35B-A3B weight binding. The hyper-connection mixers, the QSA indexer,
+// the gated-DeltaNet and MoE projections are bound per trunk block; the PLE
+// projections bind on the blocks ple.layers names, and the PLE hash table is
+// borrowed from the host mapping as a file-backed view (never uploaded whole).
+// The fused tensors the file stores (attn_qkv_gate, ssm_beta_alpha,
+// hc_*_down_inject) are bound whole and row-sliced into their roles. The MTP
+// tail block's tensors are left unbound.
+std::expected<Gemma4Model, std::string> load_qwen4exp(const gguf::Reader& r) {
+  Gemma4Model m;
+
+  auto cfg = load_qwen4exp_config(r);
+  if (!cfg) return std::unexpected(std::move(cfg.error()));
+  m.config = std::move(*cfg);
+
+  Gemma4Config& c = m.config;
+  Gemma4Weights& w = m.weights;
+  const uint32_t d = c.embedding_length;
+  const uint64_t vocab = c.vocab_size;
+  const uint32_t hc = c.hc_mult;
+  const uint32_t rank = c.hc_low_rank;
+  const uint64_t hc_dim = uint64_t(hc) * d;
+
+  std::string errs;
+  std::map<uint32_t,uint64_t> converted;
+  if (auto q = bind_quant(r, "token_embd.weight", {}, {d, vocab}, errs,
+                          m.owned_quant_buffers, converted))
+    w.token_embd = *q;
+  if (auto q = bind_quant(r, "output.weight", {}, {d, vocab}, errs,
+                          m.owned_quant_buffers, converted))
+    w.output = *q;
+  if (auto s = bind_f32(r, "output_hc_norm.weight", hc_dim, errs))
+    w.head_hc_norm = *s;
+  if (auto q = bind_quant(r, "output_hc_down.weight", {}, {hc_dim, rank}, errs,
+                          m.owned_quant_buffers, converted))
+    w.head_hc_down = *q;
+  if (auto q = bind_quant(r, "output_hc_up.weight", {}, {rank, hc_dim}, errs,
+                          m.owned_quant_buffers, converted))
+    w.head_hc_up = *q;
+
+  // The PLE hash table: borrowed from the host mapping, recorded with its
+  // shard's owning extent and file_backed flag. Only 16 rows are read per
+  // token; the table is never uploaded to a device.
+  {
+    const gguf::TensorInfo* t = r.tensor("per_layer_token_embd.weight");
+    if (!t || t->dims.size() != 2 || t->dims[0] != c.ple_head_dim ||
+        t->dims[1] == 0) {
+      errs += "per_layer_token_embd.weight absent or malformed\n";
+    } else if (auto data = r.tensor_data(*t)) {
+      auto qt = quant::quantized_tensor_from_gguf(t->type, t->dims, *data);
+      if (!qt || !qt->valid()) {
+        errs += "per_layer_token_embd.weight is not a valid quantized table\n";
+      } else {
+        const std::span<const std::byte> storage = r.storage(*t);
+        quant::QuantizedTensor view(qt->type(), t->dims, *data,
+                                    storage.data(), storage.size());
+        view.set_file_backed(r.is_mapped());
+        w.ple_table = std::move(view);
+      }
+    } else {
+      errs += "per_layer_token_embd.weight data unresolvable\n";
+    }
+  }
+
+  // Gated DeltaNet geometry (validated for the recurrent layers).
+  const uint64_t key_dim = uint64_t(c.ssm_state_size) * c.ssm_group_count;
+  const uint64_t value_dim = uint64_t(c.ssm_state_size) * c.ssm_time_step_rank;
+  const uint64_t conv_dim = key_dim * 2 + value_dim;
+  if (c.ssm_time_step_rank % c.ssm_group_count != 0)
+    errs += "gated delta net: ssm_time_step_rank is not a multiple of "
+            "ssm_group_count\n";
+  if (value_dim != uint64_t(c.ssm_inner_size))
+    errs += "gated delta net: ssm_state_size * ssm_time_step_rank does not "
+            "equal ssm_inner_size\n";
+  if (c.ssm_state_size % 32 != 0)
+    errs += "gated delta net: ssm_state_size is not a multiple of 32\n";
+
+  auto bind_hc = [&](const std::string& p, const char* name,
+                     std::span<const float>& norm,
+                     quant::QuantizedTensor& down,
+                     quant::QuantizedTensor& inject,
+                     quant::QuantizedTensor& up) {
+    if (auto s = bind_f32(r, p + name + "_norm.weight", hc_dim, errs))
+      norm = *s;
+    // The file fuses the down and inject projections into one tensor
+    // [hc*width, low_rank + hc]: rows 0..low_rank-1 are down, the rest inject.
+    const std::string di = p + name + "_down_inject.weight";
+    if (auto q = bind_quant(r, di, {}, {hc_dim, rank + hc}, errs,
+                            m.owned_quant_buffers, converted)) {
+      down = quant_row_slice(*q, 0, rank);
+      inject = quant_row_slice(*q, rank, hc);
+      if (down.numel() == 0 || inject.numel() == 0)
+        errs += "cannot slice " + di + "\n";
+    }
+    if (auto q = bind_quant(r, p + name + "_up.weight", {}, {rank, hc_dim},
+                            errs, m.owned_quant_buffers, converted))
+      up = *q;
+  };
+
+  w.blocks.clear();
+  w.blocks.reserve(c.block_count);
+  for (uint32_t l = 0; l < c.block_count; ++l) {
+    const LayerConfig lc = c.layer_config(l);
+    const uint64_t head_width = uint64_t(lc.n_heads_q) * lc.head_dim;
+    const uint64_t q_width = 2 * head_width;
+    const uint64_t kv_width = uint64_t(lc.n_heads_kv) * lc.head_dim;
+
+    const std::string p = "blk." + std::to_string(l) + ".";
+    BlockWeights bw;
+    bind_hc(p, "hc_attn", bw.hc_attn_norm, bw.hc_attn_down, bw.hc_attn_inject,
+            bw.hc_attn_up);
+    bind_hc(p, "hc_ffn", bw.hc_ffn_norm, bw.hc_ffn_down, bw.hc_ffn_inject,
+            bw.hc_ffn_up);
+
+    const bool recurrent = l < c.recurrent_layers.size() &&
+                           c.recurrent_layers[l];
+    if (recurrent) {
+      // The QKV+gate projections are fused in one tensor: the leading
+      // `channels` rows are qkv, the remaining value_dim rows the output gate.
+      const std::string qg = p + "attn_qkv_gate.weight";
+      if (auto q = bind_quant(r, qg, {}, {d, conv_dim + value_dim}, errs,
+                              m.owned_quant_buffers, converted)) {
+        bw.gdn_qkv = quant_row_slice(*q, 0, conv_dim);
+        bw.gdn_gate = quant_row_slice(*q, conv_dim, value_dim);
+        if (bw.gdn_qkv.numel() == 0 || bw.gdn_gate.numel() == 0)
+          errs += "cannot slice " + qg + "\n";
+      }
+      // Beta and alpha likewise share one [width, 2*dt_rank] tensor: rows
+      // 0..dt_rank-1 are beta, the rest alpha.
+      const std::string ba = p + "ssm_beta_alpha.weight";
+      if (auto q = bind_quant(r, ba, {}, {d, 2 * c.ssm_time_step_rank}, errs,
+                              m.owned_quant_buffers, converted)) {
+        bw.gdn_beta = quant_row_slice(*q, 0, c.ssm_time_step_rank);
+        bw.gdn_alpha = quant_row_slice(*q, c.ssm_time_step_rank,
+                                       c.ssm_time_step_rank);
+        if (bw.gdn_beta.numel() == 0 || bw.gdn_alpha.numel() == 0)
+          errs += "cannot slice " + ba + "\n";
+      }
+      bind_quant_or_f32(r, p + "ssm_out.weight", {value_dim, d}, bw.gdn_out,
+                        bw.gdn_out_f32, errs, m.owned_quant_buffers, converted);
+      if (auto s = bind_f32_2d(r, p + "ssm_conv1d.weight",
+                               {c.ssm_conv_kernel, conv_dim}, errs))
+        bw.gdn_conv = *s;
+      if (auto s = bind_f32(r, p + "ssm_dt.bias", c.ssm_time_step_rank, errs))
+        bw.gdn_dt = *s;
+      if (auto s = bind_f32(r, p + "ssm_a", c.ssm_time_step_rank, errs))
+        bw.gdn_a = *s;
+      if (auto s = bind_f32(r, p + "ssm_norm.weight", c.ssm_state_size, errs))
+        bw.gdn_norm = *s;
+    } else {
+      if (auto q = bind_quant(r, p + "attn_q.weight", {}, {d, q_width}, errs,
+                              m.owned_quant_buffers, converted))
+        bw.attn_q = *q;
+      if (auto q = bind_quant(r, p + "attn_k.weight", {}, {d, kv_width}, errs,
+                              m.owned_quant_buffers, converted))
+        bw.attn_k = *q;
+      if (auto q = bind_quant(r, p + "attn_v.weight", {}, {d, kv_width}, errs,
+                              m.owned_quant_buffers, converted))
+        bw.attn_v = *q;
+      if (auto q = bind_quant(r, p + "attn_output.weight", {},
+                              {head_width, d}, errs, m.owned_quant_buffers,
+                              converted))
+        bw.attn_output = *q;
+      if (auto s = bind_f32(r, p + "attn_q_norm.weight", lc.head_dim, errs))
+        bw.attn_q_norm = *s;
+      if (auto s = bind_f32(r, p + "attn_k_norm.weight", lc.head_dim, errs))
+        bw.attn_k_norm = *s;
+      // QSA indexer: bf16 projections, f32 per-head norms.
+      const uint64_t iq_out = uint64_t(c.indexer_head_count) * c.indexer_key_length;
+      if (auto s = bind_bf16(r, p + "indexer.q_proj.weight",
+                             {d, iq_out}, uint64_t(d) * iq_out, errs))
+        bw.indexer_q_proj = *s;
+      if (auto s = bind_bf16(r, p + "indexer.k_proj.weight",
+                             {d, c.indexer_key_length},
+                             uint64_t(d) * c.indexer_key_length, errs))
+        bw.indexer_k_proj = *s;
+      if (auto s = bind_f32(r, p + "indexer.q_norm.weight",
+                            c.indexer_key_length, errs))
+        bw.indexer_q_norm = *s;
+      if (auto s = bind_f32(r, p + "indexer.k_norm.weight",
+                            c.indexer_key_length, errs))
+        bw.indexer_k_norm = *s;
+    }
+
+    if (c.ple_layers[l]) {
+      if (auto s = bind_bf16(r, p + "ple_key.weight", {d, hc_dim},
+                             uint64_t(d) * hc_dim, errs))
+        bw.ple_key = *s;
+      if (auto s = bind_bf16(r, p + "ple_value.weight", {d, d},
+                             uint64_t(d) * d, errs))
+        bw.ple_value = *s;
+      if (auto s = bind_f32(r, p + "ple_norm_key.weight", hc_dim, errs))
+        bw.ple_norm_key = *s;
+      if (auto s = bind_f32(r, p + "ple_norm_query.weight", hc_dim, errs))
+        bw.ple_norm_query = *s;
+      if (auto s = bind_f32(r, p + "ple_norm_conv.weight", hc_dim, errs))
+        bw.ple_norm_conv = *s;
+      // The conv taps are stored F16; widen once at load.
+      if (auto s = bind_f32_2d_any(r, p + "ple_conv1d.weight",
+                                   {c.ple_conv_kernel, hc_dim}, errs,
+                                   m.owned_f32_buffers))
+        bw.ple_conv1d = *s;
+    }
+
+    // Router and shared expert gate are f32 in this architecture.
+    if (auto s = bind_f32_2d(r, p + "ffn_gate_inp.weight", {d, c.n_expert},
+                             errs))
+      bw.expert_router_f32 = *s;
+    bw.expert_gate = bind_experts(r, p + "ffn_gate_exps.weight",
+                                  {d, c.expert_ff}, c.n_expert, errs);
+    bw.expert_up = bind_experts(r, p + "ffn_up_exps.weight",
+                                {d, c.expert_ff}, c.n_expert, errs);
+    bw.expert_down = bind_experts(r, p + "ffn_down_exps.weight",
+                                  {c.expert_ff, d}, c.n_expert, errs);
+    if (auto q = bind_quant(r, p + "ffn_gate_shexp.weight", {},
+                            {d, c.shared_expert_ff}, errs,
+                            m.owned_quant_buffers, converted))
+      bw.shared_gate = *q;
+    if (auto q = bind_quant(r, p + "ffn_up_shexp.weight", {},
+                            {d, c.shared_expert_ff}, errs,
+                            m.owned_quant_buffers, converted))
+      bw.shared_up = *q;
+    if (auto q = bind_quant(r, p + "ffn_down_shexp.weight", {},
+                            {c.shared_expert_ff, d}, errs,
+                            m.owned_quant_buffers, converted))
+      bw.shared_down = *q;
+    if (auto s = bind_f32(r, p + "ffn_gate_inp_shexp.weight", d, errs))
+      bw.shared_gate_in = *s;
+
+    w.blocks.push_back(bw);
+  }
+
+  if (!errs.empty()) return std::unexpected(std::move(errs));
+
+  m.plan.clear();
+  m.plan.reserve(c.block_count);
+  for (uint32_t l = 0; l < c.block_count; ++l) m.plan.push_back(c.layer_config(l));
+
+  return m;
+}
+
 static std::expected<Gemma4Model, std::string> load_gemma4_arch(
     const gguf::Reader& r) {
   Gemma4Model m;
@@ -1581,6 +2028,7 @@ static std::expected<Gemma4Model, std::string> load_gemma4_arch(
   }
   if (*arch == ModelArch::Qwen35Moe) return load_qwen35moe(r);
   if (*arch == ModelArch::Qwen35) return load_qwen35(r);
+  if (*arch == ModelArch::Qwen4Exp) return load_qwen4exp(r);
 
   auto cfg = load_gemma4_config(r);
   if (!cfg) return std::unexpected(std::move(cfg.error()));

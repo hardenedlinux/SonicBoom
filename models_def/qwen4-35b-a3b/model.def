@@ -1,0 +1,131 @@
+; Qwen4-35B-A3B (general.architecture = qwen4exp) as a model definition.
+;
+; The document form and every key below are specified in
+; docs/model-definitions.md, "LLM model definitions". The loader selects this
+; definition automatically for `qwen4exp` files (`SONICBOOM_MODEL_DEF=auto` and
+; the unset default).
+;
+; The architecture is a hybrid stack of 40 trunk blocks (the file's block 40 is
+; the multi-token-prediction head, nextn_predict_layers = 1, not executed):
+; every fourth block is full attention with a QSA indexer, the others are a
+; gated DeltaNet. Every block is wrapped in hyper-connections (four parallel
+; residual streams mixed through a low-rank gate) and ends in a mixture of
+; experts with a shared expert. Block 1 additionally runs the per-layer token
+; embedding (PLE): a hashed N-gram lookup in the model-level table
+; `per_layer_token_embd.weight`, which the engine keeps in its host mapping and
+; never uploads whole.
+
+(llm-model
+  :version "1"
+  :name "qwen4-35b-a3b"
+
+  :config
+  ((width                (meta "qwen4exp.embedding_length"))
+   (vocab                (tensor-dim "token_embd.weight" 1))
+   (context-length       (meta "qwen4exp.context_length"))
+   ; Trunk blocks only (block_count is 41 including the MTP head).
+   (block-count          40)
+   (heads-q              (meta "qwen4exp.attention.head_count"))
+   (heads-kv             (meta "qwen4exp.attention.head_count_kv"))
+   (head-dim             (meta "qwen4exp.attention.key_length"))
+   (rotary-dims          (meta "qwen4exp.rope.dimension_count"))
+   (qk-norm              #t)
+   (output-gate          #t)
+   (activation           silu)
+   ; 1/sqrt(head_dim).
+   (score-scale          (inv-sqrt head-dim))
+   ; Gated DeltaNet geometry (ssm.* metadata); the output gate is sigmoid here,
+   ; not Qwen3.6's silu.
+   (gdn-heads-k          (meta "qwen4exp.ssm.group_count"))
+   (gdn-heads-v          (meta "qwen4exp.ssm.time_step_rank"))
+   (gdn-head-dim         (meta "qwen4exp.ssm.state_size"))
+   (gdn-conv-kernel      (meta "qwen4exp.ssm.conv_kernel"))
+   (gdn-output-gate      sigmoid)
+   ; Mixture of experts.
+   (experts              (meta "qwen4exp.expert_count"))
+   (experts-used         (meta "qwen4exp.expert_used_count"))
+   (expert-ff            (meta "qwen4exp.expert_feed_forward_length"))
+   (shared-expert-ff     (meta "qwen4exp.expert_shared_feed_forward_length"))
+   (expert-weight-scale  (meta "qwen4exp.expert_weights_scale" 1.0))
+   ; Hyper-connections: four residual streams mixed through a rank-256 gate.
+   (hc-mult              (meta "qwen4exp.hyper_connection.count"))
+   (hc-low-rank          (meta "qwen4exp.hyper_connection.low_rank"))
+   ; Per-layer token embedding (PLE): 16 hashed heads of 128 values, N-gram
+   ; order 3, a 4-tap dilated convolution along time.
+   (ple-head-dim         (meta "qwen4exp.embedding_length_per_layer_input"))
+   (ple-ngram            (meta "qwen4exp.ple.ngram_size"))
+   (ple-heads-per-ngram  (meta "qwen4exp.ple.heads_per_ngram"))
+   (ple-conv-kernel      (meta "qwen4exp.ple.conv_kernel"))
+   (ple-eos-token        (meta "qwen4exp.ple.eos_token_id"))
+   (ple-layer-multipliers (meta "qwen4exp.ple.layer_multipliers"))
+   (ple-head-offsets      (meta "qwen4exp.ple.head_offsets"))
+   (ple-head-vocab-sizes  (meta "qwen4exp.ple.head_vocab_sizes"))
+   ; QSA indexer on the full-attention blocks: 4 query heads of 128, pooling
+   ; every 4 cached keys (attention.compress_ratios) and keeping the top 2048
+   ; cells' worth of pooled blocks.
+   (indexer-heads        (meta "qwen4exp.attention.indexer.head_count"))
+   (indexer-key-length   (meta "qwen4exp.attention.indexer.key_length"))
+   (indexer-top-k        (meta "qwen4exp.attention.indexer.top_k"))
+   (indexer-pool         4)
+   (indexer-rotary-dims  (meta "qwen4exp.rope.dimension_count")))
+
+  ; The explicit recurrent_layers array gives the 30 DeltaNet / 10 attention
+  ; schedule; full_attention_interval is the fallback. Block 1 runs PLE.
+  :schedule
+  ((interval           (meta "qwen4exp.full_attention_interval"))
+   (recurrent-layers   (meta "qwen4exp.attention.recurrent_layers"))
+   (ple-layers         (1)))
+
+  :blocks
+  ((hc
+    :attn-norm   hc-attn-norm
+    :attn-down   hc-attn-down
+    :attn-inject hc-attn-inject
+    :attn-up     hc-attn-up
+    :ffn-norm    hc-ffn-norm
+    :ffn-down    hc-ffn-down
+    :ffn-inject  hc-ffn-inject
+    :ffn-up      hc-ffn-up)
+   (gdn
+    :qkv        gdn-qkv
+    :gate       gdn-gate
+    :beta       gdn-beta
+    :alpha      gdn-alpha
+    :out        gdn-out
+    :conv       gdn-conv
+    :dt         gdn-dt
+    :decay      gdn-a
+    :state-norm gdn-norm)
+   (attention
+    :q              attn-q
+    :k              attn-k
+    :v              attn-v
+    :out            attn-output
+    :q-norm         attn-q-norm
+    :k-norm         attn-k-norm
+    :indexer-q      indexer-q
+    :indexer-k      indexer-k
+    :indexer-q-norm indexer-q-norm
+    :indexer-k-norm indexer-k-norm)
+   (ple
+    :key        ple-key
+    :value      ple-value
+    :norm-key   ple-norm-key
+    :norm-query ple-norm-query
+    :norm-conv  ple-norm-conv
+    :conv       ple-conv
+    :table      ple-table)
+   (ffn-moe
+    :router         expert-router
+    :gate           expert-gate
+    :up             expert-up
+    :down           expert-down
+    :shared-gate    shared-gate
+    :shared-up      shared-up
+    :shared-down    shared-down
+    :shared-gate-in shared-gate-in)
+   (head
+    :weight  output
+    :hc-norm head-hc-norm
+    :hc-down head-hc-down
+    :hc-up   head-hc-up)))
