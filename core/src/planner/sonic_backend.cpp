@@ -28,6 +28,7 @@
 #include <sonicboom/nn/norm.h>
 #include <sonicboom/nn/rope.h>
 #include <sonicboom/nn/sampling.h>
+#include <sonicboom/quant/dequant.h>
 #include <sonicboom/quant/quantized_matmul.h>
 
 #include "async_prefetch.h"
@@ -42,6 +43,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -740,6 +742,594 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
       if (!r)
         return std::unexpected(fail(r.error()));
       ok = true;
+      break;
+    }
+    case OpKind::HcInit: {
+      // Expand the embedding into the hyper-connection residual streams,
+      // stream-major within each row.
+      int64_t dim_i = 0, streams_i = 0;
+      if (!attr_i(*node, "dim", dim_i) || !attr_i(*node, "streams", streams_i) ||
+          dim_i <= 0 || streams_i <= 0) {
+        ok = false;
+        break;
+      }
+      const uint64_t dim = uint64_t(dim_i), streams = uint64_t(streams_i);
+      const std::span<const float> x = f32(inputs[0]);
+      std::span<float> o = f32_mut(out);
+      if (x.empty() || x.size() % dim != 0) {
+        ok = false;
+        break;
+      }
+      const uint64_t rows = x.size() / dim;
+      if (o.size() != rows * streams * dim) {
+        ok = false;
+        break;
+      }
+      for (uint64_t r = 0; r < rows; ++r)
+        for (uint64_t s = 0; s < streams; ++s)
+          std::copy_n(x.begin() + r * dim, dim,
+                      o.begin() + (r * streams + s) * dim);
+      break;
+    }
+    case OpKind::HcMix: {
+      // The hyper-connection mixer: grouped RMSNorm over the streams, the
+      // low-rank gate and the stream mean. A mixer with an injection also
+      // emits the [rows, streams] scatter logits as its second result.
+      int64_t dim_i = 0, streams_i = 0, rank_i = 0, has_inject = 0;
+      int64_t slot_down_i = 0, slot_up_i = 0, slot_inject_i = 0;
+      if (!attr_i(*node, "dim", dim_i) || !attr_i(*node, "streams", streams_i) ||
+          !attr_i(*node, "rank", rank_i) ||
+          !attr_i(*node, "slot_down", slot_down_i) ||
+          !attr_i(*node, "slot_up", slot_up_i) ||
+          !attr_i(*node, "has_inject", has_inject) || dim_i <= 0 ||
+          streams_i <= 0 || rank_i <= 0) {
+        ok = false;
+        break;
+      }
+      const uint64_t dim = uint64_t(dim_i), streams = uint64_t(streams_i);
+      const uint64_t rank = uint64_t(rank_i), hc_dim = streams * dim;
+      const uint64_t rows = row_count();
+      const std::span<const float> x = f32(inputs[0]);
+      std::span<float> o = f32_mut(out);
+      if (x.size() != rows * hc_dim || o.size() != rows * dim) {
+        ok = false;
+        break;
+      }
+      const std::span<const float> norm = fweight(slot);
+      if (norm.size() < hc_dim) {
+        ok = false;
+        break;
+      }
+      const quant::QuantizedTensor& down =
+          qweight(static_cast<model::WeightSlot>(slot_down_i));
+      const quant::QuantizedTensor& up =
+          qweight(static_cast<model::WeightSlot>(slot_up_i));
+      const bool inject = has_inject != 0;
+      const quant::QuantizedTensor* inject_w = nullptr;
+      if (inject) {
+        if (!attr_i(*node, "slot_inject", slot_inject_i)) {
+          ok = false;
+          break;
+        }
+        inject_w = &qweight(static_cast<model::WeightSlot>(slot_inject_i));
+        out2.assign(size_t(rows * streams) * sizeof(float), std::byte(0));
+      }
+      const float alpha = 1.0f / float(streams);
+      std::vector<float> xn(hc_dim), lo(rank), silu_lo(rank), gate(hc_dim),
+          sig(hc_dim);
+      for (uint64_t r = 0; r < rows && ok; ++r) {
+        const float* xr = x.data() + r * hc_dim;
+        for (uint64_t s = 0; s < streams; ++s)
+          if (!nn::rms_norm({xr + s * dim, dim}, norm.subspan(s * dim, dim),
+                            eps, {xn.data() + s * dim, dim})) {
+            ok = false;
+            break;
+          }
+        if (!ok) break;
+        if (!quant::matvec(down, xn, lo, quant::MatmulBackend::CpuQ8K)) {
+          ok = false;
+          break;
+        }
+        for (uint64_t i = 0; i < rank; ++i) lo[i] *= alpha;
+        if (!nn::silu(lo, silu_lo)) {
+          ok = false;
+          break;
+        }
+        if (!quant::matvec(up, silu_lo, gate, quant::MatmulBackend::CpuQ8K) ||
+            !nn::sigmoid(gate, sig)) {
+          ok = false;
+          break;
+        }
+        float* orow = o.data() + r * dim;
+        for (uint64_t i = 0; i < dim; ++i) {
+          float acc = xn[i] * sig[i];
+          for (uint64_t s = 1; s < streams; ++s)
+            acc = acc + xn[s * dim + i] * sig[s * dim + i];
+          orow[i] = acc * alpha;
+        }
+        if (inject) {
+          float* irow = reinterpret_cast<float*>(out2.data()) + r * streams;
+          if (!quant::matvec(*inject_w, xn, {irow, size_t(streams)},
+                             quant::MatmulBackend::CpuQ8K)) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      break;
+    }
+    case OpKind::HcCombine: {
+      // The hyper-connection combine: each stream advances by the block output
+      // weighted by 2*sigmoid(inject_s / streams).
+      int64_t dim_i = 0, streams_i = 0;
+      if (!attr_i(*node, "dim", dim_i) || !attr_i(*node, "streams", streams_i) ||
+          dim_i <= 0 || streams_i <= 0) {
+        ok = false;
+        break;
+      }
+      const uint64_t dim = uint64_t(dim_i), streams = uint64_t(streams_i);
+      const uint64_t hc_dim = streams * dim, rows = row_count();
+      const std::span<const float> x = f32(inputs[0]);
+      const std::span<const float> block_out = f32(inputs[1]);
+      const std::span<const float> inject = f32(inputs[2]);
+      std::span<float> o = f32_mut(out);
+      if (x.size() != rows * hc_dim || block_out.size() != rows * dim ||
+          inject.size() != rows * streams || o.size() != rows * hc_dim) {
+        ok = false;
+        break;
+      }
+      const float alpha = 1.0f / float(streams);
+      std::vector<float> scaled(streams), sig(streams);
+      for (uint64_t r = 0; r < rows && ok; ++r) {
+        for (uint64_t s = 0; s < streams; ++s)
+          scaled[s] = inject[r * streams + s] * alpha;
+        if (!nn::sigmoid(scaled, sig)) {
+          ok = false;
+          break;
+        }
+        const float* xr = x.data() + r * hc_dim;
+        const float* br = block_out.data() + r * dim;
+        float* orow = o.data() + r * hc_dim;
+        for (uint64_t s = 0; s < streams; ++s) {
+          const float w = sig[s] * 2.0f;
+          for (uint64_t i = 0; i < dim; ++i)
+            orow[s * dim + i] = xr[s * dim + i] + br[i] * w;
+        }
+      }
+      break;
+    }
+    case OpKind::PleLayer: {
+      // The per-layer token-embedding block: n-gram hash gather from the host
+      // table (one row per head, never uploaded), the gated per-stream value,
+      // and the dilated causal convolution advanced in the block's PLE state.
+      int64_t slot_value_i = 0, slot_nk_i = 0, slot_nq_i = 0, slot_nc_i = 0,
+              slot_conv_i = 0;
+      int64_t state_index = -1, dim_i = 0, streams_i = 0, head_dim_i = 0;
+      int64_t ngram_i = 0, hpn_i = 0, kernel_i = 0;
+      uint64_t eos = 0;
+      {
+        int64_t eos_i = 0;
+        if (!attr_i(*node, "eos", eos_i) || eos_i < 0) {
+          ok = false;
+          break;
+        }
+        eos = uint64_t(eos_i);
+      }
+      if (!attr_i(*node, "slot_value", slot_value_i) ||
+          !attr_i(*node, "slot_norm_key", slot_nk_i) ||
+          !attr_i(*node, "slot_norm_query", slot_nq_i) ||
+          !attr_i(*node, "slot_norm_conv", slot_nc_i) ||
+          !attr_i(*node, "slot_conv", slot_conv_i) ||
+          !attr_i(*node, "state", state_index) || state_index < 0 ||
+          !attr_i(*node, "dim", dim_i) || !attr_i(*node, "streams", streams_i) ||
+          !attr_i(*node, "head_dim", head_dim_i) ||
+          !attr_i(*node, "ngram", ngram_i) ||
+          !attr_i(*node, "heads_per_ngram", hpn_i) ||
+          !attr_i(*node, "kernel", kernel_i) || dim_i <= 0 || streams_i <= 0 ||
+          head_dim_i <= 0 || ngram_i < 2 || hpn_i <= 0 || kernel_i <= 0 ||
+          inputs.size() < 4) {
+        ok = false;
+        break;
+      }
+      if (!states_ || size_t(state_index) >= states_->size() ||
+          states_->kind(size_t(state_index)) != StateKind::Ple) {
+        ok = false;
+        break;
+      }
+      PleState& ps = states_->ple(size_t(state_index));
+      const uint64_t d = uint64_t(dim_i), streams = uint64_t(streams_i);
+      const uint64_t hc_dim = streams * d;
+      const uint64_t head_dim = uint64_t(head_dim_i), ngram = uint64_t(ngram_i);
+      const uint64_t hpn = uint64_t(hpn_i), n_heads = (ngram - 1) * hpn;
+      const uint64_t emb_dim = n_heads * head_dim;
+      const uint64_t kernel = uint64_t(kernel_i), dilation = ngram;
+      const uint64_t hist_rows = (kernel - 1) * dilation;
+      const uint64_t prev_ids = ngram - 1;
+      const uint64_t rows = row_count();
+      const std::span<const float> residual = f32(inputs[0]);
+      std::span<float> o = f32_mut(out);
+      if (residual.size() != rows * hc_dim || o.size() != rows * hc_dim ||
+          inputs[1].size() < rows * sizeof(uint64_t)) {
+        ok = false;
+        break;
+      }
+      const uint64_t start = read_i64(inputs[2]);
+      if (cfg.ple_layer_multipliers.size() < ngram ||
+          cfg.ple_head_vocab_sizes.size() < n_heads ||
+          cfg.ple_head_offsets.size() < n_heads) {
+        ok = false;
+        break;
+      }
+      if (ps.dims().channels != hc_dim || ps.dims().hist_rows() != hist_rows ||
+          ps.dims().prev_ids != prev_ids ||
+          ps.ids().size() != prev_ids ||
+          ps.hist().size() != hist_rows * hc_dim) {
+        ok = false;
+        break;
+      }
+      const std::span<const uint16_t> key_w =
+          model::weight_bf16(model_.weights, {slot, weight_layer});
+      const std::span<const uint16_t> value_w = model::weight_bf16(
+          model_.weights,
+          {static_cast<model::WeightSlot>(slot_value_i), weight_layer});
+      const std::span<const float> key_norm_w =
+          fweight(static_cast<model::WeightSlot>(slot_nk_i));
+      const std::span<const float> query_norm_w =
+          fweight(static_cast<model::WeightSlot>(slot_nq_i));
+      const std::span<const float> conv_norm_w =
+          fweight(static_cast<model::WeightSlot>(slot_nc_i));
+      const std::span<const float> conv_w =
+          fweight(static_cast<model::WeightSlot>(slot_conv_i));
+      if (key_norm_w.size() < hc_dim || query_norm_w.size() < hc_dim ||
+          conv_norm_w.size() < hc_dim || conv_w.size() < kernel * hc_dim) {
+        ok = false;
+        break;
+      }
+      const quant::QuantizedTensor& table = model_.weights.ple_table;
+      std::vector<uint32_t> ids(ps.ids().begin(), ps.ids().end());
+      std::vector<uint64_t> ctx(ngram), idx(n_heads);
+      std::vector<float> emb(emb_dim), x_bf16(emb_dim);
+      std::vector<float> key(hc_dim), value(d), key_n(hc_dim), query(hc_dim);
+      std::vector<float> gated(hc_dim), normalized(hc_dim), norm_rows(
+          rows * hc_dim);
+      std::vector<float> gate_in(streams), sigs(streams);
+      std::vector<float> conv_sum(hc_dim), conv_out(hc_dim);
+      const float inv_sqrt_d = 1.0f / std::sqrt(float(d));
+      for (uint64_t r = 0; r < rows && ok; ++r) {
+        uint64_t tok = 0;
+        std::memcpy(&tok, inputs[1].data() + r * sizeof(uint64_t),
+                    sizeof(uint64_t));
+        // The n-gram window: the preceding tokens are oldest-first; an EOS
+        // among them resets the older entries (the token's own EOS does not).
+        ctx[0] = tok;
+        bool cut = false;
+        for (uint64_t s = 1; s < ngram; ++s) {
+          const uint64_t t = ids[prev_ids - s];
+          if (cut || t == eos) {
+            cut = true;
+            ctx[s] = eos;
+          } else {
+            ctx[s] = t;
+          }
+        }
+        for (uint64_t n = 2; n <= ngram; ++n) {
+          uint64_t mixed = ctx[0] * cfg.ple_layer_multipliers[0];
+          for (uint64_t j = 1; j < n; ++j)
+            mixed ^= ctx[j] * cfg.ple_layer_multipliers[j];
+          const uint64_t base = (n - 2) * hpn;
+          for (uint64_t g = 0; g < hpn; ++g) {
+            const uint64_t h = base + g;
+            idx[h] = mixed % cfg.ple_head_vocab_sizes[h] +
+                     cfg.ple_head_offsets[h];
+          }
+        }
+        for (uint64_t h = 0; h < n_heads; ++h)
+          if (!quant::dequantize_row_f32(table, idx[h],
+                                         emb.data() + h * head_dim, head_dim)) {
+            ok = false;
+            break;
+          }
+        if (!ok) break;
+        for (uint64_t i = 0; i < emb_dim; ++i)
+          x_bf16[i] = bf16_to_f32(f32_to_bf16(emb[i]));
+        const float* hidden = residual.data() + r * hc_dim;
+        if (!nn::matvec_bf16(key_w, emb_dim, x_bf16, key) ||
+            !nn::matvec_bf16(value_w, emb_dim, x_bf16, value)) {
+          ok = false;
+          break;
+        }
+        for (uint64_t s = 0; s < streams; ++s) {
+          if (!nn::rms_norm({key.data() + s * d, d},
+                            key_norm_w.subspan(s * d, d), eps,
+                            {key_n.data() + s * d, d}) ||
+              !nn::rms_norm({hidden + s * d, d},
+                            query_norm_w.subspan(s * d, d), eps,
+                            {query.data() + s * d, d})) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) break;
+        for (uint64_t s = 0; s < streams; ++s) {
+          double acc = 0.0;
+          for (uint64_t i = 0; i < d; ++i)
+            acc += double(key_n[s * d + i]) * double(query[s * d + i]);
+          const float sv = float(acc) * inv_sqrt_d;
+          const float mag = std::sqrt(std::max(std::fabs(sv), 1e-6f));
+          const float sgn = sv > 0.0f ? 1.0f : (sv < 0.0f ? -1.0f : 0.0f);
+          gate_in[s] = sgn * mag;
+        }
+        if (!nn::sigmoid(gate_in, sigs)) {
+          ok = false;
+          break;
+        }
+        for (uint64_t s = 0; s < streams; ++s)
+          for (uint64_t i = 0; i < d; ++i)
+            gated[s * d + i] = value[i] * sigs[s];
+        for (uint64_t s = 0; s < streams; ++s)
+          if (!nn::rms_norm({gated.data() + s * d, d},
+                            conv_norm_w.subspan(s * d, d), eps,
+                            {normalized.data() + s * d, d})) {
+            ok = false;
+            break;
+          }
+        if (!ok) break;
+        std::copy(normalized.begin(), normalized.end(),
+                  norm_rows.begin() + r * hc_dim);
+        // Dilated causal convolution over the padded rows (state history, then
+        // this call's rows): tap k reads (kernel-1-k)*dilation rows back.
+        for (uint64_t c = 0; c < hc_dim; ++c) {
+          float acc = 0.0f;
+          for (uint64_t k = 0; k < kernel; ++k) {
+            const uint64_t back = (kernel - 1 - k) * dilation;
+            const uint64_t prow = hist_rows + r - back;
+            const float xv = prow < hist_rows
+                                 ? ps.hist()[prow * hc_dim + c]
+                                 : norm_rows[(prow - hist_rows) * hc_dim + c];
+            const float term = conv_w[c * kernel + k] * xv;
+            acc = k == 0 ? term : acc + term;
+          }
+          conv_sum[c] = acc;
+        }
+        if (!nn::silu(conv_sum, conv_out)) {
+          ok = false;
+          break;
+        }
+        float* orow = o.data() + r * hc_dim;
+        for (uint64_t i = 0; i < hc_dim; ++i)
+          orow[i] = hidden[i] + (gated[i] + conv_out[i]);
+        for (uint64_t j = 0; j + 1 < prev_ids; ++j) ids[j] = ids[j + 1];
+        ids[prev_ids - 1] = uint32_t(tok);
+      }
+      if (!ok) break;
+      std::vector<float> new_hist(hist_rows * hc_dim);
+      if (hist_rows > 0) {
+        if (rows >= hist_rows) {
+          std::copy_n(norm_rows.data() + (rows - hist_rows) * hc_dim,
+                      hist_rows * hc_dim, new_hist.data());
+        } else {
+          std::copy_n(ps.hist().data() + rows * hc_dim,
+                      (hist_rows - rows) * hc_dim, new_hist.data());
+          std::copy_n(norm_rows.data(), rows * hc_dim,
+                      new_hist.data() + (hist_rows - rows) * hc_dim);
+        }
+      }
+      const auto cr = ps.commit(uint32_t(layer), start, rows);
+      if (!cr) return std::unexpected(fail(cr.error()));
+      if (hist_rows > 0)
+        std::copy(new_hist.begin(), new_hist.end(), ps.hist_mut().begin());
+      std::copy(ids.begin(), ids.end(), ps.ids_mut().begin());
+      break;
+    }
+    case OpKind::QsaAttention: {
+      // Indexer-selected grouped attention: the block input projects the
+      // indexer's own key and query, the pooled key ring selects the KV cells,
+      // and the selected cells are attended with dense GQA. The op appends its
+      // K/V rows to the block's cache as it goes.
+      int64_t kv_src_i = layer, state_index = -1;
+      int64_t slot_qp_i = 0, slot_kp_i = 0, slot_qn_i = 0, slot_kn_i = 0;
+      int64_t idx_heads_i = 0, idx_klen_i = 0, idx_topk_i = 0, idx_pool_i = 0,
+              idx_rot_i = 0;
+      if (!attr_i(*node, "kv_source_layer", kv_src_i) ||
+          !attr_i(*node, "state", state_index) || state_index < 0 ||
+          !attr_i(*node, "slot_q_proj", slot_qp_i) ||
+          !attr_i(*node, "slot_k_proj", slot_kp_i) ||
+          !attr_i(*node, "slot_q_norm", slot_qn_i) ||
+          !attr_i(*node, "slot_k_norm", slot_kn_i) ||
+          !attr_i(*node, "idx_heads", idx_heads_i) ||
+          !attr_i(*node, "idx_key_length", idx_klen_i) ||
+          !attr_i(*node, "idx_top_k", idx_topk_i) ||
+          !attr_i(*node, "idx_pool", idx_pool_i) ||
+          !attr_i(*node, "idx_rot_dims", idx_rot_i) || idx_heads_i <= 0 ||
+          idx_klen_i <= 0 || idx_topk_i <= 0 || idx_pool_i <= 0 ||
+          inputs.size() < 7) {
+        ok = false;
+        break;
+      }
+      if (!states_ || size_t(state_index) >= states_->size() ||
+          states_->kind(size_t(state_index)) != StateKind::Qsa) {
+        ok = false;
+        break;
+      }
+      QsaState& qs = states_->qsa(size_t(state_index));
+      const uint32_t cache_layer =
+          kv_src_i >= 0 ? uint32_t(kv_src_i) : uint32_t(layer);
+      if (cache_layer >= caches_->size()) {
+        ok = false;
+        break;
+      }
+      KvCache& cache = (*caches_)[cache_layer];
+      const model::LayerConfig& lc = cfg.layer_config(uint32_t(layer));
+      const uint64_t rows = row_count();
+      const uint64_t d = cfg.embedding_length;
+      const uint64_t key_len = uint64_t(idx_klen_i);
+      const uint64_t idx_heads = uint64_t(idx_heads_i);
+      const uint64_t pool = uint64_t(idx_pool_i);
+      const uint64_t top_k = uint64_t(idx_topk_i);
+      const uint64_t rot = uint64_t(idx_rot_i);
+      const uint64_t q_width = uint64_t(lc.n_heads_q) * lc.head_dim;
+      const uint64_t kv_width = uint64_t(cache.n_heads_kv) * cache.head_dim;
+      const std::span<const float> h = f32(inputs[0]);
+      const std::span<const float> q_in = f32(inputs[1]);
+      const std::span<const float> k_in = f32(inputs[2]);
+      const std::span<const float> v_in = f32(inputs[3]);
+      std::span<float> o = f32_mut(out);
+      if (h.size() != rows * d || q_in.size() != rows * q_width ||
+          k_in.size() != rows * kv_width ||
+          v_in.size() != rows * kv_width || o.size() != rows * q_width) {
+        ok = false;
+        break;
+      }
+      const uint64_t start = read_i64(inputs[4]);
+      const uint64_t max_pools = qs.dims().max_pools();
+      if (qs.dims().key_length != key_len || qs.dims().heads != idx_heads ||
+          qs.dims().pool != pool || max_pools == 0 ||
+          qs.pooled().size() < max_pools * key_len ||
+          qs.raw().size() < pool * key_len) {
+        ok = false;
+        break;
+      }
+      if (qs.pos() != start)
+        return std::unexpected(fail(
+            "qsa_state: layer " + std::to_string(layer) +
+            " runs from position " + std::to_string(start) +
+            ", but its state is at position " + std::to_string(qs.pos())));
+      const std::span<const uint16_t> q_proj = model::weight_bf16(
+          model_.weights,
+          {static_cast<model::WeightSlot>(slot_qp_i), weight_layer});
+      const std::span<const uint16_t> k_proj = model::weight_bf16(
+          model_.weights,
+          {static_cast<model::WeightSlot>(slot_kp_i), weight_layer});
+      const std::span<const float> q_norm_w =
+          fweight(static_cast<model::WeightSlot>(slot_qn_i));
+      const std::span<const float> k_norm_w =
+          fweight(static_cast<model::WeightSlot>(slot_kn_i));
+      if (q_norm_w.size() < key_len || k_norm_w.size() < key_len) {
+        ok = false;
+        break;
+      }
+      double attn_scale = 1.0;
+      attr_f(*node, "scale", attn_scale);
+      const float score_scale = 1.0f / std::sqrt(float(key_len));
+      std::vector<float> x_bf16(d), k_raw(key_len),
+          q_idx(idx_heads * key_len);
+      std::vector<float> mean(key_len), pooled_key(key_len);
+      std::vector<std::pair<float, uint64_t>> ranked;
+      std::vector<uint64_t> sel_pools, sel_cells;
+      std::vector<float> k_sel, v_sel;
+      for (uint64_t r = 0; r < rows && ok; ++r) {
+        const uint64_t p = start + r;
+        const float* hrow = h.data() + r * d;
+        for (uint64_t i = 0; i < d; ++i)
+          x_bf16[i] = bf16_to_f32(f32_to_bf16(hrow[i]));
+        if (!nn::matvec_bf16(k_proj, d, x_bf16, k_raw) ||
+            !nn::matvec_bf16(q_proj, d, x_bf16, q_idx)) {
+          ok = false;
+          break;
+        }
+        // The raw key lands in ring slot p % pool without norm or rotation.
+        const uint64_t slot = p % pool;
+        std::copy(k_raw.begin(), k_raw.end(),
+                  qs.raw_mut().begin() + slot * key_len);
+        const uint64_t gp = p / pool;
+        if (slot == pool - 1) {
+          // A complete pool: mean of the ring, norm, and partial rope to the
+          // pool's first cell.
+          for (uint64_t i = 0; i < key_len; ++i) {
+            float acc = qs.raw()[i];
+            for (uint64_t s = 1; s < pool; ++s)
+              acc = acc + qs.raw()[s * key_len + i];
+            mean[i] = acc * (1.0f / float(pool));
+          }
+          if (!nn::rms_norm(mean, k_norm_w.first(key_len), eps, pooled_key) ||
+              !nn::rope_neox_heads(pooled_key, key_len, gp * pool, lc.rope_base,
+                                   1.0f, {}, rot, 1.0f) ||
+              gp >= max_pools) {
+            ok = false;
+            break;
+          }
+          std::copy(pooled_key.begin(), pooled_key.end(),
+                    qs.pooled_mut().begin() + gp * key_len);
+        }
+        // The indexer query: per-head norm, then partial rope at this position.
+        for (uint64_t hh = 0; hh < idx_heads && ok; ++hh) {
+          if (!nn::rms_norm({q_idx.data() + hh * key_len, key_len},
+                            q_norm_w.first(key_len), eps,
+                            {pooled_key.data(), key_len})) {
+            ok = false;
+            break;
+          }
+          std::copy(pooled_key.begin(), pooled_key.end(),
+                    q_idx.begin() + hh * key_len);
+        }
+        if (!ok) break;
+        if (!nn::rope_neox_heads(q_idx, key_len, p, lc.rope_base, 1.0f, {},
+                                 rot, 1.0f)) {
+          ok = false;
+          break;
+        }
+        // Score every visible complete pool: the rectified sum over the
+        // indexer heads, scaled by 1/sqrt(key_length).
+        const uint64_t nv = std::min<uint64_t>((p + 1) / pool, max_pools);
+        ranked.clear();
+        ranked.reserve(nv);
+        for (uint64_t g = 0; g < nv; ++g) {
+          const float* pk = qs.pooled().data() + g * key_len;
+          float score = 0.0f;
+          for (uint64_t hh = 0; hh < idx_heads; ++hh) {
+            const float* qv = q_idx.data() + hh * key_len;
+            double acc = 0.0;
+            for (uint64_t i = 0; i < key_len; ++i)
+              acc += double(qv[i]) * double(pk[i]);
+            score += std::max(float(acc), 0.0f) * score_scale;
+          }
+          ranked.emplace_back(score, g);
+        }
+        const uint64_t n_top = std::min<uint64_t>(nv, top_k / pool);
+        std::partial_sort(ranked.begin(), ranked.begin() + n_top, ranked.end(),
+                          [](const auto& a, const auto& b) {
+                            if (a.first != b.first) return a.first > b.first;
+                            return a.second < b.second;
+                          });
+        sel_pools.clear();
+        for (uint64_t i = 0; i < n_top; ++i) sel_pools.push_back(ranked[i].second);
+        std::sort(sel_pools.begin(), sel_pools.end());
+        sel_cells.clear();
+        for (uint64_t g : sel_pools)
+          for (uint64_t c = 0; c < pool; ++c) sel_cells.push_back(g * pool + c);
+        const uint64_t n_tail = (p + 1) % pool;
+        if (n_tail > 0) {
+          const uint64_t gcur = p / pool;
+          for (uint64_t c = 0; c < n_tail; ++c)
+            sel_cells.push_back(gcur * pool + c);
+        }
+        // Append this row's K/V to the cache, then attend the selected cells.
+        const size_t cslot = size_t(p % cache.n_slots) * kv_width;
+        std::copy_n(k_in.data() + r * kv_width, kv_width,
+                    cache.k.begin() + cslot);
+        std::copy_n(v_in.data() + r * kv_width, kv_width,
+                    cache.v.begin() + cslot);
+        const uint64_t n_sel = sel_cells.size();
+        k_sel.resize(n_sel * kv_width);
+        v_sel.resize(n_sel * kv_width);
+        for (uint64_t j = 0; j < n_sel; ++j) {
+          const size_t src = size_t(sel_cells[j] % cache.n_slots) * kv_width;
+          std::copy_n(cache.k.begin() + src, kv_width,
+                      k_sel.begin() + j * kv_width);
+          std::copy_n(cache.v.begin() + src, kv_width,
+                      v_sel.begin() + j * kv_width);
+        }
+        if (!nn::scaled_dot_product_attention(
+                {q_in.data() + r * q_width, q_width}, 1, k_sel, v_sel, n_sel,
+                lc.n_heads_q, lc.n_heads_kv, lc.head_dim, false, 0, 0.0f,
+                float(attn_scale), {o.data() + r * q_width, q_width})) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) break;
+      const auto cr = qs.commit(uint32_t(layer), start, rows);
+      if (!cr) return std::unexpected(fail(cr.error()));
       break;
     }
     default:

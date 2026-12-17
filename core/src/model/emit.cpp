@@ -596,7 +596,7 @@ protected:
                attr_i("eos", int64_t(p.eos_token_id))};
     rows(a);
     return node(OpKind::PleLayer,
-                {residual, tokens(), state_[p.state]},
+                {residual, tokens(), position(), state_[p.state]},
                 "ple_layer" + std::to_string(l),
                 uint64_t(r.hyper_streams) * r.width, a);
   }

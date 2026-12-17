@@ -358,7 +358,7 @@ enum class OpKind : uint8_t {
   //   advances by the block output weighted by 2*sigmoid(inject_s / streams).
   // ple_layer: the per-layer token-embedding lookup, gate and dilated
   //   convolution of one block: operands [hidden [streams*width], token id,
-  //   state handle]; result [hidden_new [streams*width]]. The convolution
+  //   pos, state handle]; result [hidden_new [streams*width]]. The convolution
   //   history and the recent token ids live in the block's recurrent state;
   //   the geometry, `layer`, `state` and weight slots ride on node_attrs.
   // qsa_attention: indexer-selected grouped attention over the block's KV
