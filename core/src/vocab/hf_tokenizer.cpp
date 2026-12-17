@@ -28,6 +28,7 @@
 #include "../safetensors/json.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
@@ -77,6 +78,28 @@ std::string split_regex(const JsonValue& pre) {
 int32_t id_of(const Vocab& v, const std::string& piece) {
   auto it = v.token_to_id.find(piece);
   return it == v.token_to_id.end() ? -1 : it->second;
+}
+
+// Apply the framework-token fields of a parsed tokenizer_config.json: bos/eos/
+// unk are looked up by piece name and add_bos_token / add_eos_token set the
+// wrapper flags.
+void apply_tokenizer_config_fields(Vocab& v, const JsonValue& config) {
+  auto lookup = [&](const char* key) -> int32_t {
+    const JsonValue* entry = config.find(key);
+    if (!entry || entry->type != JsonValue::Type::String) return -1;
+    return id_of(v, entry->string);
+  };
+  v.bos = lookup("bos_token");
+  v.eos = lookup("eos_token");
+  v.unk = lookup("unk_token");
+  const JsonValue* add_bos = config.find("add_bos_token");
+  if (add_bos && add_bos->type == JsonValue::Type::Bool) {
+    v.add_bos = add_bos->boolean;
+  }
+  const JsonValue* add_eos = config.find("add_eos_token");
+  if (add_eos && add_eos->type == JsonValue::Type::Bool) {
+    v.add_eos = add_eos->boolean;
+  }
 }
 
 }  // namespace
@@ -182,27 +205,109 @@ std::expected<Vocab, std::string> load_tokenizer_json(
   if (std::filesystem::exists(config_path)) {
     auto config = parse_file(config_path, &error);
     if (!config) return std::unexpected("tokenizer_config.json: " + error);
-    auto lookup = [&](const char* key) -> int32_t {
-      const JsonValue* entry = config->find(key);
-      if (!entry || entry->type != JsonValue::Type::String) return -1;
-      return id_of(v, entry->string);
-    };
-    v.bos = lookup("bos_token");
-    v.eos = lookup("eos_token");
-    v.unk = lookup("unk_token");
-    const JsonValue* add_bos = config->find("add_bos_token");
-    if (add_bos && add_bos->type == JsonValue::Type::Bool) {
-      v.add_bos = add_bos->boolean;
-    }
-    const JsonValue* add_eos = config->find("add_eos_token");
-    if (add_eos && add_eos->type == JsonValue::Type::Bool) {
-      v.add_eos = add_eos->boolean;
-    }
+    apply_tokenizer_config_fields(v, *config);
   }
 
   // Byte-level BPE (llama.cpp's gpt2/qwen2 configuration): the piece text is
   // already byte-encoded, and the qwen2 pre-tokenizer turns off the
   // detokenize-time space clean-up.
+  v.escape_whitespaces = false;
+  v.clean_spaces = false;
+  v.add_space_prefix = false;
+  return v;
+}
+
+std::expected<Vocab, std::string> load_gpt2_vocab_files(
+    const std::filesystem::path& vocab_path,
+    const std::filesystem::path& merges_path,
+    const std::filesystem::path& config_path,
+    const std::vector<std::string>& extra_special_tokens) {
+  std::string error;
+  auto vocab = parse_file(vocab_path, &error);
+  if (!vocab) return std::unexpected("vocab.json: " + error);
+  if (vocab->type != JsonValue::Type::Object) {
+    return std::unexpected("vocab.json: expected a JSON object");
+  }
+
+  Vocab v;
+  v.kind = TokenizerKind::Gpt2Qwen2;
+  int64_t max_id = -1;
+  for (const auto& [piece, value] : vocab->object) {
+    if (!value.is_integer || value.integer < 0) {
+      return std::unexpected("vocab.json: non-integer id for token '" + piece +
+                             "'");
+    }
+    max_id = std::max(max_id, value.integer);
+  }
+  if (max_id < 0) return std::unexpected("vocab.json: empty vocabulary");
+  v.tokens.assign(static_cast<size_t>(max_id) + 1, std::string());
+  v.type.assign(static_cast<size_t>(max_id) + 1, TokenType::Normal);
+  for (const auto& [piece, value] : vocab->object) {
+    const auto id = static_cast<size_t>(value.integer);
+    v.tokens[id] = piece;
+    v.token_to_id.emplace(piece, static_cast<int32_t>(id));
+  }
+
+  auto merges = read_file(merges_path);
+  if (!merges) return std::unexpected("merges.txt: " + merges.error());
+  v.bpe_ranks.reserve(merges->size() / 12);
+  int32_t rank = 0;
+  size_t pos = 0;
+  while (pos < merges->size()) {
+    const size_t nl = merges->find('\n', pos);
+    const size_t end = nl == std::string::npos ? merges->size() : nl;
+    std::string_view line(merges->data() + pos, end - pos);
+    pos = nl == std::string::npos ? merges->size() : nl + 1;
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line.empty() || line[0] == '#') continue;
+    const size_t sp = line.find(' ');
+    if (sp == std::string_view::npos) continue;
+    v.bpe_ranks.emplace(
+        std::make_pair(std::string(line.substr(0, sp)),
+                       std::string(line.substr(sp + 1))),
+        rank++);
+  }
+
+  auto config = parse_file(config_path, &error);
+  if (!config) return std::unexpected("tokenizer_config.json: " + error);
+
+  // Added tokens are keyed by their id string in tokenizer_config.json's
+  // added_tokens_decoder table. Like tokenizer.json's added_tokens, each is
+  // matched as one piece by parse_special and typed Control when special.
+  const JsonValue* added = config->find("added_tokens_decoder");
+  if (added && added->type == JsonValue::Type::Object) {
+    for (const auto& [id_text, tok] : added->object) {
+      const JsonValue* content = tok.find("content");
+      if (!content) continue;
+      char* endp = nullptr;
+      const long long id_val = std::strtoll(id_text.c_str(), &endp, 10);
+      if (endp == id_text.c_str() || id_val < 0) continue;
+      const auto index = static_cast<size_t>(id_val);
+      if (index >= v.tokens.size()) {
+        v.tokens.resize(index + 1);
+        v.type.resize(index + 1, TokenType::Normal);
+      }
+      if (v.tokens[index].empty()) v.tokens[index] = content->string;
+      const JsonValue* special = tok.find("special");
+      v.type[index] = special && special->boolean ? TokenType::Control
+                                                  : TokenType::UserDefined;
+      v.token_to_id.emplace(content->string, static_cast<int32_t>(index));
+    }
+  }
+
+  // Programmatic add_special_tokens: append the not-yet-present tokens in
+  // order after the highest id, as control tokens.
+  for (const std::string& piece : extra_special_tokens) {
+    if (piece.empty() || v.token_to_id.find(piece) != v.token_to_id.end()) {
+      continue;
+    }
+    const auto index = static_cast<int32_t>(v.tokens.size());
+    v.tokens.push_back(piece);
+    v.type.push_back(TokenType::Control);
+    v.token_to_id.emplace(piece, index);
+  }
+
+  apply_tokenizer_config_fields(v, *config);
   v.escape_whitespaces = false;
   v.clean_spaces = false;
   v.add_space_prefix = false;

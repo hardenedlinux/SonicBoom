@@ -129,6 +129,23 @@ std::expected<Vocab, std::string> load_vocab(const gguf::Reader& reader);
 std::expected<Vocab, std::string> load_tokenizer_json(
     const std::filesystem::path& path);
 
+// Load a Hugging Face tokenizer directory that stores the base vocabulary as
+// the classic `vocab.json` + `merges.txt` pair (the Qwen2Tokenizer layout)
+// instead of a single tokenizer.json. `tokenizer_config` is the sibling
+// `tokenizer_config.json`: its `added_tokens_decoder` table supplies the
+// added-token ids and their control/UserDefined type, and its bos/eos/unk and
+// add_bos_token/add_eos_token fields set the framework contract. The merge
+// file's `#version` header (when present) is skipped, and each following line
+// is a `left right` pair. `extra_special_tokens` are appended in order as
+// Control tokens after the highest existing id when not already in the
+// vocabulary — the programmatic `add_special_tokens` a wrapper such as the
+// CosyVoice tokenizer applies on top of the base tokenizer.
+std::expected<Vocab, std::string> load_gpt2_vocab_files(
+    const std::filesystem::path& vocab_json,
+    const std::filesystem::path& merges_txt,
+    const std::filesystem::path& tokenizer_config,
+    const std::vector<std::string>& extra_special_tokens = {});
+
 // tokenize: text -> token ids. When add_bos is set the <bos> token is prepended
 // (matching llama-tokenize's default), so a prompt round-trips through
 // detokenize().
