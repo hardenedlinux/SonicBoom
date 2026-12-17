@@ -1239,7 +1239,7 @@ std::expected<Gemma4Config, std::string> load_qwen4exp_config(
   if (!ple_conv || *ple_conv == 0) return invalid("qwen4exp.ple.conv_kernel");
   if (!ple_eos) return invalid("qwen4exp.ple.eos_token_id");
   if (!ple_layers) return invalid("qwen4exp.ple.layers");
-  if (!ple_mult || ple_mult->size() < *ple_ngram - 1)
+  if (!ple_mult || ple_mult->size() < *ple_ngram)
     return invalid("qwen4exp.ple.layer_multipliers");
   if (!ple_offsets || !ple_vocab ||
       ple_offsets->size() != (*ple_ngram - 1) * *ple_heads ||
@@ -1326,7 +1326,7 @@ std::expected<Gemma4Config, std::string> load_qwen4exp_config(
   c.ple_layers.assign(c.block_count, false);
   for (uint64_t il : *ple_layers)
     if (il < c.block_count) c.ple_layers[il] = true;
-  c.ple_layer_multipliers = *ple_mult;
+  c.ple_layer_multipliers.assign(ple_mult->begin(), ple_mult->begin() + *ple_ngram);
   c.ple_head_offsets = *ple_offsets;
   c.ple_head_vocab_sizes = *ple_vocab;
 

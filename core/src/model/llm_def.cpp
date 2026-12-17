@@ -1127,12 +1127,12 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
     const auto* vocs = cfg_indices(ev, "ple-head-vocab-sizes");
     const uint32_t n_heads = (p.ngram_size - 1) * p.heads_per_ngram;
     if (!mult || !offs || !vocs ||
-        mult->size() < p.ngram_size - 1 || offs->size() < n_heads ||
+        mult->size() < p.ngram_size || offs->size() < n_heads ||
         vocs->size() < n_heads)
       return std::unexpected("the ple block needs ple-layer-multipliers, "
                              "ple-head-offsets and ple-head-vocab-sizes of "
                              "matching lengths");
-    p.layer_multipliers.assign(mult->begin(), mult->begin() + (p.ngram_size - 1));
+    p.layer_multipliers.assign(mult->begin(), mult->begin() + p.ngram_size);
     p.head_offsets.assign(offs->begin(), offs->begin() + n_heads);
     p.head_vocab_sizes.assign(vocs->begin(), vocs->begin() + n_heads);
     if (!check_tensor(ctx, ple_form->slots.at("table"), 0))
