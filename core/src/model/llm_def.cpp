@@ -1572,7 +1572,7 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
   for (uint32_t l = 0; l < block_count; ++l) {
     auto b = build_block(l, false);
     if (!b) return std::unexpected(b.error());
-    recipe.blocks.push_back(std::move(*b));
+    recipe.blocks.push_back(*b);
   }
 
   // The MTP tower: the file's nextn block runs as layer block_count against
@@ -1606,7 +1606,7 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
         !quant_projection(ctx, mtp_form->slots.at("eh-proj"),
                           WeightSlot::MtpEhProj, l, 2 * d, d, &mtp.eh_proj))
       return std::unexpected(ctx.err);
-    mtp.block = std::move(*mb);
+    mtp.block = *mb;
     HyperMixer head;
     head.streams = hc_mult;
     head.has_inject = false;
@@ -1621,7 +1621,7 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
                           &head.up))
       return std::unexpected(ctx.err);
     mtp.head_hc = head;
-    recipe.mtp = std::move(mtp);
+    recipe.mtp = mtp;
   }
   recipe.states = next_state;
 

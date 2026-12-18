@@ -369,7 +369,6 @@ std::vector<float> FlowUniPC::uni_p(const std::vector<float>& sample,
   std::vector<float> out(n);
   const double sigma_s0 = sigmas_[static_cast<size_t>(idx)];
   const double sigma_t = sigmas_[static_cast<size_t>(idx + 1)];
-  const double alpha_s0 = 1.0 - sigma_s0;
   const double alpha_t = 1.0 - sigma_t;
   const double lambda_s0 = lambda_of(sigma_s0);
   const double lambda_t =
@@ -886,8 +885,11 @@ std::unique_ptr<WanPipeline> WanPipeline::from_components(
   impl->tokenizer = std::move(tokenizer);
   if (impl->vae) {
     impl->vae_cfg = impl->vae->config();
-    if (impl->vae->uses_cuda() && !impl->vae->device_resident())
-      (void)impl->vae->ensure_device_resident();
+    if (impl->vae->uses_cuda() && !impl->vae->device_resident()) {
+      // The first encode/decode retries the upload and reports any failure.
+      const auto uploaded = impl->vae->ensure_device_resident();
+      (void)uploaded;
+    }
   }
   impl->initialize_stages();
   return std::unique_ptr<WanPipeline>(new WanPipeline(std::move(impl)));

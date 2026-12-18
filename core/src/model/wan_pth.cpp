@@ -195,7 +195,24 @@ struct PVal {
   std::vector<std::pair<std::string, PVal>> dict;
   std::vector<int64_t> shape;
   std::vector<int64_t> stride;
+
+  // Declared here and defined below so the recursive vector members are
+  // instantiated only once PVal is complete (Clang rejects the implicit
+  // special members otherwise).
+  PVal();
+  PVal(const PVal&);
+  PVal(PVal&&) noexcept;
+  PVal& operator=(const PVal&);
+  PVal& operator=(PVal&&) noexcept;
+  ~PVal();
 };
+
+PVal::PVal() = default;
+PVal::PVal(const PVal&) = default;
+PVal::PVal(PVal&&) noexcept = default;
+PVal& PVal::operator=(const PVal&) = default;
+PVal& PVal::operator=(PVal&&) noexcept = default;
+PVal::~PVal() = default;
 
 struct Mark {};
 

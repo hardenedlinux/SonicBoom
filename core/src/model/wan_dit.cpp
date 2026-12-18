@@ -250,7 +250,7 @@ void rmsnorm_rows(const float* x, int64_t rows, int64_t dim, float eps,
 // y = norm * (1 + scale[row_group]) + shift[row_group], group per token row.
 void modulate_rows(const float* normed, int64_t rows, int64_t dim,
                    const int32_t* row_group, const std::vector<float>& shift,
-                   const std::vector<float>& scale, int64_t groups, float* y) {
+                   const std::vector<float>& scale, float* y) {
   ThreadPool::instance().parallel_for(0, static_cast<uint64_t>(rows),
                                       [&](uint64_t rb, uint64_t re) {
     for (uint64_t r = rb; r < re; ++r) {
@@ -418,7 +418,6 @@ struct WanDiffusionTransformer::Impl {
   std::expected<void, std::string> load() {
     const int64_t d = cfg.dim, f = cfg.ffn_dim, td = cfg.text_dim;
     const int64_t freq = cfg.freq_dim;
-    const int64_t kern = cfg.in_dim * cfg.patch_t * cfg.patch_h * cfg.patch_w;
     const int64_t head_out = cfg.out_dim * cfg.patch_t * cfg.patch_h * cfg.patch_w;
     if (auto m = mat("time_embedding.0.weight", "time_embedding.0.bias",
                      {uint64_t(d), uint64_t(freq)});
@@ -680,7 +679,7 @@ std::expected<std::vector<float>, std::string> WanDiffusionTransformer::forward(
     return std::unexpected("wan dit: latent grid must divide by the patch size");
   const int64_t hp = h_lat / cfg.patch_h, wp = w_lat / cfg.patch_w;
   const int64_t tokens = f_lat * hp * wp;
-  const int64_t dim = cfg.dim, hd = cfg.head_dim(), heads = cfg.num_heads;
+  const int64_t dim = cfg.dim;
   const int64_t kern = cfg.in_dim * cfg.patch_t * cfg.patch_h * cfg.patch_w;
   const int64_t head_out = cfg.out_dim * cfg.patch_t * cfg.patch_h * cfg.patch_w;
   if (hidden.size() != static_cast<size_t>(cfg.in_dim * f_lat * h_lat * w_lat))
@@ -794,7 +793,7 @@ std::expected<std::vector<float>, std::string> WanDiffusionTransformer::forward(
       }
     }
     modulate_rows(buf.data(), tokens, dim, row_group.data(), shift, scale,
-                  groups, buf.data());
+                  buf.data());
     gemm_f32(bl.sa_q.w, dim, dim, buf.data(), tokens, q, bl.sa_q.b);
     gemm_f32(bl.sa_k.w, dim, dim, buf.data(), tokens, k, bl.sa_k.b);
     gemm_f32(bl.sa_v.w, dim, dim, buf.data(), tokens, v, bl.sa_v.b);
@@ -849,7 +848,7 @@ std::expected<std::vector<float>, std::string> WanDiffusionTransformer::forward(
       }
     }
     modulate_rows(buf.data(), tokens, dim, row_group.data(), shift, scale,
-                  groups, buf.data());
+                  buf.data());
     std::vector<float> ffn_h(static_cast<size_t>(tokens * cfg.ffn_dim));
     gemm_f32(bl.ffn0.w, cfg.ffn_dim, dim, buf.data(), tokens, ffn_h.data(),
              bl.ffn0.b);

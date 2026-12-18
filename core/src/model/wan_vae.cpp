@@ -599,7 +599,7 @@ Buf cpu_patchify(const float* image, int64_t H, int64_t W) {
   return out;
 }
 
-std::vector<float> cpu_encode_impl(const WanVaeConfig& cfg, const Network& net,
+std::vector<float> cpu_encode_impl(const Network& net,
                                    const detail::TensorMap& tm, const float* image,
                                    int64_t H, int64_t W,
                                    const std::vector<float>& mean,
@@ -1076,7 +1076,7 @@ std::expected<std::vector<float>, std::string> WanVae::encode(
   }
 #endif
   if (!cuda_ok) {
-    mu = cpu_encode_impl(impl_->cfg, impl_->net, impl_->map, image.data(),
+    mu = cpu_encode_impl(impl_->net, impl_->map, image.data(),
                          height, width, impl_->mean, impl_->stdv);
     impl_->stats.cuda = false;
     impl_->stats.peak_device_bytes = 0;

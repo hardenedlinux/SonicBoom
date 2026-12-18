@@ -1503,7 +1503,7 @@ boom_status boom_video_model_arch(const boom_video_model *model, char *out,
  * bytes, uint8 RGB HWC, frame-major, top row first, converted from the
  * pipeline's [-1, 1] CHW floats with clamp and lrintf. Two-call sizing: pass
  * rgb_out NULL (or a cap too small) to get the needed byte count in
- * *bytes_out and the resolved output geometry in *out_width/*out_height/
+ * *bytes_out and the resolved output geometry in *out_width, *out_height and
  * *out_frames, and BOOM_ERR_BINDING. cb and stats may be NULL. */
 boom_status boom_video_generate(boom_video_model *model,
                                 const boom_video_request *req,

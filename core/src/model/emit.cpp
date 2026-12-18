@@ -766,8 +766,7 @@ public:
   // One MTP draft step: the token embedding through the MTP prelude (over the
   // backend's hin buffer), the MTP block at `layer`, the block's residual into
   // hin (for the next chained draft), then the shared LM head.
-  mlir::Value mtp_draft(uint32_t layer) {
-    const MtpSpec& mtp = *r.mtp;
+  mlir::Value mtp_draft(uint32_t layer, const MtpSpec& mtp) {
     const mlir::Value hidden = mtp_prelude(embed_raw(), mtp);
     const mlir::Value residual = block(mtp.block, layer, hidden);
     mtp_capture(residual, 1);
@@ -987,8 +986,7 @@ public:
   // MTP prelude and the MTP block at `layer`, over the MTP caches. The block
   // residual is the result; the QSA op appends its own K/V and advances its
   // state, so the consumer is the effectful side.
-  mlir::Value mtp_batch(uint32_t layer) {
-    const MtpSpec& mtp = *r.mtp;
+  mlir::Value mtp_batch(uint32_t layer, const MtpSpec& mtp) {
     const mlir::Value hidden = mtp_prelude(embed_raw(), mtp);
     return block(mtp.block, layer, hidden);
   }
@@ -1189,7 +1187,8 @@ GraphIr emit_mtp_draft_ir(const Recipe& recipe) {
 
   DecodePhase phase(b, recipe, /*rows=*/1, /*steer_layer=*/-1,
                     /*mtp_only=*/true);
-  const mlir::Value out = phase.mtp_draft(uint32_t(recipe.blocks.size()));
+  const mlir::Value out =
+      phase.mtp_draft(uint32_t(recipe.blocks.size()), *recipe.mtp);
   b.set_output(out);
   b.set_consumer("argmax", 0);
 
@@ -1207,7 +1206,8 @@ GraphIr emit_mtp_batch_ir(const Recipe& recipe, uint64_t n,
   PrefillPhase phase(b, recipe, n, dynamic_extent, /*steer_layer=*/-1,
                      /*stop_layer=*/-1, /*first_layer=*/0,
                      /*mtp_only=*/true);
-  const mlir::Value out = phase.mtp_batch(uint32_t(recipe.blocks.size()));
+  const mlir::Value out =
+      phase.mtp_batch(uint32_t(recipe.blocks.size()), *recipe.mtp);
   phase.capture_hidden(out);
   b.set_output(out);
   b.set_consumer("effects", 0);

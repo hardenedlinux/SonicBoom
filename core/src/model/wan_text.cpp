@@ -412,15 +412,14 @@ std::expected<std::unique_ptr<WanTextEncoder>, std::string> WanTextEncoder::load
       dst = *t;
       return {};
     };
-    std::string err;
-    if (!(err = grab("attn.q.weight", dim, dim, lay.q)).empty() ||
-        !(err = grab("attn.k.weight", dim, dim, lay.k)).empty() ||
-        !(err = grab("attn.v.weight", dim, dim, lay.v)).empty() ||
-        !(err = grab("attn.o.weight", dim, dim, lay.o)).empty() ||
-        !(err = grab("ffn.fc1.weight", ffn, dim, lay.fc1)).empty() ||
-        !(err = grab("ffn.gate.0.weight", ffn, dim, lay.gate)).empty() ||
-        !(err = grab("ffn.fc2.weight", dim, ffn, lay.fc2)).empty())
-      return std::unexpected(err);
+    std::string err = grab("attn.q.weight", dim, dim, lay.q);
+    if (err.empty()) err = grab("attn.k.weight", dim, dim, lay.k);
+    if (err.empty()) err = grab("attn.v.weight", dim, dim, lay.v);
+    if (err.empty()) err = grab("attn.o.weight", dim, dim, lay.o);
+    if (err.empty()) err = grab("ffn.fc1.weight", ffn, dim, lay.fc1);
+    if (err.empty()) err = grab("ffn.gate.0.weight", ffn, dim, lay.gate);
+    if (err.empty()) err = grab("ffn.fc2.weight", dim, ffn, lay.fc2);
+    if (!err.empty()) return std::unexpected(err);
     if (auto e = read_f32(p + "norm1.weight", dim, lay.norm1); !e.empty())
       return std::unexpected(e);
     if (auto e = read_f32(p + "norm2.weight", dim, lay.norm2); !e.empty())
