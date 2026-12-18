@@ -44,7 +44,10 @@ struct CudaVaeState;  // opaque, defined in wan_vae_cuda.cpp
 bool cuda_vae_available() noexcept;
 CudaVaeState* cuda_vae_create(const WanVaeConfig& cfg,
                               const vae_layout::Network& net,
-                              const TensorMap& tensors, std::string* error);
+                              const TensorMap& tensors,
+                              const std::vector<float>& mean,
+                              const std::vector<float>& stdv,
+                              std::string* error);
 void cuda_vae_destroy(CudaVaeState* st);
 void cuda_vae_release_device(CudaVaeState* st);
 void cuda_vae_release_workspace(CudaVaeState* st);

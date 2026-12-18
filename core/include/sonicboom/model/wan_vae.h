@@ -57,7 +57,7 @@ struct WanVaeConfig {
   // tile_cache_budget_bytes).
   int64_t tile_rows = 0;
   int64_t tile_cols = 0;
-  int64_t tile_cache_budget_bytes = 560ll * 1024 * 1024;
+  int64_t tile_cache_budget_bytes = 1024ll * 1024 * 1024;
   // Latent normalization. Empty: the Wan2.2 48-channel constants when
   // z_dim == 48, otherwise mean 0 / std 1 (synthetic tests).
   std::vector<float> latent_mean;

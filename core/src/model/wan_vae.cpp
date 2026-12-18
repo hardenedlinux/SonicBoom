@@ -986,7 +986,7 @@ std::expected<void, std::string> WanVae::ensure_device_resident() {
   if (!impl_->cuda) {
     std::string err;
     impl_->cuda = detail::cuda_vae_create(impl_->cfg, impl_->net, impl_->map,
-                                          &err);
+                                          impl_->mean, impl_->stdv, &err);
     if (!impl_->cuda) {
       return std::unexpected(err.empty() ? "wan_vae: CUDA init failed" : err);
     }

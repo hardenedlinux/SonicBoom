@@ -120,7 +120,8 @@ file(GLOB_RECURSE SONICBOOM_MODEL_SOURCES CONFIGURE_DEPENDS
 list(REMOVE_ITEM SONICBOOM_MODEL_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_block.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/moss_dit_cuda.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_cuda.cpp)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_cuda.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_vae_cuda.cpp)
 
 # CPU thread pool (core/src/thread_pool.cpp): a process-wide, SonicBoom-owned
 # data-parallel executor used by the quantized matmul (and later the elementwise
@@ -297,6 +298,10 @@ if(SONICBOOM_USE_CUDA)
     # host orchestration .cpp (excluded from the model glob) + kernel .cu.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_cuda.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_cuda.cu
+    # Wan2.2 causal 3D VAE: fp16 im2col + cuBLAS GEMM host orchestration and
+    # the device kernels (same split: host .cpp + kernel .cu).
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_vae_cuda.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_vae_kernels.cu
     # The device-resident recurrent state: host orchestration over the CUDA scan
     # kernel (compiled by g++, C++23; only the kernel itself is a .cu).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/gdn_state_dev.cpp
