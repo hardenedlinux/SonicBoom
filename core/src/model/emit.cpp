@@ -735,13 +735,24 @@ public:
     token_id_ = b.input("token_id", {}, sx::DType::Int64);
     pos_ = b.input("pos", {}, sx::DType::Int64);
     declare_steer(steer_layer);
-    kv_.resize(r.caches);
-    state_.resize(r.states);
     if (mtp_only && r.mtp) {
+      // The tower's block sits one past the trunk: its cache and indexer
+      // state are not counted in the trunk's recipe.caches, so size the
+      // handle tables to reach them.
       const SelfAttention& at = std::get<SelfAttention>(r.mtp->block.mixer);
+      const size_t n_kv =
+          std::max<size_t>(r.caches, size_t(at.cache) + 1);
+      const size_t n_state =
+          at.indexer
+              ? std::max<size_t>(r.states, size_t(at.indexer->state) + 1)
+              : r.states;
+      kv_.resize(n_kv);
+      state_.resize(n_state);
       kv_[at.cache] = b.kv(at.cache);
       if (at.indexer) state_[at.indexer->state] = b.state(at.indexer->state);
     } else {
+      kv_.resize(r.caches);
+      state_.resize(r.states);
       for (uint32_t c = 0; c < r.caches; ++c)
         kv_[c] = b.kv(c);
       for (uint32_t i = 0; i < r.states; ++i)
@@ -943,20 +954,28 @@ public:
     // left, not from the embedding: that stream is its third input.
     if (first_layer_ > 0)
       residual_in_ = b.input("residual", shape(r.width), sx::DType::Float32);
-    kv_.resize(r.caches);
-    state_.resize(r.states);
+    size_t n_kv = r.caches;
     if (mtp_only && r.mtp) {
       const SelfAttention& at = std::get<SelfAttention>(r.mtp->block.mixer);
+      n_kv = std::max<size_t>(r.caches, size_t(at.cache) + 1);
+      const size_t n_state =
+          at.indexer
+              ? std::max<size_t>(r.states, size_t(at.indexer->state) + 1)
+              : r.states;
+      kv_.resize(n_kv);
+      state_.resize(n_state);
       kv_[at.cache] = b.kv(at.cache);
       if (at.indexer) state_[at.indexer->state] = b.state(at.indexer->state);
     } else {
+      kv_.resize(r.caches);
+      state_.resize(r.states);
       for (uint32_t c = 0; c < r.caches; ++c)
         kv_[c] = b.kv(c);
       for (uint32_t i = 0; i < r.states; ++i)
         state_[i] = b.state(i);
     }
-    k_.resize(r.caches);
-    v_.resize(r.caches);
+    k_.resize(n_kv);
+    v_.resize(n_kv);
   }
 
   // Capture the finished residual into the MTP capture buffer (hcap).
