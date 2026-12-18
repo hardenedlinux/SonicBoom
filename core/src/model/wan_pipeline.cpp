@@ -1,0 +1,1193 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+// Wan2.2-TI2V-5B pipeline executor: WanTI2V.generate (T2V / I2V) and the
+// FlowUniPCMultistepScheduler transcribed operation for operation. The
+// scheduler reproduces the reference's double-precision schedule grid and
+// float32 latent math; the denoising loop runs the two CFG passes per step,
+// the I2V first-frame re-injection after every step, and stages the three
+// components through planner::StageLifecycle.
+
+#include <sonicboom/model/wan_pipeline.h>
+
+#include <cstdlib>
+
+#if defined(SONICBOOM_USE_CUDA)
+#include <nvtx3/nvToolsExt.h>  // header-only NVTX (no libnvtx link)
+
+#include <sonicboom/model/wan_dit_cuda.h>
+#endif
+
+#include "../planner/device_pool.h"
+#include "../planner/memory_budget.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <utility>
+
+namespace sonicboom::wan {
+
+namespace {
+
+#if defined(SONICBOOM_USE_CUDA)
+bool nvtx_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("SONICBOOM_NVTX");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+  }();
+  return on;
+}
+struct NvtxRange {
+  const bool on;
+  explicit NvtxRange(const char* name) : on(nvtx_enabled()) {
+    if (on) nvtxRangePushA(name);
+  }
+  ~NvtxRange() { if (on) nvtxRangePop(); }
+  NvtxRange(const NvtxRange&) = delete;
+  NvtxRange& operator=(const NvtxRange&) = delete;
+};
+#else
+struct NvtxRange {
+  explicit NvtxRange(const char*) {}
+};
+#endif
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - t0)
+      .count();
+}
+
+// splitmix64 + Box-Muller: deterministic seeded noise (independent of the
+// torch generator; parity runs pass explicit latents).
+std::vector<float> seeded_noise(int64_t n, uint64_t seed) {
+  std::vector<float> out(static_cast<size_t>(n));
+  auto next = [&]() {
+    seed += 0x9e3779b97f4a7c15ull;
+    uint64_t z = seed;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+  };
+  auto uniform = [&]() {
+    return (static_cast<double>(next() >> 11) + 0.5) *
+           (1.0 / 9007199254740992.0);
+  };
+  constexpr double kTau = 6.28318530717958647692;
+  for (int64_t i = 0; i + 1 < n; i += 2) {
+    const double u1 = uniform(), u2 = uniform();
+    const double r = std::sqrt(-2.0 * std::log(u1));
+    out[static_cast<size_t>(i)] =
+        static_cast<float>(r * std::cos(kTau * u2));
+    out[static_cast<size_t>(i + 1)] =
+        static_cast<float>(r * std::sin(kTau * u2));
+  }
+  if (n % 2 == 1)
+    out[static_cast<size_t>(n - 1)] =
+        static_cast<float>(std::sqrt(-2.0 * std::log(uniform())) *
+                           std::cos(kTau * uniform()));
+  return out;
+}
+
+// Reference schedule grid: the constructor builds the training grid
+// (alphas linspace(1, 1/N, N) reversed, 1 - alphas cast f32, shift=1), so
+// sigma_max is float32(1 - 1/N) and sigma_min is 0. set_timesteps then lays
+// out linspace(sigma_max, 0, steps+1)[:-1] in double, applies the shift in
+// double, truncates sigma*N to int64 for the timestep, and casts the sigmas
+// (plus the terminal 0) to f32.
+WanFlowSchedule build_schedule(int64_t steps, float shift,
+                               int64_t num_train_timesteps) {
+  WanFlowSchedule out;
+  if (steps < 1 || num_train_timesteps < 2 || !std::isfinite(shift))
+    return out;
+  const float sigma_max_f =
+      static_cast<float>(1.0 - 1.0 / static_cast<double>(num_train_timesteps));
+  const double sigma_max = static_cast<double>(sigma_max_f);
+  const double sigma_min = 0.0;
+  const double sh = static_cast<double>(shift);
+  const double step = (sigma_min - sigma_max) / static_cast<double>(steps);
+  out.sigmas.resize(static_cast<size_t>(steps) + 1);
+  out.timesteps.resize(static_cast<size_t>(steps));
+  for (int64_t i = 0; i < steps; ++i) {
+    const double s = sigma_max + step * static_cast<double>(i);
+    const double shifted = sh * s / (1.0 + (sh - 1.0) * s);
+    out.sigmas[static_cast<size_t>(i)] = static_cast<float>(shifted);
+    out.timesteps[static_cast<size_t>(i)] = static_cast<float>(
+        static_cast<int64_t>(shifted * static_cast<double>(num_train_timesteps)));
+  }
+  out.sigmas[static_cast<size_t>(steps)] = 0.0f;
+  return out;
+}
+
+double lambda_of(double sigma) {
+  return std::log(1.0 - sigma) - std::log(sigma);
+}
+
+// Lanczos-3 kernel as defined by Pillow: sinc(x) * sinc(x/3), support 3.
+double sinc_pi(double x) {
+  if (x == 0.0) return 1.0;
+  const double p = x * 3.14159265358979323846;
+  return std::sin(p) / p;
+}
+double lanczos3(double x) {
+  if (x < 0.0) x = -x;
+  if (x >= 3.0) return 0.0;
+  return sinc_pi(x) * sinc_pi(x / 3.0);
+}
+
+// Pillow Resample.c precompute_coeffs for a Lanczos-3 1-D resample. Produces
+// `k[xx * taps + t]` over the input range `bounds[xx] * taps + t`.
+void precompute_lanczos_coeffs(int64_t in_size, int64_t out_size,
+                               std::vector<int64_t>& bounds,
+                               std::vector<double>& coeffs) {
+  const double scale = static_cast<double>(in_size) /
+                       static_cast<double>(out_size);
+  const double filterscale = scale < 1.0 ? 1.0 : scale;
+  const double support = 3.0 * filterscale;
+  const int64_t taps = static_cast<int64_t>(std::ceil(support)) * 2 + 1;
+  bounds.assign(static_cast<size_t>(out_size) * 2, 0);
+  coeffs.assign(static_cast<size_t>(out_size) * static_cast<size_t>(taps), 0.0);
+  std::vector<double> tmp(static_cast<size_t>(taps));
+  for (int64_t xx = 0; xx < out_size; ++xx) {
+    const double center = (static_cast<double>(xx) + 0.5) * scale;
+    int64_t xmin = static_cast<int64_t>(std::floor(center - support + 0.5));
+    if (xmin < 0) xmin = 0;
+    int64_t xmax = static_cast<int64_t>(std::ceil(center + support + 0.5));
+    if (xmax > in_size) xmax = in_size;
+    const int64_t count = xmax - xmin;
+    double ww = 0.0;
+    for (int64_t x = 0; x < count; ++x) {
+      const double w = lanczos3(
+          (static_cast<double>(x + xmin) - center + 0.5) / filterscale);
+      tmp[static_cast<size_t>(x)] = w;
+      ww += w;
+    }
+    bounds[static_cast<size_t>(xx) * 2] = xmin;
+    bounds[static_cast<size_t>(xx) * 2 + 1] = count;
+    if (ww != 0.0) {
+      for (int64_t x = 0; x < count; ++x)
+        coeffs[static_cast<size_t>(xx) * static_cast<size_t>(taps) +
+               static_cast<size_t>(x)] = tmp[static_cast<size_t>(x)] / ww;
+    }
+  }
+}
+
+// Separable Lanczos-3 resize of a planar [channels, h, w] buffer.
+std::vector<float> resize_lanczos3(const std::vector<float>& src,
+                                   int64_t channels, int64_t h, int64_t w,
+                                   int64_t out_h, int64_t out_w) {
+  std::vector<int64_t> hbounds, wbounds;
+  std::vector<double> hcoeffs, wcoeffs;
+  precompute_lanczos_coeffs(w, out_w, wbounds, wcoeffs);
+  precompute_lanczos_coeffs(h, out_h, hbounds, hcoeffs);
+  const int64_t wtaps = out_w > 0
+                            ? static_cast<int64_t>(wcoeffs.size()) / out_w
+                            : 0;
+  const int64_t htaps = out_h > 0
+                            ? static_cast<int64_t>(hcoeffs.size()) / out_h
+                            : 0;
+  // Horizontal pass: [channels, h, out_w].
+  std::vector<float> tmp(static_cast<size_t>(channels * h * out_w));
+  for (int64_t c = 0; c < channels; ++c) {
+    for (int64_t y = 0; y < h; ++y) {
+      const float* src_row = &src[static_cast<size_t>((c * h + y) * w)];
+      float* dst_row = &tmp[static_cast<size_t>((c * h + y) * out_w)];
+      for (int64_t xx = 0; xx < out_w; ++xx) {
+        const int64_t xmin = wbounds[static_cast<size_t>(xx) * 2];
+        const int64_t count = wbounds[static_cast<size_t>(xx) * 2 + 1];
+        const double* k = &wcoeffs[static_cast<size_t>(xx) *
+                                   static_cast<size_t>(wtaps)];
+        double acc = 0.0;
+        for (int64_t t = 0; t < count; ++t)
+          acc += k[static_cast<size_t>(t)] *
+                 static_cast<double>(src_row[xmin + t]);
+        dst_row[xx] = static_cast<float>(std::clamp(acc, -1.0, 1.0));
+      }
+    }
+  }
+  // Vertical pass: [channels, out_h, out_w].
+  std::vector<float> dst(static_cast<size_t>(channels * out_h * out_w));
+  for (int64_t c = 0; c < channels; ++c) {
+    for (int64_t yy = 0; yy < out_h; ++yy) {
+      const int64_t ymin = hbounds[static_cast<size_t>(yy) * 2];
+      const int64_t count = hbounds[static_cast<size_t>(yy) * 2 + 1];
+      const double* k = &hcoeffs[static_cast<size_t>(yy) *
+                                 static_cast<size_t>(htaps)];
+      float* dst_row = &dst[static_cast<size_t>((c * out_h + yy) * out_w)];
+      for (int64_t xx = 0; xx < out_w; ++xx) {
+        double acc = 0.0;
+        for (int64_t t = 0; t < count; ++t) {
+          const float v =
+              tmp[static_cast<size_t>((c * h + ymin + t) * out_w + xx)];
+          acc += k[static_cast<size_t>(t)] * static_cast<double>(v);
+        }
+        dst_row[xx] = static_cast<float>(std::clamp(acc, -1.0, 1.0));
+      }
+    }
+  }
+  return dst;
+}
+
+int64_t py_round(double v) {
+  // Python 3 round(): round half to even.
+  return static_cast<int64_t>(std::nearbyint(v));
+}
+
+}  // namespace
+
+WanFlowSchedule wan_flow_schedule(int64_t steps, float shift,
+                                  int64_t num_train_timesteps) {
+  return build_schedule(steps, shift, num_train_timesteps);
+}
+
+const char* wan_default_negative_prompt() noexcept {
+  return "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，"
+         "静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，"
+         "多余的手指，画得不好的手部，画得异常，画得不好的脸部，畸形的，毁容的，"
+         "形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，"
+         "背景人很多，倒着走";
+}
+
+std::pair<int64_t, int64_t> wan_best_output_size(int64_t width, int64_t height,
+                                                 int64_t dw, int64_t dh,
+                                                 int64_t expected_area) {
+  if (width <= 0 || height <= 0 || dw <= 0 || dh <= 0 || expected_area <= 0)
+    return {0, 0};
+  const double ratio = static_cast<double>(width) / static_cast<double>(height);
+  const double area = static_cast<double>(expected_area);
+  const double ow = std::sqrt(area * ratio);
+  const double oh = area / ow;
+  const auto floor_to = [](double v, int64_t step) {
+    return static_cast<int64_t>(std::floor(v / static_cast<double>(step))) *
+           step;
+  };
+  const int64_t ow1 = floor_to(ow, dw);
+  const int64_t oh1 = floor_to(area / static_cast<double>(ow1), dh);
+  const double ratio1 = static_cast<double>(ow1) / static_cast<double>(oh1);
+  const int64_t oh2 = floor_to(oh, dh);
+  const int64_t ow2 = floor_to(area / static_cast<double>(oh2), dw);
+  const double ratio2 = static_cast<double>(ow2) / static_cast<double>(oh2);
+  const double err1 = std::max(ratio / ratio1, ratio1 / ratio);
+  const double err2 = std::max(ratio / ratio2, ratio2 / ratio);
+  if (err1 < err2) return {ow1, oh1};
+  return {ow2, oh2};
+}
+
+std::expected<WanImage, std::string> wan_prepare_i2v_image(
+    const WanImage& image, int64_t ow, int64_t oh) {
+  if (image.channels != 3)
+    return std::unexpected("wan image: expected 3 channels");
+  if (image.height <= 0 || image.width <= 0 ||
+      static_cast<int64_t>(image.values.size()) !=
+          image.channels * image.height * image.width)
+    return std::unexpected("wan image: invalid geometry");
+  if (ow <= 0 || oh <= 0)
+    return std::unexpected("wan image: invalid output geometry");
+  const double iw = static_cast<double>(image.width);
+  const double ih = static_cast<double>(image.height);
+  const double scale =
+      std::max(static_cast<double>(ow) / iw, static_cast<double>(oh) / ih);
+  const int64_t rw = py_round(iw * scale);
+  const int64_t rh = py_round(ih * scale);
+  if (rw < ow || rh < oh)
+    return std::unexpected("wan image: resized frame smaller than crop");
+  std::vector<float> resized;
+  if (rw == image.width && rh == image.height)
+    resized = image.values;
+  else
+    resized =
+        resize_lanczos3(image.values, 3, image.height, image.width, rh, rw);
+  const int64_t x1 = (rw - ow) / 2;
+  const int64_t y1 = (rh - oh) / 2;
+  WanImage out;
+  out.channels = 3;
+  out.height = oh;
+  out.width = ow;
+  out.values.resize(static_cast<size_t>(3 * oh * ow));
+  for (int64_t c = 0; c < 3; ++c) {
+    for (int64_t y = 0; y < oh; ++y) {
+      const float* src_row =
+          &resized[static_cast<size_t>((c * rh + (y + y1)) * rw + x1)];
+      float* dst_row = &out.values[static_cast<size_t>((c * oh + y) * ow)];
+      std::copy(src_row, src_row + ow, dst_row);
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// FlowUniPC
+
+void FlowUniPC::set_timesteps(int64_t steps, float shift,
+                              int64_t num_train_timesteps) {
+  WanFlowSchedule s = build_schedule(steps, shift, num_train_timesteps);
+  sigmas_ = std::move(s.sigmas);
+  timesteps_ = std::move(s.timesteps);
+  steps_ = static_cast<int64_t>(timesteps_.size());
+  step_index_ = 0;
+  outputs_[0].clear();
+  outputs_[1].clear();
+  has_older_ = false;
+  lower_order_nums_ = 0;
+  this_order_ = 1;
+  last_sample_.clear();
+  has_last_sample_ = false;
+}
+
+std::vector<float> FlowUniPC::convert(
+    const std::vector<float>& sample,
+    const std::vector<float>& model_output) const {
+  const size_t n = sample.size();
+  std::vector<float> out(n);
+  if (step_index_ >= steps_) return out;
+  const float sigma = sigmas_[static_cast<size_t>(step_index_)];
+  for (size_t i = 0; i < n; ++i)
+    out[i] = sample[i] - sigma * model_output[i];
+  return out;
+}
+
+std::vector<float> FlowUniPC::uni_p(const std::vector<float>& sample,
+                                    int64_t order) {
+  const int64_t idx = step_index_;
+  const size_t n = sample.size();
+  std::vector<float> out(n);
+  const double sigma_s0 = sigmas_[static_cast<size_t>(idx)];
+  const double sigma_t = sigmas_[static_cast<size_t>(idx + 1)];
+  const double alpha_s0 = 1.0 - sigma_s0;
+  const double alpha_t = 1.0 - sigma_t;
+  const double lambda_s0 = lambda_of(sigma_s0);
+  const double lambda_t =
+      sigma_t == 0.0 ? std::numeric_limits<double>::infinity()
+                     : lambda_of(sigma_t);
+  const double h = lambda_t - lambda_s0;
+  const double hh = -h;
+  const double h_phi_1 = std::expm1(hh);
+  const double B_h = std::expm1(hh);  // bh2
+  const std::vector<float>& m0 = outputs_[1];
+
+  if (order >= 2) {
+    const int64_t si = idx - 1;
+    const double rk =
+        (lambda_of(sigmas_[static_cast<size_t>(si)]) - lambda_s0) / h;
+    const std::vector<float>& m_prev = outputs_[0];
+    const double c_x = sigma_t / sigma_s0;
+    const double c_m0 = -alpha_t * h_phi_1;
+    const double c_pred = -alpha_t * B_h * 0.5;
+    for (size_t i = 0; i < n; ++i) {
+      const float d1 = static_cast<float>((m_prev[i] - m0[i]) / rk);
+      out[i] = static_cast<float>(c_x * static_cast<double>(sample[i]) +
+                                  c_m0 * static_cast<double>(m0[i]) +
+                                  c_pred * static_cast<double>(d1));
+    }
+  } else {
+    const double c_x = sigma_t / sigma_s0;
+    const double c_m0 = -alpha_t * h_phi_1;
+    for (size_t i = 0; i < n; ++i)
+      out[i] = static_cast<float>(c_x * static_cast<double>(sample[i]) +
+                                  c_m0 * static_cast<double>(m0[i]));
+  }
+  return out;
+}
+
+std::vector<float> FlowUniPC::uni_c(const std::vector<float>& this_output,
+                                    const std::vector<float>& last_sample,
+                                    const std::vector<float>& this_sample,
+                                    int64_t order) const {
+  const int64_t idx = step_index_;
+  const size_t n = this_sample.size();
+  std::vector<float> out(n);
+  const double sigma_t = sigmas_[static_cast<size_t>(idx)];
+  const double sigma_s0 = sigmas_[static_cast<size_t>(idx - 1)];
+  const double alpha_t = 1.0 - sigma_t;
+  const double lambda_s0 = lambda_of(sigma_s0);
+  const double lambda_t = lambda_of(sigma_t);
+  const double h = lambda_t - lambda_s0;
+  const double hh = -h;
+  const double h_phi_1 = std::expm1(hh);
+  const double B_h = std::expm1(hh);
+  const std::vector<float>& m0 = outputs_[1];
+  const double c_x = sigma_t / sigma_s0;
+  const double c_m0 = -alpha_t * h_phi_1;
+  const double c_corr = -alpha_t * B_h;
+
+  if (order == 1) {
+    // rhos_c = [0.5]: corr = 0.5 * (model_t - m0).
+    for (size_t i = 0; i < n; ++i) {
+      const double d1_t =
+          static_cast<double>(this_output[i]) - static_cast<double>(m0[i]);
+      out[i] = static_cast<float>(
+          c_x * static_cast<double>(last_sample[i]) +
+          c_m0 * static_cast<double>(m0[i]) + c_corr * 0.5 * d1_t);
+    }
+  } else {
+    const int64_t si = idx - 2;
+    const double rk =
+        (lambda_of(sigmas_[static_cast<size_t>(si)]) - lambda_s0) / h;
+    double h_phi_k = h_phi_1 / hh - 1.0;
+    double factorial_i = 1.0;
+    const double b0 = h_phi_k * factorial_i / B_h;
+    factorial_i *= 2.0;
+    h_phi_k = h_phi_k / hh - 1.0 / factorial_i;
+    const double b1 = h_phi_k * factorial_i / B_h;
+    // Solve [[1, 1], [rk, 1]] * [x0, x1] = [b0, b1].
+    const double rho_d1 = (b0 - b1) / (1.0 - rk);
+    const double rho_last = b0 - rho_d1;
+    const std::vector<float>& m_prev = outputs_[0];
+    for (size_t i = 0; i < n; ++i) {
+      const double d1_t =
+          static_cast<double>(this_output[i]) - static_cast<double>(m0[i]);
+      const float d1 = static_cast<float>((m_prev[i] - m0[i]) / rk);
+      const double corr = rho_d1 * static_cast<double>(d1) + rho_last * d1_t;
+      out[i] = static_cast<float>(
+          c_x * static_cast<double>(last_sample[i]) +
+          c_m0 * static_cast<double>(m0[i]) + c_corr * corr);
+    }
+  }
+  return out;
+}
+
+std::vector<float> FlowUniPC::step(const std::vector<float>& model_output,
+                                   const std::vector<float>& sample) {
+  if (steps_ < 1 || step_index_ >= steps_)
+    return std::vector<float>(sample.size(), 0.0f);
+  const int64_t idx = step_index_;
+  std::vector<float> m_conv = convert(sample, model_output);
+  std::vector<float> x = sample;
+  if (idx > 0 && has_last_sample_)
+    x = uni_c(m_conv, last_sample_, x, this_order_);
+  if (!outputs_[1].empty()) {
+    outputs_[0] = outputs_[1];
+    has_older_ = true;
+  }
+  outputs_[1] = std::move(m_conv);
+  if (!has_older_) outputs_[0].clear();
+  const int64_t cap = steps_ - idx;
+  const int64_t final_cap = cap < 2 ? cap : 2;
+  const int64_t warm = lower_order_nums_ + 1;
+  this_order_ = std::min(final_cap, warm);
+  if (this_order_ < 1) this_order_ = 1;
+  last_sample_ = x;
+  has_last_sample_ = true;
+  std::vector<float> prev = uni_p(x, this_order_);
+  if (lower_order_nums_ < 2) ++lower_order_nums_;
+  ++step_index_;
+  return prev;
+}
+
+// ---------------------------------------------------------------------------
+// WanPipeline
+
+struct WanPipeline::Impl {
+  std::unique_ptr<WanDiffusionTransformer> dit;
+#if defined(SONICBOOM_USE_CUDA)
+  std::unique_ptr<CudaWanDiffusionTransformer> dit_cuda;
+#endif
+  std::unique_ptr<WanVae> vae;
+  std::unique_ptr<WanTextEncoder> text;
+  std::unique_ptr<WanTokenizer> tokenizer;
+  WanVaeConfig vae_cfg;
+  mutable planner::StageLifecycle stages;
+  mutable int64_t vae_peak_seen = 0;
+  int64_t vae_measured_latent_pixels = 0;
+
+  const WanDitConfig& dit_config() const noexcept {
+#if defined(SONICBOOM_USE_CUDA)
+    if (dit_cuda) return dit_cuda->config();
+#endif
+    return dit->config();
+  }
+
+  bool cuda_dit() const noexcept {
+#if defined(SONICBOOM_USE_CUDA)
+    return dit_cuda != nullptr;
+#else
+    return false;
+#endif
+  }
+
+  static uint64_t vae_workspace_estimate(int64_t h_lat, int64_t w_lat,
+                                         int64_t peak_seen) {
+    const uint64_t hout = static_cast<uint64_t>(h_lat) * 16ull;
+    const uint64_t wout = static_cast<uint64_t>(w_lat) * 16ull;
+    // Calibrated on the real 3D VAE: ~880 MiB base working set plus ~800 B per
+    // output pixel; grows to the measured peak + 64 MiB headroom once observed.
+    uint64_t est =
+        (uint64_t{880} << 20) + hout * wout * uint64_t{800};
+    if (peak_seen > 0) {
+      const uint64_t measured = static_cast<uint64_t>(peak_seen) + (uint64_t{64} << 20);
+      if (measured > est) est = measured;
+    }
+    return est;
+  }
+
+  static uint64_t dit_workspace_estimate(int64_t tokens,
+                                         const WanDitConfig& c) {
+    // CLO arena measured at 2,194,844,928 B for tokens=12090 (480p, f=31):
+    // ~181,585 B/token with ffn_dim=14336/dim=3072. Scale by the same ratio.
+    const uint64_t per_token =
+        static_cast<uint64_t>(c.ffn_dim) * 4ull * 2ull +
+        static_cast<uint64_t>(c.dim) * 4ull * 6ull;
+    return static_cast<uint64_t>(tokens) * per_token;
+  }
+
+  void initialize_stages() {
+    stages.declare(planner::StageId::Text, "wan.text");
+    stages.declare(planner::StageId::Dit, "wan.dit");
+    stages.declare(planner::StageId::Vae, "wan.vae");
+#if defined(SONICBOOM_USE_CUDA)
+    if (dit_cuda) {
+      stages.set_release(planner::StageId::Dit,
+                         [this] { dit_cuda->release_device(); });
+      stages.set_workspace_release(planner::StageId::Dit,
+                                   [this] { dit_cuda->release_workspace(); });
+    }
+#endif
+    if (vae) {
+      stages.set_release(planner::StageId::Vae, [this] { vae->release_device(); });
+      stages.set_workspace_release(planner::StageId::Vae,
+                                   [this] { vae->release_workspace(); });
+    }
+    const uint64_t text_host =
+        text ? static_cast<uint64_t>(text->weight_bytes()) : 0;
+    stages.mark_resident(planner::StageId::Text, 0);
+    uint64_t dit_bytes = 0;
+    const char* dit_mode = "cpu";
+#if defined(SONICBOOM_USE_CUDA)
+    if (dit_cuda) {
+      dit_mode = "cuda";
+      dit_bytes = static_cast<uint64_t>(dit_cuda->weight_bytes());
+      if (dit_cuda->device_resident())
+        stages.mark_resident(planner::StageId::Dit, dit_bytes);
+      else
+        stages.mark_released(planner::StageId::Dit);
+    } else
+#endif
+    {
+      stages.mark_resident(planner::StageId::Dit, 0);
+    }
+    uint64_t vae_bytes = 0;
+    const char* vae_mode = "cpu";
+    if (vae) {
+      if (vae->uses_cuda()) {
+        vae_mode = "cuda";
+        if (vae->device_resident()) {
+          vae_bytes =
+              static_cast<uint64_t>(vae->device_weight_bytes());
+          stages.mark_resident(planner::StageId::Vae, vae_bytes);
+        } else {
+          stages.mark_released(planner::StageId::Vae);
+        }
+      } else {
+        stages.mark_resident(planner::StageId::Vae, 0);
+      }
+    }
+    std::printf("[wan.stage] wan.text state=resident mode=cpu "
+                "device_resident_bytes=0 host_bytes=%llu\n",
+                static_cast<unsigned long long>(text_host));
+    std::printf("[wan.stage] wan.dit state=%s mode=%s "
+                "device_resident_bytes=%llu\n",
+                stages.is_resident(planner::StageId::Dit) ? "resident"
+                                                          : "released",
+                dit_mode, static_cast<unsigned long long>(dit_bytes));
+    std::printf("[wan.stage] wan.vae state=%s mode=%s "
+                "device_resident_bytes=%llu\n",
+                stages.is_resident(planner::StageId::Vae) ? "resident"
+                                                          : "released",
+                vae_mode, static_cast<unsigned long long>(vae_bytes));
+    std::printf("%s", stages.format().c_str());
+  }
+
+  std::expected<void, std::string> acquire_dit(int64_t tokens) const {
+#if defined(SONICBOOM_USE_CUDA)
+    if (!dit_cuda) return {};
+    const WanDitConfig& dc = dit_cuda->config();
+    const uint64_t ws = dit_workspace_estimate(tokens, dc);
+    const uint64_t wbytes = static_cast<uint64_t>(dit_cuda->weight_bytes());
+    const bool was_resident = dit_cuda->device_resident() &&
+                              stages.is_resident(planner::StageId::Dit);
+    const uint64_t need = ws + (was_resident ? 0 : wbytes);
+    // The DiT's own activation arena is transient; release it before measuring
+    // free memory so the planner sees the same baseline on every generation.
+    const bool had_ws = stages.release_workspace(planner::StageId::Dit);
+    (void)had_ws;
+    uint64_t free_now = 0;
+    const bool have_free = planner::device::free_bytes(&free_now);
+    const planner::StageAcquirePlan plan = stages.plan_acquire(
+        planner::StageId::Dit, need, have_free ? free_now : 0,
+        planner::kMemorySafetyMargin);
+    std::printf("[wan.stage] acquire=wan.dit tokens=%lld workspace_bytes=%llu "
+                "free_bytes=%llu margin_bytes=%llu evict=%zu "
+                "reclaimed_bytes=%llu fits=%s\n",
+                static_cast<long long>(tokens),
+                static_cast<unsigned long long>(plan.need_bytes),
+                static_cast<unsigned long long>(plan.free_bytes),
+                static_cast<unsigned long long>(plan.margin_bytes),
+                plan.evict.size(),
+                static_cast<unsigned long long>(plan.reclaimed_bytes),
+                plan.fits ? "yes" : "no");
+    for (planner::StageId id : plan.evict) {
+      const char* stage_name = stages.name(id);
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool hooked = stages.release(id);
+      const double ms = ms_since(t0);
+      std::printf("[wan.stage] %s release_ms=%.3f state=released "
+                  "device_resident_bytes=0 hooked=%s\n",
+                  stage_name, ms, hooked ? "yes" : "no");
+    }
+    if (!dit_cuda->device_resident()) {
+      const auto t0 = std::chrono::steady_clock::now();
+      if (auto r = dit_cuda->ensure_device_resident(); !r)
+        return std::unexpected("wan dit reload: " + r.error());
+      const double ms = ms_since(t0);
+      stages.mark_resident(planner::StageId::Dit, wbytes);
+      std::printf("[wan.stage] wan.dit reload_ms=%.3f state=resident "
+                  "device_resident_bytes=%llu\n",
+                  ms, static_cast<unsigned long long>(wbytes));
+    } else {
+      stages.mark_resident(planner::StageId::Dit, wbytes);
+    }
+#else
+    (void)tokens;
+#endif
+    return {};
+  }
+
+  std::expected<void, std::string> acquire_vae(
+      const char* op, int64_t h_lat, int64_t w_lat) {
+    const uint64_t ws = vae_workspace_estimate(h_lat, w_lat, vae_peak_seen);
+#if defined(SONICBOOM_USE_CUDA)
+    if (dit_cuda && stages.is_resident(planner::StageId::Dit)) {
+      // Free the DiT's transient CLO arena before measuring free device
+      // memory (its quantized weights stay resident unless evicted below).
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool had = stages.release_workspace(planner::StageId::Dit);
+      if (had) {
+        const double ms = ms_since(t0);
+        std::printf("[wan.stage] wan.dit workspace_release_ms=%.3f\n", ms);
+      }
+    }
+#endif
+    const bool vae_cuda = vae && vae->uses_cuda();
+    const uint64_t vbytes =
+        vae_cuda ? static_cast<uint64_t>(vae->device_weight_bytes()) : 0;
+    const uint64_t need =
+        ws + ((vae_cuda && !vae->device_resident()) ? (uint64_t{256} << 20) : 0);
+    uint64_t free_now = 0;
+    const bool have_free = planner::device::free_bytes(&free_now);
+    const planner::StageAcquirePlan plan = stages.plan_acquire(
+        planner::StageId::Vae, need, have_free ? free_now : 0,
+        planner::kMemorySafetyMargin);
+    std::printf("[wan.stage] acquire=wan.vae op=%s h_lat=%lld w_lat=%lld "
+                "workspace_bytes=%llu free_bytes=%llu margin_bytes=%llu "
+                "evict=%zu reclaimed_bytes=%llu fits=%s\n",
+                op, static_cast<long long>(h_lat),
+                static_cast<long long>(w_lat),
+                static_cast<unsigned long long>(plan.need_bytes),
+                static_cast<unsigned long long>(plan.free_bytes),
+                static_cast<unsigned long long>(plan.margin_bytes),
+                plan.evict.size(),
+                static_cast<unsigned long long>(plan.reclaimed_bytes),
+                plan.fits ? "yes" : "no");
+    for (planner::StageId id : plan.evict) {
+      const char* stage_name = stages.name(id);
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool hooked = stages.release(id);
+      const double ms = ms_since(t0);
+      std::printf("[wan.stage] %s release_ms=%.3f state=released "
+                  "device_resident_bytes=0 hooked=%s\n",
+                  stage_name, ms, hooked ? "yes" : "no");
+    }
+    if (vae_cuda && !vae->device_resident()) {
+      const auto t0 = std::chrono::steady_clock::now();
+      if (auto r = vae->ensure_device_resident(); !r)
+        return std::unexpected("wan vae reload: " + r.error());
+      const double ms = ms_since(t0);
+      stages.mark_resident(planner::StageId::Vae, vbytes);
+      std::printf("[wan.stage] wan.vae reload_ms=%.3f state=resident "
+                  "device_resident_bytes=%llu\n",
+                  ms, static_cast<unsigned long long>(vbytes));
+    } else if (vae) {
+      stages.mark_resident(planner::StageId::Vae, vbytes);
+    }
+    return {};
+  }
+
+  void finish_vae_op(const char* op, double op_ms, WanVaeStats& vst,
+                     WanSampleStats* stats) const {
+    const auto release_t0 = std::chrono::steady_clock::now();
+    const bool workspace_released =
+        stages.release_workspace(planner::StageId::Vae);
+    const double release_ms = ms_since(release_t0);
+    if (vae && vae->uses_cuda() && vae->device_resident()) {
+      stages.mark_resident(planner::StageId::Vae,
+                           static_cast<uint64_t>(vae->device_weight_bytes()));
+    }
+    if (vst.peak_device_bytes > vae_peak_seen)
+      vae_peak_seen = vst.peak_device_bytes;
+    uint64_t free_after_release = 0;
+    (void)planner::device::free_bytes(&free_after_release);
+    const uint64_t vbytes =
+        (vae && vae->uses_cuda() && vae->device_resident())
+            ? static_cast<uint64_t>(vae->device_weight_bytes())
+            : 0;
+    std::printf("[wan.stage] wan.vae %s_ms=%.3f release_ms=%.3f "
+                "state=resident device_resident_bytes=%llu "
+                "workspace_released=%s free_after_release=%llu "
+                "peak_device_bytes=%lld tiles=%lld\n",
+                op, op_ms, release_ms,
+                static_cast<unsigned long long>(vbytes),
+                workspace_released ? "yes" : "no",
+                static_cast<unsigned long long>(free_after_release),
+                static_cast<long long>(vst.peak_device_bytes),
+                static_cast<long long>(vst.tile_count));
+    if (stats) {
+      if (vst.tile_count > 0) stats->vae_tile_count = vst.tile_count;
+      if (vst.peak_device_bytes > 0)
+        stats->vae_peak_device_bytes = vst.peak_device_bytes;
+    }
+  }
+
+  std::expected<std::vector<float>, std::string> forward(
+      std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
+      int64_t w_lat, std::span<const float> timesteps,
+      const WanTextStates& st, WanSampleStats* stats) const {
+    const WanDitConfig& dc = dit_config();
+    const int64_t tokens = f_lat * (h_lat / dc.patch_h) * (w_lat / dc.patch_w);
+    if (static_cast<int64_t>(timesteps.size()) != tokens)
+      return std::unexpected("wan sample: invalid token_timesteps");
+    if (st.tokens < 1 || st.tokens > dc.text_len || st.dim != dc.text_dim ||
+        static_cast<int64_t>(st.values.size()) != st.tokens * st.dim)
+      return std::unexpected("wan sample: invalid text states");
+    const std::span<const float> text(st.values.data(), st.values.size());
+#if defined(SONICBOOM_USE_CUDA)
+    if (dit_cuda) {
+      if (!dit_cuda->device_resident() ||
+          !stages.is_resident(planner::StageId::Dit)) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (auto r = dit_cuda->ensure_device_resident(); !r)
+          return std::unexpected("wan dit reload: " + r.error());
+        const double ms = ms_since(t0);
+        stages.mark_resident(planner::StageId::Dit,
+                             static_cast<uint64_t>(dit_cuda->weight_bytes()));
+        std::printf("[wan.stage] wan.dit reload_ms=%.3f state=resident "
+                    "device_resident_bytes=%llu\n",
+                    ms, static_cast<unsigned long long>(
+                            dit_cuda->weight_bytes()));
+      }
+      auto out = dit_cuda->forward(hidden, f_lat, h_lat, w_lat, timesteps,
+                                   text);
+      if (!out) return out;
+      const WanForwardStats fs = dit_cuda->last_stats();
+      if (stats) {
+        ++stats->forwards;
+        stats->node_dispatches = fs.node_dispatches;
+        stats->clo = fs.clo;
+      }
+      return out;
+    }
+#endif
+    auto out = dit->forward(hidden, f_lat, h_lat, w_lat, timesteps, text,
+                            nullptr);
+    if (!out) return out;
+    if (stats) {
+      ++stats->forwards;
+      stats->node_dispatches = 0;
+      stats->clo = false;
+    }
+    return out;
+  }
+};
+
+WanPipeline::WanPipeline(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+WanPipeline::~WanPipeline() = default;
+
+const WanDitConfig& WanPipeline::dit_config() const noexcept {
+  return impl_->dit_config();
+}
+
+const WanVaeConfig& WanPipeline::vae_config() const noexcept {
+  return impl_->vae_cfg;
+}
+
+bool WanPipeline::has_text() const noexcept {
+  return impl_->text != nullptr && impl_->tokenizer != nullptr;
+}
+
+bool WanPipeline::uses_cuda_dit() const noexcept {
+  return impl_->cuda_dit();
+}
+
+std::string WanPipeline::stage_summary() const {
+  return impl_->stages.format();
+}
+
+std::expected<std::unique_ptr<WanPipeline>, std::string> WanPipeline::load(
+    const std::filesystem::path& root, bool with_text, bool use_cuda,
+    WanVaeConfig vae_config) {
+  auto impl = std::make_unique<Impl>();
+  auto dit = WanDiffusionTransformer::load(root);
+  if (!dit) return std::unexpected("wan dit: " + dit.error());
+  impl->dit = std::move(*dit);
+#if defined(SONICBOOM_USE_CUDA)
+  if (use_cuda && dit_cuda_available()) {
+    auto dc = CudaWanDiffusionTransformer::load(root);
+    if (!dc) return std::unexpected("wan dit cuda: " + dc.error());
+    impl->dit_cuda = std::move(*dc);
+  }
+#endif
+  if (with_text) {
+    auto tok = WanTokenizer::load(root / "google" / "umt5-xxl" /
+                                  "tokenizer.json");
+    if (!tok) return std::unexpected("wan tokenizer: " + tok.error());
+    impl->tokenizer = std::move(*tok);
+    auto te =
+        WanTextEncoder::load(root / "models_t5_umt5-xxl-enc-bf16.pth");
+    if (!te) return std::unexpected("wan text encoder: " + te.error());
+    impl->text = std::move(*te);
+  }
+  vae_config.use_cuda = use_cuda;
+  auto vae = WanVae::load(root / "Wan2.2_VAE.pth", vae_config);
+  if (!vae) return std::unexpected("wan vae: " + vae.error());
+  impl->vae = std::move(*vae);
+  impl->vae_cfg = impl->vae->config();
+  if (impl->vae->uses_cuda() && !impl->vae->device_resident()) {
+    if (auto r = impl->vae->ensure_device_resident(); !r)
+      return std::unexpected("wan vae cuda: " + r.error());
+  }
+  impl->initialize_stages();
+  return std::unique_ptr<WanPipeline>(new WanPipeline(std::move(impl)));
+}
+
+std::unique_ptr<WanPipeline> WanPipeline::from_components(
+    std::unique_ptr<WanDiffusionTransformer> dit, std::unique_ptr<WanVae> vae,
+    std::unique_ptr<WanTextEncoder> text,
+    std::unique_ptr<WanTokenizer> tokenizer) {
+  auto impl = std::make_unique<Impl>();
+  impl->dit = std::move(dit);
+  impl->vae = std::move(vae);
+  impl->text = std::move(text);
+  impl->tokenizer = std::move(tokenizer);
+  if (impl->vae) {
+    impl->vae_cfg = impl->vae->config();
+    if (impl->vae->uses_cuda() && !impl->vae->device_resident())
+      (void)impl->vae->ensure_device_resident();
+  }
+  impl->initialize_stages();
+  return std::unique_ptr<WanPipeline>(new WanPipeline(std::move(impl)));
+}
+
+std::expected<WanTextStates, std::string> WanPipeline::encode_text(
+    std::string_view text) const {
+  if (impl_->text == nullptr || impl_->tokenizer == nullptr)
+    return std::unexpected("wan: text encoder is not loaded");
+  const int64_t max_len = impl_->text->config().text_len;
+  auto ids = impl_->tokenizer->encode(text, max_len);
+  if (ids.empty()) return std::unexpected("wan: tokenizer returned no ids");
+  return impl_->text->forward(ids);
+}
+
+std::expected<WanLatent, std::string> WanPipeline::encode_image(
+    const WanImage& image) const {
+  if (!impl_->vae) return std::unexpected("wan: vae is not loaded");
+  if (image.channels != 3)
+    return std::unexpected("wan encode_image: expected 3 channels");
+  if (image.height <= 0 || image.width <= 0 ||
+      image.height % 16 != 0 || image.width % 16 != 0 ||
+      static_cast<int64_t>(image.values.size()) !=
+          image.channels * image.height * image.width)
+    return std::unexpected(
+        "wan encode_image: height/width must be positive multiples of 16");
+  const int64_t h_lat = image.height / 16;
+  const int64_t w_lat = image.width / 16;
+  if (auto r = impl_->acquire_vae("encode", h_lat, w_lat); !r)
+    return std::unexpected(r.error());
+  NvtxRange range("wan.vae_encode");
+  const auto t0 = std::chrono::steady_clock::now();
+  auto mu = impl_->vae->encode(
+      std::span<const float>(image.values.data(), image.values.size()),
+      image.height, image.width);
+  const double ms = ms_since(t0);
+  auto vst = impl_->vae->last_stats();
+  impl_->finish_vae_op("encode", ms, vst, nullptr);
+  if (!mu) return std::unexpected("vae encode: " + mu.error());
+  WanLatent out;
+  out.channels = impl_->vae_cfg.z_dim;
+  out.frames = 1;
+  out.height = h_lat;
+  out.width = w_lat;
+  if (static_cast<int64_t>(mu->size()) != out.count())
+    return std::unexpected("vae encode: unexpected output size");
+  out.values = std::move(*mu);
+  return out;
+}
+
+std::expected<WanLatent, std::string> WanPipeline::sample(
+    const WanLatent& initial, const WanTextStates& cond,
+    const WanTextStates& uncond, const WanPipelineConfig& cfg,
+    std::span<const float> frame_mask, WanSampleStats* stats,
+    const WanProgress& progress, std::vector<WanLatent>* trace) const {
+  WanSampleStats local{};
+  WanSampleStats* st = stats ? stats : &local;
+  const WanDitConfig& dc = impl_->dit_config();
+  if (cfg.steps < 1)
+    return std::unexpected("wan sample: steps must be >= 1");
+  if (!std::isfinite(cfg.shift) || !std::isfinite(cfg.guide_scale))
+    return std::unexpected("wan sample: non-finite sampler parameter");
+  if (dc.in_dim != dc.out_dim)
+    return std::unexpected("wan sample: DiT in_dim != out_dim");
+  if (initial.channels != dc.in_dim || initial.frames < 1 ||
+      initial.height < 1 || initial.width < 1 ||
+      static_cast<int64_t>(initial.values.size()) != initial.count())
+    return std::unexpected("wan sample: invalid latent geometry");
+  if (initial.height % dc.patch_h != 0 || initial.width % dc.patch_w != 0)
+    return std::unexpected(
+        "wan sample: latent height/width must be multiples of the patch size");
+  if (!frame_mask.empty() &&
+      static_cast<int64_t>(frame_mask.size()) != initial.frames)
+    return std::unexpected("wan sample: frame_mask must match latent frames");
+  for (float m : frame_mask)
+    if (!std::isfinite(m))
+      return std::unexpected("wan sample: non-finite frame_mask value");
+  if (impl_->vae && impl_->vae_cfg.z_dim != initial.channels)
+    return std::unexpected("wan sample: latent channels != VAE z_dim");
+  const int64_t tokens =
+      initial.frames * (initial.height / dc.patch_h) * (initial.width / dc.patch_w);
+  if (auto r = impl_->acquire_dit(tokens); !r)
+    return std::unexpected(r.error());
+
+  FlowUniPC sched;
+  sched.set_timesteps(cfg.steps, cfg.shift);
+  if (sched.steps() != cfg.steps)
+    return std::unexpected("wan sample: failed to build the flow schedule");
+
+  st->forwards = 0;
+  st->node_dispatches = 0;
+  st->clo = false;
+  st->sample_seconds = 0.0;
+
+  WanLatent x = initial;
+  const int64_t hp = initial.height / dc.patch_h;
+  const int64_t wp = initial.width / dc.patch_w;
+  const int64_t per_frame = hp * wp;
+  const int64_t frame_stride = initial.height * initial.width;
+  const int64_t channel_stride = initial.frames * frame_stride;
+  std::vector<float> token_ts(static_cast<size_t>(tokens), 0.0f);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int64_t step = 0; step < cfg.steps; ++step) {
+    NvtxRange step_range("wan.step");
+    const float t = sched.timesteps()[static_cast<size_t>(step)];
+    for (int64_t f_i = 0; f_i < initial.frames; ++f_i) {
+      const float m =
+          frame_mask.empty() ? 1.0f : frame_mask[static_cast<size_t>(f_i)];
+      const float v = m * t;
+      std::fill(token_ts.begin() + f_i * per_frame,
+                token_ts.begin() + (f_i + 1) * per_frame, v);
+    }
+    auto cond_out = impl_->forward(x.values, initial.frames, initial.height,
+                                   initial.width, token_ts, cond, st);
+    if (!cond_out) return std::unexpected("wan cond forward: " + cond_out.error());
+    NvtxRange uncond_range("wan.dit_uncond");
+    auto uncond_out = impl_->forward(x.values, initial.frames, initial.height,
+                                     initial.width, token_ts, uncond, st);
+    if (!uncond_out)
+      return std::unexpected("wan uncond forward: " + uncond_out.error());
+    const size_t n = x.values.size();
+    if (cond_out->size() != n || uncond_out->size() != n)
+      return std::unexpected("wan sample: DiT output size mismatch");
+    std::vector<float> pred(n);
+    const float g = cfg.guide_scale;
+    for (size_t i = 0; i < n; ++i) {
+      const float uc = (*uncond_out)[i];
+      const float c = (*cond_out)[i];
+      pred[i] = uc + g * (c - uc);
+    }
+    std::vector<float> next = sched.step(pred, x.values);
+    if (!frame_mask.empty()) {
+      // Reference: latent = (1 - mask2) * z + mask2 * latent after every step;
+      // with the binary masks_like mask2 this re-injects frame 0.
+      for (int64_t c = 0; c < initial.channels; ++c) {
+        for (int64_t f_i = 0; f_i < initial.frames; ++f_i) {
+          const float m = frame_mask[static_cast<size_t>(f_i)];
+          if (m == 1.0f) continue;
+          const size_t base =
+              static_cast<size_t>(c * channel_stride + f_i * frame_stride);
+          for (int64_t i = 0; i < frame_stride; ++i)
+            next[base + static_cast<size_t>(i)] =
+                (1.0f - m) * initial.values[base + static_cast<size_t>(i)] +
+                m * next[base + static_cast<size_t>(i)];
+        }
+      }
+    }
+    x.values = std::move(next);
+    if (trace) trace->push_back(x);
+    if (progress && !progress(step + 1, cfg.steps))
+      return std::unexpected("cancelled");
+  }
+  st->sample_seconds = std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+  return x;
+}
+
+std::expected<WanVideo, std::string> WanPipeline::decode(
+    const WanLatent& latent, WanSampleStats* stats) const {
+  if (!impl_->vae) return std::unexpected("wan: vae is not loaded");
+  if (latent.channels != impl_->vae_cfg.z_dim || latent.frames < 1 ||
+      latent.height < 1 || latent.width < 1 ||
+      static_cast<int64_t>(latent.values.size()) != latent.count())
+    return std::unexpected("wan decode: invalid latent geometry");
+  if (auto r = impl_->acquire_vae("decode", latent.height, latent.width); !r)
+    return std::unexpected(r.error());
+  NvtxRange range("wan.vae_decode");
+  const auto t0 = std::chrono::steady_clock::now();
+  auto out = impl_->vae->decode(
+      std::span<const float>(latent.values.data(), latent.values.size()),
+      latent.frames, latent.height, latent.width);
+  const double ms = ms_since(t0);
+  auto vst = impl_->vae->last_stats();
+  impl_->finish_vae_op("decode", ms, vst, stats);
+  if (stats) stats->decode_seconds = vst.decode_seconds;
+  if (!out) return std::unexpected("vae decode: " + out.error());
+  WanVideo video;
+  video.channels = 3;
+  video.frames = 4 * latent.frames - 3;
+  video.height = 16 * latent.height;
+  video.width = 16 * latent.width;
+  if (static_cast<int64_t>(out->size()) !=
+      video.channels * video.frames * video.height * video.width)
+    return std::unexpected("vae decode: unexpected output size");
+  video.values = std::move(*out);
+  return video;
+}
+
+std::expected<WanVideo, std::string> WanPipeline::t2v(
+    std::string_view prompt, const WanPipelineConfig& cfg,
+    WanSampleStats* stats, const WanProgress& progress,
+    std::vector<WanLatent>* trace) const {
+  if (cfg.frame_num < 1 || (cfg.frame_num - 1) % 4 != 0)
+    return std::unexpected("wan t2v: frame_num must be 1 mod 4");
+  if (cfg.height <= 0 || cfg.height % 32 != 0 || cfg.width <= 0 ||
+      cfg.width % 32 != 0)
+    return std::unexpected("wan t2v: height/width must be multiples of 32");
+  if (!has_text()) return std::unexpected("wan t2v: text encoder is not loaded");
+  WanSampleStats local{};
+  WanSampleStats* st = stats ? stats : &local;
+  st->text_seconds = 0.0;
+  const WanDitConfig& dc = impl_->dit_config();
+  const int64_t f_lat = (cfg.frame_num - 1) / 4 + 1;
+  const int64_t h_lat = cfg.height / 16;
+  const int64_t w_lat = cfg.width / 16;
+  if (dc.in_dim != impl_->vae_cfg.z_dim)
+    return std::unexpected("wan t2v: DiT in_dim != VAE z_dim");
+  const std::string neg = cfg.negative_prompt.empty()
+                              ? std::string(wan_default_negative_prompt())
+                              : cfg.negative_prompt;
+  const auto text_t0 = std::chrono::steady_clock::now();
+  auto cond = encode_text(prompt);
+  if (!cond) return std::unexpected("wan t2v text: " + cond.error());
+  auto uncond = encode_text(neg);
+  if (!uncond) return std::unexpected("wan t2v text: " + uncond.error());
+  st->text_seconds = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - text_t0)
+                         .count();
+
+  WanLatent init;
+  init.channels = dc.in_dim;
+  init.frames = f_lat;
+  init.height = h_lat;
+  init.width = w_lat;
+  init.values = seeded_noise(init.count(), cfg.seed);
+  auto latent = sample(init, *cond, *uncond, cfg, {}, st, progress, trace);
+  if (!latent) return std::unexpected(latent.error());
+  return decode(*latent, st);
+}
+
+std::expected<WanVideo, std::string> WanPipeline::i2v(
+    std::string_view prompt, const WanImage& image,
+    const WanPipelineConfig& cfg, WanSampleStats* stats,
+    const WanProgress& progress, std::vector<WanLatent>* trace) const {
+  if (cfg.frame_num < 1 || (cfg.frame_num - 1) % 4 != 0)
+    return std::unexpected("wan i2v: frame_num must be 1 mod 4");
+  if (image.channels != 3 || image.height <= 0 || image.width <= 0 ||
+      static_cast<int64_t>(image.values.size()) !=
+          image.channels * image.height * image.width)
+    return std::unexpected("wan i2v: invalid input image");
+  if (!has_text()) return std::unexpected("wan i2v: text encoder is not loaded");
+  WanSampleStats local{};
+  WanSampleStats* st = stats ? stats : &local;
+  st->text_seconds = 0.0;
+  const WanDitConfig& dc = impl_->dit_config();
+  const int64_t dh = dc.patch_h * 16;
+  const int64_t dw = dc.patch_w * 16;
+  const auto [ow, oh] = wan_best_output_size(image.width, image.height, dw, dh,
+                                             cfg.max_area);
+  if (ow <= 0 || oh <= 0 || ow % 32 != 0 || oh % 32 != 0)
+    return std::unexpected("wan i2v: invalid output geometry");
+  auto prepared = wan_prepare_i2v_image(image, ow, oh);
+  if (!prepared) return std::unexpected("wan i2v image: " + prepared.error());
+  const int64_t f_lat = (cfg.frame_num - 1) / 4 + 1;
+  const int64_t h_lat = oh / 16;
+  const int64_t w_lat = ow / 16;
+  if (dc.in_dim != impl_->vae_cfg.z_dim)
+    return std::unexpected("wan i2v: DiT in_dim != VAE z_dim");
+  const std::string neg = cfg.negative_prompt.empty()
+                              ? std::string(wan_default_negative_prompt())
+                              : cfg.negative_prompt;
+  const auto text_t0 = std::chrono::steady_clock::now();
+  auto cond = encode_text(prompt);
+  if (!cond) return std::unexpected("wan i2v text: " + cond.error());
+  auto uncond = encode_text(neg);
+  if (!uncond) return std::unexpected("wan i2v text: " + uncond.error());
+  st->text_seconds = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - text_t0)
+                         .count();
+
+  auto z = encode_image(*prepared);
+  if (!z) return std::unexpected("wan i2v encode: " + z.error());
+  if (z->channels != dc.in_dim || z->height != h_lat || z->width != w_lat)
+    return std::unexpected("wan i2v encode: latent geometry mismatch");
+
+  WanLatent init;
+  init.channels = z->channels;
+  init.frames = f_lat;
+  init.height = h_lat;
+  init.width = w_lat;
+  init.values = seeded_noise(init.count(), cfg.seed);
+  const int64_t frame_stride = h_lat * w_lat;
+  const int64_t channel_stride = f_lat * frame_stride;
+  for (int64_t c = 0; c < z->channels; ++c) {
+    const size_t src = static_cast<size_t>(c * frame_stride);
+    const size_t dst = static_cast<size_t>(c * channel_stride);
+    std::copy(z->values.begin() + src, z->values.begin() + src + frame_stride,
+              init.values.begin() + dst);
+  }
+  std::vector<float> mask(static_cast<size_t>(f_lat), 1.0f);
+  mask[0] = 0.0f;
+  WanPipelineConfig eff = cfg;
+  eff.height = oh;
+  eff.width = ow;
+  eff.max_area = cfg.max_area;
+  auto latent = sample(init, *cond, *uncond, eff, mask, st, progress, trace);
+  if (!latent) return std::unexpected(latent.error());
+  return decode(*latent, st);
+}
+
+}  // namespace sonicboom::wan
