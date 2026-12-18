@@ -5,8 +5,9 @@
 ; definition automatically for `qwen4exp` files (`SONICBOOM_MODEL_DEF=auto` and
 ; the unset default).
 ;
-; The architecture is a hybrid stack of 40 trunk blocks (the file's block 40 is
-; the multi-token-prediction head, nextn_predict_layers = 1, not executed):
+; The architecture is a hybrid stack of 40 trunk blocks plus the file's block 40
+; (the multi-token-prediction tower, nextn_predict_layers = 1, bound by the
+; `mtp` form below and run only for MTP drafting):
 ; every fourth block is full attention with a QSA indexer, the others are a
 ; gated DeltaNet. Every block is wrapped in hyper-connections (four parallel
 ; residual streams mixed through a low-rank gate) and ends in a mixture of
@@ -128,4 +129,14 @@
     :weight  output
     :hc-norm head-hc-norm
     :hc-down head-hc-down
-    :hc-up   head-hc-up)))
+    :hc-up   head-hc-up)
+   ; The multi-token-prediction tower (blk.40): its block reuses the
+   ; attention (with indexer), hc and ffn-moe forms at layer 40; the nextn
+   ; prelude and head mixer are named here.
+   (mtp
+    :eh-proj      mtp-eh-proj
+    :enorm        mtp-enorm
+    :hnorm        mtp-hnorm
+    :hc-head-norm mtp-hc-head-norm
+    :hc-head-down mtp-hc-head-down
+    :hc-head-up   mtp-hc-head-up)))

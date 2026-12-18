@@ -244,6 +244,19 @@ struct Block {
   bool ple = false;
 };
 
+// The multi-token-prediction (MTP) tower (Qwen4): one decoder block fed per
+// stream by eh_proj of [enorm(token embedding) ; hnorm(previous hidden
+// stream)], with no residual around the projection itself. Its output hidden
+// (the streams after the block) is the next draft's input; the head mixer
+// reduces it to one width-wide vector for the model's output projection.
+struct MtpSpec {
+  WeightSlot enorm = WeightSlot::None;  // f32 [width] token-stream norm
+  WeightSlot hnorm = WeightSlot::None;  // f32 [streams * width] per-stream norm
+  Projection eh_proj;                   // in = 2 * width, out = width per stream
+  Block block;                          // full attention (indexer) + HC + FFN
+  HyperMixer head_hc;                   // norm/down/up, no inject
+};
+
 // A second, per-layer token embedding: one row of `layers * width` values per
 // token, of which each block gates in its own `width`.
 struct PerLayerInput {
@@ -276,6 +289,8 @@ struct Recipe {
   // Recurrent-block states; a GatedDeltaNet mixer names the one it owns.
   uint32_t states = 0;
   std::vector<Block> blocks;
+  // The multi-token-prediction tower (Qwen4), when the model binds one.
+  std::optional<MtpSpec> mtp;
 
   Head head;
 };

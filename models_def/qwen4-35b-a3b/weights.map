@@ -65,3 +65,13 @@ blk.{i}.ffn_gate_shexp.weight	shared-gate
 blk.{i}.ffn_up_shexp.weight	shared-up
 blk.{i}.ffn_down_shexp.weight	shared-down
 blk.{i}.ffn_gate_inp_shexp.weight	shared-gate-in
+
+# The MTP tower (blk.40): the nextn prelude and head mixer. The block's own
+# tensors (attention, indexer, hyper-connections, MoE) use the blk.{i}. entries
+# above with i = 40.
+blk.40.nextn.eh_proj.weight	mtp-eh-proj
+blk.40.nextn.enorm.weight	mtp-enorm
+blk.40.nextn.hnorm.weight	mtp-hnorm
+blk.40.nextn.hc_head_norm.weight	mtp-hc-head-norm
+blk.40.nextn.hc_head_down.weight	mtp-hc-head-down
+blk.40.nextn.hc_head_up.weight	mtp-hc-head-up

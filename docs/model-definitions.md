@@ -520,6 +520,7 @@ weight the block reads; the logical name is resolved through `weights.map`.
 | `hc` | `:attn-norm`→HcAttnNorm, `:attn-down`→HcAttnDown, `:attn-inject`→HcAttnInject, `:attn-up`→HcAttnUp, `:ffn-norm`→HcFfnNorm, `:ffn-down`→HcFfnDown, `:ffn-inject`→HcFfnInject, `:ffn-up`→HcFfnUp (one shared form, applied to every block) |
 | `ple` | `:key`→PleKey, `:value`→PleValue, `:norm-key`→PleNormKey, `:norm-query`→PleNormQuery, `:norm-conv`→PleNormConv, `:conv`→PleConv1d, `:table`→PleTable (model-level) |
 | `head` | `:weight`→Output, or TokenEmbd when `tied-head` is set; optional `:hc-norm`→HeadHcNorm, `:hc-down`→HeadHcDown, `:hc-up`→HeadHcUp (all three together) |
+| `mtp` | `:eh-proj`→MtpEhProj, `:enorm`→MtpEnorm, `:hnorm`→MtpHnorm, `:hc-head-norm`→MtpHeadHcNorm, `:hc-head-down`→MtpHeadHcDown, `:hc-head-up`→MtpHeadHcUp (all six) |
 
 The `gdn` block's `:norm` is the block's pre-mixer norm; `:conv`, `:dt`,
 `:decay` and `:state-norm` are the scan's f32 side inputs. A `qk-norm` config
@@ -539,7 +540,12 @@ each slot by its width). The `indexer-*` keys must be given together, and
 `gdn-output-gate` selects between `silu` and `sigmoid` for the recurrent
 output gate. A `ple` form with `ple-layers` in the schedule needs the `hc`
 form's residual streams; the table slot is the model-level `PleTable` (a
-host-mapped view, never uploaded whole by the engine).
+host-mapped view, never uploaded whole by the engine). The optional `mtp` form
+describes a multi-token-prediction tower past the trunk: its block runs at
+layer `block-count` through the `attention` (with indexer), `hc` and
+feed-forward forms, owns the KV cache slot one past the trunk's, and feeds
+per stream through `eh_proj` of `enorm(token embedding)` and `hnorm(hidden)`.
+It requires an MTP tower in the file and the `hc` form.
 
 ### The output head and what stays outside
 

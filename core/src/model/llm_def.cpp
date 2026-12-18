@@ -226,6 +226,8 @@ const char* const kPleKeys[] = {"key",       "value",     "norm-key",
                                 "norm-query", "norm-conv", "conv",
                                 "table"};
 const char* const kHeadKeys[] = {"weight", "hc-norm", "hc-down", "hc-up"};
+const char* const kMtpKeys[] = {"eh-proj",      "enorm",         "hnorm",
+                                "hc-head-norm", "hc-head-down",  "hc-head-up"};
 
 bool key_allowed(const std::string& kind, const std::string& key) {
   const auto has = [&key](const auto& keys) {
@@ -240,13 +242,14 @@ bool key_allowed(const std::string& kind, const std::string& key) {
   if (kind == "hc") return has(kHcKeys);
   if (kind == "ple") return has(kPleKeys);
   if (kind == "head") return has(kHeadKeys);
+  if (kind == "mtp") return has(kMtpKeys);
   return false;
 }
 
 bool known_block_kind(const std::string& kind) {
   return kind == "gdn" || kind == "attention" || kind == "ffn-dense" ||
          kind == "ffn-moe" || kind == "hc" || kind == "ple" ||
-         kind == "head";
+         kind == "head" || kind == "mtp";
 }
 
 // -------------------------------------------------------------- parsing -----
@@ -1077,6 +1080,7 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
   const BlockForm* hc_form = find_block(def, "hc");
   const BlockForm* ple_form = find_block(def, "ple");
   const BlockForm* head_form = find_block(def, "head");
+  const BlockForm* mtp_form = find_block(def, "mtp");
   if (any_recurrent && !gdn_form)
     return std::unexpected("the schedule has recurrent layers but there is no "
                            "gdn block");
@@ -1249,16 +1253,20 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
 
   uint32_t next_state = 0;
   uint32_t qsa_pool = 0;
-  recipe.blocks.reserve(block_count);
-  for (uint32_t l = 0; l < block_count; ++l) {
+  // One block, built from the shared forms. The trunk blocks are layers
+  // 0..block_count-1; the MTP tower's block sits at layer == block_count and
+  // reads its weights from the MTP block record.
+  auto build_block = [&](uint32_t l, bool is_mtp)
+      -> std::expected<Block, std::string> {
     Block block;
-    const auto& w = m.weights;
+    const BlockWeights& bw =
+        is_mtp ? m.weights.mtp_block : m.weights.blocks[l];
 
     // State slots are numbered in the order the graph runs: the PLE block of
     // the layer precedes its mixer, so its state precedes the mixer's.
-    if (ple_flags[l]) recipe.ple->state = next_state++;
+    if (!is_mtp && ple_flags[l]) recipe.ple->state = next_state++;
 
-    if (recurrent[l]) {
+    if (!is_mtp && recurrent[l]) {
       if (!check_form(*gdn_form, l)) return std::unexpected(ctx.err);
       GatedDeltaNet g;
       g.heads_k = gdn_hk;
@@ -1300,7 +1308,6 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
           !check_f32(ctx, s.at("decay"), WeightSlot::GdnA, l, gdn_hv) ||
           !check_f32(ctx, s.at("state-norm"), WeightSlot::GdnNorm, l, gdn_dim))
         return std::unexpected(ctx.err);
-      (void)w;
     } else {
       if (!check_form(*at_form, l)) return std::unexpected(ctx.err);
       SelfAttention a;
@@ -1342,8 +1349,10 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
       a.output_gate = output_gate;
       a.rotary_dims = rotary_dims;
       a.scale = score_scale * static_cast<double>(m.weights.rope_attn_scale);
-      a.cache = l < caches ? l : caches - 1;
-      a.owns_cache = l < caches;
+      // The MTP tower owns the cache one past the trunk's (reserved by
+      // n_layer_kv); trunk layers past the owning ones share the last.
+      a.cache = is_mtp ? caches : (l < caches ? l : caches - 1);
+      a.owns_cache = is_mtp || l < caches;
       // QSA indexer: all four weights together, or none.
       if (at_form->slots.count("indexer-q")) {
         if (!at_form->slots.count("indexer-k") ||
@@ -1426,18 +1435,17 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
       // f32 router leaves it default); the emitter resolves the f32 form by
       // slot, exactly as the C++ recipe does.
       moe.router = Projection{WeightSlot::ExpertRouter, WeightSlot::None,
-                              w.blocks[l].expert_router.type(), d, experts};
-      if (!w.blocks[l].expert_router_f32.empty() &&
-          w.blocks[l].expert_router.numel() == 0) {
-        if (w.blocks[l].expert_router_f32.size() != uint64_t(d) * experts) {
+                              bw.expert_router.type(), d, experts};
+      if (!bw.expert_router_f32.empty() && bw.expert_router.numel() == 0) {
+        if (bw.expert_router_f32.size() != uint64_t(d) * experts) {
           ctx.err = "layer " + std::to_string(l) +
                     ": f32 expert router has the wrong size";
           return std::unexpected(ctx.err);
         }
-      } else if (w.blocks[l].expert_router.numel() == 0) {
+      } else if (bw.expert_router.numel() == 0) {
         ctx.err = "layer " + std::to_string(l) + ": expert router is not bound";
         return std::unexpected(ctx.err);
-      } else if (!dims_are(w.blocks[l].expert_router, d, experts)) {
+      } else if (!dims_are(bw.expert_router, d, experts)) {
         ctx.err = "layer " + std::to_string(l) +
                   ": expert router has unexpected dims";
         return std::unexpected(ctx.err);
@@ -1445,27 +1453,27 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
       moe.experts = experts;
       moe.used = experts_used;
       const quant::QuantType et =
-          w.blocks[l].expert_gate.empty() ? quant::QuantType{}
-                                          : w.blocks[l].expert_gate[0].type();
+          bw.expert_gate.empty() ? quant::QuantType{}
+                                 : bw.expert_gate[0].type();
       moe.routed.gate = {WeightSlot::ExpertGate, WeightSlot::None, et, d,
                          expert_ff};
       moe.routed.up = {WeightSlot::ExpertUp, WeightSlot::None, et, d,
                        expert_ff};
       moe.routed.down = {WeightSlot::ExpertDown, WeightSlot::None, et,
                          expert_ff, d};
-      if (w.blocks[l].expert_gate.size() != experts ||
-          w.blocks[l].expert_up.size() != experts ||
-          w.blocks[l].expert_down.size() != experts) {
+      if (bw.expert_gate.size() != experts ||
+          bw.expert_up.size() != experts ||
+          bw.expert_down.size() != experts) {
         ctx.err = "layer " + std::to_string(l) + ": expected " +
                   std::to_string(experts) + " expert views, found " +
-                  std::to_string(w.blocks[l].expert_gate.size()) + "/" +
-                  std::to_string(w.blocks[l].expert_up.size()) + "/" +
-                  std::to_string(w.blocks[l].expert_down.size());
+                  std::to_string(bw.expert_gate.size()) + "/" +
+                  std::to_string(bw.expert_up.size()) + "/" +
+                  std::to_string(bw.expert_down.size());
         return std::unexpected(ctx.err);
       }
-      if (!dims_are(w.blocks[l].expert_gate[0], d, expert_ff) ||
-          !dims_are(w.blocks[l].expert_up[0], d, expert_ff) ||
-          !dims_are(w.blocks[l].expert_down[0], expert_ff, d)) {
+      if (!dims_are(bw.expert_gate[0], d, expert_ff) ||
+          !dims_are(bw.expert_up[0], d, expert_ff) ||
+          !dims_are(bw.expert_down[0], expert_ff, d)) {
         ctx.err = "layer " + std::to_string(l) +
                   ": routed expert dims do not match the config";
         return std::unexpected(ctx.err);
@@ -1537,7 +1545,7 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
       block.hc_mixer = hm;
       block.hc_ffn = hf;
     }
-    if (ple_flags[l]) {
+    if (!is_mtp && ple_flags[l]) {
       if (!check_form(*ple_form, l)) return std::unexpected(ctx.err);
       const auto& s = ple_form->slots;
       if (!check_bf16(ctx, s.at("key"), WeightSlot::PleKey, l,
@@ -1556,8 +1564,64 @@ std::expected<Recipe, std::string> expand(const LlmDef& def,
     }
 
     block.post_ffn_norm = post_ffn_norm;
-    block.per_layer_gate = recipe.per_layer_input.has_value();
-    recipe.blocks.push_back(block);
+    block.per_layer_gate = !is_mtp && recipe.per_layer_input.has_value();
+    return block;
+  };
+
+  recipe.blocks.reserve(block_count);
+  for (uint32_t l = 0; l < block_count; ++l) {
+    auto b = build_block(l, false);
+    if (!b) return std::unexpected(b.error());
+    recipe.blocks.push_back(std::move(*b));
+  }
+
+  // The MTP tower: the file's nextn block runs as layer block_count against
+  // its own KV cache slot and QSA state; eh_proj feeds it per stream and the
+  // nextn head mixer reduces its streams to the output head's width.
+  if (mtp_form) {
+    if (!m.weights.has_mtp || m.config.n_layer_nextn < 1)
+      return std::unexpected("the blocks declare an mtp form but the model "
+                             "has no MTP tower");
+    if (!hc_form)
+      return std::unexpected("the mtp block needs the hc block's residual "
+                             "streams");
+    for (const char* key : kMtpKeys)
+      if (!mtp_form->slots.count(key))
+        return std::unexpected(std::string("the mtp block needs :") + key);
+    const uint32_t l = block_count;
+    if (!check_form(*mtp_form, l)) return std::unexpected(ctx.err);
+    auto mb = build_block(l, true);
+    if (!mb) return std::unexpected(mb.error());
+    const auto* ma = std::get_if<SelfAttention>(&mb->mixer);
+    if (!ma || !ma->indexer)
+      return std::unexpected("the mtp block needs the attention block with a "
+                             "QSA indexer");
+    MtpSpec mtp;
+    mtp.enorm = WeightSlot::MtpEnorm;
+    mtp.hnorm = WeightSlot::MtpHnorm;
+    if (!check_f32(ctx, mtp_form->slots.at("enorm"), WeightSlot::MtpEnorm, l,
+                   d) ||
+        !check_f32(ctx, mtp_form->slots.at("hnorm"), WeightSlot::MtpHnorm, l,
+                   hc_dim) ||
+        !quant_projection(ctx, mtp_form->slots.at("eh-proj"),
+                          WeightSlot::MtpEhProj, l, 2 * d, d, &mtp.eh_proj))
+      return std::unexpected(ctx.err);
+    mtp.block = std::move(*mb);
+    HyperMixer head;
+    head.streams = hc_mult;
+    head.has_inject = false;
+    head.norm = WeightSlot::MtpHeadHcNorm;
+    if (!check_f32(ctx, mtp_form->slots.at("hc-head-norm"),
+                   WeightSlot::MtpHeadHcNorm, l, hc_dim) ||
+        !quant_projection(ctx, mtp_form->slots.at("hc-head-down"),
+                          WeightSlot::MtpHeadHcDown, l, hc_mult * d, hc_rank,
+                          &head.down) ||
+        !quant_projection(ctx, mtp_form->slots.at("hc-head-up"),
+                          WeightSlot::MtpHeadHcUp, l, hc_rank, hc_mult * d,
+                          &head.up))
+      return std::unexpected(ctx.err);
+    mtp.head_hc = head;
+    recipe.mtp = std::move(mtp);
   }
   recipe.states = next_state;
 
