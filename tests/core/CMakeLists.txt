@@ -414,6 +414,14 @@ if(SONICBOOM_USE_CUDA)
   boom_add_cpp_test(test_wan_dit_cuda)
   set_tests_properties(test_wan_dit_cuda PROPERTIES
     SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
+  # Wan2.2 causal 3D VAE CUDA parity: synthetic tiny weights, CPU reference
+  # vs fp16 CUDA (untiled + tiled), encode parity, lifecycle, 480p/720p peak.
+  add_executable(test_wan_vae_cuda test_wan_vae_cuda.cpp)
+  target_link_libraries(test_wan_vae_cuda PRIVATE sonicboom)
+  boom_add_cpp_test(test_wan_vae_cuda)
+  set_tests_properties(test_wan_vae_cuda PROPERTIES
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 endif()
 
 # R2: SonicBoomParam + fused AdamW through the C ABI, 10 steps against an
