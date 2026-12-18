@@ -64,6 +64,21 @@ at::Tensor wrap_f32(VaeDevBuf ptr, at::IntArrayRef sizes,
           at::kCUDA, c10::cuda::current_device()));
 }
 
+at::Tensor wrap_f16(void* ptr, at::IntArrayRef sizes) {
+  return at::from_blob(
+      ptr, sizes,
+      at::TensorOptions().dtype(at::kHalf).device(
+          at::kCUDA, c10::cuda::current_device()));
+}
+
+at::Tensor wrap_f16(void* ptr, at::IntArrayRef sizes,
+                    at::IntArrayRef strides) {
+  return at::from_blob(
+      ptr, sizes, strides,
+      at::TensorOptions().dtype(at::kHalf).device(
+          at::kCUDA, c10::cuda::current_device()));
+}
+
 // The structured `_out` kernels derive their set_output target from this
 // object; the adapter refuses any shape the caller did not allocate.
 template <class Base>
@@ -313,6 +328,47 @@ bool aten_vae_bmm_nt(VaeDevBuf out, VaeDevBuf a, VaeDevBuf b, std::int64_t B,
   }
 }
 
+bool aten_vae_bmm_f16(void* out, void* a, void* b, std::int64_t B,
+                      std::int64_t M, std::int64_t K, std::int64_t N) {
+  if (B <= 0 || M <= 0 || K <= 0 || N <= 0) return false;
+  try {
+    const at::Tensor ta = wrap_f16(a, {B, M, K});
+    const at::Tensor tb = wrap_f16(b, {B, K, N});
+    at::Tensor to = wrap_f16(out, {B, M, N});
+    DirectOut<at::native::structured_bmm_out_cuda> st(to);
+    st.meta(ta, tb);
+    st.impl(ta, tb, st.maybe_get_output(0));
+    return true;
+  } catch (const std::exception& e) {
+    if (std::getenv("SONICBOOM_VAE_ATEN_DEBUG"))
+      std::fprintf(stderr, "[aten-vae] bmm_f16: %s\n", e.what());
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool aten_vae_bmm_nt_f16(void* out, void* a, void* b, std::int64_t B,
+                         std::int64_t M, std::int64_t K, std::int64_t N) {
+  if (B <= 0 || M <= 0 || K <= 0 || N <= 0) return false;
+  try {
+    const at::Tensor ta = wrap_f16(a, {B, M, K});
+    // b is a [B, N, K] row-major buffer used as an [B, K, N] transposed view.
+    const at::Tensor tb = wrap_f16(b, {B, K, N}, {N * K, 1, K});
+    at::Tensor to = wrap_f16(out, {B, M, N});
+    DirectOut<at::native::structured_bmm_out_cuda> st(to);
+    st.meta(ta, tb);
+    st.impl(ta, tb, st.maybe_get_output(0));
+    return true;
+  } catch (const std::exception& e) {
+    if (std::getenv("SONICBOOM_VAE_ATEN_DEBUG"))
+      std::fprintf(stderr, "[aten-vae] bmm_nt_f16: %s\n", e.what());
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
 bool aten_vae_softmax(VaeDevBuf out, VaeDevBuf x, std::int64_t rows,
                       std::int64_t cols) {
   if (rows <= 0 || cols <= 0) return false;
@@ -373,6 +429,14 @@ bool aten_vae_bmm(VaeDevBuf, VaeDevBuf, VaeDevBuf, std::int64_t, std::int64_t,
 }
 bool aten_vae_bmm_nt(VaeDevBuf, VaeDevBuf, VaeDevBuf, std::int64_t,
                      std::int64_t, std::int64_t, std::int64_t) {
+  return false;
+}
+bool aten_vae_bmm_f16(void*, void*, void*, std::int64_t, std::int64_t,
+                      std::int64_t, std::int64_t) {
+  return false;
+}
+bool aten_vae_bmm_nt_f16(void*, void*, void*, std::int64_t, std::int64_t,
+                         std::int64_t, std::int64_t) {
   return false;
 }
 bool aten_vae_softmax(VaeDevBuf, VaeDevBuf, std::int64_t, std::int64_t) {

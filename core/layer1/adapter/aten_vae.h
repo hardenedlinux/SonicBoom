@@ -79,6 +79,16 @@ bool aten_vae_bmm(VaeDevBuf out, VaeDevBuf a, VaeDevBuf b, std::int64_t B,
 bool aten_vae_bmm_nt(VaeDevBuf out, VaeDevBuf a, VaeDevBuf b, std::int64_t B,
                      std::int64_t M, std::int64_t K, std::int64_t N);
 
+// Half-precision variants of the batched GEMMs (CUDA `__half` buffers passed
+// as void*). cuBLAS accumulates in f32 and rounds the product to half.
+// out[B,M,N] = a[B,M,K] @ b[B,K,N].
+bool aten_vae_bmm_f16(void* out, void* a, void* b, std::int64_t B,
+                      std::int64_t M, std::int64_t K, std::int64_t N);
+
+// out[B,M,N] = a[B,M,K] @ b[B,N,K]^T (b is [B,N,K], used transposed).
+bool aten_vae_bmm_nt_f16(void* out, void* a, void* b, std::int64_t B,
+                         std::int64_t M, std::int64_t K, std::int64_t N);
+
 // out[rows,cols] = softmax(x[rows,cols], dim = -1).
 bool aten_vae_softmax(VaeDevBuf out, VaeDevBuf x, std::int64_t rows,
                       std::int64_t cols);
