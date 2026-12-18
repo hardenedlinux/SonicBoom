@@ -521,6 +521,16 @@ PyTorch: none"
                (boom_image_write_png . ,(foreign-proc "boom_image_write_png" int
                                                     (list '* '* uint32 uint32
                                                           '*)))
+               ;; video generation (Wan2.2-TI2V-5B) — see capi.h boom_video_*
+               (boom_video_model_load . ,(foreign-proc "boom_video_model_load" int
+                                                       (list '* '* '*)))
+               (boom_video_model_free . ,(foreign-proc "boom_video_model_free" void
+                                                       (list '*)))
+               (boom_video_model_arch . ,(foreign-proc "boom_video_model_arch" int
+                                                       (list '* '* size_t '* '*)))
+               (boom_video_generate . ,(foreign-proc "boom_video_generate" int
+                                                     (list '* '* '* '* '* size_t
+                                                           '* '* '* '* '* '*)))
                ;; text-to-speech (CosyVoice3) — see capi.h boom_tts_*
                (boom_tts_model_load . ,(foreign-proc "boom_tts_model_load" int
                                                   (list '* '* '*)))
