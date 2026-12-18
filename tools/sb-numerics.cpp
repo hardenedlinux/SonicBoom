@@ -490,7 +490,7 @@ struct Loaded {
 };
 
 bool load(const std::string& path, const char* tag, Loaded& out) {
-  auto r = sbgguf::Reader::load(path);
+  auto r = sbgguf::Reader::map(path);
   if (!r) return false;
   auto m = sbmodel::load_gemma4(*r);
   if (!m) return false;

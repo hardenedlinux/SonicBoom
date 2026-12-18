@@ -68,9 +68,64 @@ Commands while chatting: /exit or /quit ends the session.
           (else (die "--engine must be engine")))))
 
 (define (template-family arch)
-  (cond ((string-prefix? "gemma" arch) 'gemma)
+  (cond ((string=? arch "qwen4exp") 'qwen4)
+        ((string-prefix? "gemma" arch) 'gemma)
         ((string-prefix? "qwen" arch) 'qwen)
         (else (die "no chat template for architecture ~a" arch))))
+
+;; A qwen4 reply with thinking on starts inside the open <think> block the
+;; template wrote: the text up to </think> is the model's reasoning, not the
+;; answer. Route it to stderr under one [thinking] tag and stream the answer
+;; on stdout, so the reasoning preamble is never untagged body text. Markers
+;; may be split across chunks, so a short tail is held back until the next
+;; chunk (or finish) resolves it.
+(define (qwen4-stream)
+  (let ((pending "")
+        (in-think #t)
+        (reason-begun #f)
+        (content-begun #f))
+    (define (emit text)
+      (unless (string-null? text)
+        (if in-think
+            (begin
+              (unless reason-begun
+                (format (current-error-port) "[thinking] ")
+                (set! reason-begun #t))
+              (display text (current-error-port))
+              (force-output (current-error-port)))
+            (begin
+              (when (and reason-begun (not content-begun))
+                (newline (current-error-port))
+                (set! content-begun #t))
+              (display text)
+              (force-output)))))
+    (define (find-marker s)
+      (let ((open (string-contains s "<think>"))
+            (close (string-contains s "</think>")))
+        (cond ((and open close)
+               (if (< open close) (cons open "<think>") (cons close "</think>")))
+              (open (cons open "<think>"))
+              (close (cons close "</think>"))
+              (else #f))))
+    (define (feed chunk)
+      (set! pending (string-append pending chunk))
+      (let loop ()
+        (let ((m (find-marker pending)))
+          (if (not m)
+              (when (> (string-length pending) 7)
+                (let ((cut (- (string-length pending) 7)))
+                  (emit (substring pending 0 cut))
+                  (set! pending (substring pending cut))))
+              (let ((idx (car m)) (mark (cdr m)))
+                (emit (substring pending 0 idx))
+                (set! pending (substring pending (+ idx (string-length mark))))
+                (set! in-think (equal? mark "<think>"))
+                (loop))))))
+    (define (finish)
+      (emit pending)
+      (set! pending "")
+      (when reason-begun (newline (current-error-port))))
+    (cons feed finish)))
 
 (define (interactive?)
   (catch #t
@@ -141,14 +196,21 @@ PyTorch: none"
                   (when interactive
                     (format (current-error-port) "~a> " arch)
                     (force-output (current-error-port)))
-                  (generate-stream model session prompt max-tokens
-                                   (lambda (token chunk)
-                                     (when (string? chunk)
-                                       (display chunk)
-                                       (force-output)))
-                                   #:temperature temperature
-                                   #:min-p min-p
-                                   #:seed seed)
+                  (let* ((thinking (and (eq? family 'qwen4) (qwen4-stream)))
+                         (feed (and thinking (car thinking)))
+                         (finish (and thinking (cdr thinking))))
+                    (generate-stream model session prompt max-tokens
+                                     (lambda (token chunk)
+                                       (when (string? chunk)
+                                         (if feed
+                                             (feed chunk)
+                                             (begin
+                                               (display chunk)
+                                               (force-output)))))
+                                     #:temperature temperature
+                                     #:min-p min-p
+                                     #:seed seed)
+                    (when finish (finish)))
                   (newline)
                   (when (> temperature 0.0)
                     (format (current-error-port) "[seed ~a]~%" seed))

@@ -75,7 +75,7 @@ struct Loaded {
 };
 
 bool load(const std::string &path, Loaded &out) {
-  auto r = sbgguf::Reader::load(path);
+  auto r = sbgguf::Reader::map(path);
   if (!r) {
     std::cerr << "cannot read " << path << "\n";
     return false;

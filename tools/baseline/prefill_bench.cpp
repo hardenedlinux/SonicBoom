@@ -185,7 +185,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  auto r = sbgguf::Reader::load(path);
+  auto r = sbgguf::Reader::map(path);
   if (!r) { fprintf(stderr, "failed to load GGUF\n"); return 1; }
   auto m = sbmodel::load_gemma4(*r);
   if (!m) { fprintf(stderr, "load_gemma4 error\n"); return 1; }

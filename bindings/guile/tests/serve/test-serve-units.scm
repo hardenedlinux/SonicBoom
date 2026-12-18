@@ -11,6 +11,7 @@
 ;;; and the engine (stop strings, tool calls, max-tokens, the queue).
 
 (use-modules (srfi srfi-1)
+             (srfi srfi-13)
              (srfi srfi-64)
              (ice-9 binary-ports)
              (ice-9 ftw)
@@ -107,6 +108,49 @@
                                                 #:tools (list weather-tool)
                                                 #:tool-choice "none")
                           "<tools>"))))
+
+;; qwen4: fixed reasoning-effort system turn, explicit <think> block around
+;; the assistant body, and the closed empty block when thinking is off.
+(test-equal "qwen4 template: ChatML with think block and system effort turn"
+  (string-append
+   "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+   "<|im_start|>system\nBe brief.<|im_end|>\n"
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n<think>Why</think>You said: Hi<|im_end|>\n"
+   "<|im_start|>user\nAgain<|im_end|>\n"
+   "<|im_start|>assistant\n<think>")
+  (render-chat-template
+   'qwen4 (list (msg "system" "Be brief.") (msg "user" "Hi")
+                `(("role" . "assistant") ("content" . "You said: Hi")
+                  ("reasoning_content" . "Why"))
+                (msg "user" "Again"))))
+(test-assert "qwen4 thinking off closes the empty think block"
+  (string-suffix? "<|im_start|>assistant\n<think></think>"
+                  (render-chat-template 'qwen4 (list (msg "user" "Hi"))
+                                        #:reasoning-effort "off")))
+(let ((segs (render-chat-template-segments 'qwen4 (list (msg "user" "Hi")))))
+  (test-equal "qwen4 think markers are special segments"
+    '("<|im_start|>" "<|im_end|>" "<|im_start|>" "<|im_end|>"
+      "<|im_start|>" "<think>")
+    (filter-map (lambda (s) (and (eq? (car s) 'special) (cdr s))) segs))
+  (test-assert "qwen4 eos is the ChatML turn end"
+    (and (member "<|im_end|>" (template-eos-strings 'qwen4))
+         (member "<think>" (template-special-tokens 'qwen4)))))
+(let ((p (render-chat-template
+          'qwen4
+          (list (msg "user" "weather in Paris?")
+                `(("role" . "assistant") ("content" . null)
+                  ("tool_calls" . #((("id" . "call_1") ("type" . "function")
+                                     ("function" . (("name" . "get_weather")
+                                                    ("arguments" . "{\"city\":\"Paris\"}")))))))
+                `(("role" . "tool") ("tool_call_id" . "call_1") ("content" . "sunny")))
+          #:tools (list weather-tool))))
+  (test-assert "qwen4 tools: function-call envelope in the system preamble"
+    (string-contains p "<function={function-name}>\n<parameter={parameter-name}>"))
+  (test-assert "qwen4 assistant tool calls replay in the qwen4 format"
+    (string-contains p "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"))
+  (test-assert "qwen4 tool results keep their own role turn"
+    (string-contains p "<|im_start|>tool\nsunny\n<|im_end|>\n")))
 
 (let ((p (render-chat-template
           'gemma

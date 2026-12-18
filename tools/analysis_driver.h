@@ -36,7 +36,7 @@ inline bool run_range_analysis(const std::string &model_path,
   setenv("SONICBOOM_BOOM_ANALYSIS_MARK", "1", 1);
   setenv("SONICBOOM_BOOM_ANALYSIS_PROGRAM", "1", 1);
 
-  auto reader = sonicboom::gguf::Reader::load(model_path);
+  auto reader = sonicboom::gguf::Reader::map(model_path);
   if (!reader) {
     *error = "cannot read " + model_path;
     return false;

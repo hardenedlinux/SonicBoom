@@ -60,6 +60,7 @@
              (string=? arch "qwen35moe")
              (string=? arch "qwen35"))
          'qwen)
+        ((string=? arch "qwen4exp") 'qwen4)
         (else (error "no chat template for this model architecture" arch))))
 
 (define (load-real-model config)
@@ -140,6 +141,9 @@
 (define (qwen35-arch? arch)
   (or (string=? arch "qwen35moe") (string=? arch "qwen35")))
 
+(define (qwen4-arch? arch)
+  (string=? arch "qwen4exp"))
+
 (define (real-render-chat model messages tools tool-choice)
   (let* ((arch (real-model-arch model))
          (messages (cond ((qwen35-arch? arch)
@@ -147,10 +151,14 @@
                          ((string=? arch "qwen2")
                           (add-qwen2-default-system messages))
                          (else messages)))
-         (segments (render-chat-template-segments (real-model-family model)
-                                                 messages
-                                                 #:tools tools
-                                                 #:tool-choice tool-choice)))
+         ;; qwen4 has no reasoning channel here either: reasoning effort "off"
+         ;; closes the empty think block in the generation prompt, so the
+         ;; model's reply is content, never an untagged reasoning preamble.
+         (segments (render-chat-template-segments
+                    (real-model-family model) messages
+                    #:tools tools
+                    #:tool-choice tool-choice
+                    #:reasoning-effort (if (qwen4-arch? arch) "off" "high"))))
     (if (qwen35-arch? arch)
         (append segments (list (cons 'special qwen35moe-thinking-off-block)))
         segments)))

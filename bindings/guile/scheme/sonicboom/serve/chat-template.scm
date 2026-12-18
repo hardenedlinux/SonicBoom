@@ -14,6 +14,13 @@
 ;;;          would make it twice.
 ;;;   qwen   ChatML: <|im_start|>ROLE\n...<|im_end|>\n, with the Qwen2.5 tool
 ;;;          convention (a # Tools section in the system turn).
+;;;   qwen4  Qwen4's ChatML: the same turn markers plus a fixed `Reasoning
+;;;          effort is set to X.' system turn and an explicit
+;;;          <think>REASONING</think>CONTENT assistant body. With thinking
+;;;          off (`effort = "off"`) the generation prompt closes the empty
+;;;          think block (`<think></think>`), so no untagged reasoning
+;;;          preamble is produced; with thinking on it stays open (`<think>`)
+;;;          and the reply runs until `</think>`.
 ;;;
 ;;; Tool calls use the same convention for both families: the tool signatures
 ;;; are listed inside <tools></tools>, one JSON object per line, and a call is
@@ -109,6 +116,8 @@ PyTorch: none"
    (case family
      ((gemma) '("<bos>" "<eos>" "<|turn>" "<turn|>"))
      ((qwen) '("<|endoftext|>" "<|im_start|>" "<|im_end|>"))
+     ((qwen4) '("<|endoftext|>" "<|im_start|>" "<|im_end|>"
+               "<think>" "</think>"))
      (else (error "unknown chat template family" family)))
    (list tool-call-open tool-call-close)))
 
@@ -128,7 +137,7 @@ Example:
 PyTorch: none"
   (case family
     ((gemma) '("<turn|>" "<eos>"))
-    ((qwen) '("<|im_end|>" "<|endoftext|>"))
+    ((qwen qwen4) '("<|im_end|>" "<|endoftext|>"))
     (else (error "unknown chat template family" family))))
 
 ;;; ---------------------------------------------------------------------------
@@ -357,6 +366,115 @@ PyTorch: none"
            (list (seg 'special "<|turn>") (seg 'text "model\n"))
            '())))))
 
+(define (reasoning-text msg)
+  (let ((v (or (message-ref msg "reasoning_content")
+               (message-ref msg "reasoning"))))
+    (match v
+      (#f "")
+      ((? string? s) s)
+      ((? vector? parts)
+       (string-concatenate
+        (filter-map
+         (lambda (p)
+           (cond ((string? p) p)
+                 ((member (message-ref p "type") '(#f "text"))
+                  (or (message-ref p "text") ""))
+                 (else (scm->json-string p))))
+         (vector->list parts))))
+      (x (scm->json-string x)))))
+
+(define (qwen4-tools-block tools)
+  (string-append
+   "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+   "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+   (string-join (map scm->json-string tools) "\n")
+   "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+   "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+   "{parameter-value}\n</parameter>\n</function>\n</tool_call>"))
+
+(define (qwen4-argument-pairs arguments)
+  (let ((obj (if (string? arguments)
+                 (catch #t (lambda () (json-string->scm arguments))
+                   (lambda _ #f))
+                 arguments)))
+    (if (and (list? obj) (every pair? obj))
+        (map (lambda (p)
+               (let ((k (if (string? (car p)) (car p) (scm->json-string (car p))))
+                     (v (cdr p)))
+                 (cons k (if (string? v) v (scm->json-string v)))))
+             obj)
+        '())))
+
+(define (qwen4-tool-calls msg)
+  (match (message-ref msg "tool_calls")
+    (#f '())
+    (calls
+     (map (lambda (c)
+            (let* ((f (message-ref c "function"))
+                   (name (or (message-ref f "name") ""))
+                   (args (message-ref f "arguments")))
+              (string-append
+               tool-call-open "\n<function=" name ">\n"
+               (apply string-append
+                      (map (lambda (p)
+                             (string-append "<parameter=" (car p) ">\n"
+                                            (cdr p) "\n</parameter>\n"))
+                           (qwen4-argument-pairs args)))
+               "</function>\n" tool-call-close)))
+          (vector->list calls)))))
+
+(define (render-qwen4 messages tools tool-choice add-generation-prompt?
+                      reasoning-effort)
+  (unless (member reasoning-effort '("xhigh" "high" "low" "off"))
+    (error "unknown reasoning effort" reasoning-effort))
+  (let* ((tool-block (if (null? tools) "" (qwen4-tools-block tools)))
+         (preamble (string-append "Reasoning effort is set to "
+                                  reasoning-effort "."))
+         (system-turn
+          (append
+           (list (seg 'special "<|im_start|>") (seg 'text "system\n")
+                 (seg 'text preamble))
+           (if (string-null? tool-block)
+               '()
+               (list (seg 'text "\n\n") (seg 'text tool-block)))
+           (list (seg 'special "<|im_end|>") (seg 'text "\n")))))
+    (append
+     system-turn
+     (append-map
+      (lambda (m)
+        (let ((r (role m)))
+          (cond
+           ((member r '("system" "developer"))
+            (list (seg 'special "<|im_start|>") (seg 'text "system\n")
+                  (seg 'text (message-text m))
+                  (seg 'special "<|im_end|>") (seg 'text "\n")))
+           ((equal? r "assistant")
+            (let ((content (string-trim-both (message-text m)))
+                  (reasoning (string-trim-both (reasoning-text m)))
+                  (calls (string-concatenate (qwen4-tool-calls m))))
+              (list (seg 'special "<|im_start|>") (seg 'text "assistant\n")
+                    (seg 'special "<think>") (seg 'text reasoning)
+                    (seg 'special "</think>")
+                    (seg 'text (string-append content calls))
+                    (seg 'special "<|im_end|>") (seg 'text "\n"))))
+           ((equal? r "tool")
+            (list (seg 'special "<|im_start|>") (seg 'text "tool\n")
+                  (seg 'text (message-text m)) (seg 'text "\n")
+                  (seg 'special "<|im_end|>") (seg 'text "\n")))
+           (else
+            (list (seg 'special "<|im_start|>") (seg 'text "user\n")
+                  (seg 'text (message-text m))
+                  (seg 'special "<|im_end|>") (seg 'text "\n"))))))
+      messages)
+     (if add-generation-prompt?
+         (append
+          (list (seg 'special "<|im_start|>") (seg 'text "assistant\n")
+                (seg 'special "<think>"))
+          (if (equal? reasoning-effort "off")
+              (list (seg 'special "</think>"))
+              '()))
+         '()))))
+
 (define (render-qwen messages tools tool-choice add-generation-prompt?)
   (let-values (((system rest) (split-system messages)))
     (let ((system (string-join
@@ -385,7 +503,8 @@ PyTorch: none"
 ;; function name. With "none" the tools are not shown to the model at all.
 (define* (render-chat-template-segments family messages #:key (tools '())
                                         (tool-choice "auto")
-                                        (add-generation-prompt? #t))
+                                        (add-generation-prompt? #t)
+                                        (reasoning-effort "high"))
   "Render MESSAGES with FAMILY's chat template.
 
 The result is a segment list: special for the template's own turn markers and
@@ -393,13 +512,16 @@ text for everything that came from a message, so the markers can be tokenized
 as control tokens while the message text cannot forge one.
 
 Args:
-  family: gemma or qwen.
+  family: gemma, qwen or qwen4.
   messages: a list of message alists with string keys.
   tools: keyword; the tools offered to the model (default '()).
   tool-choice: keyword; \"none\", \"auto\", \"required\" or a function name; with
     \"none\" the tools are not shown at all (default \"auto\").
   add-generation-prompt?: keyword; append the opening of an assistant turn
     (default #t).
+  reasoning-effort: keyword; qwen4's reasoning effort, \"xhigh\", \"high\",
+    \"low\" or \"off\"; \"off\" closes the empty think block in the generation
+    prompt (default \"high\").
 Returns: a list of (kind . text) segments.
 Example:
   (use-modules (sonicboom serve chat-template))
@@ -411,22 +533,26 @@ PyTorch: none"
     (case family
       ((gemma) (render-gemma messages tools tool-choice add-generation-prompt?))
       ((qwen) (render-qwen messages tools tool-choice add-generation-prompt?))
+      ((qwen4) (render-qwen4 messages tools tool-choice add-generation-prompt?
+                             reasoning-effort))
       (else (error "unknown chat template family" family)))))
 
 ;; The same prompt as one string (the segments concatenated).
 (define* (render-chat-template family messages #:key (tools '())
                                (tool-choice "auto")
-                               (add-generation-prompt? #t))
+                               (add-generation-prompt? #t)
+                               (reasoning-effort "high"))
   "Render MESSAGES with FAMILY's chat template as one string.
 
 Args:
-  family: gemma or qwen.
+  family: gemma, qwen or qwen4.
   messages: a list of message alists with string keys.
   tools: keyword; the tools offered to the model (default '()).
   tool-choice: keyword; \"none\", \"auto\", \"required\" or a function name
     (default \"auto\").
   add-generation-prompt?: keyword; append the opening of an assistant turn
     (default #t).
+  reasoning-effort: keyword; qwen4's reasoning effort (default \"high\").
 Returns: a string.
 Example:
   (use-modules (sonicboom serve chat-template))
@@ -437,4 +563,5 @@ PyTorch: none"
   (segments->string
    (render-chat-template-segments family messages #:tools tools
                                   #:tool-choice tool-choice
-                                  #:add-generation-prompt? add-generation-prompt?)))
+                                  #:add-generation-prompt? add-generation-prompt?
+                                  #:reasoning-effort reasoning-effort)))

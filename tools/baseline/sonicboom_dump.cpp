@@ -74,7 +74,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  auto r = sbgguf::Reader::load(model_path);
+  auto r = sbgguf::Reader::map(model_path);
   if (!r) {
     std::fprintf(stderr, "failed to load GGUF: %s\n", model_path);
     return 1;

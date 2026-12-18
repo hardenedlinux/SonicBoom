@@ -148,7 +148,8 @@ The run is deterministic: no sampling and a fixed row order.
   (inf:tokenize-segments tok (prompt-segments (assoc-ref row "messages"))))
 
 (define (template-family arch)
-  (cond ((string-prefix? "gemma" arch) 'gemma)
+  (cond ((string=? arch "qwen4exp") 'qwen4)
+        ((string-prefix? "gemma" arch) 'gemma)
         ((string-prefix? "qwen" arch) 'qwen)
         (else (die "no chat template for architecture ~a" arch))))
 

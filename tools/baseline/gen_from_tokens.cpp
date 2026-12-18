@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
   }
   if (n_ctx == 0) n_ctx = prompt.size() + (uint64_t)n_steps + 8;
 
-  auto r = sbgguf::Reader::load(model_path);
+  auto r = sbgguf::Reader::map(model_path);
   if (!r) { fprintf(stderr, "failed to load GGUF\n"); return 1; }
   auto m = sbmodel::load_gemma4(*r);
   if (!m) { fprintf(stderr, "model load error\n"); return 1; }
