@@ -464,6 +464,10 @@ uint64_t acquire(uint64_t bytes) {
       if (!parked.empty()) {
         free_blocks_locked(parked);
         if (cudaMalloc(&p, size) == cudaSuccess) {
+          // The failed first attempt is still the runtime's last error;
+          // success does not clear it, and an unrelated later launch check
+          // would report it. Consume it here.
+          (void)cudaGetLastError();
           const uint64_t h = reinterpret_cast<uint64_t>(p);
           g_blocks[h] = Block{size, t_owner, true, t_purpose};
           g_stats.live_blocks++;

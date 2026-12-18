@@ -787,6 +787,8 @@ void* grow_scratch(void*& buf, size_t& have, size_t need) {
   buf = nullptr;
   have = 0;
   if (cudaMalloc(&buf, need) != cudaSuccess) {
+    std::fprintf(stderr, "[cuda-alloc] scratch %zu bytes failed: %s\n", need,
+                 cudaGetErrorString(cudaGetLastError()));
     // Keep the retained buffer usable when the growth failed.
     buf = old;
     have = old ? old_have : 0;
@@ -819,7 +821,12 @@ const void* upload_weight(const QuantizedTensor& W) {
   if (it != g_cache.end()) return it->second.ptr;
 
   void* dptr = nullptr;
-  if (cudaMalloc(&dptr, bytes + kWeightTailPad) != cudaSuccess) return nullptr;
+  if (cudaMalloc(&dptr, bytes + kWeightTailPad) != cudaSuccess) {
+    std::fprintf(stderr, "[cuda-alloc] weight %zu bytes failed: %s\n",
+                 bytes + kWeightTailPad,
+                 cudaGetErrorString(cudaGetLastError()));
+    return nullptr;
+  }
   if (cudaMemset(static_cast<char*>(dptr) + bytes, 0, kWeightTailPad) !=
           cudaSuccess ||
       !planner::device::upload(host, reinterpret_cast<uint64_t>(dptr), bytes)) {
@@ -842,7 +849,11 @@ const void* upload_bytes(const void* host, size_t bytes) {
   if (it != g_cache.end()) return it->second.ptr;
 
   void* dptr = nullptr;
-  if (cudaMalloc(&dptr, bytes) != cudaSuccess) return nullptr;
+  if (cudaMalloc(&dptr, bytes) != cudaSuccess) {
+    std::fprintf(stderr, "[cuda-alloc] bytes %zu failed: %s\n", bytes,
+                 cudaGetErrorString(cudaGetLastError()));
+    return nullptr;
+  }
   if (!planner::device::upload(host, reinterpret_cast<uint64_t>(dptr), bytes)) {
     cudaFree(dptr);
     return nullptr;
@@ -907,7 +918,11 @@ TcWeight upload_tc_weight(const QuantizedTensor& W, int rows, int cols) {
   const size_t qbytes = qh.size();
   const size_t sbytes = sh.size() * sizeof(float);
   void* dq = nullptr;
-  if (cudaMalloc(&dq, qbytes + sbytes) != cudaSuccess) return {};
+  if (cudaMalloc(&dq, qbytes + sbytes) != cudaSuccess) {
+    std::fprintf(stderr, "[cuda-alloc] tc weight %zu bytes failed: %s\n",
+                 qbytes + sbytes, cudaGetErrorString(cudaGetLastError()));
+    return {};
+  }
   void* ds = static_cast<char*>(dq) + qbytes;
   if (cudaMemcpy(dq, qh.data(), qbytes, cudaMemcpyHostToDevice) != cudaSuccess ||
       cudaMemcpy(ds, sh.data(), sbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
