@@ -771,19 +771,21 @@ public:
     const mlir::Value hidden = mtp_prelude(embed_raw(), mtp);
     const mlir::Value residual = block(mtp.block, layer, hidden);
     mtp_capture(residual, 1);
-    return head(residual);
+    return head(residual, &mtp.head_hc);
   }
 
   // The model's logits: the final norm, the output projection, the softcap
-  // when the model caps them.
-  mlir::Value head(mlir::Value residual) {
+  // when the model caps them. The MTP tower reduces its streams through its
+  // own mixer before the shared LM head.
+  mlir::Value head(mlir::Value residual, const HyperMixer* hc = nullptr) {
     // Qwen4's final hyper-connection mixer is the output norm: there is no
     // separate one.
+    const HyperMixer* mixer = hc != nullptr ? hc : (r.head_hc ? &*r.head_hc : nullptr);
     const mlir::Value hn =
-        r.head_hc ? hc_mix(*r.head_hc, -1, residual, "result_norm", nullptr)
-                  : b.node(OpKind::RmsNorm, {residual}, "result_norm",
-                           {int64_t(r.width)},
-                           {slot_a(WeightSlot::OutputNorm)});
+        mixer ? hc_mix(*mixer, -1, residual, "result_norm", nullptr)
+              : b.node(OpKind::RmsNorm, {residual}, "result_norm",
+                       {int64_t(r.width)},
+                       {slot_a(WeightSlot::OutputNorm)});
     Attrs a = {slot_a(r.head.weight)};
     family(a, r.head.type, r.width, r.vocab);
     mlir::Value out = b.node(OpKind::QuantizedMatmul, {hn}, "logits",
