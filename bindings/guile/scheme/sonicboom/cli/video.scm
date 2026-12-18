@@ -86,6 +86,25 @@ Options:
      (* (bytevector-u8-ref bv (+ off 2)) 256)
      (bytevector-u8-ref bv (+ off 3))))
 
+;; A fresh bytevector with the bytes [start, end) of BV.  (rnrs bytevectors)
+;; has no three-argument bytevector-copy in Guile 3.
+(define (slice-bv bv start end)
+  (let* ((n (- end start))
+         (out (make-bytevector n 0)))
+    (bytevector-copy! bv start out 0 n)
+    out))
+
+;; Concatenate a list of bytevectors in order.
+(define (concat-bvs bvs)
+  (let* ((total (apply + (map bytevector-length bvs)))
+         (out (make-bytevector total 0)))
+    (let loop ((rest bvs) (off 0))
+      (if (null? rest)
+          out
+          (let ((b (car rest)))
+            (bytevector-copy! b 0 out off (bytevector-length b))
+            (loop (cdr rest) (+ off (bytevector-length b))))))))
+
 (define (skip-ws-and-comments bv i len)
   (let loop ((i i))
     (cond
@@ -103,7 +122,7 @@ Options:
     (let loop ((j start))
       (if (or (>= j len)
               (memv (bytevector-u8-ref bv j) '(9 10 11 12 13 32)))
-          (values (utf8->string (bytevector-copy bv start j)) j)
+          (values (utf8->string (slice-bv bv start j)) j)
           (loop (+ j 1))))))
 
 ;; Binary PPM (P6, 8-bit RGB). Returns (width height rgb-bytevector).
@@ -151,7 +170,7 @@ Options:
         (when (< off len)
           (let* ((clen (u32be bv off))
                  (type (utf8->string
-                        (bytevector-copy bv (+ off 4) (+ off 8))))
+                        (slice-bv bv (+ off 4) (+ off 8))))
                  (data (+ off 8)))
             (when (> (+ data clen 4) len)
               (die "~a: truncated PNG chunk ~a" path type))
@@ -169,14 +188,14 @@ Options:
 filter method 0)" path)))
              ((string=? type "IDAT")
               (set! idats
-                    (cons (bytevector-copy bv data (+ data clen)) idats)))
+                    (cons (slice-bv bv data (+ data clen)) idats)))
              ((string=? type "IEND") (set! off len)))
             (unless (>= off len)
               (set! off (+ data clen 4))
               (loop)))))
       (unless (and w h (> w 0) (> h 0) (pair? idats))
         (die "~a: PNG has no IHDR/IDAT" path))
-      (let* ((z (apply bytevector-append (reverse idats)))
+      (let* ((z (concat-bvs (reverse idats)))
              (zlen (bytevector-length z)))
         (when (< zlen 6)
           (die "~a: truncated PNG image data" path))
