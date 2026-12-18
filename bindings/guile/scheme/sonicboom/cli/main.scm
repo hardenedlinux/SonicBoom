@@ -22,6 +22,7 @@
   '(("chat"    "interactive chat with a GGUF model")
     ("serve"   "run the OpenAI-compatible API server")
     ("image"   "generate images from a diffusion model directory")
+    ("video"   "generate videos from a Wan2.2 video model directory")
     ("tts"     "synthesize speech from a TTS model directory")
     ("prep"    "tokenize ChatML JSONL into training shards")
     ("train"   "LoRA fine-tune, export merged weights or an adapter")

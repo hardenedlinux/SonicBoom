@@ -1,0 +1,86 @@
+;;; SonicBoom — `boom video' and model-kind detection: quick unit test
+;;;
+;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;; Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+;;;
+;;; Checks the metadata-only paths of detect-model-kind for a Wan2.2 video
+;;; model directory and the `boom video' help text; no model is loaded, so no
+;;; device is needed:
+;;;
+;;;   1. a directory whose config.json names WanModel/ti2v and carries the
+;;;      DiT index, UMT5 encoder, VAE and tokenizer files is 'video;
+;;;   2. a directory missing one required component file is not detected;
+;;;   3. wrong metadata (_class_name) is not detected;
+;;;   4. `boom video' help names the command and its options.
+
+(use-modules (srfi srfi-13)
+             (srfi srfi-64)
+             (ice-9 format)
+             (sonicboom cli common)
+             (sonicboom cli model)
+             (sonicboom cli video))
+
+(define tmp (format #f "/tmp/sb-guile-test-cli-video-~a" (getpid)))
+(define (rm-rf dir)
+  (when (file-exists? dir)
+    (system* "rm" "-rf" dir)))
+
+(define (touch path content)
+  (ensure-dir! (parent-dir path))
+  (call-with-output-file path
+    (lambda (port) (display content port))))
+
+(define (make-wan-dir dir class-name model-type)
+  (ensure-dir! (string-append dir "/google/umt5-xxl"))
+  (touch (string-append dir "/config.json")
+         (format #f "{\"_class_name\": \"~a\", \"model_type\": \"~a\"}" class-name model-type))
+  (touch (string-append dir "/diffusion_pytorch_model.safetensors.index.json") "{}")
+  (touch (string-append dir "/Wan2.2_VAE.pth") "x")
+  (touch (string-append dir "/models_t5_umt5-xxl-enc-bf16.pth") "x")
+  (touch (string-append dir "/google/umt5-xxl/tokenizer.json") "{}"))
+
+(test-begin "sonicboom-cli-video")
+
+(rm-rf tmp)
+(ensure-dir! tmp)
+
+(let ((wan (string-append tmp "/wan-video")))
+  (make-wan-dir wan "WanModel" "ti2v")
+  (test-equal "a Wan2.2 WanModel/ti2v directory is video"
+    'video (detect-model-kind wan)))
+
+(let ((missing (string-append tmp "/missing-vae")))
+  (make-wan-dir missing "WanModel" "ti2v")
+  (delete-file (string-append missing "/Wan2.2_VAE.pth"))
+  (test-assert "a Wan directory missing the VAE file is refused"
+    (equal? '(quit 1)
+            (catch 'quit
+              (lambda () (detect-model-kind missing) 'returned)
+              (lambda args args)))))
+
+(let ((wrong (string-append tmp "/wrong-class")))
+  (make-wan-dir wrong "OtherModel" "ti2v")
+  (test-assert "wrong config metadata is refused instead of guessing"
+    (equal? '(quit 1)
+            (catch 'quit
+              (lambda () (detect-model-kind wrong) 'returned)
+              (lambda args args)))))
+
+(let ((text (with-output-to-string (lambda () (help)))))
+  (test-assert "the help text names the boom video command"
+    (string-contains text "Usage: boom video"))
+  (test-assert "the help text lists the generation options"
+    (and (string-contains text "--model")
+         (string-contains text "--prompt")
+         (string-contains text "--negative")
+         (string-contains text "--image")
+         (string-contains text "--size")
+         (string-contains text "--frames")
+         (string-contains text "--steps")
+         (string-contains text "--cfg")
+         (string-contains text "--seed")
+         (string-contains text "--quant")
+         (string-contains text "--out"))))
+
+(rm-rf tmp)
+(test-end "sonicboom-cli-video")

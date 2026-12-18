@@ -607,7 +607,7 @@ if(GUILE_EXECUTABLE)
       guile-compile guile-trace-grad guile-trace-lower guile-train-tiny
       test_adamw_lr_input
       guile-nn-trace guile-serve-http guile-serve-units guile-cpp-e2e
-      guile-cli-image guile-cli-tts)
+      guile-cli-image guile-cli-video guile-cli-tts)
     if(TEST ${_quick_test})
       set_tests_properties(${_quick_test} PROPERTIES LABELS quick)
     endif()
@@ -707,6 +707,39 @@ if(GUILE_EXECUTABLE)
     ENVIRONMENT_MODIFICATION
       "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
 
+  # guile-cli-video checks `boom video' help and detect-model-kind's
+  # Wan2.2 metadata path (config.json WanModel/ti2v plus the component
+  # files); no model is loaded, no device is needed.
+  add_test(
+    NAME guile-cli-video
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test-cli-video.scm)
+  set_tests_properties(guile-cli-video PROPERTIES LABELS quick)
+
+  # boom-cli-video-help runs the build-tree `boom help video' the way a user
+  # does; the same wrapper resolution as boom-cli-smoke.
+  add_test(
+    NAME boom-cli-video-help
+    COMMAND ${BOOM_BUILD_BIN} help video)
+  set_tests_properties(boom-cli-video-help PROPERTIES
+    LABELS quick
+    PASS_REGULAR_EXPRESSION "Usage: boom video"
+    ENVIRONMENT_MODIFICATION
+      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+
+  add_test(
+    NAME boom-cli-help-lists-video
+    COMMAND ${BOOM_BUILD_BIN} --help)
+  set_tests_properties(boom-cli-help-lists-video PROPERTIES
+    LABELS quick
+    PASS_REGULAR_EXPRESSION "video +generate videos"
+    ENVIRONMENT_MODIFICATION
+      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+
   # guile-cli-tts checks `boom tts' help and detect-model-kind's TTS
   # metadata path (configuration.json task text-to-speech); no model is
   # loaded, no device is needed.
@@ -759,6 +792,25 @@ if(GUILE_EXECUTABLE)
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     RESOURCE_LOCK gpu_vram LABELS model)
 
+  # guile-cli-video-smoke is the end-to-end `boom video' smoke against the
+  # Wan2.2-TI2V-5B directory: detect-model-kind reports 'video and a tiny
+  # T2V run writes five non-empty 64x64 PNG frames that are not all equal.
+  # Needs the model and a CUDA device, so it is a model test holding the
+  # device lock; the script skips cleanly when either is absent.
+  add_test(
+    NAME guile-cli-video-smoke
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            SONICBOOM_SRC_DIR=${CMAKE_SOURCE_DIR}
+            BOOM_BIN=${BOOM_BUILD_BIN}
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test-cli-video-smoke.scm)
+  set_tests_properties(guile-cli-video-smoke PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    RESOURCE_LOCK gpu_vram LABELS model)
+
   install(PROGRAMS ${BOOM_CLI} DESTINATION ${CMAKE_INSTALL_BINDIR})
   install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/scheme/sonicboom
           DESTINATION ${CMAKE_INSTALL_DATADIR}/guile/site/3.0
@@ -778,7 +830,7 @@ if(GUILE_EXECUTABLE)
   # execution label, so the closing gate runs it in the serial phase.
   boom_mark_gpu(guile-param guile-train-tiny test_adamw_lr_input
     guile-grad-accum guile-tf32-precision guile-activation-checkpoint
-    guile-inference guile-image guile-serve-images guile-cli-image-smoke
+    guile-inference guile-image guile-serve-images guile-cli-image-smoke guile-cli-video-smoke
     guile-serve-switch-vmlck guile-serve-bos)
 
 else()

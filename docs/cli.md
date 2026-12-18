@@ -230,13 +230,14 @@ Paths are classified from authoritative metadata, never from a file name:
 | Path | Kind |
 |------|------|
 | directory with `model_index.json`, or both `transformer/` and `vae/` | `image` (architecture recognized through `boom_image_model_arch`) |
+| directory whose `config.json` names `_class_name` `WanModel` with `model_type` `ti2v` and carries the DiT shard index, UMT5 encoder, VAE and tokenizer files | `video` |
 | directory whose `configuration.json` records the `text-to-speech` task | `tts` |
 | `.gguf` file | `llm` (its `general.architecture` header is read) |
 | directory with `model.safetensors` and `config.json` | `llm-weights` |
 
-Anything else is an explicit error. `boom image` requires `image`; `boom tts`
-requires `tts`; `boom serve` uses the same detection to decide which endpoints
-to mount.
+Anything else is an explicit error. `boom image` requires `image`; `boom video`
+requires `video`; `boom tts` requires `tts`; `boom serve` uses the same
+detection to decide which endpoints to mount.
 
 ## `boom tts`
 
@@ -262,6 +263,42 @@ boom tts --model models/Fun-CosyVoice3-0.5B --text "你好，世界。" \
 The output is deterministic: the same text and seed produce byte-identical
 WAV files. Synthesis runs on a CUDA device; a CPU-only library reports the
 unsupported status.
+
+## `boom video`
+
+Generates a video from a Wan2.2-TI2V-5B model directory (`config.json`,
+`diffusion_pytorch_model.safetensors.index.json`, its shards,
+`models_t5_umt5-xxl-enc-bf16.pth`, `Wan2.2_VAE.pth`, and
+`google/umt5-xxl/`) through the Guile binding and the stable C ABI
+(`boom_video_*`); no Python is involved. Without `--image` the request is
+text-to-video; with `--image` it is image-to-video, and the image can be a
+PNG written by `boom image` (or a binary PPM, `P6`). The directory is
+recognized from its metadata (see above), never from its name.
+
+| Option | Meaning |
+|--------|---------|
+| `--model DIR` | Wan2.2-TI2V-5B model directory (required) |
+| `--prompt TEXT` | text prompt (default: empty) |
+| `--negative TEXT` | negative prompt (default: the pipeline's reference negative prompt) |
+| `--image PATH` | I2V input image, `.png` from `boom image` or `.ppm` (P6); omit for T2V |
+| `--size WxH` | output size, both multiples of 32 (default `832x480`; alias `480p`) |
+| `--frames N` | number of frames, 1 mod 4 (default 33; e.g. 17, 33, 49) |
+| `--steps N` | denoising steps (default 20) |
+| `--cfg X` | classifier-free guidance scale (default 5.0) |
+| `--seed N` | noise seed (default 0) |
+| `--quant Q` | DiT weight format: `q8_0` (default) or `q4_k` |
+| `--out PATH` | output directory of PNG frames (`frame_0000.png`, ...), or a `.mp4` file wrapped with ffmpeg (required) |
+
+```
+boom video --model models/wan22-ti2v-5b --prompt "a cat walking on the grass" \
+           --size 832x480 --frames 33 --steps 20 --quant q4_k --out clip.mp4
+```
+
+For image-to-video, `--size` gives the maximum output pixel area and the
+output geometry keeps the input aspect ratio in multiples of 32. The frames
+are always produced by the core library as PNGs; when `--out` ends in
+`.mp4`, ffmpeg (if installed) wraps them into an H.264 file. The same model,
+prompt, image, geometry and seed produce byte-identical frames.
 
 ## `boom eval`
 

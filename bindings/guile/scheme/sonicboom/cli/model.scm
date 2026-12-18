@@ -337,20 +337,45 @@ pass --tokenizer FILE or --gguf FILE" model-path))
                 (task (and (list? obj) (assoc-ref obj "task"))))
            (and (string? task) (string=? task "text-to-speech"))))))
 
+;; A Wan2.2 video model directory is recognized by its root config.json
+;; naming the WanModel transformer with model_type ti2v, plus the component
+;; files the pipeline opens at load: the DiT shard index, the UMT5-XXL text
+;; encoder, the causal 3D VAE and the UMT5 tokenizer. The directory name plays
+;; no part.
+(define (video-model-dir? path)
+  (let ((cfg (string-append path "/config.json")))
+    (and (file-exists? cfg)
+         (let* ((obj (json-parse-string (read-text-file cfg)))
+                (class-name (and (list? obj) (assoc-ref obj "_class_name")))
+                (model-type (and (list? obj) (assoc-ref obj "model_type"))))
+           (and (string? class-name) (string=? class-name "WanModel")
+                (string? model-type) (string=? model-type "ti2v")
+                (file-exists?
+                 (string-append
+                  path "/diffusion_pytorch_model.safetensors.index.json"))
+                (file-exists? (string-append path "/Wan2.2_VAE.pth"))
+                (file-exists?
+                 (string-append path "/models_t5_umt5-xxl-enc-bf16.pth"))
+                (file-exists?
+                 (string-append path "/google/umt5-xxl/tokenizer.json")))))))
+
 (define (detect-model-kind path)
   "Classify a model file or directory from its authoritative metadata.
 
 A directory carrying model_index.json, or both transformer/ and vae/, is an
 image model; its architecture is recognized through the C API's
 boom_image_model_arch and a directory that fails to load is an error. A
-directory whose configuration.json records the text-to-speech task is a TTS
-model ('tts). A GGUF file is an LLM after its header's general.architecture
-has been read. A directory with model.safetensors and config.json is a
-merged safetensors LLM ('llm-weights). Anything else is an explicit error; a
-file name is never guessed from.
+directory whose config.json names _class_name WanModel with model_type ti2v
+and carries the DiT shard index, UMT5 encoder, VAE and tokenizer files is a
+Wan2.2 video model ('video). A directory whose configuration.json records the
+text-to-speech task is a TTS model ('tts). A GGUF file is an LLM after its
+header's general.architecture has been read. A directory with
+model.safetensors and config.json is a merged safetensors LLM
+('llm-weights). Anything else is an explicit error; a file name is never
+guessed from.
 Args:
   path: the model file or directory to classify.
-Returns: one of the symbols 'image, 'tts, 'llm, 'llm-weights.
+Returns: one of the symbols 'image, 'video, 'tts, 'llm, 'llm-weights.
 PyTorch: none"
   (cond
    ((not (file-exists? path))
@@ -364,6 +389,8 @@ PyTorch: none"
         (unless (string=? arch "moss-image")
           (die "~a: unsupported image model architecture: ~a" path arch))
         'image))
+     ((video-model-dir? path)
+      'video)
      ((tts-model-dir? path)
       'tts)
      ((and (file-exists? (string-append path "/model.safetensors"))
@@ -371,9 +398,10 @@ PyTorch: none"
       'llm-weights)
      (else
       (die "unrecognized model directory ~a (expected an image model with \
-model_index.json or transformer/+vae/, a TTS model with configuration.json \
-declaring the text-to-speech task, or a merged model with model.safetensors \
-and config.json)" path))))
+model_index.json or transformer/+vae/, a Wan2.2 video model with config.json \
+naming WanModel/ti2v and the DiT/UMT5/VAE component files, a TTS model with \
+configuration.json declaring the text-to-speech task, or a merged model with \
+model.safetensors and config.json)" path))))
    ((ends-with? path ".gguf")
     (gguf-arch (read-gguf-metadata path))
     'llm)
