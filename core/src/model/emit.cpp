@@ -1187,6 +1187,7 @@ GraphIr emit_mtp_batch_ir(const Recipe& recipe, uint64_t n,
                      /*stop_layer=*/-1, /*first_layer=*/0,
                      /*mtp_only=*/true);
   const mlir::Value out = phase.mtp_batch(uint32_t(recipe.blocks.size()));
+  phase.capture_hidden(out);
   b.set_output(out);
   b.set_consumer("effects", 0);
 
