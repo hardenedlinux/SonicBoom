@@ -3844,18 +3844,36 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       const float* xn_p = pre ? dev(in[0]) : dev_mut(bufs[0]);
       float* lo_p = dev_mut(bufs[1]);
       float* gate_p = dev_mut(bufs[2]);
+      // Verify rows are the single-row decode step's arithmetic at pos+i: the
+      // decode reaches matmul_f32_dev at n == 1 (q8_1 dp4a gemv), while the
+      // n > 1 batched form takes MMQ / IQ-MMA / cuBLAS tiles that reorder the
+      // K reduction. Use the row-invariant matvec for verify rows so a draft
+      // decision sees the same logits the plain decode would.
+      int64_t verify_rows = 0;
+      const bool verify_multi = verify_attr(verify_rows) && verify_rows > 1;
+      auto hc_matmul = [&](const quant::QuantizedTensor& W, const float* x,
+                           float* y, int nrows) -> bool {
+        if (!verify_multi) return quant::cuda::matmul_f32_dev(W, x, y, nrows);
+        if (quant::cuda::matvec_f32_rows_dev(W, x, y, nrows)) return true;
+        const int cols = int(W.dims()[0]), rs = int(W.dims()[1]);
+        for (int r = 0; r < nrows; ++r)
+          if (!quant::cuda::matvec_f32_dev(W, x + size_t(r) * cols,
+                                           y + size_t(r) * rs))
+            return false;
+        return true;
+      };
       ok = (pre || nn::cuda::hc_group_norm_dev(norm.first(hc_dim), dev(in[0]),
                                                eps, dev_mut(bufs[0]), rws,
                                                int(streams), int(dim))) &&
-           quant::cuda::matmul_f32_dev(down, xn_p, lo_p, rws) &&
+           hc_matmul(down, xn_p, lo_p, rws) &&
            nn::cuda::scale_dev(lo_p, alpha, lo_p, rws * rk) &&
            nn::cuda::silu_dev(lo_p, lo_p, rws * rk) &&
-           quant::cuda::matmul_f32_dev(up, lo_p, gate_p, rws) &&
+           hc_matmul(up, lo_p, gate_p, rws) &&
            nn::cuda::sigmoid_dev(gate_p, gate_p, rws * hc) &&
            nn::cuda::hc_mix_reduce_dev(xn_p, gate_p, out, rws, int(dim),
                                        int(streams), alpha) &&
-           (!inject || quant::cuda::matmul_f32_dev(
-                           *inject_w, xn_p, dev_mut(extra_handle), rws));
+           (!inject || hc_matmul(*inject_w, xn_p, dev_mut(extra_handle),
+                                 rws));
       for (int i = 0; i < 3; ++i) device::release(bufs[i], bsz[i]);
       break;
     }
@@ -3982,10 +4000,13 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       const uint64_t hist_rows = (kernel - 1) * dilation;
       const uint64_t prev_ids = ngram - 1;
       const uint64_t rows = row_count();
+      int64_t vr_attr = 0;
+      const bool verify_rows = verify_attr(vr_attr) && vr_attr > 0;
       if (rows == 0 ||
           in[0].device.size_bytes != rows * hc_dim * sizeof(float) ||
           out_bytes != rows * hc_dim * sizeof(float) ||
-          in[1].host.size() < rows * sizeof(uint64_t) ||
+          (!verify_rows && in[1].host.size() < rows * sizeof(uint64_t)) ||
+          (verify_rows && !tokens_buf_) ||
           in[2].host.size() < sizeof(uint64_t) ||
           rows * emb_dim > 0x7fffffffULL || rows * hc_dim > 0x7fffffffULL ||
           rows * pd > 0x7fffffffULL || rows * streams > 0x7fffffffULL ||
@@ -4040,12 +4061,25 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         ok = false;
         break;
       }
+      // Verify rows read their token ids from the staged device slot: the
+      // graph's token input is one scalar (the first row's placeholder), while
+      // the spine staged the whole batch into tokens_buf_.
+      std::vector<uint64_t> verify_tokens;
+      const uint64_t* tokens_host =
+          reinterpret_cast<const uint64_t*>(in[1].host.data());
+      if (verify_rows) {
+        verify_tokens.resize(size_t(rows));
+        if (!device::download(tokens_buf_.id, verify_tokens.data(),
+                              rows * sizeof(uint64_t))) {
+          ok = false;
+          break;
+        }
+        tokens_host = verify_tokens.data();
+      }
       std::vector<uint64_t> ctx(ngram), idx(n_heads);
       std::vector<float> emb(size_t(rows * emb_dim));
       for (uint64_t r = 0; r < rows && ok; ++r) {
-        uint64_t tok = 0;
-        std::memcpy(&tok, in[1].host.data() + r * sizeof(uint64_t),
-                    sizeof(uint64_t));
+        uint64_t tok = tokens_host[r];
         // The n-gram window: the preceding tokens oldest-first; an EOS among
         // them resets the older entries (the token's own EOS does not).
         ctx[0] = tok;
@@ -4139,9 +4173,7 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
                           prev_ids * sizeof(uint32_t));
       std::expected<void, std::string> jr{};
       if (ok && tentative)
-        jr = ps.journal(
-            uint32_t(layer), start, rows, norm_p,
-            reinterpret_cast<const uint64_t*>(in[1].host.data()));
+        jr = ps.journal(uint32_t(layer), start, rows, norm_p, tokens_host);
       for (int i = 0; i < 5; ++i) device::release(bufs[i], bsz[i]);
       if (!ok || (tentative && !jr)) {
         if (tentative) ps.discard();
