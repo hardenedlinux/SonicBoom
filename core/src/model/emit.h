@@ -64,7 +64,8 @@ int64_t decode_list_capacity(const DecodeGraphSpec& spec);
 // is the plain prefill graph.
 GraphIr emit_prefill_ir(const Recipe& recipe, uint64_t n,
                         bool dynamic_extent = false, int64_t steer_layer = -1,
-                        int64_t stop_layer = -1);
+                        int64_t stop_layer = -1,
+                        bool capture_hidden = false);
 
 // One block of a layer-major prefill (round 20, 2e): the `layer` block alone,
 // over `n` positions, with the same cache append and recurrent scan it has
@@ -75,6 +76,21 @@ GraphIr emit_prefill_ir(const Recipe& recipe, uint64_t n,
 // chunk-major segments compute.
 GraphIr emit_prefill_layer_ir(const Recipe& recipe, uint64_t n,
                               bool dynamic_extent, uint32_t layer);
+
+// One MTP draft step: the token's embedding through the MTP prelude (conjoint
+// with the pending hidden state), one `mtp` block, capture of the block's
+// residual into the MTP hidden buffer (hin), and the shared LM head reduced to
+// its argmax. Inputs are `token_id` and `pos` (int64 scalars); the graph reads
+// the MTP layer's cache and QSA state and ends at the drafted token index.
+GraphIr emit_mtp_draft_ir(const Recipe& recipe);
+
+// The MTP batch pass: `n` positions (dynamic extent when `dynamic_extent`) of
+// token embeddings through the MTP prelude into the MTP block over the MTP
+// layer's cache and QSA state; outputs the block residual ([n, streams*width]).
+// The consumer is the effectful side (cache/state append); this is the pass
+// that advances MTP KV/QSA for the accepted tokens.
+GraphIr emit_mtp_batch_ir(const Recipe& recipe, uint64_t n,
+                          bool dynamic_extent);
 
 // Whether a decode or verify matmul can take the mmq lowering in this process:
 // the q8_1 dispatcher and the mmq kernel are both available. Which projections

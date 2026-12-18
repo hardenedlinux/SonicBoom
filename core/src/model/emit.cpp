@@ -304,6 +304,41 @@ protected:
 
   // ---- the embedding -------------------------------------------------------
 
+  // The token embedding lookup alone: no scale, no per-layer preamble, no
+  // stream init. The MTP tower feeds its prelude with this.
+  mlir::Value embed_raw() {
+    Attrs a = {slot_a(WeightSlot::TokenEmbd)};
+    rows(a);
+    return node(OpKind::Embedding, {tokens()}, "embd", r.width, a);
+  }
+
+  // ---- the MTP tower (Qwen4) -----------------------------------------------
+
+  // The MTP prelude: normalize the token embedding and the pending hidden
+  // streams, concatenate and project (`eh_proj`) into the stream-major
+  // residual the MTP block reads. The input is the embedding [rows, width].
+  mlir::Value mtp_prelude(mlir::Value emb, const MtpSpec& mtp) {
+    Attrs a = {attr_i("dim", int64_t(r.width)),
+               attr_i("streams", int64_t(r.hyper_streams)),
+               attr_i("slot_enorm", int64_t(mtp.enorm)),
+               attr_i("slot_hnorm", int64_t(mtp.hnorm)),
+               attr_i("slot_eh_proj", int64_t(mtp.eh_proj.weight))};
+    rows(a);
+    return node(OpKind::MtpPrelude, {emb}, "mtp_prelude",
+                uint64_t(r.hyper_streams) * r.width, a);
+  }
+
+  // The MTP hidden capture: dest 0 copies the residual rows into the capture
+  // buffer (hcap, the trunk hidden the next draft starts from), dest 1 into the
+  // draft chain buffer (hin, the next chained draft's hidden). Side-effect only;
+  // the returned dummy result is never read.
+  mlir::Value mtp_capture(mlir::Value hidden, int64_t dest) {
+    Attrs a = {attr_i("dest", dest)};
+    rows(a);
+    return node(OpKind::MtpCapture, {hidden}, "mtp_hidden",
+                uint64_t(r.hyper_streams) * r.width, a);
+  }
+
   mlir::Value embed() {
     Attrs a = {slot_a(WeightSlot::TokenEmbd)};
     rows(a);
@@ -686,8 +721,12 @@ protected:
 // ---------------------------------------------------------------------------
 class DecodePhase final : public Phase {
 public:
+  // `mtp_only` declares just the handles the MTP block touches (its KV cache
+  // and its indexer state): the MTP tower's graphs are their own two-handle
+  // graphs, not a full stack over every cache.
   DecodePhase(compiler::BoomBuilder& builder, const Recipe& recipe,
-              uint64_t rows, int64_t steer_layer = -1)
+              uint64_t rows, int64_t steer_layer = -1,
+              bool mtp_only = false)
       : Phase(builder, recipe), rows_(rows),
         mmq_available_(decode_mmq_available()) {
     // The graph's free variables, then the cache handles: block arguments, in
@@ -697,11 +736,31 @@ public:
     pos_ = b.input("pos", {}, sx::DType::Int64);
     declare_steer(steer_layer);
     kv_.resize(r.caches);
-    for (uint32_t c = 0; c < r.caches; ++c)
-      kv_[c] = b.kv(c);
     state_.resize(r.states);
-    for (uint32_t i = 0; i < r.states; ++i)
-      state_[i] = b.state(i);
+    if (mtp_only && r.mtp) {
+      const SelfAttention& at = std::get<SelfAttention>(r.mtp->block.mixer);
+      kv_[at.cache] = b.kv(at.cache);
+      if (at.indexer) state_[at.indexer->state] = b.state(at.indexer->state);
+    } else {
+      for (uint32_t c = 0; c < r.caches; ++c)
+        kv_[c] = b.kv(c);
+      for (uint32_t i = 0; i < r.states; ++i)
+        state_[i] = b.state(i);
+    }
+  }
+
+  // Capture the finished residual into the MTP capture buffer (hcap).
+  void capture_hidden(mlir::Value residual) { mtp_capture(residual, 0); }
+
+  // One MTP draft step: the token embedding through the MTP prelude (over the
+  // backend's hin buffer), the MTP block at `layer`, the block's residual into
+  // hin (for the next chained draft), then the shared LM head.
+  mlir::Value mtp_draft(uint32_t layer) {
+    const MtpSpec& mtp = *r.mtp;
+    const mlir::Value hidden = mtp_prelude(embed_raw(), mtp);
+    const mlir::Value residual = block(mtp.block, layer, hidden);
+    mtp_capture(residual, 1);
+    return head(residual);
   }
 
   // The model's logits: the final norm, the output projection, the softcap
@@ -870,7 +929,8 @@ class PrefillPhase final : public Phase {
 public:
   PrefillPhase(compiler::BoomBuilder& builder, const Recipe& recipe, uint64_t n,
                bool dynamic_extent, int64_t steer_layer = -1,
-               int64_t stop_layer = -1, int64_t first_layer = 0)
+               int64_t stop_layer = -1, int64_t first_layer = 0,
+               bool mtp_only = false)
       : Phase(builder, recipe), n_(n), dynamic_(dynamic_extent) {
     tokens_ = b.input(
         "tokens", {dynamic_ ? mlir::ShapedType::kDynamic : int64_t(n_)},
@@ -884,13 +944,32 @@ public:
     if (first_layer_ > 0)
       residual_in_ = b.input("residual", shape(r.width), sx::DType::Float32);
     kv_.resize(r.caches);
-    for (uint32_t c = 0; c < r.caches; ++c)
-      kv_[c] = b.kv(c);
     state_.resize(r.states);
-    for (uint32_t i = 0; i < r.states; ++i)
-      state_[i] = b.state(i);
+    if (mtp_only && r.mtp) {
+      const SelfAttention& at = std::get<SelfAttention>(r.mtp->block.mixer);
+      kv_[at.cache] = b.kv(at.cache);
+      if (at.indexer) state_[at.indexer->state] = b.state(at.indexer->state);
+    } else {
+      for (uint32_t c = 0; c < r.caches; ++c)
+        kv_[c] = b.kv(c);
+      for (uint32_t i = 0; i < r.states; ++i)
+        state_[i] = b.state(i);
+    }
     k_.resize(r.caches);
     v_.resize(r.caches);
+  }
+
+  // Capture the finished residual into the MTP capture buffer (hcap).
+  void capture_hidden(mlir::Value residual) { mtp_capture(residual, 0); }
+
+  // The MTP batch pass over `n` positions: the tokens' embeddings through the
+  // MTP prelude and the MTP block at `layer`, over the MTP caches. The block
+  // residual is the result; the QSA op appends its own K/V and advances its
+  // state, so the consumer is the effectful side.
+  mlir::Value mtp_batch(uint32_t layer) {
+    const MtpSpec& mtp = *r.mtp;
+    const mlir::Value hidden = mtp_prelude(embed_raw(), mtp);
+    return block(mtp.block, layer, hidden);
   }
 
   // Every owned cache takes the segment's K and V, in cache order. A cache no
@@ -1065,7 +1144,9 @@ GraphIr emit_decode_ir(const Recipe& recipe, const DecodeGraphSpec& spec) {
     b.set_row_scale(int64_t(spec.rows), "verify");
 
   DecodePhase phase(b, recipe, spec.rows, spec.steer_layer);
-  const mlir::Value out = phase.head(phase.stack());
+  const mlir::Value residual = phase.stack();
+  if (spec.capture_hidden && recipe.mtp) phase.capture_hidden(residual);
+  const mlir::Value out = phase.head(residual);
 
   // The graph ends at the model's logits. What reads them — and so whether the
   // softcap is computed, how much of the head is, and what leaves the device —
@@ -1079,8 +1160,43 @@ GraphIr emit_decode_ir(const Recipe& recipe, const DecodeGraphSpec& spec) {
   return ir;
 }
 
+GraphIr emit_mtp_draft_ir(const Recipe& recipe) {
+  GraphIr ir;
+  ir.context = std::make_unique<mlir::MLIRContext>();
+  if (!recipe_expressible(recipe) || !recipe.mtp) return ir;
+  compiler::BoomBuilder b(ir.context.get(), "qwen4_mtp_draft");
+
+  DecodePhase phase(b, recipe, /*rows=*/1, /*steer_layer=*/-1,
+                    /*mtp_only=*/true);
+  const mlir::Value out = phase.mtp_draft(uint32_t(recipe.blocks.size()));
+  b.set_output(out);
+  b.set_consumer("argmax", 0);
+
+  ir.module = b.finish();
+  return ir;
+}
+
+GraphIr emit_mtp_batch_ir(const Recipe& recipe, uint64_t n,
+                          bool dynamic_extent) {
+  GraphIr ir;
+  ir.context = std::make_unique<mlir::MLIRContext>();
+  if (!recipe_expressible(recipe) || !recipe.mtp) return ir;
+  compiler::BoomBuilder b(ir.context.get(), "qwen4_mtp_hidden", n);
+
+  PrefillPhase phase(b, recipe, n, dynamic_extent, /*steer_layer=*/-1,
+                     /*stop_layer=*/-1, /*first_layer=*/0,
+                     /*mtp_only=*/true);
+  const mlir::Value out = phase.mtp_batch(uint32_t(recipe.blocks.size()));
+  b.set_output(out);
+  b.set_consumer("effects", 0);
+
+  ir.module = b.finish();
+  return ir;
+}
+
 GraphIr emit_prefill_ir(const Recipe& recipe, uint64_t n, bool dynamic_extent,
-                        int64_t steer_layer, int64_t stop_layer) {
+                        int64_t steer_layer, int64_t stop_layer,
+                        bool capture_hidden) {
   GraphIr ir;
   ir.context = std::make_unique<mlir::MLIRContext>();
   if (!recipe_expressible(recipe)) return ir;
@@ -1088,6 +1204,8 @@ GraphIr emit_prefill_ir(const Recipe& recipe, uint64_t n, bool dynamic_extent,
 
   PrefillPhase phase(b, recipe, n, dynamic_extent, steer_layer, stop_layer);
   mlir::Value residual = phase.stack();
+  if (stop_layer < 0 && capture_hidden && recipe.mtp)
+    phase.capture_hidden(residual);
   // A capture read stops at its layer and appends nothing: the caches are a
   // side effect of a serving segment, and the capture asks for a residual.
   if (stop_layer < 0) phase.append_caches();

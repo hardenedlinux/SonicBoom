@@ -97,6 +97,10 @@ struct DecodeGraphSpec {
   // [width] f32 vector) and emits a Steer node after that block; -1 leaves the
   // graph exactly as it was.
   int64_t steer_layer = -1;
+  // MTP (model has a `mtp` recipe section): after the residual stream is
+  // complete, write it to the MTP hidden buffer (hcap) as the draft block's
+  // input. The graph's output is unchanged; a model without `mtp` ignores it.
+  bool capture_hidden = false;
 };
 
 // The decode graph for `spec`: the one entry every decode, verify, sampled and
