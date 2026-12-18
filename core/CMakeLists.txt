@@ -119,7 +119,8 @@ file(GLOB_RECURSE SONICBOOM_MODEL_SOURCES CONFIGURE_DEPENDS
 # they are re-added in the CUDA block.
 list(REMOVE_ITEM SONICBOOM_MODEL_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_block.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/moss_dit_cuda.cpp)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/moss_dit_cuda.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_cuda.cpp)
 
 # CPU thread pool (core/src/thread_pool.cpp): a process-wide, SonicBoom-owned
 # data-parallel executor used by the quantized matmul (and later the elementwise
@@ -292,6 +293,10 @@ if(SONICBOOM_USE_CUDA)
     # only the device code is a .cu.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/moss_dit_cuda.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/moss_dit_cuda.cu
+    # Wan2.2 DiT: Q8_0/Q4_K weights + a device-resident forward. Same split:
+    # host orchestration .cpp (excluded from the model glob) + kernel .cu.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_cuda.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_cuda.cu
     # The device-resident recurrent state: host orchestration over the CUDA scan
     # kernel (compiled by g++, C++23; only the kernel itself is a .cu).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/gdn_state_dev.cpp

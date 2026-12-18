@@ -1,0 +1,2141 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+// Host side of the Wan2.2 TI2V-5B CUDA DiT: weight loading (F32 safetensors,
+// pread with two pinned staging buffers or mmap), quantization at load (Q8_0
+// for the small time/text/patch/head layers; Q8_0 or Q4_K for the 30 body
+// blocks, selected by SONICBOOM_WAN_QUANT), and the forward orchestration.
+//
+// Two forward routes compute the same graph:
+//   * Boom IR Forward plan (SONICBOOM_WAN_CLO=1, default): the Wan plan
+//     (wan_dit_plan.cpp) executed by a small CLO interpreter over a shared
+//     activation arena;
+//   * hand-written C++ loop (SONICBOOM_WAN_CLO=0) for A/B and numeric checks.
+// Cross-step LICM (SONICBOOM_WAN_LICM=0 disables) caches the 3D RoPE tables
+// and the projected text conditioning across denoising steps.
+
+#include <sonicboom/model/wan_dit_cuda.h>
+
+#include <sonicboom/dtype.h>
+#include <sonicboom/quant/quantized_matmul_cuda.h>
+#include <sonicboom/quant/quantized_tensor.h>
+#include <sonicboom/safetensors/reader.h>
+
+#include <sonicboom/planner/device_glue.h>
+#include <sonicboom/planner/graph.h>
+#include <sonicboom/planner/op_kind.h>
+
+#include "../quant/cuda_resident.h"
+#include "../quant/legacy_quants_q5_0_q8_0.h"
+#include "../quant/quantize_q5_k.h"
+#include "../safetensors/json.h"
+#include "wan_dit_kernels.h"
+#include "wan_dit_plan.h"
+#include "weight_cache.h"
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <future>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace weight_cache = sonicboom::model::weight_cache;
+
+namespace sonicboom::wan {
+namespace {
+
+namespace cdit = cuda_dit;
+
+std::string shape_string(std::span<const uint64_t> shape) {
+  std::string s = "[";
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (i) s += ", ";
+    s += std::to_string(shape[i]);
+  }
+  s += "]";
+  return s;
+}
+
+std::expected<std::string, std::string> read_text(const std::filesystem::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  if (!in) return std::unexpected("cannot open " + p.string());
+  std::stringstream ss;
+  ss << in.rdbuf();
+  if (!in.good() && !in.eof()) return std::unexpected("cannot read " + p.string());
+  return ss.str();
+}
+
+bool env_is(const char* name, const char* value) {
+  const char* got = std::getenv(name);
+  return got != nullptr && std::strcmp(got, value) == 0;
+}
+
+bool licm_enabled() {
+  const char* env = std::getenv("SONICBOOM_WAN_LICM");
+  if (env == nullptr || *env == '\0') return true;
+  return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+           std::strcmp(env, "false") == 0);
+}
+
+bool clo_enabled() {
+  const char* env = std::getenv("SONICBOOM_WAN_CLO");
+  if (env == nullptr || *env == '\0') return true;
+  return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+           std::strcmp(env, "false") == 0);
+}
+
+uint64_t floats_hash(std::span<const float> v, int64_t rows) {
+  uint64_t h = 1469598103934665603ull;
+  const auto* bytes = reinterpret_cast<const unsigned char*>(v.data());
+  const size_t n = v.size() * sizeof(float);
+  for (size_t i = 0; i < n; ++i) {
+    h ^= uint64_t(bytes[i]);
+    h *= 1099511628211ull;
+  }
+  h ^= uint64_t(rows);
+  h *= 1099511628211ull;
+  return h;
+}
+
+// Body-quant format selected by SONICBOOM_WAN_QUANT: q8_0 (default) or q4_k.
+// Only the 30 DiT blocks' projections use it; the small/sensitive time, text,
+// patch and head layers stay Q8_0.
+quant::QuantType body_quant_from_env() {
+  const char* env = std::getenv("SONICBOOM_WAN_QUANT");
+  if (env == nullptr || *env == '\0') return quant::QuantType::Q8_0;
+  if (std::strcmp(env, "q4_k") == 0) return quant::QuantType::Q4_K;
+  if (std::strcmp(env, "q8_0") != 0)
+    std::fprintf(stderr,
+                 "sonicboom: SONICBOOM_WAN_QUANT=%s is not q8_0|q4_k; "
+                 "using q8_0\n",
+                 env);
+  return quant::QuantType::Q8_0;
+}
+
+uint64_t row_bytes_for(quant::QuantType qt, uint64_t cols) {
+  const auto* info = quant::quant_type_info(qt);
+  if (info == nullptr || info->block_size == 0) return 0;
+  return (cols / info->block_size) * info->bytes_per_block;
+}
+
+std::string_view cache_tag_for(quant::QuantType body) {
+  switch (body) {
+    case quant::QuantType::Q4_K:
+      return "q4_k-v1";
+    default:
+      return weight_cache::kFormatTag;
+  }
+}
+
+// Convert a row range of an F32 matrix to the task's quant format. Row ranges
+// are disjoint, so conversion fans out across cores with no synchronization.
+void convert_rows_f32(quant::QuantType qt, const float* src, uint64_t cols,
+                      std::byte* dst, uint64_t begin, uint64_t end) {
+  const uint64_t row_bytes = row_bytes_for(qt, cols);
+  for (uint64_t r = begin; r < end; ++r) {
+    const float* in = src + r * cols;
+    std::byte* out = dst + r * row_bytes;
+    switch (qt) {
+      case quant::QuantType::Q4_K:
+        quant::quantize_f32_to_q4_k_into(
+            in, cols, reinterpret_cast<uint8_t*>(out));
+        break;
+      default:
+        quant::ggml_derived::quantize_q8_0(
+            in, cols,
+            reinterpret_cast<quant::ggml_derived::block_q8_0*>(out));
+        break;
+    }
+  }
+}
+
+unsigned convert_threads() {
+  const char* env = std::getenv("SONICBOOM_DIT_CONVERT_THREADS");
+  if (env != nullptr && *env != '\0') {
+    const long v = std::strtol(env, nullptr, 10);
+    if (v >= 1 && v <= 64) return unsigned(v);
+  }
+  const unsigned hw = std::thread::hardware_concurrency();
+  return std::clamp(hw == 0 ? 1u : hw, 1u, 8u);
+}
+
+bool node_attr_int(const planner::GraphNodeDesc& n, const char* name,
+                   int64_t* out) {
+  for (const sx::Attribute& a : n.attributes)
+    if (a.name == name) {
+      if (const auto* v = std::get_if<int64_t>(&a.value)) {
+        *out = *v;
+        return true;
+      }
+      return false;
+    }
+  return false;
+}
+
+bool node_attr_double(const planner::GraphNodeDesc& n, const char* name,
+                      double* out) {
+  for (const sx::Attribute& a : n.attributes)
+    if (a.name == name) {
+      if (const auto* v = std::get_if<double>(&a.value)) {
+        *out = *v;
+        return true;
+      }
+      if (const auto* v = std::get_if<int64_t>(&a.value)) {
+        *out = double(*v);
+        return true;
+      }
+      return false;
+    }
+  return false;
+}
+
+std::string node_attr_string(const planner::GraphNodeDesc& n, const char* name) {
+  for (const sx::Attribute& a : n.attributes)
+    if (a.name == name) {
+      if (const auto* v = std::get_if<std::string>(&a.value)) return *v;
+      return {};
+    }
+  return {};
+}
+
+uint64_t shape_elements(const std::vector<int64_t>& shape) {
+  uint64_t n = 1;
+  for (int64_t d : shape) n *= uint64_t(d > 0 ? d : 0);
+  return n;
+}
+
+// One operand / result slot of a compiled Wan DiT CLO node.
+enum class CloKind {
+  Buffer, X, Context, Rcos, Rsin,
+  Qn, Kn, CaQn, CaKn, Norm3W, Norm3B,
+  Shift1, Scale1, Gate1, Shift2, Scale2, Gate2,
+  HeadShift, HeadScale,
+};
+
+struct CloLoc {
+  CloKind kind = CloKind::Buffer;
+  int64_t layer = -1;
+  int cls = -1;
+};
+
+struct CloOutMeta {
+  std::vector<int64_t> shape;
+  uint64_t elements = 0;
+};
+
+struct CloNode {
+  planner::OpKind op = planner::OpKind::Add;
+  std::vector<CloLoc> ins;
+  std::vector<CloLoc> outs;
+  std::vector<uint64_t> in_elements;
+  std::vector<CloOutMeta> out_meta;
+  std::string region;
+  std::string weight;
+  int64_t layer = -1;
+  int64_t heads = 0;
+  int64_t head_dim = 0;
+  int64_t kv_rows = 0;
+  int64_t groups = 0;
+  int64_t group_split = 0;
+  double eps = 0.0;
+  double scale = 0.0;
+  bool mmq_q8 = false;
+  bool mmq_ds4 = false;
+};
+
+}  // namespace
+
+struct CudaWanDiffusionTransformer::Impl {
+  WanDitConfig cfg;
+  std::unique_ptr<safetensors::ShardedReader> reader;
+  int64_t weight_bytes = 0;
+
+  struct QMat {
+    std::vector<std::byte> bytes;  // permanent quantized storage (pageable)
+    quant::QuantizedTensor tensor;
+    uint64_t rows = 0, cols = 0;
+    std::vector<float> bias;
+    void* d_bias = nullptr;
+    bool loaded = false;
+  };
+
+  struct WanLayer {
+    QMat q, k, v, o, ca_q, ca_k, ca_v, ca_o, ffn0, ffn2;
+    std::vector<float> qn, kn, ca_qn, ca_kn, norm3_w, norm3_b;
+    std::vector<float> mod;  // [6, dim] host copy
+    void* d_qn = nullptr;
+    void* d_kn = nullptr;
+    void* d_ca_qn = nullptr;
+    void* d_ca_kn = nullptr;
+    void* d_norm3_w = nullptr;
+    void* d_norm3_b = nullptr;
+  };
+
+  QMat time0, time2, time_proj, text0, text2, patch_w, head_w;
+  std::vector<float> head_mod;  // [2, dim] host copy
+  std::vector<WanLayer> layers;
+
+  struct DevBuf {
+    void* p = nullptr;
+    size_t n = 0;
+    bool ensure(size_t bytes) {
+      if (n >= bytes) return true;
+      cdit::device_free(p);
+      p = cdit::device_alloc(bytes);
+      n = p != nullptr ? bytes : 0;
+      return p != nullptr;
+    }
+    void release() {
+      cdit::device_free(p);
+      p = nullptr;
+      n = 0;
+    }
+    ~DevBuf() { cdit::device_free(p); }
+  };
+  // Buffers shared by both routes.
+  DevBuf d_x, d_hidden, d_patch, d_text_in, d_tx, d_ctx, d_mod, d_head_mod,
+      d_rcos, d_rsin;
+  // Hand-written route scratch (allocated only when CLO is disabled).
+  DevBuf d_y, d_q, d_k, d_v, d_attn, d_proj, d_ffn, d_ctx_k, d_ctx_v, d_head;
+  const void* active_rcos = nullptr;
+  const void* active_rsin = nullptr;
+  const void* active_context = nullptr;
+  int64_t mod_groups = 1;
+
+  bool weights_resident = true;
+
+  bool upload_qmat(QMat& m) {
+    const size_t bytes = m.bytes.size();
+    void* d = cdit::device_alloc(bytes + 256);
+    if (d == nullptr) return false;
+    static const std::vector<std::byte> zeros(256, std::byte{0});
+    if (!cdit::upload(static_cast<std::byte*>(d) + bytes, zeros.data(),
+                      zeros.size()) ||
+        !cdit::upload(d, m.bytes.data(), bytes) ||
+        !quant::cuda::register_weight_device(m.tensor, d)) {
+      cdit::device_free(d);
+      return false;
+    }
+    m.loaded = true;
+    return true;
+  }
+
+  // --- cross-step LICM caches ----------------------------------------------
+  struct RopeCacheEntry {
+    bool valid = false;
+    int64_t f = 0, hp = 0, wp = 0;
+    void* rcos = nullptr;
+    void* rsin = nullptr;
+    size_t bytes = 0;
+  };
+  RopeCacheEntry rope_cache[2];
+  int rope_cache_next = 0;
+  void clear_rope_cache() {
+    for (RopeCacheEntry& e : rope_cache) {
+      cdit::device_free(e.rcos);
+      cdit::device_free(e.rsin);
+      e = RopeCacheEntry{};
+    }
+    rope_cache_next = 0;
+    active_rcos = nullptr;
+    active_rsin = nullptr;
+  }
+  struct TextCacheEntry {
+    bool valid = false;
+    uint64_t hash = 0;
+    int64_t rows = 0;
+    void* data = nullptr;
+    size_t bytes = 0;
+  };
+  TextCacheEntry ctx_cache[2];
+  int ctx_cache_next = 0;
+  void clear_ctx_cache() {
+    for (TextCacheEntry& e : ctx_cache) {
+      cdit::device_free(e.data);
+      e = TextCacheEntry{};
+    }
+    ctx_cache_next = 0;
+    active_context = nullptr;
+  }
+
+  // --- Boom IR / CLO executor state ----------------------------------------
+  struct CloState {
+    bool built = false;
+    int64_t f_lat = 0, h_lat = 0, w_lat = 0;
+    int64_t text_len = 0, groups = 0, group_split = 0;
+    std::vector<size_t> class_offsets;
+    std::vector<size_t> class_sizes;
+    std::vector<CloNode> nodes;
+    int output_class = -1;
+    WanPlanStats stats;
+  };
+  static constexpr int kCloSlots = 4;
+  CloState clo_slots[kCloSlots];
+  int clo_next = 0;
+  void* clo_arena = nullptr;
+  size_t clo_arena_bytes = 0;
+  size_t clo_arena_high_water = 0;
+
+  static void clo_release_slot(CloState& st) { st = CloState{}; }
+  void clo_release() {
+    for (CloState& st : clo_slots) clo_release_slot(st);
+    cdit::device_free(clo_arena);
+    clo_arena = nullptr;
+    clo_arena_bytes = 0;
+    clo_arena_high_water = 0;
+    clo_next = 0;
+  }
+  void release_workspace() {
+    if (clo_arena == nullptr) return;
+    cdit::device_free(clo_arena);
+    clo_arena = nullptr;
+    clo_arena_bytes = 0;
+  }
+  std::expected<void, std::string> ensure_workspace() {
+    if (clo_arena != nullptr || clo_arena_high_water == 0) return {};
+    void* p = cdit::device_alloc(clo_arena_high_water);
+    if (p == nullptr)
+      return std::unexpected("Wan CLO arena re-allocation failed (" +
+                             std::to_string(clo_arena_high_water) + " bytes)");
+    clo_arena = p;
+    clo_arena_bytes = clo_arena_high_water;
+    return {};
+  }
+  void* clo_buf_ptr(const CloState& clo, int cls) const {
+    if (clo_arena == nullptr || cls < 0 ||
+        size_t(cls) >= clo.class_offsets.size())
+      return nullptr;
+    return static_cast<std::byte*>(clo_arena) + clo.class_offsets[size_t(cls)];
+  }
+
+  std::expected<void, std::string> clo_build_impl(
+      CloState& clo, int64_t f_lat, int64_t h_lat, int64_t w_lat,
+      int64_t text_len, int64_t groups, int64_t group_split) {
+    clo_release_slot(clo);
+    WanPlanConfig pc;
+    pc.dim = cfg.dim;
+    pc.ffn_dim = cfg.ffn_dim;
+    pc.num_heads = cfg.num_heads;
+    pc.num_layers = cfg.num_layers;
+    pc.out_dim = cfg.out_dim;
+    pc.patch_t = cfg.patch_t;
+    pc.patch_h = cfg.patch_h;
+    pc.patch_w = cfg.patch_w;
+    pc.eps = double(cfg.eps);
+    WanPlanStats stats;
+    auto plan = build_wan_dit_plan(pc, f_lat, h_lat, w_lat, text_len, groups,
+                                   group_split, &stats);
+    if (!plan) return std::unexpected("Wan CLO plan: " + plan.error());
+    const planner::Graph& g = *plan;
+
+    std::unordered_map<uint32_t, int64_t> cls_of;
+    int64_t max_cls = -1;
+    auto attr_cls = [&](const planner::GraphNodeDesc& n, size_t r,
+                        int64_t* out) {
+      const std::string name = r == 0 ? "buf" : "buf_" + std::to_string(r);
+      return node_attr_int(n, name.c_str(), out) && *out >= 0;
+    };
+    for (const auto& n : g.nodes)
+      for (size_t r = 0; r < n.outputs.size(); ++r) {
+        int64_t c = -1;
+        if (attr_cls(n, r, &c)) max_cls = std::max(max_cls, c);
+      }
+    int64_t next_cls = max_cls + 1;
+    for (const auto& n : g.nodes)
+      for (size_t r = 0; r < n.outputs.size(); ++r) {
+        int64_t c = -1;
+        if (!attr_cls(n, r, &c)) c = next_cls++;
+        cls_of[n.outputs[r].value] = c;
+      }
+
+    std::vector<size_t> class_sizes(size_t(next_cls), 0);
+    auto grow_class = [&](int64_t c, size_t bytes) {
+      if (c < 0) return;
+      if (size_t(c) >= class_sizes.size()) class_sizes.resize(size_t(c) + 1, 0);
+      class_sizes[size_t(c)] = std::max(class_sizes[size_t(c)], bytes);
+    };
+
+    std::unordered_map<uint32_t, CloLoc> loc_of;
+    for (const planner::TensorId id : g.inputs) {
+      const planner::TensorDesc* td = g.find_tensor(id);
+      if (!td) return std::unexpected("Wan CLO plan: missing input tensor");
+      const std::string& name = td->name;
+      CloLoc loc;
+      auto named = [&](const char* n, CloKind k) {
+        if (name == n) {
+          loc.kind = k;
+          return true;
+        }
+        return false;
+      };
+      auto layer_norm = [&](const char* suffix, CloKind k) -> bool {
+        if (name.size() > 2 && name[0] == 'l') {
+          size_t pos = 1;
+          int64_t l = 0;
+          bool digits = false;
+          while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+            l = l * 10 + (name[pos] - '0');
+            digits = true;
+            ++pos;
+          }
+          if (digits && pos < name.size() && name[pos] == '.' &&
+              name.compare(pos + 1, std::string::npos, suffix) == 0) {
+            loc.kind = k;
+            loc.layer = l;
+            return true;
+          }
+        }
+        return false;
+      };
+      bool ok = named("x", CloKind::X) || named("context", CloKind::Context) ||
+                named("rcos", CloKind::Rcos) || named("rsin", CloKind::Rsin) ||
+                named("head_shift", CloKind::HeadShift) ||
+                named("head_scale", CloKind::HeadScale) ||
+                layer_norm("qn", CloKind::Qn) ||
+                layer_norm("kn", CloKind::Kn) ||
+                layer_norm("ca_qn", CloKind::CaQn) ||
+                layer_norm("ca_kn", CloKind::CaKn) ||
+                layer_norm("norm3_w", CloKind::Norm3W) ||
+                layer_norm("norm3_b", CloKind::Norm3B) ||
+                layer_norm("shift1", CloKind::Shift1) ||
+                layer_norm("scale1", CloKind::Scale1) ||
+                layer_norm("gate1", CloKind::Gate1) ||
+                layer_norm("shift2", CloKind::Shift2) ||
+                layer_norm("scale2", CloKind::Scale2) ||
+                layer_norm("gate2", CloKind::Gate2);
+      if (!ok)
+        return std::unexpected("Wan CLO plan: unbindable input '" + name + "'");
+      loc_of[id.value] = loc;
+    }
+
+    std::unordered_map<uint32_t, bool> q8_mmq;
+    std::unordered_map<uint32_t, int> q8_ds;
+    std::vector<uint32_t> q8_out_value;
+    std::vector<CloNode> nodes;
+    for (const auto& n : g.nodes) {
+      CloNode cn;
+      cn.op = n.op;
+      cn.region = node_attr_string(n, "fused_region");
+      cn.weight = node_attr_string(n, "weight");
+      int64_t iv = 0;
+      if (node_attr_int(n, "layer", &iv)) cn.layer = iv;
+      if (node_attr_int(n, "heads", &iv)) cn.heads = iv;
+      if (node_attr_int(n, "head_dim", &iv)) cn.head_dim = iv;
+      if (node_attr_int(n, "kv_rows", &iv)) cn.kv_rows = iv;
+      if (node_attr_int(n, "groups", &iv)) cn.groups = iv;
+      if (node_attr_int(n, "group_split", &iv)) cn.group_split = iv;
+      double dv = 0.0;
+      if (node_attr_double(n, "eps", &dv)) cn.eps = dv;
+      if (node_attr_double(n, "scale", &dv)) cn.scale = dv;
+
+      for (const planner::TensorId id : n.inputs) {
+        auto it = loc_of.find(id.value);
+        if (it == loc_of.end())
+          return std::unexpected("Wan CLO plan: operand not bound");
+        cn.ins.push_back(it->second);
+        const planner::TensorDesc* td = g.find_tensor(id);
+        cn.in_elements.push_back(td ? shape_elements(td->shape) : 0);
+      }
+      for (size_t r = 0; r < n.outputs.size(); ++r) {
+        const planner::TensorId id = n.outputs[r];
+        CloLoc loc;
+        loc.kind = CloKind::Buffer;
+        auto ci = cls_of.find(id.value);
+        if (ci == cls_of.end())
+          return std::unexpected("Wan CLO plan: result has no class");
+        loc.cls = int(ci->second);
+        cn.outs.push_back(loc);
+        loc_of[id.value] = loc;
+        const planner::TensorDesc* td = g.find_tensor(id);
+        if (!td) return std::unexpected("Wan CLO plan: missing result tensor");
+        CloOutMeta m;
+        m.shape = td->shape;
+        m.elements = shape_elements(td->shape);
+        cn.out_meta.push_back(m);
+      }
+
+      if (n.op == planner::OpKind::Quantize && !cn.out_meta.empty()) {
+        const auto& sh = cn.out_meta[0].shape;
+        const int64_t dim = sh.empty() ? 0 : sh.back();
+        const uint64_t nrows =
+            dim > 0 ? cn.out_meta[0].elements / uint64_t(dim) : 0;
+        cn.mmq_q8 = dim > 0 && dim % 128 == 0 && nrows > 0;
+        q8_mmq[n.outputs[0].value] = cn.mmq_q8;
+      } else if (n.op == planner::OpKind::QuantizedMatmulQ8 &&
+                 !n.inputs.empty()) {
+        auto q = q8_mmq.find(n.inputs[0].value);
+        cn.mmq_q8 = q != q8_mmq.end() && q->second;
+        if (cn.mmq_q8) {
+          const quant::QuantType wt =
+              cn.layer >= 0 ? body_quant : quant::QuantType::Q8_0;
+          const int ds = (wt == quant::QuantType::Q4_K ||
+                          wt == quant::QuantType::Q5_K ||
+                          wt == quant::QuantType::Q4_0)
+                             ? 2
+                             : 1;
+          int& slot = q8_ds[n.inputs[0].value];
+          if (slot != 0 && slot != ds)
+            return std::unexpected(
+                "Wan CLO plan: conflicting mmq activation scale layouts");
+          slot = ds;
+        }
+      }
+
+      for (size_t r = 0; r < n.outputs.size(); ++r) {
+        const planner::TensorDesc* td = g.find_tensor(n.outputs[r]);
+        size_t bytes = td ? size_t(td->size_bytes) : 0;
+        if (n.op == planner::OpKind::Quantize && cn.mmq_q8 && r == 0) {
+          const int64_t dim = cn.out_meta[0].shape.back();
+          const uint64_t nrows = cn.out_meta[0].elements / uint64_t(dim);
+          const int64_t planes0 = dim / 128;
+          const int64_t planes = planes0 + (planes0 & 1);
+          bytes = size_t((uint64_t(planes) * nrows + 128) * 144);
+        }
+        grow_class(cls_of[n.outputs[r].value], bytes);
+      }
+      q8_out_value.push_back(n.outputs.empty() ? 0u : n.outputs[0].value);
+      nodes.push_back(std::move(cn));
+    }
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      if (nodes[i].op != planner::OpKind::Quantize || !nodes[i].mmq_q8)
+        continue;
+      auto it = q8_ds.find(q8_out_value[i]);
+      nodes[i].mmq_ds4 = it != q8_ds.end() && it->second == 2;
+    }
+
+    std::vector<size_t> class_offsets(class_sizes.size(), 0);
+    size_t arena_need = 0;
+    for (size_t i = 0; i < class_sizes.size(); ++i) {
+      if (class_sizes[i] == 0) continue;
+      arena_need = (arena_need + 255) & ~size_t(255);
+      class_offsets[i] = arena_need;
+      arena_need += class_sizes[i];
+    }
+    if (arena_need == 0)
+      return std::unexpected("Wan CLO plan: no activation buffers");
+    if (clo_arena == nullptr || arena_need > clo_arena_bytes) {
+      // Grow-only: an existing slot's offsets remain valid in the larger
+      // arena. Free before allocating so the peak stays at one arena.
+      for (CloState& st : clo_slots) st.built = false;
+      cdit::device_free(clo_arena);
+      clo_arena = nullptr;
+      clo_arena_bytes = 0;
+      void* p = cdit::device_alloc(arena_need);
+      if (p == nullptr)
+        return std::unexpected("Wan CLO buffer allocation failed (" +
+                               std::to_string(arena_need) + " bytes)");
+      clo_arena = p;
+      clo_arena_bytes = arena_need;
+      clo_arena_high_water = std::max(clo_arena_high_water, arena_need);
+    }
+    clo.class_offsets = std::move(class_offsets);
+    clo.class_sizes = std::move(class_sizes);
+    if (g.outputs.empty())
+      return std::unexpected("Wan CLO plan: graph has no output");
+    auto oit = cls_of.find(g.outputs[0].value);
+    if (oit == cls_of.end())
+      return std::unexpected("Wan CLO plan: output has no class");
+    clo.output_class = int(oit->second);
+    clo.nodes = std::move(nodes);
+    clo.stats = stats;
+    clo.f_lat = f_lat;
+    clo.h_lat = h_lat;
+    clo.w_lat = w_lat;
+    clo.text_len = text_len;
+    clo.groups = groups;
+    clo.group_split = group_split;
+    clo.built = true;
+    std::fprintf(stderr,
+                 "[wan.clo] plan f=%lld h=%lld w=%lld text=%lld groups=%lld "
+                 "split=%lld layers=%lld ir_nodes=%lld fused=%lld "
+                 "quantize=%lld q8mm=%lld mm=%lld buffer_classes=%lld "
+                 "arena_bytes=%zu act_bytes=%llu buf_bytes=%llu\n",
+                 (long long)f_lat, (long long)h_lat, (long long)w_lat,
+                 (long long)text_len, (long long)groups,
+                 (long long)group_split, (long long)stats.layers,
+                 (long long)stats.ir_nodes, (long long)stats.fused_regions,
+                 (long long)stats.quantize_nodes,
+                 (long long)stats.quantized_matmul_q8,
+                 (long long)stats.quantized_matmul,
+                 (long long)stats.buffer_classes, arena_need,
+                 (unsigned long long)stats.activation_bytes,
+                 (unsigned long long)stats.buffer_class_bytes);
+    return {};
+  }
+
+  const QMat* clo_weight(const CloNode& n) const {
+    if (n.layer < 0 || size_t(n.layer) >= layers.size()) {
+      if (n.weight == "head") return &head_w;
+      return nullptr;
+    }
+    const WanLayer& v = layers[size_t(n.layer)];
+    if (n.weight == "q") return &v.q;
+    if (n.weight == "k") return &v.k;
+    if (n.weight == "v") return &v.v;
+    if (n.weight == "o") return &v.o;
+    if (n.weight == "ca_q") return &v.ca_q;
+    if (n.weight == "ca_k") return &v.ca_k;
+    if (n.weight == "ca_v") return &v.ca_v;
+    if (n.weight == "ca_o") return &v.ca_o;
+    if (n.weight == "ffn0") return &v.ffn0;
+    if (n.weight == "ffn2") return &v.ffn2;
+    return nullptr;
+  }
+
+  void* clo_ptr(CloState& clo, const CloLoc& loc) {
+    const int64_t dim = cfg.dim;
+    auto mod_ptr = [&](int64_t k) {
+      return static_cast<float*>(d_mod.p) +
+             (size_t(loc.layer) * 6 + size_t(k)) * size_t(mod_groups) *
+                 size_t(dim);
+    };
+    switch (loc.kind) {
+      case CloKind::Buffer: return clo_buf_ptr(clo, loc.cls);
+      case CloKind::X: return d_x.p;
+      case CloKind::Context: return const_cast<void*>(active_context);
+      case CloKind::Rcos: return const_cast<void*>(active_rcos);
+      case CloKind::Rsin: return const_cast<void*>(active_rsin);
+      case CloKind::HeadShift: return d_head_mod.p;
+      case CloKind::HeadScale:
+        return static_cast<float*>(d_head_mod.p) + mod_groups * dim;
+      case CloKind::Qn: return layers[size_t(loc.layer)].d_qn;
+      case CloKind::Kn: return layers[size_t(loc.layer)].d_kn;
+      case CloKind::CaQn: return layers[size_t(loc.layer)].d_ca_qn;
+      case CloKind::CaKn: return layers[size_t(loc.layer)].d_ca_kn;
+      case CloKind::Norm3W: return layers[size_t(loc.layer)].d_norm3_w;
+      case CloKind::Norm3B: return layers[size_t(loc.layer)].d_norm3_b;
+      case CloKind::Shift1: return mod_ptr(0);
+      case CloKind::Scale1: return mod_ptr(1);
+      case CloKind::Gate1: return mod_ptr(2);
+      case CloKind::Shift2: return mod_ptr(3);
+      case CloKind::Scale2: return mod_ptr(4);
+      case CloKind::Gate2: return mod_ptr(5);
+    }
+    return nullptr;
+  }
+
+  int64_t dispatch_count = 0;
+
+  std::expected<void, std::string> clo_forward_range(CloState& clo, size_t begin,
+                                                     size_t end) {
+    using planner::OpKind;
+    using namespace planner::device_glue;
+    if (end > clo.nodes.size()) end = clo.nodes.size();
+    for (size_t ni = begin; ni < end; ++ni) {
+      const CloNode& node = clo.nodes[ni];
+      void* in[8] = {};
+      void* out[2] = {};
+      if (node.ins.size() > 8 || node.outs.size() > 2)
+        return std::unexpected("Wan CLO: too many operands/results");
+      for (size_t i = 0; i < node.ins.size(); ++i)
+        in[i] = clo_ptr(clo, node.ins[i]);
+      for (size_t i = 0; i < node.outs.size(); ++i)
+        out[i] = clo_ptr(clo, node.outs[i]);
+      const float* f0 = static_cast<const float*>(in[0]);
+      const float* f1 =
+          node.ins.size() > 1 ? static_cast<const float*>(in[1]) : nullptr;
+      float* o0 = static_cast<float*>(out[0]);
+      bool ok = false;
+      switch (node.op) {
+        case OpKind::Quantize: {
+          const auto& sh = node.out_meta[0].shape;
+          const int64_t dim = sh.empty() ? 0 : sh.back();
+          const int64_t n =
+              dim > 0 ? int64_t(node.out_meta[0].elements / uint64_t(dim)) : 0;
+          if (dim <= 0 || n <= 0)
+            return std::unexpected("Wan CLO: bad quantize shape");
+          if (node.mmq_q8) {
+            ok = quant::cuda::quantize_mmq_q8_1_dev(
+                f0, static_cast<quant::cuda::BlockQ8_1Mmq*>(out[0]), int(dim),
+                int(n),
+                node.mmq_ds4 ? quant::cuda::MmqDsDS4
+                             : quant::cuda::MmqDsD4);
+          } else {
+            if (node.out_meta[0].elements % 32 != 0)
+              return std::unexpected("Wan CLO: quantize width not multiple of 32");
+            const uint64_t blocks = node.out_meta[0].elements / 32;
+            ok = quant::cuda::quantize_q8_1_dev(
+                f0, static_cast<quant::cuda::BlockQ8_1*>(out[0]), int(blocks));
+          }
+          break;
+        }
+        case OpKind::QuantizedMatmulQ8: {
+          const QMat* w = clo_weight(node);
+          if (!w)
+            return std::unexpected("Wan CLO: unknown weight '" + node.weight + "'");
+          const int64_t n =
+              w->rows ? int64_t(node.out_meta[0].elements / w->rows) : 0;
+          if (n <= 0) return std::unexpected("Wan CLO: bad q8 matmul shape");
+          if (node.mmq_q8) {
+            ok = quant::cuda::matmul_mmq_q8_dev(
+                w->tensor, static_cast<const quant::cuda::BlockQ8_1Mmq*>(in[0]),
+                o0, int(n));
+          } else {
+            ok = quant::cuda::gemv_q8_1_batched_dev(
+                w->tensor, static_cast<const quant::cuda::BlockQ8_1*>(in[0]),
+                o0, int(n));
+          }
+          if (ok && w->d_bias != nullptr) {
+            ok = cdit::bias_add(o0, static_cast<const float*>(w->d_bias),
+                                int(w->rows), long(n));
+            if (ok) ++dispatch_count;
+          }
+          break;
+        }
+        case OpKind::QuantizedMatmul: {
+          const QMat* w = clo_weight(node);
+          if (!w)
+            return std::unexpected("Wan CLO: unknown weight '" + node.weight + "'");
+          const int64_t n =
+              w->rows ? int64_t(node.out_meta[0].elements / w->rows) : 0;
+          if (n <= 0) return std::unexpected("Wan CLO: bad matmul shape");
+          ok = mm(*w, f0, o0, int(n));
+          if (ok && w->d_bias != nullptr) {
+            ok = cdit::bias_add(o0, static_cast<const float*>(w->d_bias),
+                                int(w->rows), long(n));
+            if (ok) ++dispatch_count;
+          }
+          break;
+        }
+        case OpKind::FusedRegion: {
+          const int64_t elems = int64_t(node.out_meta[0].elements);
+          const int64_t dim =
+              node.out_meta[0].shape.empty() ? 0 : node.out_meta[0].shape.back();
+          if (dim <= 0) return std::unexpected("Wan CLO: bad region shape");
+          if (node.region == kWanLnModulate) {
+            const int64_t rows = elems / dim;
+            ok = cdit::ln_modulate(f0, f1, static_cast<const float*>(in[2]),
+                                   float(node.eps), o0, int(dim), long(rows),
+                                   int(node.groups), long(node.group_split));
+          } else if (node.region == kWanLnAffine) {
+            const int64_t rows = elems / dim;
+            ok = cdit::ln_affine(f0, f1, static_cast<const float*>(in[2]),
+                                 float(node.eps), o0, int(dim), long(rows));
+          } else if (node.region == kWanRmsNorm) {
+            const int64_t rows = elems / dim;
+            ok = cdit::rms_norm(f0, f1, float(node.eps), o0, int(dim),
+                                long(rows));
+          } else if (node.region == kWanRmsRope) {
+            const int64_t heads = node.heads, hd = node.head_dim;
+            if (heads <= 0 || hd <= 0)
+              return std::unexpected("Wan CLO: bad rms_rope geometry");
+            const int64_t tokens = elems / (heads * hd);
+            ok = cdit::rms_norm_rope(
+                f0, f1, static_cast<const float*>(in[2]),
+                static_cast<const float*>(in[3]), float(node.eps), o0,
+                int(heads), int(hd), long(tokens));
+          } else if (node.region == kWanSdpa) {
+            const int64_t q_rows = node.out_meta[0].shape[0];
+            if (node.kv_rows <= 0)
+              return std::unexpected("Wan CLO: bad sdpa kv_rows");
+            ok = cdit::sdpa(f0, f1, static_cast<const float*>(in[2]),
+                            long(q_rows), long(node.kv_rows), int(node.heads),
+                            int(node.head_dim), float(node.scale), o0);
+          } else if (node.region == kWanGatedAdd) {
+            const int64_t rows = elems / dim;
+            ok = cdit::gated_add(f0, f1, static_cast<const float*>(in[2]), o0,
+                                 int(dim), long(rows), int(node.groups),
+                                 long(node.group_split));
+          } else if (node.region == kWanAdd) {
+            ok = cdit::add(f0, f1, o0, long(elems));
+          } else if (node.region == kWanGelu) {
+            ok = cdit::gelu_tanh(f0, o0, long(elems));
+          } else {
+            return std::unexpected("Wan CLO: unknown fused_region '" +
+                                   node.region + "'");
+          }
+          break;
+        }
+        default:
+          return std::unexpected(std::string("Wan CLO: unsupported op ") +
+                                 planner::op_kind_name(node.op));
+      }
+      if (!ok)
+        return fail(("Wan CLO op " +
+                     std::string(planner::op_kind_name(node.op)) + " failed")
+                        .c_str());
+      ++dispatch_count;
+    }
+    return {};
+  }
+
+  static std::unexpected<std::string> fail(const char* what) {
+    const char* err = cdit::last_error();
+    return std::unexpected(std::string(what) +
+                           (err[0] ? std::string(": ") + err : std::string()));
+  }
+
+  // --- configuration -------------------------------------------------------
+
+  std::expected<void, std::string> load_config(const std::filesystem::path& dir) {
+    auto text = read_text(dir / "config.json");
+    if (!text) return std::unexpected(text.error());
+    std::string error;
+    auto root = safetensors::detail::parse_json(*text, &error);
+    if (!root) return std::unexpected("config.json: " + error);
+    auto int_of = [&](const char* key) -> std::expected<int64_t, std::string> {
+      const auto* v = root->find(key);
+      if (!v || !v->is_integer)
+        return std::unexpected(std::string("config.json: ") + key +
+                               " missing or not an integer");
+      return v->integer;
+    };
+    for (auto [key, dest] :
+         {std::pair{"dim", &cfg.dim},
+          std::pair{"ffn_dim", &cfg.ffn_dim},
+          std::pair{"num_heads", &cfg.num_heads},
+          std::pair{"num_layers", &cfg.num_layers},
+          std::pair{"in_dim", &cfg.in_dim},
+          std::pair{"out_dim", &cfg.out_dim},
+          std::pair{"freq_dim", &cfg.freq_dim},
+          std::pair{"text_len", &cfg.text_len}}) {
+      auto got = int_of(key);
+      if (!got) return std::unexpected(got.error());
+      *dest = *got;
+    }
+    const auto* td = root->find("text_dim");
+    if (td && td->is_integer) cfg.text_dim = td->integer;
+    const auto* eps = root->find("eps");
+    if (eps && eps->type == safetensors::detail::JsonValue::Type::Number)
+      cfg.eps = static_cast<float>(eps->number);
+    const auto* ps = root->find("patch_size");
+    if (ps && ps->type == safetensors::detail::JsonValue::Type::Array &&
+        ps->array.size() == 3) {
+      cfg.patch_t = static_cast<int64_t>(ps->array[0].number);
+      cfg.patch_h = static_cast<int64_t>(ps->array[1].number);
+      cfg.patch_w = static_cast<int64_t>(ps->array[2].number);
+    }
+    if (cfg.dim <= 0 || cfg.ffn_dim <= 0 || cfg.num_heads <= 0 ||
+        cfg.num_layers <= 0 || cfg.in_dim <= 0 || cfg.out_dim <= 0 ||
+        cfg.freq_dim % 2 != 0 || cfg.text_dim <= 0 || cfg.text_len <= 0 ||
+        cfg.dim % cfg.num_heads != 0)
+      return std::unexpected("config.json: invalid Wan DiT geometry");
+    const int64_t hd = cfg.head_dim();
+    if ((hd % 2) != 0 || hd < 6)
+      return std::unexpected(
+          "config.json: head_dim must be even and at least 6");
+    if (hd % 32 != 0 || hd > 256)
+      return std::unexpected("config.json: tiled SDPA needs head_dim % 32 == 0");
+    if (cfg.patch_t != 1 || cfg.patch_h <= 0 || cfg.patch_w <= 0)
+      return std::unexpected("config.json: only patch_t=1 is supported");
+    return {};
+  }
+
+  // --- small weights -------------------------------------------------------
+
+  std::expected<std::vector<float>, std::string> f32_tensor(const std::string& name,
+                                                            uint64_t n) {
+    auto t = reader->tensor(name);
+    if (!t) return std::unexpected("missing tensor " + name);
+    auto d = reader->tensor_data(name);
+    if (!d) return std::unexpected("unreadable tensor " + name);
+    if (t->info.dtype != safetensors::DType::F32 || t->info.n_elements != n)
+      return std::unexpected(name + ": expected F32 [" + std::to_string(n) + "]");
+    std::vector<float> out(n);
+    std::memcpy(out.data(), d->data(), size_t(n) * sizeof(float));
+    return out;
+  }
+
+  static void* upload_f32(const std::vector<float>& v) {
+    if (v.empty()) return nullptr;
+    void* p = cdit::device_alloc(v.size() * sizeof(float));
+    if (p == nullptr) return nullptr;
+    if (!cdit::upload(p, v.data(), v.size() * sizeof(float))) {
+      cdit::device_free(p);
+      return nullptr;
+    }
+    return p;
+  }
+
+  std::expected<void, std::string> load_bias(const std::string& name,
+                                             uint64_t rows, QMat& m) {
+    auto b = f32_tensor(name, rows);
+    if (!b) return std::unexpected(b.error());
+    m.bias = std::move(*b);
+    m.d_bias = upload_f32(m.bias);
+    if (m.d_bias == nullptr)
+      return std::unexpected("bias upload failed for " + name);
+    return {};
+  }
+
+  std::expected<void, std::string> load_norms() {
+    const uint64_t d = uint64_t(cfg.dim);
+    struct Field {
+      const char* suffix;
+      std::vector<float>* dst;
+      void** device;
+    };
+    for (int64_t l = 0; l < cfg.num_layers; ++l) {
+      const std::string p = "blocks." + std::to_string(l) + ".";
+      WanLayer& v = layers[uint64_t(l)];
+      for (Field fld :
+           {Field{"self_attn.norm_q.weight", &v.qn, &v.d_qn},
+            Field{"self_attn.norm_k.weight", &v.kn, &v.d_kn},
+            Field{"cross_attn.norm_q.weight", &v.ca_qn, &v.d_ca_qn},
+            Field{"cross_attn.norm_k.weight", &v.ca_kn, &v.d_ca_kn},
+            Field{"norm3.weight", &v.norm3_w, &v.d_norm3_w},
+            Field{"norm3.bias", &v.norm3_b, &v.d_norm3_b}}) {
+        auto got = f32_tensor(p + fld.suffix, d);
+        if (!got) return std::unexpected(got.error());
+        *fld.dst = std::move(*got);
+        *fld.device = upload_f32(*fld.dst);
+        if (*fld.device == nullptr) return std::unexpected("norm upload failed");
+      }
+      auto mod = f32_tensor(p + "modulation", 6 * d);
+      if (!mod) return std::unexpected(mod.error());
+      v.mod = std::move(*mod);
+    }
+    auto hm = f32_tensor("head.modulation", 2 * d);
+    if (!hm) return std::unexpected(hm.error());
+    head_mod = std::move(*hm);
+    return {};
+  }
+
+  // --- weight loading ------------------------------------------------------
+
+  quant::QuantType body_quant = quant::QuantType::Q8_0;
+
+  struct Task {
+    std::string name;
+    uint64_t rows = 0, cols = 0;
+    QMat* dst = nullptr;
+    std::string bias;
+    bool has_bias = false;
+    quant::QuantType quant = quant::QuantType::Q8_0;
+
+    uint64_t expected_bytes() const {
+      return rows * row_bytes_for(quant, cols);
+    }
+  };
+  std::vector<Task> tasks;
+
+  void add_task(std::string name, uint64_t rows, uint64_t cols, QMat& dst,
+                std::string bias = {}, bool body = false) {
+    Task t;
+    t.name = std::move(name);
+    t.rows = rows;
+    t.cols = cols;
+    t.dst = &dst;
+    t.bias = std::move(bias);
+    t.has_bias = !t.bias.empty();
+    t.quant = body ? body_quant : quant::QuantType::Q8_0;
+    tasks.push_back(std::move(t));
+  }
+
+  void plan_tasks() {
+    body_quant = body_quant_from_env();
+    const uint64_t d = uint64_t(cfg.dim), f = uint64_t(cfg.ffn_dim);
+    const uint64_t td = uint64_t(cfg.text_dim), freq = uint64_t(cfg.freq_dim);
+    const uint64_t kern =
+        uint64_t(cfg.in_dim) * uint64_t(cfg.patch_t) * uint64_t(cfg.patch_h) *
+        uint64_t(cfg.patch_w);
+    const uint64_t head_out =
+        uint64_t(cfg.out_dim) * uint64_t(cfg.patch_t) * uint64_t(cfg.patch_h) *
+        uint64_t(cfg.patch_w);
+    add_task("time_embedding.0.weight", d, freq, time0,
+             "time_embedding.0.bias");
+    add_task("time_embedding.2.weight", d, d, time2, "time_embedding.2.bias");
+    add_task("time_projection.1.weight", 6 * d, d, time_proj,
+             "time_projection.1.bias");
+    add_task("text_embedding.0.weight", d, td, text0, "text_embedding.0.bias");
+    add_task("text_embedding.2.weight", d, d, text2, "text_embedding.2.bias");
+    add_task("patch_embedding.weight", d, kern, patch_w, "patch_embedding.bias");
+    add_task("head.head.weight", head_out, d, head_w, "head.head.bias");
+    layers.resize(uint64_t(cfg.num_layers));
+    for (int64_t l = 0; l < cfg.num_layers; ++l) {
+      const std::string p = "blocks." + std::to_string(l) + ".";
+      WanLayer& v = layers[uint64_t(l)];
+      add_task(p + "self_attn.q.weight", d, d, v.q, p + "self_attn.q.bias", true);
+      add_task(p + "self_attn.k.weight", d, d, v.k, p + "self_attn.k.bias", true);
+      add_task(p + "self_attn.v.weight", d, d, v.v, p + "self_attn.v.bias", true);
+      add_task(p + "self_attn.o.weight", d, d, v.o, p + "self_attn.o.bias", true);
+      add_task(p + "cross_attn.q.weight", d, d, v.ca_q, p + "cross_attn.q.bias",
+               true);
+      add_task(p + "cross_attn.k.weight", d, d, v.ca_k, p + "cross_attn.k.bias",
+               true);
+      add_task(p + "cross_attn.v.weight", d, d, v.ca_v, p + "cross_attn.v.bias",
+               true);
+      add_task(p + "cross_attn.o.weight", d, d, v.ca_o, p + "cross_attn.o.bias",
+               true);
+      add_task(p + "ffn.0.weight", f, d, v.ffn0, p + "ffn.0.bias", true);
+      add_task(p + "ffn.2.weight", d, f, v.ffn2, p + "ffn.2.bias", true);
+    }
+  }
+
+  struct Q8Stage {
+    void* buf[2] = {nullptr, nullptr};
+    size_t cap[2] = {0, 0};
+    int next = 0;
+    int issued = 0;
+    void* get(void* up, size_t bytes) {
+      if (issued >= 2) {
+        if (!cdit::stream_sync(up)) return nullptr;
+        issued = 0;
+      }
+      const int idx = next;
+      if (cap[idx] < bytes) {
+        cdit::pinned_free(buf[idx]);
+        buf[idx] = cdit::pinned_alloc(bytes);
+        cap[idx] = buf[idx] != nullptr ? bytes : 0;
+      }
+      next ^= 1;
+      return cap[idx] >= bytes ? buf[idx] : nullptr;
+    }
+    void note_issued() { ++issued; }
+    ~Q8Stage() {
+      cdit::pinned_free(buf[0]);
+      cdit::pinned_free(buf[1]);
+    }
+  } q8_stage;
+
+  std::expected<void, std::string> ingest_tensor(const float* src,
+                                                 uint64_t elements, Task& task,
+                                                 void* up) {
+    QMat& m = *task.dst;
+    if (elements != task.rows * task.cols)
+      return std::unexpected(task.name + ": element count mismatch");
+    const auto* qinfo = quant::quant_type_info(task.quant);
+    if (qinfo == nullptr || task.cols % qinfo->block_size != 0)
+      return std::unexpected(task.name + ": cols not a whole number of blocks");
+    const size_t bytes = size_t(task.expected_bytes());
+    void* stage = q8_stage.get(up, bytes);
+    if (stage == nullptr)
+      return std::unexpected("pinned staging allocation for " + task.name);
+    auto* dst = static_cast<std::byte*>(stage);
+    const unsigned threads = convert_threads();
+    std::vector<std::thread> workers;
+    if (threads > 1 && task.rows > 1) {
+      const uint64_t chunk = (task.rows + threads - 1) / threads;
+      for (unsigned t = 1; t < threads; ++t) {
+        const uint64_t begin = std::min(task.rows, uint64_t(t) * chunk);
+        if (begin >= task.rows) break;
+        const uint64_t end = std::min(task.rows, begin + chunk);
+        workers.emplace_back(convert_rows_f32, task.quant, src, task.cols, dst,
+                             begin, end);
+      }
+      convert_rows_f32(task.quant, src, task.cols, dst, 0,
+                       std::min(task.rows, chunk));
+      for (auto& w : workers) w.join();
+    } else {
+      convert_rows_f32(task.quant, src, task.cols, dst, 0, task.rows);
+    }
+    m.bytes.assign(static_cast<const std::byte*>(stage),
+                   static_cast<const std::byte*>(stage) + bytes);
+    m.rows = task.rows;
+    m.cols = task.cols;
+    m.tensor = quant::QuantizedTensor(task.quant, {task.cols, task.rows},
+                                      m.bytes);
+    if (!m.tensor.valid())
+      return std::unexpected(task.name + ": invalid " + qinfo->name);
+    void* d = cdit::device_alloc(bytes + 256);
+    if (d == nullptr)
+      return std::unexpected("device alloc failed for " + task.name);
+    static const std::vector<std::byte> zeros(256, std::byte{0});
+    if (!cdit::upload_async(static_cast<std::byte*>(d) + bytes, zeros.data(),
+                            zeros.size(), up) ||
+        !cdit::upload_async(d, stage, bytes, up)) {
+      cdit::device_free(d);
+      return std::unexpected("upload failed for " + task.name);
+    }
+    q8_stage.note_issued();
+    if (!quant::cuda::register_weight_device(m.tensor, d)) {
+      cdit::device_free(d);
+      return std::unexpected("could not register " + task.name);
+    }
+    m.loaded = true;
+    if (task.has_bias) {
+      if (auto r = load_bias(task.bias, task.rows, m); !r)
+        return std::unexpected(r.error());
+    }
+    return {};
+  }
+
+  std::expected<void, std::string> load_weights_pread(void* up) {
+    if (auto cached = load_weights_cache(up)) {
+      if (*cached) {
+        if (!cdit::stream_sync(up))
+          return std::unexpected("weight upload stream failed");
+        return {};
+      }
+    } else {
+      return std::unexpected(cached.error());
+    }
+    std::future<std::string> checkpoint_sha;
+    if (weight_cache::directory())
+      checkpoint_sha = std::async(std::launch::async, [this] {
+        return weight_cache::checkpoint_sha256(shard_paths());
+      });
+
+    struct Entry {
+      const safetensors::ShardedTensor* t;
+      uint64_t offset;
+      uint64_t bytes;
+      Task* task;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(tasks.size());
+    for (Task& task : tasks) {
+      const safetensors::ShardedTensor* t = reader->tensor(task.name);
+      if (!t) return std::unexpected("missing tensor " + task.name);
+      if (t->info.dtype != safetensors::DType::F32)
+        return std::unexpected(task.name + ": expected F32");
+      if (t->info.shape.size() != 2 || t->info.shape[0] != task.rows ||
+          t->info.shape[1] != task.cols) {
+        return std::unexpected(task.name + ": shape " +
+                               shape_string(t->info.shape) + " != [" +
+                               std::to_string(task.rows) + ", " +
+                               std::to_string(task.cols) + "]");
+      }
+      const auto& shard = reader->shards()[t->shard];
+      entries.push_back(Entry{t, shard.file_offset(t->info),
+                              t->info.n_elements * 4, &task});
+    }
+
+    std::vector<int> fds(reader->shards().size(), -1);
+    for (size_t i = 0; i < fds.size(); ++i) {
+      fds[i] = ::open(reader->shards()[i].path().c_str(), O_RDONLY | O_CLOEXEC);
+      if (fds[i] < 0)
+        return std::unexpected("open " + reader->shards()[i].path().string());
+    }
+
+    struct Stage {
+      std::mutex m;
+      std::condition_variable cv;
+      int state[2] = {0, 0};
+      void* buf[2] = {nullptr, nullptr};
+      size_t cap[2] = {0, 0};
+      size_t bytes[2] = {0, 0};
+      bool quit = false;
+      std::string err;
+    } stage;
+
+    std::thread producer([&] {
+      for (size_t i = 0; i < entries.size(); ++i) {
+        const int idx = int(i & 1);
+        {
+          std::unique_lock<std::mutex> lk(stage.m);
+          stage.cv.wait(lk, [&] { return stage.state[idx] == 0 || stage.quit; });
+          if (stage.quit) return;
+        }
+        const Entry& e = entries[i];
+        if (stage.cap[idx] < e.bytes) {
+          cdit::pinned_free(stage.buf[idx]);
+          stage.buf[idx] = cdit::pinned_alloc(e.bytes);
+          stage.cap[idx] = stage.buf[idx] != nullptr ? e.bytes : 0;
+          if (stage.buf[idx] == nullptr) {
+            std::lock_guard<std::mutex> lk(stage.m);
+            stage.err = "pinned allocation failed";
+            stage.state[idx] = 1;
+            stage.cv.notify_all();
+            return;
+          }
+        }
+        stage.bytes[idx] = e.bytes;
+        const int fd = fds[e.t->shard];
+        size_t done = 0;
+        auto* dst = static_cast<std::byte*>(stage.buf[idx]);
+        while (done < e.bytes) {
+          const ssize_t got =
+              ::pread(fd, dst + done, e.bytes - done, off_t(e.offset + done));
+          if (got < 0) {
+            if (errno == EINTR) continue;
+            std::lock_guard<std::mutex> lk(stage.m);
+            stage.err = "pread failed for " + e.task->name;
+            stage.state[idx] = 1;
+            stage.cv.notify_all();
+            return;
+          }
+          if (got == 0) {
+            std::lock_guard<std::mutex> lk(stage.m);
+            stage.err = "short read for " + e.task->name;
+            stage.state[idx] = 1;
+            stage.cv.notify_all();
+            return;
+          }
+          done += size_t(got);
+        }
+        {
+          std::lock_guard<std::mutex> lk(stage.m);
+          stage.state[idx] = 1;
+        }
+        stage.cv.notify_all();
+      }
+      std::lock_guard<std::mutex> lk(stage.m);
+      stage.quit = true;
+      stage.cv.notify_all();
+    });
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+      const int idx = int(i & 1);
+      std::string stage_err;
+      {
+        std::unique_lock<std::mutex> lk(stage.m);
+        stage.cv.wait(lk, [&] { return stage.state[idx] == 1; });
+        stage_err = stage.err;
+      }
+      std::string err;
+      if (!stage_err.empty()) {
+        err = stage_err;
+      } else {
+        Entry& e = entries[i];
+        const auto* src = static_cast<const float*>(stage.buf[idx]);
+        if (auto r = ingest_tensor(src, e.bytes / 4, *e.task, up); !r)
+          err = r.error();
+      }
+      if (!err.empty()) {
+        {
+          std::lock_guard<std::mutex> lk(stage.m);
+          stage.quit = true;
+        }
+        stage.cv.notify_all();
+        producer.join();
+        for (int fd : fds)
+          if (fd >= 0) ::close(fd);
+        for (void* p : stage.buf) cdit::pinned_free(p);
+        return std::unexpected(err);
+      }
+      {
+        std::lock_guard<std::mutex> lk(stage.m);
+        stage.state[idx] = 0;
+      }
+      stage.cv.notify_all();
+    }
+    producer.join();
+    for (int fd : fds) {
+      if (fd >= 0) ::close(fd);
+    }
+    {
+      std::lock_guard<std::mutex> lk(stage.m);
+      if (!stage.err.empty()) {
+        for (void* p : stage.buf) cdit::pinned_free(p);
+        return std::unexpected(stage.err);
+      }
+    }
+    for (void* p : stage.buf) cdit::pinned_free(p);
+    if (!cdit::stream_sync(up))
+      return std::unexpected("weight upload stream failed");
+    if (checkpoint_sha.valid()) write_weight_cache(checkpoint_sha.get());
+    return {};
+  }
+
+  std::expected<void, std::string> load_weights_mmap(void* up) {
+    const long page = ::sysconf(_SC_PAGESIZE);
+    for (size_t i = 0; i < tasks.size(); ++i) {
+      Task& task = tasks[i];
+      if (i + 1 < tasks.size()) {
+        if (auto next = reader->tensor_data(tasks[i + 1].name)) {
+          const uintptr_t nb = reinterpret_cast<uintptr_t>(next->data());
+          void* na = reinterpret_cast<void*>(nb & ~uintptr_t(page - 1));
+          ::madvise(na, next->size(), MADV_WILLNEED);
+        }
+      }
+      auto data = reader->tensor_data(task.name);
+      if (!data) return std::unexpected("unreadable tensor " + task.name);
+      if (data->size() != task.rows * task.cols * 4)
+        return std::unexpected(task.name + ": size mismatch");
+      const auto* src = reinterpret_cast<const float*>(data->data());
+      if (auto r = ingest_tensor(src, data->size() / 4, task, up); !r)
+        return std::unexpected(r.error());
+      const uintptr_t base = reinterpret_cast<uintptr_t>(data->data());
+      void* aligned = reinterpret_cast<void*>(base & ~uintptr_t(page - 1));
+      size_t span = size_t(((base + data->size() + page - 1) &
+                            ~uintptr_t(page - 1)) -
+                           uintptr_t(aligned));
+      ::madvise(aligned, span, MADV_DONTNEED);
+    }
+    if (!cdit::stream_sync(up))
+      return std::unexpected("weight upload stream failed");
+    return {};
+  }
+
+  std::vector<std::filesystem::path> shard_paths() const {
+    std::vector<std::filesystem::path> out;
+    out.reserve(reader->shards().size());
+    for (const auto& s : reader->shards()) out.push_back(s.path());
+    return out;
+  }
+
+  std::expected<void, std::string> ingest_cached(
+      const weight_cache::CacheFile& file,
+      const weight_cache::TensorRecord& rec, Task& task, void* up) {
+    QMat& m = *task.dst;
+    const auto* qinfo = quant::quant_type_info(task.quant);
+    if (qinfo == nullptr || rec.q8_bytes != task.expected_bytes())
+      return std::unexpected(task.name + ": cache payload size mismatch");
+    const size_t bytes = size_t(rec.q8_bytes);
+    void* stage = q8_stage.get(up, bytes);
+    if (stage == nullptr)
+      return std::unexpected("pinned staging allocation for " + task.name);
+    std::span<std::byte> staged(static_cast<std::byte*>(stage), bytes);
+    m.bias.clear();
+    if (!weight_cache::read_tensor(file, rec, staged,
+                                   task.has_bias ? &m.bias : nullptr))
+      return std::unexpected(task.name +
+                             ": cache payload failed verification (remove " +
+                             file.path.string() + " to rebuild)");
+    m.bytes.assign(staged.begin(), staged.end());
+    m.rows = task.rows;
+    m.cols = task.cols;
+    m.tensor = quant::QuantizedTensor(task.quant, {task.cols, task.rows},
+                                      m.bytes);
+    if (!m.tensor.valid())
+      return std::unexpected(task.name + ": invalid " + qinfo->name);
+    void* d = cdit::device_alloc(bytes + 256);
+    if (d == nullptr)
+      return std::unexpected("device alloc failed for " + task.name);
+    static const std::vector<std::byte> zeros(256, std::byte{0});
+    if (!cdit::upload_async(static_cast<std::byte*>(d) + bytes, zeros.data(),
+                            zeros.size(), up) ||
+        !cdit::upload_async(d, stage, bytes, up)) {
+      cdit::device_free(d);
+      return std::unexpected("upload failed for " + task.name);
+    }
+    q8_stage.note_issued();
+    if (!quant::cuda::register_weight_device(m.tensor, d)) {
+      cdit::device_free(d);
+      return std::unexpected("could not register " + task.name);
+    }
+    m.loaded = true;
+    if (task.has_bias) {
+      m.d_bias = upload_f32(m.bias);
+      if (m.d_bias == nullptr)
+        return std::unexpected("bias upload failed for " + task.name);
+    }
+    return {};
+  }
+
+  std::expected<bool, std::string> load_weights_cache(void* up) {
+    if (!weight_cache::directory()) return false;
+    const auto shards = shard_paths();
+    auto file = weight_cache::open_existing(shards, cache_tag_for(body_quant));
+    if (!file) return false;
+    for (const Task& task : tasks) {
+      const auto* rec = file->find(task.name);
+      if (rec == nullptr || rec->rows != task.rows || rec->cols != task.cols ||
+          rec->q8_bytes != task.expected_bytes() ||
+          (task.has_bias && rec->bias_count != task.rows))
+        return false;
+    }
+    for (Task& task : tasks) {
+      const auto* rec = file->find(task.name);
+      if (auto r = ingest_cached(*file, *rec, task, up); !r)
+        return std::unexpected(r.error());
+    }
+    return true;
+  }
+
+  void write_weight_cache(const std::string& sha) {
+    if (sha.size() != 64) return;
+    const auto shards = shard_paths();
+    std::vector<weight_cache::WriteTensor> tensors;
+    tensors.reserve(tasks.size());
+    for (const Task& task : tasks) {
+      weight_cache::WriteTensor w;
+      w.name = task.name;
+      w.rows = task.rows;
+      w.cols = task.cols;
+      w.q8 = std::span<const std::byte>(task.dst->bytes);
+      if (task.has_bias) w.bias = std::span<const float>(task.dst->bias);
+      tensors.push_back(std::move(w));
+    }
+    auto r =
+        weight_cache::store(shards, tensors, sha, cache_tag_for(body_quant));
+    if (r)
+      std::fprintf(stderr, "sonicboom: weight cache: %s\n", r->c_str());
+    else
+      std::fprintf(stderr, "sonicboom: weight cache not written: %s\n",
+                   r.error().c_str());
+  }
+
+  // --- forward -------------------------------------------------------------
+
+  bool mm(const QMat& w, const float* X, float* Y, int n) {
+    return quant::cuda::matmul_f32_dev(w.tensor, X, Y, n);
+  }
+
+  bool add_bias(const QMat& w, float* y, int rows) {
+    return cdit::bias_add(y, static_cast<const float*>(w.d_bias), int(w.rows),
+                          long(rows));
+  }
+
+  bool ensure_buffers(int64_t tokens, int64_t text_len, int64_t f_lat,
+                      int64_t h_lat, int64_t w_lat) {
+    const size_t d = size_t(cfg.dim), f = size_t(cfg.ffn_dim);
+    const size_t tsz = size_t(tokens), tl = size_t(text_len);
+    const size_t kern = size_t(cfg.in_dim) * size_t(cfg.patch_t) *
+                        size_t(cfg.patch_h) * size_t(cfg.patch_w);
+    const size_t hid = size_t(std::max(cfg.in_dim, cfg.out_dim)) *
+                       size_t(f_lat * h_lat * w_lat);
+    const size_t layers_n = size_t(cfg.num_layers);
+    bool ok = d_x.ensure(tsz * d * 4) && d_hidden.ensure(hid * 4) &&
+              d_patch.ensure(tsz * kern * 4) &&
+              d_text_in.ensure(tl * size_t(cfg.text_dim) * 4) &&
+              d_tx.ensure(tl * d * 4) &&
+              d_mod.ensure(layers_n * 6 * 2 * d * 4) &&
+              d_head_mod.ensure(2 * 2 * d * 4);
+    if (!ok) return false;
+    if (!licm_enabled()) {
+      if (!d_rcos.ensure(tsz * size_t(cfg.head_dim() / 2) * 4) ||
+          !d_rsin.ensure(tsz * size_t(cfg.head_dim() / 2) * 4) ||
+          !d_ctx.ensure(tl * d * 4))
+        return false;
+    }
+    if (clo_enabled()) return true;
+    return d_y.ensure(tsz * d * 4) && d_q.ensure(tsz * d * 4) &&
+           d_k.ensure(tsz * d * 4) && d_v.ensure(tsz * d * 4) &&
+           d_attn.ensure(tsz * d * 4) && d_proj.ensure(tsz * d * 4) &&
+           d_ffn.ensure(tsz * f * 4) && d_ctx_k.ensure(tl * d * 4) &&
+           d_ctx_v.ensure(tl * d * 4) &&
+           d_head.ensure(tsz * kern * 4);
+  }
+
+  static void sinusoidal(double t, int64_t freq_dim, std::vector<float>& out) {
+    const int64_t half = freq_dim / 2;
+    out.resize(static_cast<size_t>(freq_dim));
+    for (int64_t j = 0; j < half; ++j) {
+      const double inv = std::pow(10000.0, -double(j) / double(half));
+      const double arg = t * inv;
+      out[static_cast<size_t>(j)] = static_cast<float>(std::cos(arg));
+      out[static_cast<size_t>(half + j)] = static_cast<float>(std::sin(arg));
+    }
+  }
+
+  std::expected<void, std::string> prepare_modulation(
+      const int64_t groups, const float* ts_group, std::vector<float>& mod_host,
+      std::vector<float>& headmod_host) {
+    const int64_t dim = cfg.dim;
+    const size_t per_group = size_t(6 * dim);
+    std::vector<float> e_pre(size_t(groups * dim));
+    std::vector<float> e0(size_t(groups) * per_group);
+    std::vector<float> sinus, h1(static_cast<size_t>(dim)),
+        tproj_in(static_cast<size_t>(dim));
+    for (int64_t g = 0; g < groups; ++g) {
+      sinusoidal(double(ts_group[g]), cfg.freq_dim, sinus);
+      if (!quant::cuda::matvec_f32(time0.tensor, sinus, h1))
+        return std::unexpected("time_embedding.0 matvec failed");
+      ++dispatch_count;
+      for (int64_t i = 0; i < dim; ++i) {
+        const float v = h1[size_t(i)] + time0.bias[size_t(i)];
+        h1[size_t(i)] = v * (1.0f / (1.0f + std::exp(-v)));
+      }
+      float* ep = e_pre.data() + size_t(g * dim);
+      if (!quant::cuda::matvec_f32(time2.tensor, h1,
+                                   std::span<float>(ep, size_t(dim))))
+        return std::unexpected("time_embedding.2 matvec failed");
+      ++dispatch_count;
+      for (int64_t i = 0; i < dim; ++i) {
+        ep[i] += time2.bias[size_t(i)];
+        const float v = ep[i];
+        tproj_in[size_t(i)] = v * (1.0f / (1.0f + std::exp(-v)));
+      }
+      float* dst = e0.data() + size_t(g) * per_group;
+      if (!quant::cuda::matvec_f32(time_proj.tensor, tproj_in,
+                                   std::span<float>(dst, per_group)))
+        return std::unexpected("time_projection.1 matvec failed");
+      ++dispatch_count;
+      for (size_t i = 0; i < per_group; ++i)
+        dst[i] += time_proj.bias[i];
+    }
+    const size_t mod_total =
+        size_t(cfg.num_layers) * 6 * size_t(groups) * size_t(dim);
+    mod_host.assign(mod_total, 0.0f);
+    for (int64_t l = 0; l < cfg.num_layers; ++l) {
+      const std::vector<float>& bm = layers[size_t(l)].mod;
+      for (int64_t k = 0; k < 6; ++k) {
+        for (int64_t g = 0; g < groups; ++g) {
+          const float* eg = e0.data() + size_t(g) * per_group + size_t(k * dim);
+          float* dst = mod_host.data() +
+                       (size_t(l) * 6 + size_t(k)) * size_t(groups) *
+                           size_t(dim) +
+                       size_t(g * dim);
+          for (int64_t i = 0; i < dim; ++i)
+            dst[i] = bm[size_t(k * dim + i)] + eg[i];
+        }
+      }
+    }
+    headmod_host.assign(size_t(2 * groups * dim), 0.0f);
+    float* hs = headmod_host.data();
+    float* hc = hs + size_t(groups * dim);
+    for (int64_t g = 0; g < groups; ++g) {
+      const float* ep = e_pre.data() + size_t(g * dim);
+      for (int64_t i = 0; i < dim; ++i) {
+        hs[size_t(g * dim + i)] = head_mod[size_t(i)] + ep[i];
+        hc[size_t(g * dim + i)] = head_mod[size_t(dim + i)] + ep[i];
+      }
+    }
+    return {};
+  }
+
+  std::expected<void, std::string> prepare_rope(int64_t f_lat, int64_t hp,
+                                                int64_t wp) {
+    const int64_t hd = cfg.head_dim();
+    const int64_t pairs = hd / 2;
+    const int64_t tokens = f_lat * hp * wp;
+    const size_t rope_bytes = size_t(tokens * pairs) * 4;
+    const bool licm = licm_enabled();
+    RopeCacheEntry* hit = nullptr;
+    if (licm) {
+      for (RopeCacheEntry& e : rope_cache)
+        if (e.valid && e.f == f_lat && e.hp == hp && e.wp == wp &&
+            e.bytes >= rope_bytes) {
+          hit = &e;
+          break;
+        }
+    }
+    if (hit != nullptr) {
+      active_rcos = hit->rcos;
+      active_rsin = hit->rsin;
+      return {};
+    }
+    void* rp = nullptr;
+    void* sp = nullptr;
+    RopeCacheEntry* store = nullptr;
+    if (licm) {
+      store = &rope_cache[rope_cache_next];
+      rope_cache_next ^= 1;
+      if (store->bytes < rope_bytes || store->rcos == nullptr) {
+        cdit::device_free(store->rcos);
+        cdit::device_free(store->rsin);
+        *store = RopeCacheEntry{};
+        store->rcos = cdit::device_alloc(rope_bytes);
+        store->rsin = cdit::device_alloc(rope_bytes);
+        if (store->rcos != nullptr && store->rsin != nullptr)
+          store->bytes = rope_bytes;
+      }
+      if (store->rcos == nullptr || store->rsin == nullptr)
+        return fail("rope cache allocation");
+      rp = store->rcos;
+      sp = store->rsin;
+    } else {
+      if (!d_rcos.ensure(rope_bytes) || !d_rsin.ensure(rope_bytes))
+        return fail("rope scratch allocation");
+      rp = d_rcos.p;
+      sp = d_rsin.p;
+    }
+    std::vector<float> rcos(size_t(tokens * pairs)),
+        rsin(size_t(tokens * pairs));
+    const int64_t n1 = pairs / 3;
+    const int64_t n0 = pairs - 2 * n1;
+    std::vector<double> inv0(static_cast<size_t>(n0));
+    std::vector<double> inv1(static_cast<size_t>(n1));
+    for (int64_t j = 0; j < n0; ++j)
+      inv0[size_t(j)] = std::pow(10000.0, -double(j) / double(n0));
+    for (int64_t j = 0; j < n1; ++j)
+      inv1[size_t(j)] = std::pow(10000.0, -double(j) / double(n1));
+    const int64_t hw = hp * wp;
+    for (int64_t fi = 0; fi < f_lat; ++fi)
+      for (int64_t hi = 0; hi < hp; ++hi)
+        for (int64_t wi = 0; wi < wp; ++wi) {
+          const int64_t tok = fi * hw + hi * wp + wi;
+          float* cs = rcos.data() + tok * pairs;
+          float* sn = rsin.data() + tok * pairs;
+          for (int64_t j = 0; j < n0; ++j) {
+            const double a = double(fi) * inv0[size_t(j)];
+            cs[j] = float(std::cos(a));
+            sn[j] = float(std::sin(a));
+          }
+          for (int64_t j = 0; j < n1; ++j) {
+            const double ah = double(hi) * inv1[size_t(j)];
+            cs[n0 + j] = float(std::cos(ah));
+            sn[n0 + j] = float(std::sin(ah));
+            const double aw = double(wi) * inv1[size_t(j)];
+            cs[n0 + n1 + j] = float(std::cos(aw));
+            sn[n0 + n1 + j] = float(std::sin(aw));
+          }
+        }
+    if (!cdit::upload(rp, rcos.data(), rcos.size() * 4) ||
+        !cdit::upload(sp, rsin.data(), rsin.size() * 4))
+      return fail("rope upload");
+    if (licm) {
+      store->valid = true;
+      store->f = f_lat;
+      store->hp = hp;
+      store->wp = wp;
+    }
+    active_rcos = rp;
+    active_rsin = sp;
+    return {};
+  }
+
+  // Text conditioning projection (pad raw states to text_len, text_embedding.0
+  // -> GELU-tanh -> text_embedding.2). Step-invariant for a given text: cache
+  // up to two device outputs keyed by a content hash.
+  std::expected<void, std::string> prepare_context(
+      std::span<const float> text, int64_t text_rows) {
+    const int64_t dim = cfg.dim, text_len = cfg.text_len, td = cfg.text_dim;
+    const size_t ctx_bytes = size_t(text_len * dim) * 4;
+    const bool licm = licm_enabled();
+    const uint64_t hash = licm ? floats_hash(text, text_rows) : 0;
+    TextCacheEntry* hit = nullptr;
+    if (licm) {
+      for (TextCacheEntry& e : ctx_cache)
+        if (e.valid && e.hash == hash && e.rows == text_rows &&
+            e.bytes >= ctx_bytes) {
+          hit = &e;
+          break;
+        }
+    }
+    if (hit != nullptr) {
+      active_context = hit->data;
+      return {};
+    }
+    std::vector<float> padded(size_t(text_len * td), 0.0f);
+    std::memcpy(padded.data(), text.data(),
+                size_t(text_rows * td) * sizeof(float));
+    if (!cdit::upload(d_text_in.p, padded.data(), padded.size() * 4))
+      return fail("text input upload");
+    if (!mm(text0, static_cast<const float*>(d_text_in.p),
+            static_cast<float*>(d_tx.p), int(text_len)))
+      return std::unexpected("text_embedding.0 matmul failed");
+    ++dispatch_count;
+    if (!add_bias(text0, static_cast<float*>(d_tx.p), int(text_len)))
+      return fail("text_embedding.0 bias");
+    ++dispatch_count;
+    if (!cdit::gelu_tanh(static_cast<const float*>(d_tx.p),
+                         static_cast<float*>(d_tx.p),
+                         long(text_len * dim)))
+      return fail("text gelu");
+    ++dispatch_count;
+    void* target = nullptr;
+    TextCacheEntry* store = nullptr;
+    if (licm) {
+      store = &ctx_cache[ctx_cache_next];
+      ctx_cache_next ^= 1;
+      if (store->bytes < ctx_bytes || store->data == nullptr) {
+        cdit::device_free(store->data);
+        *store = TextCacheEntry{};
+        store->data = cdit::device_alloc(ctx_bytes);
+        if (store->data != nullptr) store->bytes = ctx_bytes;
+      }
+      if (store->data == nullptr)
+        return fail("text cache allocation");
+      target = store->data;
+    } else {
+      if (!d_ctx.ensure(ctx_bytes)) return fail("text scratch allocation");
+      target = d_ctx.p;
+    }
+    if (!mm(text2, static_cast<const float*>(d_tx.p),
+            static_cast<float*>(target), int(text_len)))
+      return std::unexpected("text_embedding.2 matmul failed");
+    ++dispatch_count;
+    if (!cdit::bias_add(static_cast<float*>(target),
+                        static_cast<const float*>(text2.d_bias), int(dim),
+                        long(text_len)))
+      return fail("text_embedding.2 bias");
+    ++dispatch_count;
+    if (licm) {
+      store->valid = true;
+      store->hash = hash;
+      store->rows = text_rows;
+    }
+    active_context = target;
+    return {};
+  }
+
+  std::expected<void, std::string> hand_forward(int64_t f_lat, int64_t h_lat,
+                                                int64_t w_lat, int64_t groups,
+                                                int64_t split) {
+    const int dim = int(cfg.dim), ffn = int(cfg.ffn_dim);
+    const int heads = int(cfg.num_heads), hd = int(cfg.head_dim());
+    const int pt = int(cfg.patch_t), ph = int(cfg.patch_h),
+              pw = int(cfg.patch_w);
+    const int64_t hp = h_lat / cfg.patch_h, wp = w_lat / cfg.patch_w;
+    const int64_t tokens = f_lat * hp * wp;
+    const int n = int(tokens);
+    const long total = long(n) * dim;
+    const float eps = cfg.eps;
+    const float scale = 1.0f / std::sqrt(float(hd));
+    const float* mod = static_cast<const float*>(d_mod.p);
+    const float* rcos = static_cast<const float*>(active_rcos);
+    const float* rsin = static_cast<const float*>(active_rsin);
+    const float* ctx = static_cast<const float*>(active_context);
+    const int64_t text_len = cfg.text_len;
+    auto mod_at = [&](int64_t layer, int64_t k) {
+      return mod + (size_t(layer) * 6 + size_t(k)) * size_t(groups) *
+                       size_t(dim);
+    };
+    float* x = static_cast<float*>(d_x.p);
+    float* y = static_cast<float*>(d_y.p);
+    float* q = static_cast<float*>(d_q.p);
+    float* k = static_cast<float*>(d_k.p);
+    float* vv = static_cast<float*>(d_v.p);
+    float* attn = static_cast<float*>(d_attn.p);
+    float* proj = static_cast<float*>(d_proj.p);
+    float* ffn_buf = static_cast<float*>(d_ffn.p);
+    float* ctx_k = static_cast<float*>(d_ctx_k.p);
+    float* ctx_v = static_cast<float*>(d_ctx_v.p);
+    auto bump = [&](bool ok) {
+      if (ok) ++dispatch_count;
+      return ok;
+    };
+    for (int64_t l = 0; l < cfg.num_layers; ++l) {
+      WanLayer& v = layers[size_t(l)];
+      // self-attention
+      if (!bump(cdit::ln_modulate(x, mod_at(l, 0), mod_at(l, 1), eps, y, dim,
+                                  long(n), int(groups), long(split))))
+        return fail("wan self ln1");
+      if (!bump(mm(v.q, y, q, n)) || !bump(add_bias(v.q, q, n)))
+        return std::unexpected("wan self q matmul failed");
+      if (!bump(mm(v.k, y, k, n)) || !bump(add_bias(v.k, k, n)))
+        return std::unexpected("wan self k matmul failed");
+      if (!bump(mm(v.v, y, vv, n)) || !bump(add_bias(v.v, vv, n)))
+        return std::unexpected("wan self v matmul failed");
+      if (!bump(cdit::rms_norm_rope(q, static_cast<const float*>(v.d_qn), rcos,
+                                    rsin, eps, q, heads, hd, long(n))))
+        return fail("wan self q norm+rope");
+      if (!bump(cdit::rms_norm_rope(k, static_cast<const float*>(v.d_kn), rcos,
+                                    rsin, eps, k, heads, hd, long(n))))
+        return fail("wan self k norm+rope");
+      if (!bump(cdit::sdpa(q, k, vv, long(n), long(n), heads, hd, scale,
+                           attn)))
+        return fail("wan self sdpa");
+      if (!bump(mm(v.o, attn, proj, n)) || !bump(add_bias(v.o, proj, n)))
+        return std::unexpected("wan self o matmul failed");
+      if (!bump(cdit::gated_add(x, proj, mod_at(l, 2), x, dim, long(n),
+                                int(groups), long(split))))
+        return fail("wan self gate");
+      // cross-attention
+      if (!bump(cdit::ln_affine(x, static_cast<const float*>(v.d_norm3_w),
+                                static_cast<const float*>(v.d_norm3_b), eps, y,
+                                dim, long(n))))
+        return fail("wan cross ln");
+      if (!bump(mm(v.ca_q, y, q, n)) || !bump(add_bias(v.ca_q, q, n)))
+        return std::unexpected("wan cross q matmul failed");
+      if (!bump(cdit::rms_norm(q, static_cast<const float*>(v.d_ca_qn), eps, q,
+                               dim, long(n))))
+        return fail("wan cross q norm");
+      if (!bump(mm(v.ca_k, ctx, ctx_k, int(text_len))) ||
+          !bump(add_bias(v.ca_k, ctx_k, int(text_len))))
+        return std::unexpected("wan cross k matmul failed");
+      if (!bump(cdit::rms_norm(ctx_k, static_cast<const float*>(v.d_ca_kn), eps,
+                               ctx_k, dim, long(text_len))))
+        return fail("wan cross k norm");
+      if (!bump(mm(v.ca_v, ctx, ctx_v, int(text_len))) ||
+          !bump(add_bias(v.ca_v, ctx_v, int(text_len))))
+        return std::unexpected("wan cross v matmul failed");
+      if (!bump(cdit::sdpa(q, ctx_k, ctx_v, long(n), long(text_len), heads, hd,
+                           scale, attn)))
+        return fail("wan cross sdpa");
+      if (!bump(mm(v.ca_o, attn, proj, n)) || !bump(add_bias(v.ca_o, proj, n)))
+        return std::unexpected("wan cross o matmul failed");
+      if (!bump(cdit::add(x, proj, x, total))) return fail("wan cross add");
+      // ffn
+      if (!bump(cdit::ln_modulate(x, mod_at(l, 3), mod_at(l, 4), eps, y, dim,
+                                  long(n), int(groups), long(split))))
+        return fail("wan ffn ln2");
+      if (!bump(mm(v.ffn0, y, ffn_buf, n)) || !bump(add_bias(v.ffn0, ffn_buf, n)))
+        return std::unexpected("wan ffn0 matmul failed");
+      if (!bump(cdit::gelu_tanh(ffn_buf, ffn_buf, long(n) * ffn)))
+        return fail("wan ffn gelu");
+      if (!bump(mm(v.ffn2, ffn_buf, proj, n)) || !bump(add_bias(v.ffn2, proj, n)))
+        return std::unexpected("wan ffn2 matmul failed");
+      if (!bump(cdit::gated_add(x, proj, mod_at(l, 5), x, dim, long(n),
+                                int(groups), long(split))))
+        return fail("wan ffn gate");
+    }
+    // head
+    const float* head_modp = static_cast<const float*>(d_head_mod.p);
+    const float* head_scale = head_modp + groups * dim;
+    if (!bump(cdit::ln_modulate(x, head_modp, head_scale, eps, y, dim, long(n),
+                                int(groups), long(split))))
+      return fail("wan head ln");
+    float* head_out = static_cast<float*>(d_head.p);
+    if (!bump(mm(head_w, y, head_out, n)) || !bump(add_bias(head_w, head_out, n)))
+      return std::unexpected("wan head matmul failed");
+    if (!bump(cdit::unpatchify(head_out, static_cast<float*>(d_hidden.p),
+                               int(cfg.out_dim), long(f_lat), long(h_lat),
+                               long(w_lat), pt, ph, pw)))
+      return fail("wan unpatchify");
+    return {};
+  }
+
+  std::expected<void, std::string> forward_impl(
+      std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
+      int64_t w_lat, std::span<const float> token_timesteps,
+      std::span<const float> text, std::vector<float>& out) {
+    dispatch_count = 0;
+    const int64_t dim = cfg.dim;
+    if (f_lat <= 0 || h_lat <= 0 || w_lat <= 0)
+      return std::unexpected("wan dit: bad latent geometry");
+    if (h_lat % cfg.patch_h != 0 || w_lat % cfg.patch_w != 0)
+      return std::unexpected(
+          "wan dit: latent grid must divide by the patch size");
+    const int64_t hp = h_lat / cfg.patch_h, wp = w_lat / cfg.patch_w;
+    const int64_t tokens = f_lat * hp * wp;
+    if (hidden.size() !=
+        size_t(cfg.in_dim * f_lat * h_lat * w_lat))
+      return std::unexpected("wan dit: hidden size mismatch");
+    if (token_timesteps.size() != size_t(tokens))
+      return std::unexpected("wan dit: token_timesteps size mismatch");
+    if (text.size() % size_t(cfg.text_dim) != 0)
+      return std::unexpected("wan dit: text size mismatch");
+    const int64_t text_rows = int64_t(text.size()) / cfg.text_dim;
+    if (text_rows <= 0 || text_rows > cfg.text_len)
+      return std::unexpected("wan dit: text rows out of range");
+
+    // Per-token timestep groups: at most two distinct values in contiguous
+    // runs, in first-appearance order (matching the reference's group ids and
+    // the plan's group_split).
+    const float ts0 = token_timesteps[0];
+    int64_t split = tokens;
+    for (int64_t t = 0; t < tokens; ++t) {
+      if (token_timesteps[size_t(t)] != ts0) {
+        split = t;
+        break;
+      }
+    }
+    int64_t groups = 1;
+    float ts_group[2] = {ts0, ts0};
+    if (split < tokens) {
+      const float ts1 = token_timesteps[size_t(split)];
+      for (int64_t t = split; t < tokens; ++t)
+        if (token_timesteps[size_t(t)] != ts1)
+          return std::unexpected(
+              "wan dit: token timesteps must form at most two contiguous groups");
+      groups = 2;
+      ts_group[1] = ts1;
+    }
+    mod_groups = groups;
+
+    if (auto r = ensure_resident(); !r) return std::unexpected(r.error());
+    if (!ensure_buffers(tokens, cfg.text_len, f_lat, h_lat, w_lat))
+      return fail("wan device scratch allocation");
+
+    std::vector<float> mod_host, headmod_host;
+    if (auto r = prepare_modulation(groups, ts_group, mod_host, headmod_host);
+        !r)
+      return std::unexpected(r.error());
+    if (!cdit::upload(d_mod.p, mod_host.data(), mod_host.size() * 4) ||
+        !cdit::upload(d_head_mod.p, headmod_host.data(),
+                      headmod_host.size() * 4))
+      return fail("modulation upload");
+    if (auto r = prepare_rope(f_lat, hp, wp); !r)
+      return std::unexpected(r.error());
+    if (auto r = prepare_context(text, text_rows); !r)
+      return std::unexpected(r.error());
+
+    // Patch embedding: hidden -> patches -> x (through patch_w + bias).
+    if (!cdit::upload(d_hidden.p, hidden.data(), hidden.size() * 4))
+      return fail("input upload");
+    if (!cdit::patchify(static_cast<const float*>(d_hidden.p),
+                        static_cast<float*>(d_patch.p), int(cfg.in_dim),
+                        long(f_lat), long(h_lat), long(w_lat),
+                        int(cfg.patch_t), int(cfg.patch_h), int(cfg.patch_w)))
+      return fail("wan patchify");
+    ++dispatch_count;
+    if (!mm(patch_w, static_cast<const float*>(d_patch.p),
+            static_cast<float*>(d_x.p), int(tokens)))
+      return std::unexpected("wan patch_embedding matmul failed");
+    ++dispatch_count;
+    if (!add_bias(patch_w, static_cast<float*>(d_x.p), int(tokens)))
+      return fail("wan patch_embedding bias");
+    ++dispatch_count;
+
+    if (clo_enabled()) {
+      int slot = -1;
+      for (int i = 0; i < kCloSlots; ++i) {
+        CloState& c = clo_slots[i];
+        if (c.built && c.f_lat == f_lat && c.h_lat == h_lat &&
+            c.w_lat == w_lat && c.text_len == cfg.text_len &&
+            c.groups == groups && c.group_split == split) {
+          slot = i;
+          break;
+        }
+      }
+      if (slot < 0) {
+        slot = clo_next;
+        clo_next = (clo_next + 1) % kCloSlots;
+        if (auto r = clo_build_impl(clo_slots[slot], f_lat, h_lat, w_lat,
+                                    cfg.text_len, groups, split);
+            !r)
+          return std::unexpected(r.error());
+      }
+      CloState& clo = clo_slots[slot];
+      if (auto r = ensure_workspace(); !r) return std::unexpected(r.error());
+      if (auto r = clo_forward_range(clo, 0, clo.nodes.size()); !r)
+        return std::unexpected(r.error());
+      const float* op =
+          static_cast<const float*>(clo_buf_ptr(clo, clo.output_class));
+      if (op == nullptr)
+        return std::unexpected("Wan CLO: output buffer missing");
+      if (!cdit::unpatchify(op, static_cast<float*>(d_hidden.p),
+                            int(cfg.out_dim), long(f_lat), long(h_lat),
+                            long(w_lat), int(cfg.patch_t), int(cfg.patch_h),
+                            int(cfg.patch_w)))
+        return fail("wan unpatchify");
+      ++dispatch_count;
+    } else {
+      if (auto r = hand_forward(f_lat, h_lat, w_lat, groups, split); !r)
+        return std::unexpected(r.error());
+    }
+
+    out.resize(size_t(cfg.out_dim * f_lat * h_lat * w_lat));
+    if (!cdit::download(out.data(), d_hidden.p, out.size() * 4))
+      return fail("wan output download");
+    return {};
+  }
+
+  void release_device() {
+    clo_release();
+    if (!weights_resident) return;
+    for (Task& t : tasks) {
+      if (t.dst->loaded) {
+        quant::cuda::unregister_weight_device(t.dst->tensor);
+        t.dst->loaded = false;
+      }
+    }
+    for (DevBuf* b :
+         {&d_x, &d_hidden, &d_patch, &d_text_in, &d_tx, &d_ctx, &d_mod,
+          &d_head_mod, &d_rcos, &d_rsin, &d_y, &d_q, &d_k, &d_v, &d_attn,
+          &d_proj, &d_ffn, &d_ctx_k, &d_ctx_v, &d_head})
+      b->release();
+    clear_ctx_cache();
+    clear_rope_cache();
+    active_context = nullptr;
+    weights_resident = false;
+  }
+
+  std::expected<void, std::string> ensure_resident() {
+    if (weights_resident) return {};
+    for (Task& t : tasks) {
+      if (!upload_qmat(*t.dst))
+        return std::unexpected("re-upload failed for " + t.name);
+    }
+    weights_resident = true;
+    return {};
+  }
+
+  ~Impl() {
+    clo_release();
+    clear_ctx_cache();
+    clear_rope_cache();
+    for (Task& t : tasks) {
+      if (t.dst->loaded) quant::cuda::unregister_weight_device(t.dst->tensor);
+    }
+    auto free_qmat = [](QMat& q) {
+      cdit::device_free(q.d_bias);
+      q.d_bias = nullptr;
+    };
+    for (QMat* p : {&time0, &time2, &time_proj, &text0, &text2, &patch_w,
+                    &head_w})
+      free_qmat(*p);
+    for (WanLayer& v : layers) {
+      for (QMat* p : {&v.q, &v.k, &v.v, &v.o, &v.ca_q, &v.ca_k, &v.ca_v,
+                      &v.ca_o, &v.ffn0, &v.ffn2})
+        free_qmat(*p);
+      for (void* p : {v.d_qn, v.d_kn, v.d_ca_qn, v.d_ca_kn, v.d_norm3_w,
+                      v.d_norm3_b})
+        cdit::device_free(p);
+    }
+  }
+};
+
+bool dit_cuda_available() noexcept { return cdit::device_available(); }
+
+std::expected<std::unique_ptr<CudaWanDiffusionTransformer>, std::string>
+CudaWanDiffusionTransformer::load(const std::filesystem::path& dir) {
+  if (!dit_cuda_available()) return std::unexpected("CUDA is not available");
+  auto impl = std::unique_ptr<Impl>(new Impl());
+  if (auto r = impl->load_config(dir); !r) return std::unexpected(r.error());
+
+  auto reader = safetensors::ShardedReader::load(
+      dir / "diffusion_pytorch_model.safetensors.index.json");
+  if (!reader)
+    return std::unexpected("safetensors: " + reader.error().message);
+  impl->reader = std::make_unique<safetensors::ShardedReader>(std::move(*reader));
+  impl->plan_tasks();
+  for (const auto& t : impl->tasks) {
+    impl->weight_bytes += int64_t(t.expected_bytes());
+    if (t.has_bias) impl->weight_bytes += int64_t(t.rows * 4);
+  }
+  std::fprintf(stderr, "sonicboom: wan.dit quant=%s body_bytes=%.2f GiB\n",
+               quant::quant_type_info(impl->body_quant)->name,
+               double(impl->weight_bytes) / (1024.0 * 1024.0 * 1024.0));
+  if (auto r = impl->load_norms(); !r) return std::unexpected(r.error());
+
+  void* up = cdit::stream_create();
+  if (up == nullptr) return std::unexpected("could not create upload stream");
+  std::expected<void, std::string> r =
+      env_is("SONICBOOM_WAN_LOAD", "mmap") ? impl->load_weights_mmap(up)
+                                           : impl->load_weights_pread(up);
+  cdit::stream_destroy(up);
+  if (!r) return std::unexpected(r.error());
+  return std::unique_ptr<CudaWanDiffusionTransformer>(
+      new CudaWanDiffusionTransformer(std::move(impl)));
+}
+
+CudaWanDiffusionTransformer::CudaWanDiffusionTransformer(
+    std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+CudaWanDiffusionTransformer::~CudaWanDiffusionTransformer() = default;
+
+const WanDitConfig& CudaWanDiffusionTransformer::config() const noexcept {
+  return impl_->cfg;
+}
+
+int64_t CudaWanDiffusionTransformer::weight_bytes() const noexcept {
+  return impl_->weight_bytes;
+}
+
+void CudaWanDiffusionTransformer::release_device() { impl_->release_device(); }
+void CudaWanDiffusionTransformer::release_workspace() {
+  impl_->release_workspace();
+}
+bool CudaWanDiffusionTransformer::device_resident() const noexcept {
+  return impl_->weights_resident;
+}
+std::expected<void, std::string>
+CudaWanDiffusionTransformer::ensure_device_resident() {
+  return impl_->ensure_resident();
+}
+
+std::expected<std::vector<float>, std::string>
+CudaWanDiffusionTransformer::forward(std::span<const float> hidden,
+                                     int64_t f_lat, int64_t h_lat,
+                                     int64_t w_lat,
+                                     std::span<const float> token_timesteps,
+                                     std::span<const float> text) {
+  std::vector<float> out;
+  if (auto r = impl_->forward_impl(hidden, f_lat, h_lat, w_lat,
+                                   token_timesteps, text, out);
+      !r)
+    return std::unexpected(r.error());
+  return out;
+}
+
+WanForwardStats CudaWanDiffusionTransformer::last_stats() const noexcept {
+  WanForwardStats s;
+  s.node_dispatches = impl_->dispatch_count;
+  s.clo = clo_enabled();
+  return s;
+}
+
+}  // namespace sonicboom::wan
