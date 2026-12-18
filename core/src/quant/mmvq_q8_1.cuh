@@ -70,7 +70,11 @@ namespace sonicboom::quant::cuda::q8_1 {
 // --- self-contained device helpers (SonicBoom's own, not ggml-derived) -----
 
 __device__ inline uint16_t ld_u16(const uint8_t* p) {
-  return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+  // Every block layout read through this helper has an even stride and even
+  // field offsets, and tensor bases are at least 256-byte aligned, so a
+  // native 16-bit load is aligned (one instruction instead of two byte loads
+  // and a shift).
+  return *reinterpret_cast<const uint16_t*>(p);
 }
 
 // Alignment-agnostic 32-bit load. The legacy block layouts put their quant
@@ -80,30 +84,15 @@ __device__ inline uint32_t ld_u32(const uint8_t* p) {
   return uint32_t(ld_u16(p)) | (uint32_t(ld_u16(p + 2)) << 16);
 }
 
-// IEEE 754 binary16 -> binary32 (identical to ggml's GGML_FP16_TO_FP32).
+// IEEE 754 binary16 -> binary32. The PTX cvt.f32.f16 conversion is exact
+// for every finite, zero, subnormal and infinite half (checked exhaustively
+// against the software decoder over all 65536 inputs); it only canonicalizes
+// NaN payloads, which are NaN either way. One instruction inside the mmvq
+// block loops instead of the branchy software expansion.
 __device__ inline float half_to_float(uint16_t h) {
-  const uint32_t sign = uint32_t(h & 0x8000u) << 16;
-  uint32_t exp = uint32_t(h >> 10) & 0x1Fu;
-  uint32_t mant = uint32_t(h) & 0x3FFu;
-  uint32_t bits;
-  if (exp == 0) {
-    if (mant == 0) {
-      bits = sign;
-    } else {
-      exp = 127 - 15 + 1;
-      while ((mant & 0x400u) == 0) {
-        mant <<= 1;
-        --exp;
-      }
-      mant &= 0x3FFu;
-      bits = sign | (exp << 23) | (mant << 13);
-    }
-  } else if (exp == 0x1Fu) {
-    bits = sign | 0x7F800000u | (mant << 13);
-  } else {
-    bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
-  }
-  return __uint_as_float(bits);
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+  return f;
 }
 
 // --- q8_1 (int8-activation) mmvq: llama.cpp's dp4a path --------------------
@@ -391,8 +380,12 @@ __device__ __forceinline__ float vec_dot_iq2_s_q8_1(const uint8_t* wb,
   const uint8_t* signs_packed_8 =
       reinterpret_cast<const uint8_t*>(&signs_packed_32);
 
-  const int ls0 = scales[iqs / 2] & 0x0F;
-  const int ls1 = scales[iqs / 2] >> 4;
+  const uint8_t sc = scales[iqs / 2];
+  const int ls0 = sc & 0x0F;
+  const int ls1 = sc >> 4;
+  // One activation block per lane: hoist its pointer, scale and 8 word loads.
+  const block_q8_1* yblk = yb + (iqs >> 1);
+  const int* uq = reinterpret_cast<const int*>(yblk->qs);
 
   int sumi0 = 0;
   int sumi1 = 0;
@@ -409,8 +402,8 @@ __device__ __forceinline__ float vec_dot_iq2_s_q8_1(const uint8_t* wb,
         __vcmpne4(((sb & 0x30) << 3) | ((sb & 0xC0) << 17), 0x00000000);
     const int gl = __vsub4(grid_l ^ signs0, signs0);
     const int gh = __vsub4(grid_h ^ signs1, signs1);
-    const int u0 = get_int_b4(yb[iqs / 2].qs, l0 + 0);
-    const int u1 = get_int_b4(yb[iqs / 2].qs, l0 + 1);
+    const int u0 = uq[l0 + 0];
+    const int u1 = uq[l0 + 1];
     if (l0 < 4) {
       sumi0 = __dp4a(gl, u0, sumi0);
       sumi0 = __dp4a(gh, u1, sumi0);
@@ -420,7 +413,7 @@ __device__ __forceinline__ float vec_dot_iq2_s_q8_1(const uint8_t* wb,
     }
   }
   const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
-  const float d = half_to_float(ld_u16(wb)) * yb[iqs / 2].d;
+  const float d = half_to_float(ld_u16(wb)) * yblk->d;
   return d * float(sumi);
 }
 
@@ -431,6 +424,8 @@ __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const uint8_t* wb,
   const int2 q3_packed = make_int2(get_int_b2(qs, iqs), get_int_b2(qs, iqs + 1));
   const uint8_t* q3 = reinterpret_cast<const uint8_t*>(&q3_packed);
   const uint32_t aux32 = uint32_t(get_int_b2(qs, 256 / 16 + iqs / 2));
+  const block_q8_1* yblk = yb + (iqs >> 1);
+  const int* uq = reinterpret_cast<const int*>(yblk->qs);
 
   int sumi = 0;
 #pragma unroll
@@ -440,16 +435,16 @@ __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const uint8_t* wb,
     const uint32_t signs = unpack_ksigns(uint8_t(aux32 >> (7 * l0 / 2)));
     const int signs0 = __vcmpne4(int(signs & 0x08040201u), 0);
     const int gl = __vsub4(grid_pos.x ^ signs0, signs0);
-    const int u0 = get_int_b4(yb[iqs / 2].qs, l0 + 0);
+    const int u0 = uq[l0 + 0];
     const int signs1 = __vcmpne4(int(signs & 0x80402010u), 0);
     const int gh = __vsub4(grid_pos.y ^ signs1, signs1);
-    const int u1 = get_int_b4(yb[iqs / 2].qs, l0 + 1);
+    const int u1 = uq[l0 + 1];
     sumi = __dp4a(gl, u0, sumi);
     sumi = __dp4a(gh, u1, sumi);
   }
   const int ls = int(aux32 >> 28);
   sumi = (ls * sumi + sumi / 2) / 2;
-  const float d = half_to_float(ld_u16(wb)) * yb[iqs / 2].d;
+  const float d = half_to_float(ld_u16(wb)) * yblk->d;
   return d * float(sumi);
 }
 
@@ -468,6 +463,8 @@ __device__ __forceinline__ float vec_dot_iq3_s_q8_1(const uint8_t* wb,
   const int signs_packed_32 = get_int_b2(signs, iqs / 2);
   const uint8_t* signs_packed_8 =
       reinterpret_cast<const uint8_t*>(&signs_packed_32);
+  const block_q8_1* yblk = yb + (iqs >> 1);
+  const int* uq = reinterpret_cast<const int*>(yblk->qs);
 
   int sumi = 0;
 #pragma unroll
@@ -482,13 +479,13 @@ __device__ __forceinline__ float vec_dot_iq3_s_q8_1(const uint8_t* wb,
         __vcmpne4(((sb & 0x30) << 3) | ((sb & 0xC0) << 17), 0x00000000);
     const int gl = __vsub4(grid_pos.x ^ signs0, signs0);
     const int gh = __vsub4(grid_pos.y ^ signs1, signs1);
-    const int u0 = get_int_b4(yb[iqs / 2].qs, l0 + 0);
-    const int u1 = get_int_b4(yb[iqs / 2].qs, l0 + 1);
+    const int u0 = uq[l0 + 0];
+    const int u1 = uq[l0 + 1];
     sumi = __dp4a(gl, u0, sumi);
     sumi = __dp4a(gh, u1, sumi);
   }
   sumi *= 1 + 2 * ((scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
-  const float d = half_to_float(ld_u16(wb)) * yb[iqs / 2].d;
+  const float d = half_to_float(ld_u16(wb)) * yblk->d;
   return d * float(sumi);
 }
 
@@ -699,11 +696,11 @@ __global__ void gemv_q6_K_q8_1(const uint8_t* __restrict__ w,
     const int iqs = 2 * (lane & 7);                                             \
     const int ib = lane >> 3;                                                   \
     float sum = 0.0f;                                                           \
-    for (int b = ib; b < blocks_per_row; b += 4) {                              \
-      const uint8_t* wb = w + ((size_t)row * blocks_per_row + b) * blkbytes;    \
-      const block_q8_1* yb = y + (size_t)b * (QK_K / QK8_1);                    \
+    const uint8_t* wb = w + ((size_t)row * blocks_per_row + ib) * blkbytes;     \
+    const block_q8_1* yb = y + (size_t)ib * (QK_K / QK8_1);                     \
+    for (int b = ib; b < blocks_per_row;                                          \
+         b += 4, wb += (size_t)4 * blkbytes, yb += (size_t)4 * (QK_K / QK8_1)) \
       sum += dot(wb, yb, iqs);                                                  \
-    }                                                                           \
     _Pragma("unroll") for (int o = 16; o > 0; o >>= 1)                          \
         sum += __shfl_down_sync(0xffffffffu, sum, o);                           \
     if (lane == 0) {                                                            \
@@ -723,16 +720,19 @@ __global__ void gemv_q6_K_q8_1(const uint8_t* __restrict__ w,
     if (row >= num_rows) return;                                                \
     const int iqs = 2 * (lane & 7);                                             \
     const int ib = lane >> 3;                                                   \
+    const size_t yrow = (size_t)blocks_per_row * (QK_K / QK8_1);                \
     for (int p0 = 0; p0 < n; p0 += T) {                                         \
       const int nt = (n - p0 < T) ? (n - p0) : T;                               \
       float sum[T];                                                             \
       _Pragma("unroll") for (int t = 0; t < T; ++t) sum[t] = 0.0f;              \
-      for (int b = ib; b < blocks_per_row; b += 4) {                            \
-        const uint8_t* wb = w + ((size_t)row * blocks_per_row + b) * blkbytes;  \
+      const uint8_t* wb = w + ((size_t)row * blocks_per_row + ib) * blkbytes;   \
+      const block_q8_1* yb0 = y + (size_t)p0 * yrow + (size_t)ib * (QK_K / QK8_1); \
+      for (int b = ib; b < blocks_per_row;                                      \
+           b += 4, wb += (size_t)4 * blkbytes,                                  \
+           yb0 += (size_t)4 * (QK_K / QK8_1)) {                                 \
         _Pragma("unroll") for (int t = 0; t < T; ++t) {                         \
           if (t < nt) {                                                         \
-            const block_q8_1* yb =                                              \
-                y + ((size_t)(p0 + t) * blocks_per_row + b) * (QK_K / QK8_1);   \
+            const block_q8_1* yb = yb0 + (size_t)t * yrow;                      \
             sum[t] += dot(wb, yb, iqs);                                         \
           }                                                                     \
         }                                                                       \
@@ -762,17 +762,20 @@ __global__ void gemv_q6_K_q8_1(const uint8_t* __restrict__ w,
     constexpr int TL = (T + WP - 1) / WP;                                       \
     const int iqs = 2 * (lane & 7);                                             \
     const int ib = lane >> 3;                                                   \
+    const size_t yrow = (size_t)blocks_per_row * (QK_K / QK8_1);                \
     for (int p0 = 0; p0 < n; p0 += T) {                                         \
       const int nt = (n - p0 < T) ? (n - p0) : T;                               \
       float sum[TL];                                                            \
       _Pragma("unroll") for (int t = 0; t < TL; ++t) sum[t] = 0.0f;             \
-      for (int b = ib; b < blocks_per_row; b += 4) {                            \
-        const uint8_t* wb = w + ((size_t)row * blocks_per_row + b) * blkbytes;  \
+      const uint8_t* wb = w + ((size_t)row * blocks_per_row + ib) * blkbytes;   \
+      const block_q8_1* yb0 = y + (size_t)p0 * yrow + (size_t)ib * (QK_K / QK8_1); \
+      for (int b = ib; b < blocks_per_row;                                      \
+           b += 4, wb += (size_t)4 * blkbytes,                                  \
+           yb0 += (size_t)4 * (QK_K / QK8_1)) {                                 \
         _Pragma("unroll") for (int t = 0; t < TL; ++t) {                        \
           const int po = t * WP + wsub;                                         \
           if (po < nt) {                                                        \
-            const block_q8_1* yb =                                              \
-                y + ((size_t)(p0 + po) * blocks_per_row + b) * (QK_K / QK8_1);  \
+            const block_q8_1* yb = yb0 + (size_t)po * yrow;                     \
             sum[t] += dot(wb, yb, iqs);                                         \
           }                                                                     \
         }                                                                       \
