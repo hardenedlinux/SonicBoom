@@ -435,6 +435,10 @@ add_executable(test_wan_dit test_wan_dit.cpp)
 target_link_libraries(test_wan_dit PRIVATE sonicboom)
 boom_add_cpp_test(test_wan_dit)
 
+add_executable(test_wan_vae test_wan_vae.cpp)
+target_link_libraries(test_wan_vae PRIVATE sonicboom)
+boom_add_cpp_test(test_wan_vae)
+
 # Boom IR dialect test: op registration against planner::OpKind, the generated
 # assembly formats, the type verifiers. It links the compiler library
 # (sonicboom_compiler), which is always built — MLIR is a required dependency
