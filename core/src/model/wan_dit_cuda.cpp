@@ -1207,8 +1207,12 @@ struct CudaWanDiffusionTransformer::Impl {
       if (!t) return std::unexpected("missing tensor " + task.name);
       if (t->info.dtype != safetensors::DType::F32)
         return std::unexpected(task.name + ": expected F32");
-      if (t->info.shape.size() != 2 || t->info.shape[0] != task.rows ||
-          t->info.shape[1] != task.cols) {
+      uint64_t tail = 1;
+      if (t->info.shape.size() >= 2)
+        for (size_t k = 1; k < t->info.shape.size(); ++k)
+          tail *= t->info.shape[k];
+      if (t->info.shape.size() < 2 || t->info.shape[0] != task.rows ||
+          tail != task.cols || t->info.n_elements != task.rows * task.cols) {
         return std::unexpected(task.name + ": shape " +
                                shape_string(t->info.shape) + " != [" +
                                std::to_string(task.rows) + ", " +

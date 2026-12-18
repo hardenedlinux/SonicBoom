@@ -406,6 +406,14 @@ if(SONICBOOM_USE_CUDA)
   set_tests_properties(test_plan_record_smoke PROPERTIES
     SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model
     ENVIRONMENT "SONICBOOM_TUNE=canonical")
+
+  # Wan2.2 DiT CUDA parity: synthetic F32 checkpoint; CPU reference vs CLO and
+  # hand-written routes, Q8_0 and Q4_K, weight cache, device release.
+  add_executable(test_wan_dit_cuda test_wan_dit_cuda.cpp)
+  target_link_libraries(test_wan_dit_cuda PRIVATE sonicboom)
+  boom_add_cpp_test(test_wan_dit_cuda)
+  set_tests_properties(test_wan_dit_cuda PROPERTIES
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 endif()
 
 # R2: SonicBoomParam + fused AdamW through the C ABI, 10 steps against an
@@ -540,4 +548,4 @@ boom_mark_gpu(
   test_nn test_clip_grad_norm test_backward_ops test_fattn_poison
   test_capi_sampling test_capi_token_batch test_capi_image
   test_capi_expert_unpin test_capi_unload_lifecycle test_guarantees
-  test_prefill_large_ctx test_plan_record_smoke)
+  test_prefill_large_ctx test_plan_record_smoke test_wan_dit_cuda)
