@@ -671,7 +671,7 @@ std::vector<TileGeom> build_tiles(const WanVaeConfig& cfg,
   } else {
     const int64_t budget = cfg.tile_cache_budget_bytes > 0
                                ? cfg.tile_cache_budget_bytes
-                               : (1024ll * 1024 * 1024);
+                               : (512ll * 1024 * 1024);
     int64_t best_cost = -1;
     for (int64_t rows = 1; rows <= HL; ++rows) {
       for (int64_t cols = 1; cols <= WL; ++cols) {
