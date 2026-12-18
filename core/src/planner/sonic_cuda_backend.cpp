@@ -4057,6 +4057,15 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         ids[prev_ids - 1] = uint32_t(tok);
       }
       if (!ok) break;
+      // A verify stage leaves the state set to the caller: the kernels update
+      // the committed buffers in place and the normalized rows are journaled,
+      // so the accepted prefix can be committed (or the batch dropped) after
+      // the draft decision. A decode step commits.
+      const bool tentative = recurrent_tentative_;
+      if (tentative) {
+        const auto br = ps.begin_tentative(uint32_t(layer), start, rows);
+        if (!br) return std::unexpected(fail(br.error()));
+      }
       const uint64_t emb_bytes = rows * emb_dim * sizeof(float);
       const uint64_t key_bytes = rows * hc_dim * sizeof(float);
       const uint64_t val_bytes = rows * pd * sizeof(float);
@@ -4074,6 +4083,7 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         if (!bufs[i]) alloc_ok = false;
       if (!alloc_ok) {
         for (int i = 0; i < 5; ++i) device::release(bufs[i], bsz[i]);
+        if (tentative) ps.discard();
         ok = false;
         break;
       }
@@ -4103,10 +4113,21 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
                                           int(hist_rows), int(hc_dim))) &&
            device::upload(ids.data(), ps.ids_buf().id,
                           prev_ids * sizeof(uint32_t));
+      std::expected<void, std::string> jr{};
+      if (ok && tentative)
+        jr = ps.journal(
+            uint32_t(layer), start, rows, norm_p,
+            reinterpret_cast<const uint64_t*>(in[1].host.data()));
       for (int i = 0; i < 5; ++i) device::release(bufs[i], bsz[i]);
-      if (!ok) break;
-      const auto cr = ps.commit(uint32_t(layer), start, rows);
-      if (!cr) return std::unexpected(fail(cr.error()));
+      if (!ok || (tentative && !jr)) {
+        if (tentative) ps.discard();
+        if (!ok) break;
+        return std::unexpected(fail(jr.error()));
+      }
+      if (!tentative) {
+        const auto cr = ps.commit(uint32_t(layer), start, rows);
+        if (!cr) return std::unexpected(fail(cr.error()));
+      }
       break;
     }
     case OpKind::QsaAttention: {
@@ -4240,6 +4261,15 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         ok = false;
         break;
       }
+      // A verify stage leaves the state set to the caller: the pool update
+      // writes the committed ring in place and the raw keys are journaled, so
+      // the accepted prefix can be committed (or the batch dropped) after the
+      // draft decision. A decode step commits.
+      const bool tentative = recurrent_tentative_;
+      if (tentative) {
+        const auto br = qs.begin_tentative(uint32_t(layer), start, rows);
+        if (!br) return std::unexpected(fail(br.error()));
+      }
       const uint64_t h_bytes = rows * qd * sizeof(float);
       const uint64_t kraw_bytes = rows * key_len * sizeof(float);
       const uint64_t qidx_bytes = rows * idx_heads * key_len * sizeof(float);
@@ -4266,6 +4296,7 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       if (!alloc_ok) {
         for (int i = 0; i < 9; ++i)
           if (bufs[i]) device::release(bufs[i], bsz[i]);
+        if (tentative) qs.discard();
         ok = false;
         break;
       }
@@ -4312,9 +4343,18 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
                int(rows), int(qlc.n_heads_q), int(cache.n_heads_kv),
                int(pool), int(sel_stride), int(max_cells), cache.n_slots,
                float(attn_scale));
+      std::expected<void, std::string> jr{};
+      if (ok && tentative)
+        jr = qs.journal(uint32_t(layer), start, rows, dev_mut(bufs[1]),
+                        k_norm_w.first(key_len), eps, qlc.rope_base, int(rot));
       for (int i = 0; i < 9; ++i)
         if (bufs[i]) device::release(bufs[i], bsz[i]);
-      if (ok) {
+      if (!ok || (tentative && !jr)) {
+        if (tentative) qs.discard();
+        if (!ok) break;
+        return std::unexpected(fail(jr.error()));
+      }
+      if (!tentative) {
         const auto cr = qs.commit(uint32_t(layer), start, rows);
         if (!cr) return std::unexpected(fail(cr.error()));
       }

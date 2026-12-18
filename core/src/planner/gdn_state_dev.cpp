@@ -23,6 +23,7 @@
 #include "device_pool.h"
 
 #include <sonicboom/nn/cuda_gdn.h>
+#include <sonicboom/nn/cuda_qwen4.h>
 
 #include <cstdlib>
 #include <algorithm>
@@ -356,7 +357,7 @@ PleStateDev::PleStateDev(const PleDims& dims) : dims_(dims) {
 
 PleStateDev::~PleStateDev() {
   if (!alloc_) return;
-  for (hal::Buffer* buf : {&hist_, &ids_}) {
+  for (hal::Buffer* buf : {&hist_, &ids_, &saved_hist_, &journal_norm_}) {
     if (*buf) alloc_->deallocate(*buf);
     *buf = {};
   }
@@ -370,6 +371,14 @@ void PleStateDev::swap(PleStateDev& other) noexcept {
   std::swap(hist_floats_, other.hist_floats_);
   std::swap(ids_count_, other.ids_count_);
   std::swap(pos_, other.pos_);
+  std::swap(saved_hist_, other.saved_hist_);
+  std::swap(saved_ids_host_, other.saved_ids_host_);
+  std::swap(journal_norm_, other.journal_norm_);
+  std::swap(journal_rows_, other.journal_rows_);
+  std::swap(journal_tokens_, other.journal_tokens_);
+  std::swap(journal_pos_, other.journal_pos_);
+  std::swap(journal_layer_, other.journal_layer_);
+  std::swap(pending_, other.pending_);
 }
 
 std::expected<void, std::string> PleStateDev::commit(uint32_t layer,
@@ -387,13 +396,135 @@ std::expected<void, std::string> PleStateDev::commit(uint32_t layer,
   return {};
 }
 
+std::expected<void, std::string> PleStateDev::begin_tentative(
+    uint32_t layer, uint64_t pos, uint64_t rows) {
+  if (!valid())
+    return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                           " has no device state (allocation failed)");
+  if (pending_ != 0)
+    return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                           " starts a tentative batch while a batch of " +
+                           std::to_string(pending_) + " row(s) is pending");
+  if (pos != pos_)
+    return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                           " runs from position " + std::to_string(pos) +
+                           ", but its state is at position " +
+                           std::to_string(pos_));
+  if (rows == 0) return {};
+  if (hist_floats_ != 0) {
+    device::PurposeScope purpose("ple");
+    if (!saved_hist_) saved_hist_ = alloc_->allocate(hist_floats_ * sizeof(float));
+    if (!saved_hist_ ||
+        !alloc_->device_copy(saved_hist_, hist_,
+                             hist_floats_ * sizeof(float)))
+      return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                             " could not back up its history");
+  }
+  if (ids_count_ != 0) {
+    saved_ids_host_.resize(ids_count_);
+    if (!alloc_->copy_from_device(saved_ids_host_.data(), ids_,
+                                  ids_count_ * sizeof(uint32_t)))
+      return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                             " could not back up its ids");
+  }
+  journal_layer_ = layer;
+  journal_pos_ = pos_;
+  pending_ = rows;
+  return {};
+}
+
+std::expected<void, std::string> PleStateDev::journal(
+    uint32_t layer, uint64_t pos, uint64_t rows,
+    const float* normalized_device, const uint64_t* tokens_host) {
+  if (pending_ == 0 || pos != journal_pos_ || rows != pending_)
+    return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                           " journal does not match its pending batch");
+  if (!normalized_device || !tokens_host)
+    return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                           " journal has no rows");
+  const uint64_t norm_floats = rows * dims_.channels;
+  if (hist_floats_ != 0) {
+    if (journal_rows_ < rows || !journal_norm_) {
+      if (journal_norm_) alloc_->deallocate(journal_norm_);
+      journal_norm_ = {};
+      journal_rows_ = 0;
+      device::PurposeScope purpose("ple");
+      journal_norm_ = alloc_->allocate(norm_floats * sizeof(float));
+      if (!journal_norm_)
+        return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                               " journal allocation failed");
+      journal_rows_ = rows;
+    }
+    if (!alloc_->device_copy(journal_norm_,
+                             view(normalized_device,
+                                  norm_floats * sizeof(float)),
+                             norm_floats * sizeof(float)))
+      return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                             " journal copy failed");
+  }
+  journal_tokens_.resize(rows);
+  for (uint64_t r = 0; r < rows; ++r)
+    journal_tokens_[r] = static_cast<uint32_t>(tokens_host[r]);
+  return {};
+}
+
 std::expected<void, std::string> PleStateDev::accept(uint32_t layer,
-                                                     uint64_t) {
-  return std::unexpected("ple_state: layer " + std::to_string(layer) +
-                         " has no tentative PLE path");
+                                                     uint64_t keep) {
+  if (pending_ == 0)
+    return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                           " has no pending tentative batch");
+  if (keep == 0 || keep > pending_)
+    return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                           " accepts " + std::to_string(keep) +
+                           " row(s) of a tentative batch of " +
+                           std::to_string(pending_));
+  if (keep != pending_) {
+    // The committed buffers hold the whole batch: restore the backup, then
+    // replay the accepted prefix (the kernel's result for a prefix is the same
+    // as the in-place update's first `keep` rows).
+    if (hist_floats_ != 0) {
+      if (!saved_hist_ ||
+          !alloc_->device_copy(hist_, saved_hist_,
+                               hist_floats_ * sizeof(float)) ||
+          !nn::cuda::ple_hist_update_dev(
+              dev_mut(hist_), dev(journal_norm_), int(keep),
+              int(dims_.hist_rows()), int(dims_.channels)))
+        return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                               " could not replay its history update");
+    }
+    if (ids_count_ != 0) {
+      // The predecessor ids after the accepted prefix: the last prev_ids of
+      // (saved ids ++ accepted tokens).
+      std::vector<uint32_t> next(ids_count_);
+      for (uint64_t i = 0; i < ids_count_; ++i) {
+        const uint64_t src = i + keep;
+        next[size_t(i)] = src < ids_count_
+                              ? saved_ids_host_[size_t(src)]
+                              : journal_tokens_[size_t(src - ids_count_)];
+      }
+      if (!alloc_->copy_to_device(ids_, next.data(),
+                                  ids_count_ * sizeof(uint32_t)))
+        return std::unexpected("ple_state: layer " + std::to_string(layer) +
+                               " could not replay its predecessor ids");
+    }
+  }
+  pos_ = journal_pos_ + keep;
+  pending_ = 0;
+  return {};
+}
+
+void PleStateDev::discard() noexcept {
+  if (pending_ == 0) return;
+  if (alloc_ && hist_floats_ != 0 && saved_hist_)
+    alloc_->device_copy(hist_, saved_hist_, hist_floats_ * sizeof(float));
+  if (alloc_ && ids_count_ != 0 && saved_ids_host_.size() == ids_count_)
+    alloc_->copy_to_device(ids_, saved_ids_host_.data(),
+                           ids_count_ * sizeof(uint32_t));
+  pending_ = 0;
 }
 
 void PleStateDev::reset() {
+  pending_ = 0;
   pos_ = 0;
   if (!alloc_) return;
   if (hist_floats_ != 0) alloc_->fill(hist_, 0, hist_floats_ * sizeof(float));
@@ -453,6 +584,7 @@ std::expected<void, std::string> PleStateDev::restore(
                                ids_count_ * sizeof(uint32_t))))
     return std::unexpected("ple_restore: the copy to the device failed");
   pos_ = snapshot.pos;
+  pending_ = 0;
   return {};
 }
 
@@ -473,7 +605,7 @@ QsaStateDev::QsaStateDev(const QsaDims& dims) : dims_(dims) {
 
 QsaStateDev::~QsaStateDev() {
   if (!alloc_) return;
-  for (hal::Buffer* buf : {&pooled_, &raw_}) {
+  for (hal::Buffer* buf : {&pooled_, &raw_, &saved_raw_, &journal_kraw_}) {
     if (*buf) alloc_->deallocate(*buf);
     *buf = {};
   }
@@ -487,6 +619,16 @@ void QsaStateDev::swap(QsaStateDev& other) noexcept {
   std::swap(pooled_floats_, other.pooled_floats_);
   std::swap(raw_floats_, other.raw_floats_);
   std::swap(pos_, other.pos_);
+  std::swap(saved_raw_, other.saved_raw_);
+  std::swap(journal_kraw_, other.journal_kraw_);
+  std::swap(journal_rows_, other.journal_rows_);
+  std::swap(journal_k_norm_, other.journal_k_norm_);
+  std::swap(journal_eps_, other.journal_eps_);
+  std::swap(journal_rope_base_, other.journal_rope_base_);
+  std::swap(journal_rot_dims_, other.journal_rot_dims_);
+  std::swap(journal_pos_, other.journal_pos_);
+  std::swap(journal_layer_, other.journal_layer_);
+  std::swap(pending_, other.pending_);
 }
 
 std::expected<void, std::string> QsaStateDev::commit(uint32_t layer,
@@ -504,13 +646,108 @@ std::expected<void, std::string> QsaStateDev::commit(uint32_t layer,
   return {};
 }
 
+std::expected<void, std::string> QsaStateDev::begin_tentative(
+    uint32_t layer, uint64_t pos, uint64_t rows) {
+  if (!valid())
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " has no device state (allocation failed)");
+  if (pending_ != 0)
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " starts a tentative batch while a batch of " +
+                           std::to_string(pending_) + " row(s) is pending");
+  if (pos != pos_)
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " runs from position " + std::to_string(pos) +
+                           ", but its state is at position " +
+                           std::to_string(pos_));
+  if (rows == 0) return {};
+  if (raw_floats_ != 0) {
+    device::PurposeScope purpose("qsa");
+    if (!saved_raw_) saved_raw_ = alloc_->allocate(raw_floats_ * sizeof(float));
+    if (!saved_raw_ ||
+        !alloc_->device_copy(saved_raw_, raw_, raw_floats_ * sizeof(float)))
+      return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                             " could not back up its raw ring");
+  }
+  journal_layer_ = layer;
+  journal_pos_ = pos_;
+  pending_ = rows;
+  return {};
+}
+
+std::expected<void, std::string> QsaStateDev::journal(
+    uint32_t layer, uint64_t pos, uint64_t rows, const float* k_raw_device,
+    std::span<const float> k_norm, float eps, float rope_base, int rot_dims) {
+  if (pending_ == 0 || pos != journal_pos_ || rows != pending_)
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " journal does not match its pending batch");
+  const uint64_t kl = dims_.key_length;
+  if (!k_raw_device || k_norm.size() < kl)
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " journal inputs are incomplete");
+  const uint64_t bytes = rows * kl * sizeof(float);
+  if (journal_rows_ < rows || !journal_kraw_) {
+    if (journal_kraw_) alloc_->deallocate(journal_kraw_);
+    journal_kraw_ = {};
+    journal_rows_ = 0;
+    device::PurposeScope purpose("qsa");
+    journal_kraw_ = alloc_->allocate(bytes);
+    if (!journal_kraw_)
+      return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                             " journal allocation failed");
+    journal_rows_ = rows;
+  }
+  if (!alloc_->device_copy(journal_kraw_, view(k_raw_device, bytes), bytes))
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " journal copy failed");
+  journal_k_norm_.assign(k_norm.begin(), k_norm.begin() + ptrdiff_t(kl));
+  journal_eps_ = eps;
+  journal_rope_base_ = rope_base;
+  journal_rot_dims_ = rot_dims;
+  return {};
+}
+
 std::expected<void, std::string> QsaStateDev::accept(uint32_t layer,
-                                                     uint64_t) {
-  return std::unexpected("qsa_state: layer " + std::to_string(layer) +
-                         " has no tentative QSA path");
+                                                     uint64_t keep) {
+  if (pending_ == 0)
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " has no pending tentative batch");
+  if (keep == 0 || keep > pending_)
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " accepts " + std::to_string(keep) +
+                           " row(s) of a tentative batch of " +
+                           std::to_string(pending_));
+  if (keep != pending_) {
+    // The committed buffers hold the whole batch: restore the raw ring, then
+    // replay the pool update over the accepted prefix. The pooled entries past
+    // the new position are never selected (selection bounds by position).
+    if (raw_floats_ != 0 &&
+        (!saved_raw_ ||
+         !alloc_->device_copy(raw_, saved_raw_, raw_floats_ * sizeof(float))))
+      return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                             " could not restore its raw ring");
+    if (!nn::cuda::qsa_pool_update_dev(
+            dev(journal_kraw_), dev_mut(raw_), dev_mut(pooled_),
+            std::span<const float>(journal_k_norm_), journal_eps_,
+            journal_pos_, int(keep), int(dims_.key_length), int(dims_.pool),
+            int(dims_.max_pools()), journal_rope_base_, journal_rot_dims_))
+      return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                             " could not replay its pool update");
+  }
+  pos_ = journal_pos_ + keep;
+  pending_ = 0;
+  return {};
+}
+
+void QsaStateDev::discard() noexcept {
+  if (pending_ == 0) return;
+  if (alloc_ && raw_floats_ != 0 && saved_raw_)
+    alloc_->device_copy(raw_, saved_raw_, raw_floats_ * sizeof(float));
+  pending_ = 0;
 }
 
 void QsaStateDev::reset() {
+  pending_ = 0;
   pos_ = 0;
   if (!alloc_) return;
   if (pooled_floats_ != 0)
@@ -575,6 +812,7 @@ std::expected<void, std::string> QsaStateDev::restore(
                                snapshot.qsa_raw.size() * sizeof(float))))
     return std::unexpected("qsa_restore: the copy to the device failed");
   pos_ = snapshot.pos;
+  pending_ = 0;
   return {};
 }
 
@@ -623,7 +861,9 @@ bool StateSetDev::valid() const noexcept {
 
 uint64_t StateSetDev::pending(size_t index) const noexcept {
   const Slot& s = slots_[index];
-  return s.kind == StateKind::Gdn ? s.gdn.pending() : 0;
+  if (s.kind == StateKind::Gdn) return s.gdn.pending();
+  if (s.kind == StateKind::Ple) return s.ple.pending();
+  return s.qsa.pending();
 }
 
 std::expected<void, std::string> StateSetDev::commit(
@@ -667,6 +907,8 @@ std::expected<void, std::string> StateSetDev::accept(size_t index,
 void StateSetDev::discard(size_t index) {
   Slot& s = slots_[index];
   if (s.kind == StateKind::Gdn) s.gdn.discard();
+  else if (s.kind == StateKind::Ple) s.ple.discard();
+  else s.qsa.discard();
 }
 
 void StateSetDev::reset() {

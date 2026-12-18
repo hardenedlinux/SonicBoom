@@ -152,7 +152,8 @@ class PleStateDev {
 
   const PleDims& dims() const noexcept { return dims_; }
   uint64_t pos() const noexcept { return pos_; }
-  uint64_t pending() const noexcept { return 0; }
+  // Rows of a tentative batch whose accept is still pending; 0 when none.
+  uint64_t pending() const noexcept { return pending_; }
   bool valid() const noexcept {
     return (hist_floats_ == 0 || static_cast<bool>(hist_)) &&
            (ids_count_ == 0 || static_cast<bool>(ids_));
@@ -167,11 +168,21 @@ class PleStateDev {
   // The PLE kernel updated the committed buffers in place for `rows` rows.
   std::expected<void, std::string> commit(uint32_t layer, uint64_t pos,
                                           uint64_t rows);
+  // Begin a tentative batch: back up the committed history and predecessor ids
+  // (the kernels then update them in place, as a commit would).
+  std::expected<void, std::string> begin_tentative(uint32_t layer, uint64_t pos,
+                                                   uint64_t rows);
+  // Record the batch's normalized rows (device pointer, [rows, channels]) and
+  // host tokens, so a partial accept can replay the history and ids update.
+  std::expected<void, std::string> journal(uint32_t layer, uint64_t pos,
+                                           uint64_t rows,
+                                           const float* normalized_device,
+                                           const uint64_t* tokens_host);
   std::expected<void, std::string> accept(uint32_t layer, uint64_t keep);
   std::expected<void, std::string> accept(uint64_t keep) {
-    return accept(0, keep);
+    return accept(journal_layer_, keep);
   }
-  void discard() noexcept {}
+  void discard() noexcept;
 
   // Zero the history and reset the predecessor ids to eos.
   void reset();
@@ -187,6 +198,16 @@ class PleStateDev {
   uint64_t hist_floats_ = 0;
   uint64_t ids_count_ = 0;
   uint64_t pos_ = 0;
+
+  // Backups and journal for a tentative batch.
+  hal::Buffer saved_hist_;
+  std::vector<uint32_t> saved_ids_host_;
+  hal::Buffer journal_norm_;
+  uint64_t journal_rows_ = 0;
+  std::vector<uint32_t> journal_tokens_;
+  uint64_t journal_pos_ = 0;
+  uint32_t journal_layer_ = 0;
+  uint64_t pending_ = 0;
 };
 
 // The device QSA state: the pooled indexer keys and the raw-key ring.
@@ -208,7 +229,8 @@ class QsaStateDev {
 
   const QsaDims& dims() const noexcept { return dims_; }
   uint64_t pos() const noexcept { return pos_; }
-  uint64_t pending() const noexcept { return 0; }
+  // Rows of a tentative batch whose accept is still pending; 0 when none.
+  uint64_t pending() const noexcept { return pending_; }
   bool valid() const noexcept {
     return (pooled_floats_ == 0 || static_cast<bool>(pooled_)) &&
            (raw_floats_ == 0 || static_cast<bool>(raw_));
@@ -223,11 +245,23 @@ class QsaStateDev {
   // The QSA kernel updated the committed buffers in place for `rows` rows.
   std::expected<void, std::string> commit(uint32_t layer, uint64_t pos,
                                           uint64_t rows);
+  // Begin a tentative batch: back up the committed raw-key ring (the pool
+  // update then writes it in place, as a commit would).
+  std::expected<void, std::string> begin_tentative(uint32_t layer, uint64_t pos,
+                                                   uint64_t rows);
+  // Record the batch's raw indexer keys (device pointer, [rows, key_length])
+  // and the pool update's parameters, so a partial accept can replay it.
+  std::expected<void, std::string> journal(uint32_t layer, uint64_t pos,
+                                           uint64_t rows,
+                                           const float* k_raw_device,
+                                           std::span<const float> k_norm,
+                                           float eps, float rope_base,
+                                           int rot_dims);
   std::expected<void, std::string> accept(uint32_t layer, uint64_t keep);
   std::expected<void, std::string> accept(uint64_t keep) {
-    return accept(0, keep);
+    return accept(journal_layer_, keep);
   }
-  void discard() noexcept {}
+  void discard() noexcept;
 
   // Zero the pooled keys and the raw ring.
   void reset();
@@ -243,6 +277,18 @@ class QsaStateDev {
   uint64_t pooled_floats_ = 0;
   uint64_t raw_floats_ = 0;
   uint64_t pos_ = 0;
+
+  // Backup and journal for a tentative batch.
+  hal::Buffer saved_raw_;
+  hal::Buffer journal_kraw_;
+  uint64_t journal_rows_ = 0;
+  std::vector<float> journal_k_norm_;
+  float journal_eps_ = 0.0f;
+  float journal_rope_base_ = 0.0f;
+  int journal_rot_dims_ = 0;
+  uint64_t journal_pos_ = 0;
+  uint32_t journal_layer_ = 0;
+  uint64_t pending_ = 0;
 };
 
 // One device state per slot, in the order the recipe numbers them.
