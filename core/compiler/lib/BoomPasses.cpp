@@ -5080,6 +5080,154 @@ public:
   }
 };
 
+// FuseHyperConnectionPass — Qwen4 hyper-connections: a combine feeding the
+// next mixer's grouped RMSNorm.
+//
+// The residual streams are [streams, dim] f32 (4 x 2048 per block, twice per
+// block). Between an HcCombine and the HcMix that reads its result lies the
+// mixer's per-stream grouped RMSNorm:
+//
+//   x1 = hc_combine(residual, mixed, inject)
+//   h    = hc_mix(x1, ...)        =>   x1, x1_norm = hc_combine(residual,
+//                                                        mixed, inject, norm)
+//                                       h          = hc_mix(x1_norm, ..., pre_norm)
+//
+// The rewrite keeps the combine's tensor id as its first result (the residual
+// the next block and the second combine read) and adds the normalized streams
+// as its second result; the mix takes those streams directly (`pre_norm`), so
+// the mixer's norm step is fused into the combine's epilogue instead of being
+// a separate kernel that re-reads the 4-stream residual from global memory.
+//
+// The combine carries the norm weight the next mixer would have used:
+// `norm_slot` is the mixer's norm weight slot and `norm_layer` the layer it
+// addresses (-1 for the head mixer's model-wide weight), because the combine's
+// own `layer` is the layer of the block that produced its input — the x2
+// combine of layer l feeds layer l+1's mixer.
+//
+// The mixed input of an HcMix is only rewritten when the combine's result has
+// exactly one HcMix consumer reading it as operand 0 and that mixer is not
+// already folded; nothing else in the graph reads the normalized streams.
+class FuseHyperConnectionPass
+    : public UnitPass<FuseHyperConnectionPass> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseHyperConnectionPass)
+
+  void runOnOperation() override {
+    const unit::Unit unit = unit::Unit::from(getOperation());
+    // canScheduleOn admits only boom.graph and boom.step; a null unit never
+    // reaches a pass.
+    if (!unit) return signalPassFailure();
+    GraphEditor view(unit);
+    mlir::OpBuilder builder(view.ctx());
+    const mlir::Location loc = unit.loc();
+
+    const std::string combineName = boomOpName(planner::OpKind::HcCombine);
+    const std::string mixName = boomOpName(planner::OpKind::HcMix);
+    struct Match {
+      mlir::Operation *combine;
+      mlir::Operation *mix;
+      int64_t normSlot;
+      int64_t normLayer;
+    };
+    llvm::SmallVector<Match> matches;
+    for (mlir::Operation &node : view.body()) {
+      if (node.getName().getStringRef() != combineName ||
+          node.getNumOperands() != 3 || node.getNumResults() != 1)
+        continue;
+      auto cAttrs = node.getAttrOfType<mlir::ArrayAttr>("node_attrs");
+      if (!cAttrs) continue;
+      const auto cDim = nodeAttrInt(cAttrs, "dim");
+      const auto cStreams = nodeAttrInt(cAttrs, "streams");
+      if (!cDim || !cStreams || *cDim <= 0 || *cStreams <= 0) continue;
+      if (nodeAttrInt(cAttrs, "norm_slot")) continue;
+
+      mlir::Operation *mix = nullptr;
+      bool ambiguous = false;
+      for (mlir::OpOperand &use : node.getResult(0).getUses()) {
+        if (use.getOperandNumber() != 0) continue;
+        mlir::Operation *owner = use.getOwner();
+        if (owner->getName().getStringRef() != mixName) continue;
+        if (mix && mix != owner) {
+          ambiguous = true;
+          break;
+        }
+        mix = owner;
+      }
+      if (ambiguous || !mix || mix->getNumOperands() != 1 ||
+          mix->getNumResults() < 1 || mix->getNumResults() > 2)
+        continue;
+      auto mAttrs = mix->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+      if (!mAttrs) continue;
+      if (nodeAttrInt(mAttrs, "pre_norm")) continue;
+      const auto mDim = nodeAttrInt(mAttrs, "dim");
+      const auto mStreams = nodeAttrInt(mAttrs, "streams");
+      const auto normSlot = nodeAttrInt(mAttrs, "slot");
+      if (!mDim || !mStreams || !normSlot || *mDim != *cDim ||
+          *mStreams != *cStreams)
+        continue;
+      const int64_t normLayer = nodeAttrInt(mAttrs, "layer").value_or(-1);
+      matches.push_back({&node, mix, *normSlot, normLayer});
+    }
+
+    for (const Match &m : matches) {
+      mlir::Operation *combine = m.combine;
+      mlir::Operation *mix = m.mix;
+      const int64_t yId = GraphEditor::resultIds(*combine)[0];
+      const boom::TensorDescAttr yd = view.desc(yId);
+      if (!yd) continue;
+      const int64_t xnId = view.nextTensorId();
+      view.appendTensor(boom::TensorDescAttr::get(
+          view.ctx(), xnId, yd.getShape(), yd.getDtype(), yd.getByteSize(),
+          yd.getDynamicBaseBytes(), /*is_input=*/false, /*is_output=*/false,
+          /*is_constant=*/false, /*is_external=*/false,
+          yd.getName().str() + ".xn"));
+
+      // The combine gains the norm weight's identity and the normalized
+      // streams as its second result; its own result keeps its id.
+      auto cAttrs = llvm::to_vector(
+          combine->getAttrOfType<mlir::ArrayAttr>("node_attrs"));
+      cAttrs.push_back(boom::NodeAttr::get(
+          view.ctx(), "norm_slot", builder.getI64IntegerAttr(m.normSlot)));
+      cAttrs.push_back(boom::NodeAttr::get(
+          view.ctx(), "norm_layer", builder.getI64IntegerAttr(m.normLayer)));
+      auto cName = combine->getAttrOfType<mlir::StringAttr>("node_name");
+      auto cBackend = combine->getAttrOfType<mlir::StringAttr>("backend");
+      const mlir::Type yType = combine->getResult(0).getType();
+      builder.setInsertionPoint(combine);
+      mlir::Operation *newCombine = buildNode(
+          builder, loc, planner::op_kind_name(planner::OpKind::HcCombine),
+          GraphEditor::nodeId(*combine),
+          cName ? cName.getValue() : llvm::StringRef("hc_combine"),
+          builder.getArrayAttr(cAttrs), {yId, xnId}, combine->getOperands(),
+          {yType, yType}, cBackend);
+      combine->getResult(0).replaceAllUsesWith(newCombine->getResult(0));
+      view.noteValue(yId, newCombine->getResult(0));
+      view.noteValue(xnId, newCombine->getResult(1));
+      combine->erase();
+
+      // The mixer reads the normalized streams directly (`pre_norm`).
+      auto mAttrs = llvm::to_vector(
+          mix->getAttrOfType<mlir::ArrayAttr>("node_attrs"));
+      mAttrs.push_back(boom::NodeAttr::get(
+          view.ctx(), "pre_norm", builder.getI64IntegerAttr(1)));
+      auto mName = mix->getAttrOfType<mlir::StringAttr>("node_name");
+      auto mBackend = mix->getAttrOfType<mlir::StringAttr>("backend");
+      builder.setInsertionPoint(mix);
+      mlir::Operation *newMix = buildNode(
+          builder, loc, planner::op_kind_name(planner::OpKind::HcMix),
+          GraphEditor::nodeId(*mix),
+          mName ? mName.getValue() : llvm::StringRef("hc_mix"),
+          builder.getArrayAttr(mAttrs), GraphEditor::resultIds(*mix),
+          {newCombine->getResult(1)}, mix->getResultTypes(), mBackend);
+      mix->replaceAllUsesWith(newMix);
+      view.noteReplaced(mix, newMix);
+      mix->erase();
+    }
+
+    view.commitTable();
+  }
+};
+
 //--- the per-pass disable switch --------------------------------------------
 
 // Ablation for one fusion at a time: the passes a run skips, named on the
@@ -5125,6 +5273,7 @@ struct DisabledPasses {
   bool merge_expert_fetch = false;
   bool schedule_expert_overlap = false;
   bool fuse_device_glue = false;
+  bool fuse_hyper_connection = false;
 };
 
 // The names the switch accepts: the pass class names, one table so the parser
@@ -5165,6 +5314,7 @@ constexpr PassName kPassNames[] = {
     {"MergeExpertFetchPass", &DisabledPasses::merge_expert_fetch},
     {"ScheduleExpertOverlapPass", &DisabledPasses::schedule_expert_overlap},
     {"FuseDeviceGluePass", &DisabledPasses::fuse_device_glue},
+    {"FuseHyperConnectionPass", &DisabledPasses::fuse_hyper_connection},
 };
 
 // Read SONICBOOM_IR_PASS_DISABLE into `out`. Returns false, having named both
@@ -5284,6 +5434,11 @@ void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
     // experts and runs while the fetch's movement is in flight.
     if (!off.schedule_expert_overlap)
       pm.addPass(std::make_unique<ScheduleExpertOverlapPass>());
+    // The Qwen4 hyper-connection combine+norm fold: independent of the folds
+    // above (they do not match Hc ops), before buffer assignment so the new
+    // second result is part of the tensor set buffer reuse sees.
+    if (!off.fuse_hyper_connection)
+      pm.addPass(std::make_unique<FuseHyperConnectionPass>());
     // Last: buffer assignment reads the final node set's uses and sizes.
     if (!off.buffer_reuse) pm.addPass(std::make_unique<BufferReusePass>());
     // VS1: the prefetch markers annotate the final node set's layer
@@ -5342,6 +5497,10 @@ void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
     // experts and runs while the fetch's movement is in flight.
     if (!off.schedule_expert_overlap)
       pm.addPass(std::make_unique<ScheduleExpertOverlapPass>());
+    // The Qwen4 hyper-connection combine+norm fold (before buffer assignment,
+    // like the decode pipeline's).
+    if (!off.fuse_hyper_connection)
+      pm.addPass(std::make_unique<FuseHyperConnectionPass>());
     // Last: buffer assignment reads the final node set's uses and sizes.
     if (!off.buffer_reuse) pm.addPass(std::make_unique<BufferReusePass>());
     if (!off.async_prefetch) pm.addPass(std::make_unique<AsyncPrefetchPass>());

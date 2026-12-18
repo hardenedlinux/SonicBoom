@@ -63,6 +63,32 @@ bool hc_combine_dev(const float* x, const float* block_out,
                     const float* inject, float* y, int rows, int dim,
                     int streams, float alpha);
 
+// Fused combine + per-stream grouped RMSNorm: computes the hc_combine_dev
+// values into `y` and the hc_group_norm_dev normalization of those values into
+// `xn` in one pass over each [stream, dim] slice. Bit-identical to the two
+// calls in sequence (same arithmetic, same reduction tree); the stream is
+// re-read from shared memory instead of global memory. `dim * 4` bytes of
+// dynamic shared memory are used, so `dim` must keep it within the 48 KiB
+// default limit.
+bool hc_combine_norm_dev(std::span<const float> weight, const float* x,
+                         const float* block_out, const float* inject, float eps,
+                         float* y, float* xn, int rows, int dim, int streams,
+                         float alpha);
+
+// y = sigmoid(gate * alpha); out[r*dim+i] = sum_s x[...] * y[...] in
+// ascending s — the hc_sigmoid_reduce kernel folds the mixer's sigmoid and
+// weighted stream reduction into one launch. `x` and `gate` are
+// [rows, streams*dim], `out` is [rows, dim].
+bool hc_sigmoid_reduce_dev(const float* x, const float* gate, float* y,
+                           int rows, int dim, int streams, float alpha);
+
+// Scale + SiLU + q8_1 quantize: v = silu(x * alpha), then the q8_1 blocks
+// (amax/127, one warp per 32-block) into `yq`, which points to `nblocks`
+// quant::cuda::BlockQ8_1 records (36 bytes each). Bit-identical to
+// scale_dev + silu_dev + quantize_q8_1_dev. `x` carries nblocks*32 floats.
+bool hc_scale_silu_quant_dev(const float* x, float alpha, void* yq,
+                             int nblocks);
+
 // --- PLE (per-layer token embedding block) ----------------------------------
 
 // Per (row, stream): the normalized key and query dot product, the signed-magnitude

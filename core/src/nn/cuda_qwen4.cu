@@ -29,6 +29,7 @@
 #include "cuda_stream.h"
 #include "reduce_sum.cuh"
 #include "../planner/reduce_mode.h"
+#include "../quant/cuda_resident.h"
 
 #include <cmath>
 #include <cstddef>
@@ -189,6 +190,78 @@ __global__ void hc_combine_kernel(const float* __restrict__ x,
   const float sig = 1.0f / (1.0f + expf(-scaled));
   const float w = __fmul_rn(sig, 2.0f);
   y[idx] = __fadd_rn(x[idx], __fmul_rn(block_out[size_t(r) * dim + i], w));
+}
+
+template <typename R>
+__global__ void hc_combine_norm_kernel(const float* __restrict__ x,
+                                       const float* __restrict__ block_out,
+                                       const float* __restrict__ inject,
+                                       const float* __restrict__ weight,
+                                       float eps, float* __restrict__ y,
+                                       float* __restrict__ xn, int streams,
+                                       int dim, float alpha) {
+  const int rs = blockIdx.x;
+  const int s = rs % streams;
+  const int r = rs / streams;
+  extern __shared__ float sm[];
+  __shared__ typename R::part_t wp[32];
+  __shared__ float inv_s;
+  const float* xr = x + size_t(rs) * dim;
+  const float* br = block_out + size_t(r) * dim;
+  const float* ws = weight + size_t(s) * dim;
+  float* yr = y + size_t(rs) * dim;
+  float* xnr = xn + size_t(rs) * dim;
+  const float scaled = __fmul_rn(inject[size_t(r) * streams + s], alpha);
+  const float sig = 1.0f / (1.0f + expf(-scaled));
+  const float w = __fmul_rn(sig, 2.0f);
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+    const float v = __fadd_rn(xr[i], __fmul_rn(br[i], w));
+    yr[i] = v;
+    sm[i] = v;
+  }
+  __syncthreads();
+  const typename R::acc_t t = block_sum_sq<R>(sm, dim, wp);
+  if (threadIdx.x == 0) inv_s = 1.0f / sqrtf(R::mean_to_float(t, dim) + eps);
+  __syncthreads();
+  const float iv = inv_s;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x)
+    xnr[i] = sm[i] * iv * ws[i];
+}
+
+__global__ void hc_sigmoid_reduce_kernel(const float* __restrict__ x,
+                                         const float* __restrict__ gate,
+                                         float* __restrict__ y, int total,
+                                         int dim, int streams, float alpha) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int r = idx / dim;
+  const int i = idx - r * dim;
+  const size_t row = size_t(r) * (size_t(streams) * dim) + i;
+  float acc = __fmul_rn(x[row], 1.0f / (1.0f + expf(-gate[row])));
+  for (int s = 1; s < streams; ++s) {
+    const size_t o = row + size_t(s) * dim;
+    acc = __fadd_rn(acc,
+                    __fmul_rn(x[o], 1.0f / (1.0f + expf(-gate[o]))));
+  }
+  y[idx] = __fmul_rn(acc, alpha);
+}
+
+// One warp per 32-value q8_1 block, the geometry of q8_1::quantize_q8_1.
+__global__ void hc_scale_silu_quant_kernel(
+    const float* __restrict__ x, float alpha,
+    ::sonicboom::quant::cuda::BlockQ8_1* __restrict__ yq, int nblocks) {
+  const int ib = blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (ib >= nblocks) return;
+  const int lane = threadIdx.x & 31;
+  const float t = __fmul_rn(x[size_t(ib) * 32 + lane], alpha);
+  const float v = t / (1.0f + expf(-t));
+  float amax = fabsf(v);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+  const float d = amax / 127.0f;
+  if (lane == 0) yq[ib].d = d;
+  yq[ib].qs[lane] = (d == 0.0f) ? int8_t(0) : int8_t(roundf(v / d));
 }
 
 // --- PLE --------------------------------------------------------------------
@@ -598,6 +671,43 @@ bool launch_hc_group_norm(const float* x, const float* w, float eps, float* y,
 }
 
 template <typename R>
+void launch_hc_combine_norm_r(const float* x, const float* block_out,
+                              const float* inject, const float* w, float eps,
+                              float* y, float* xn, int rows, int streams,
+                              int dim, float alpha, size_t smem,
+                              cudaStream_t stream) {
+  hc_combine_norm_kernel<R>
+      <<<unsigned(rows * streams), kBlock, smem, stream>>>(
+          x, block_out, inject, w, eps, y, xn, streams, dim, alpha);
+}
+
+bool launch_hc_combine_norm(const float* x, const float* block_out,
+                            const float* inject, const float* w, float eps,
+                            float* y, float* xn, int rows, int streams,
+                            int dim, float alpha, size_t smem,
+                            cudaStream_t stream) {
+  switch (::sonicboom::planner::device_reduce_mode()) {
+    case ReduceMode::Df32:
+      launch_hc_combine_norm_r<SumDf32>(x, block_out, inject, w, eps, y, xn,
+                                        rows, streams, dim, alpha, smem,
+                                        stream);
+      break;
+    case ReduceMode::F32:
+      launch_hc_combine_norm_r<SumF32>(x, block_out, inject, w, eps, y, xn,
+                                       rows, streams, dim, alpha, smem,
+                                       stream);
+      break;
+    case ReduceMode::F64:
+    default:
+      launch_hc_combine_norm_r<SumF64>(x, block_out, inject, w, eps, y, xn,
+                                       rows, streams, dim, alpha, smem,
+                                       stream);
+      break;
+  }
+  return cudaGetLastError() == cudaSuccess;
+}
+
+template <typename R>
 void launch_ple_norm_gate_r(const float* key, const float* hidden,
                             const float* value, const float* kn,
                             const float* qn, const float* cn, float eps,
@@ -748,6 +858,51 @@ bool hc_combine_dev(const float* x, const float* block_out,
   hc_combine_kernel<<<grid, kBlock, 0, stream>>>(x, block_out, inject, y,
                                                  int(total), dim, streams,
                                                  alpha);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool hc_combine_norm_dev(std::span<const float> weight, const float* x,
+                         const float* block_out, const float* inject, float eps,
+                         float* y, float* xn, int rows, int dim, int streams,
+                         float alpha) {
+  if (rows < 0 || dim <= 0 || streams <= 0) return false;
+  if (weight.size() < size_t(streams) * size_t(dim)) return false;
+  const size_t smem = size_t(dim) * sizeof(float);
+  if (smem > size_t(48) * 1024) return false;
+  if (uint64_t(rows) * uint64_t(streams) > 0x7fffffffULL) return false;
+  if (rows == 0) return true;
+  if (!x || !block_out || !inject || !y || !xn) return false;
+  const float* w = upload_f32(weight.first(size_t(streams) * size_t(dim)));
+  if (!w) return false;
+  const cudaStream_t stream = sonicboom::cuda::boom_current_stream();
+  return launch_hc_combine_norm(x, block_out, inject, w, eps, y, xn, rows,
+                                streams, dim, alpha, smem, stream);
+}
+
+bool hc_sigmoid_reduce_dev(const float* x, const float* gate, float* y,
+                           int rows, int dim, int streams, float alpha) {
+  if (rows < 0 || dim <= 0 || streams <= 0) return false;
+  const uint64_t total = uint64_t(rows) * uint64_t(dim);
+  if (total > 0x7fffffffULL) return false;
+  if (rows == 0) return true;
+  if (!x || !gate || !y) return false;
+  const cudaStream_t stream = sonicboom::cuda::boom_current_stream();
+  const unsigned grid = unsigned((total + kBlock - 1) / kBlock);
+  hc_sigmoid_reduce_kernel<<<grid, kBlock, 0, stream>>>(x, gate, y, int(total),
+                                                        dim, streams, alpha);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool hc_scale_silu_quant_dev(const float* x, float alpha, void* yq,
+                             int nblocks) {
+  if (nblocks < 0) return false;
+  if (nblocks == 0) return true;
+  if (!x || !yq) return false;
+  const cudaStream_t stream = sonicboom::cuda::boom_current_stream();
+  const unsigned grid = unsigned((nblocks + 7) / 8);
+  hc_scale_silu_quant_kernel<<<grid, kBlock, 0, stream>>>(
+      x, alpha, static_cast<::sonicboom::quant::cuda::BlockQ8_1*>(yq),
+      nblocks);
   return cudaGetLastError() == cudaSuccess;
 }
 

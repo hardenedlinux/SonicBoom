@@ -218,6 +218,12 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
   auto qweight = [&](model::WeightSlot s) -> const quant::QuantizedTensor& {
     return model::weight_quant(model_.weights, {s, weight_layer});
   };
+  // A weight addressed in an explicit layer: the fused hyper-connection
+  // combine normalizes with the next mixer's weight (or the head's model-wide
+  // one, addressed by layer -1).
+  auto fweight_at = [&](model::WeightSlot s, int64_t l) -> std::span<const float> {
+    return model::weight_f32(model_.weights, {s, l >= 0 ? uint32_t(l) : 0});
+  };
 
   // The number of positions this execution covers: the node's `batch` (the
   // extent the plan was built at) overridden by the extent bound for this
@@ -774,9 +780,14 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
     case OpKind::HcMix: {
       // The hyper-connection mixer: grouped RMSNorm over the streams, the
       // low-rank gate and the stream mean. A mixer with an injection also
-      // emits the [rows, streams] scatter logits as its second result.
+      // emits the [rows, streams] scatter logits as its second result. A mixer
+      // marked `pre_norm` reads streams its preceding combine already
+      // normalized (FuseHyperConnectionPass) and skips its own norm step.
       int64_t dim_i = 0, streams_i = 0, rank_i = 0, has_inject = 0;
       int64_t slot_down_i = 0, slot_up_i = 0, slot_inject_i = 0;
+      int64_t pre_norm_i = 0;
+      attr_i(*node, "pre_norm", pre_norm_i);
+      const bool pre = pre_norm_i != 0;
       if (!attr_i(*node, "dim", dim_i) || !attr_i(*node, "streams", streams_i) ||
           !attr_i(*node, "rank", rank_i) ||
           !attr_i(*node, "slot_down", slot_down_i) ||
@@ -795,10 +806,13 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
         ok = false;
         break;
       }
-      const std::span<const float> norm = fweight(slot);
-      if (norm.size() < hc_dim) {
-        ok = false;
-        break;
+      std::span<const float> norm;
+      if (!pre) {
+        norm = fweight(slot);
+        if (norm.size() < hc_dim) {
+          ok = false;
+          break;
+        }
       }
       const quant::QuantizedTensor& down =
           qweight(static_cast<model::WeightSlot>(slot_down_i));
@@ -819,12 +833,16 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
           sig(hc_dim);
       for (uint64_t r = 0; r < rows && ok; ++r) {
         const float* xr = x.data() + r * hc_dim;
-        for (uint64_t s = 0; s < streams; ++s)
-          if (!nn::rms_norm({xr + s * dim, dim}, norm.subspan(s * dim, dim),
-                            eps, {xn.data() + s * dim, dim})) {
-            ok = false;
-            break;
-          }
+        if (pre) {
+          std::copy_n(xr, hc_dim, xn.data());
+        } else {
+          for (uint64_t s = 0; s < streams; ++s)
+            if (!nn::rms_norm({xr + s * dim, dim}, norm.subspan(s * dim, dim),
+                              eps, {xn.data() + s * dim, dim})) {
+              ok = false;
+              break;
+            }
+        }
         if (!ok) break;
         if (!quant::matvec(down, xn, lo, quant::MatmulBackend::CpuQ8K)) {
           ok = false;
@@ -860,8 +878,11 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
     }
     case OpKind::HcCombine: {
       // The hyper-connection combine: each stream advances by the block output
-      // weighted by 2*sigmoid(inject_s / streams).
-      int64_t dim_i = 0, streams_i = 0;
+      // weighted by 2*sigmoid(inject_s / streams). A combine marked
+      // `norm_slot`/`norm_layer` (FuseHyperConnectionPass) also emits the
+      // per-stream RMSNorm of its output as its second result, with the norm
+      // weight of the mixer that consumes it.
+      int64_t dim_i = 0, streams_i = 0, norm_slot_i = 0, norm_layer_i = 0;
       if (!attr_i(*node, "dim", dim_i) || !attr_i(*node, "streams", streams_i) ||
           dim_i <= 0 || streams_i <= 0) {
         ok = false;
@@ -877,6 +898,20 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
           inject.size() != rows * streams || o.size() != rows * hc_dim) {
         ok = false;
         break;
+      }
+      const bool fused_norm = attr_i(*node, "norm_slot", norm_slot_i);
+      std::span<const float> norm;
+      if (fused_norm) {
+        if (!attr_i(*node, "norm_layer", norm_layer_i)) {
+          ok = false;
+          break;
+        }
+        norm = fweight_at(static_cast<model::WeightSlot>(norm_slot_i),
+                          norm_layer_i);
+        if (norm.size() < hc_dim) {
+          ok = false;
+          break;
+        }
       }
       const float alpha = 1.0f / float(streams);
       std::vector<float> scaled(streams), sig(streams);
@@ -894,6 +929,20 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
           const float w = sig[s] * 2.0f;
           for (uint64_t i = 0; i < dim; ++i)
             orow[s * dim + i] = xr[s * dim + i] + br[i] * w;
+        }
+      }
+      if (fused_norm && ok) {
+        out2.assign(size_t(rows * hc_dim) * sizeof(float), std::byte(0));
+        float* xnp = reinterpret_cast<float*>(out2.data());
+        for (uint64_t r = 0; r < rows && ok; ++r) {
+          const float* yrow = o.data() + r * hc_dim;
+          float* xnrow = xnp + r * hc_dim;
+          for (uint64_t s = 0; s < streams; ++s)
+            if (!nn::rms_norm({yrow + s * dim, dim}, norm.subspan(s * dim, dim),
+                              eps, {xnrow + s * dim, dim})) {
+              ok = false;
+              break;
+            }
         }
       }
       break;

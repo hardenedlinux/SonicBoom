@@ -1304,6 +1304,12 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
   auto qweight = [&](model::WeightSlot s) -> const quant::QuantizedTensor& {
     return model::weight_quant(model_->weights, {s, weight_layer});
   };
+  // A weight addressed in an explicit layer: the fused hyper-connection
+  // combine normalizes with the *next* mixer's weight, whose layer can differ
+  // from the combine's own (or be -1 for the head mixer's model-wide weight).
+  auto fweight_at = [&](model::WeightSlot s, int64_t l) -> std::span<const float> {
+    return model::weight_f32(model_->weights, {s, l >= 0 ? uint32_t(l) : 0});
+  };
 
   // Plan-record annotations (plan_record.h). OpKind names the operation but not
   // the numeric format it ran in: the weight's quant type and the activation's
@@ -3658,9 +3664,14 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       // The hyper-connection mixer: grouped RMSNorm over the streams, the
       // low-rank gate and the stream mean. A mixer with `has_inject` also
       // writes the [rows, streams] injection logits as its second result
-      // (extra_handle), mirroring the CPU reference's out2.
+      // (extra_handle), mirroring the CPU reference's out2. A mixer marked
+      // `pre_norm` consumes streams the preceding combine already normalized
+      // (FuseHyperConnectionPass), so its own norm step is skipped.
       int64_t dim_i = 0, streams_i = 0, rank_i = 0, has_inject = 0;
       int64_t slot_down_i = 0, slot_up_i = 0, slot_inject_i = 0;
+      int64_t pre_norm_i = 0;
+      attr_i(*node, "pre_norm", pre_norm_i);
+      const bool pre = pre_norm_i != 0;
       if (!attr_i(*node, "dim", dim_i) ||
           !attr_i(*node, "streams", streams_i) ||
           !attr_i(*node, "rank", rank_i) ||
@@ -3683,10 +3694,13 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         ok = false;
         break;
       }
-      const std::span<const float> norm = fweight(slot);
-      if (norm.size() < hc_dim) {
-        ok = false;
-        break;
+      std::span<const float> norm;
+      if (!pre) {
+        norm = fweight(slot);
+        if (norm.size() < hc_dim) {
+          ok = false;
+          break;
+        }
       }
       const quant::QuantizedTensor& down =
           qweight(static_cast<model::WeightSlot>(slot_down_i));
@@ -3722,27 +3736,93 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
           break;
         }
       }
-      // Scratch: the per-stream normalized input, the low-rank projection and
-      // the gate logits.
-      const uint64_t xn_bytes = rows * hc_dim * sizeof(float);
+      const float alpha = 1.0f / float(streams);
+      // Single-row q8_1 fast path (the decode step): quantize the normalized
+      // streams once, share that quantization between the down and inject
+      // gemvs, fuse scale+SiLU+quantize of the low-rank activation, and fuse
+      // the gate sigmoid into the stream reduction. Bit-identical to the
+      // sequence below (same q8_1 blocks, same dp4a vec_dot, same _rn ops).
+      if (pre && rows == 1 &&
+          runtime::feature_enabled(runtime::Feature::Q8_1Dispatch) &&
+          hc_dim % 32 == 0 && rank % 32 == 0) {
+        auto q8_1_weight = [](const quant::QuantizedTensor& w, uint64_t cols,
+                              uint64_t rws) {
+          if (!w.valid() || w.dims().size() != 2 || w.dims()[0] != cols ||
+              w.dims()[1] != rws)
+            return false;
+          switch (w.type()) {
+            case quant::QuantType::Q3_K:
+            case quant::QuantType::Q4_K:
+            case quant::QuantType::Q5_K:
+            case quant::QuantType::Q6_K:
+            case quant::QuantType::Q5_0:
+            case quant::QuantType::Q8_0:
+            case quant::QuantType::Q4_0:
+            case quant::QuantType::IQ3_XXS:
+            case quant::QuantType::IQ3_S:
+            case quant::QuantType::IQ2_S:
+              return true;
+            default:
+              return false;  // IQ4_NL has no q8_1 gemv
+          }
+        };
+        if (q8_1_weight(down, hc_dim, rank) &&
+            q8_1_weight(up, rank, hc_dim) &&
+            (!inject || q8_1_weight(*inject_w, hc_dim, streams))) {
+          const uint64_t xq_bytes =
+              (hc_dim / 32) * sizeof(quant::cuda::BlockQ8_1);
+          const uint64_t lo_bytes = rank * sizeof(float);
+          const uint64_t loq_bytes =
+              (rank / 32) * sizeof(quant::cuda::BlockQ8_1);
+          const uint64_t gate_bytes = hc_dim * sizeof(float);
+          const uint64_t bsz[4] = {xq_bytes, lo_bytes, loq_bytes, gate_bytes};
+          const uint64_t bufs[4] = {device::acquire(xq_bytes),
+                                    device::acquire(lo_bytes),
+                                    device::acquire(loq_bytes),
+                                    device::acquire(gate_bytes)};
+          if (bufs[0] && bufs[1] && bufs[2] && bufs[3]) {
+            auto* xq = reinterpret_cast<quant::cuda::BlockQ8_1*>(dev_mut(bufs[0]));
+            auto* loq = reinterpret_cast<quant::cuda::BlockQ8_1*>(dev_mut(bufs[2]));
+            float* lo_p = dev_mut(bufs[1]);
+            float* gate_p = dev_mut(bufs[3]);
+            ok = quant::cuda::quantize_q8_1_dev(dev(in[0]), xq,
+                                                int(hc_dim / 32)) &&
+                 quant::cuda::gemv_q8_1_dev(down, xq, lo_p) &&
+                 (!inject || quant::cuda::gemv_q8_1_dev(
+                                 *inject_w, xq, dev_mut(extra_handle))) &&
+                 nn::cuda::hc_scale_silu_quant_dev(lo_p, alpha, loq,
+                                                   int(rank / 32)) &&
+                 quant::cuda::gemv_q8_1_dev(up, loq, gate_p) &&
+                 nn::cuda::hc_sigmoid_reduce_dev(dev(in[0]), gate_p, out,
+                                                 int(rows), int(dim),
+                                                 int(streams), alpha);
+            for (int i = 0; i < 4; ++i) device::release(bufs[i], bsz[i]);
+            break;
+          }
+          for (int i = 0; i < 4; ++i) device::release(bufs[i], bsz[i]);
+        }
+      }
+      // Scratch: the per-stream normalized input (only when this mixer still
+      // has to normalize), the low-rank projection and the gate logits.
+      const uint64_t xn_bytes = pre ? 0 : rows * hc_dim * sizeof(float);
       const uint64_t lo_bytes = rows * rank * sizeof(float);
       const uint64_t gate_bytes = rows * hc_dim * sizeof(float);
       const uint64_t bufs[3] = {device::acquire(xn_bytes),
                                 device::acquire(lo_bytes),
                                 device::acquire(gate_bytes)};
       const uint64_t bsz[3] = {xn_bytes, lo_bytes, gate_bytes};
-      if (!bufs[0] || !bufs[1] || !bufs[2]) {
+      if ((xn_bytes != 0 && !bufs[0]) || !bufs[1] || !bufs[2]) {
         for (int i = 0; i < 3; ++i) device::release(bufs[i], bsz[i]);
         ok = false;
         break;
       }
       const int rws = int(rows), hc = int(hc_dim), rk = int(rank);
-      const float alpha = 1.0f / float(streams);
-      float* xn_p = dev_mut(bufs[0]);
+      const float* xn_p = pre ? dev(in[0]) : dev_mut(bufs[0]);
       float* lo_p = dev_mut(bufs[1]);
       float* gate_p = dev_mut(bufs[2]);
-      ok = nn::cuda::hc_group_norm_dev(norm.first(hc_dim), dev(in[0]), eps,
-                                       xn_p, rws, int(streams), int(dim)) &&
+      ok = (pre || nn::cuda::hc_group_norm_dev(norm.first(hc_dim), dev(in[0]),
+                                               eps, dev_mut(bufs[0]), rws,
+                                               int(streams), int(dim))) &&
            quant::cuda::matmul_f32_dev(down, xn_p, lo_p, rws) &&
            nn::cuda::scale_dev(lo_p, alpha, lo_p, rws * rk) &&
            nn::cuda::silu_dev(lo_p, lo_p, rws * rk) &&
@@ -3757,8 +3837,11 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
     }
     case OpKind::HcCombine: {
       // The hyper-connection combine: each stream advances by the block output
-      // weighted by 2*sigmoid(inject_s / streams).
-      int64_t dim_i = 0, streams_i = 0;
+      // weighted by 2*sigmoid(inject_s / streams). A combine marked
+      // `norm_slot`/`norm_layer` (FuseHyperConnectionPass) also writes the
+      // per-stream RMSNorm of its output as its second result, using the norm
+      // weight of the mixer that consumes it.
+      int64_t dim_i = 0, streams_i = 0, norm_slot_i = 0, norm_layer_i = 0;
       if (!attr_i(*node, "dim", dim_i) ||
           !attr_i(*node, "streams", streams_i) || dim_i <= 0 ||
           streams_i <= 0 || in.size() < 3 || !in[0].on_device ||
@@ -3778,9 +3861,55 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         ok = false;
         break;
       }
-      ok = nn::cuda::hc_combine_dev(dev(in[0]), dev(in[1]), dev(in[2]), out,
-                                    int(rows), int(dim), int(streams),
-                                    1.0f / float(streams));
+      const float alpha = 1.0f / float(streams);
+      if (!attr_i(*node, "norm_slot", norm_slot_i)) {
+        ok = nn::cuda::hc_combine_dev(dev(in[0]), dev(in[1]), dev(in[2]), out,
+                                      int(rows), int(dim), int(streams),
+                                      alpha);
+        break;
+      }
+      if (node->outputs.size() < 2 ||
+          !attr_i(*node, "norm_layer", norm_layer_i)) {
+        ok = false;
+        break;
+      }
+      const auto* res_td = graph_.find_tensor(node->outputs[1]);
+      if (!res_td) {
+        ok = false;
+        break;
+      }
+      extra_bytes = res_td->dynamic_stride_bytes != 0
+                        ? res_td->dynamic_stride_bytes * segment_extent_ +
+                              res_td->dynamic_base_bytes
+                        : res_td->size_bytes;
+      extra_alloc = res_td->dynamic_stride_bytes != 0 ? res_td->size_bytes
+                                                      : extra_bytes;
+      if (extra_bytes < rows * hc_dim * sizeof(float)) {
+        ok = false;
+        break;
+      }
+      extra_handle = device::acquire(extra_alloc);
+      if (!extra_handle) {
+        ok = false;
+        break;
+      }
+      const std::span<const float> norm = fweight_at(
+          static_cast<model::WeightSlot>(norm_slot_i), norm_layer_i);
+      if (norm.size() < hc_dim) {
+        ok = false;
+        break;
+      }
+      if (dim * sizeof(float) <= 48 * 1024)
+        ok = nn::cuda::hc_combine_norm_dev(
+            norm.first(hc_dim), dev(in[0]), dev(in[1]), dev(in[2]), eps, out,
+            dev_mut(extra_handle), int(rows), int(dim), int(streams), alpha);
+      else
+        ok = nn::cuda::hc_combine_dev(dev(in[0]), dev(in[1]), dev(in[2]), out,
+                                      int(rows), int(dim), int(streams),
+                                      alpha) &&
+             nn::cuda::hc_group_norm_dev(norm.first(hc_dim), out, eps,
+                                         dev_mut(extra_handle), int(rows),
+                                         int(streams), int(dim));
       break;
     }
     case OpKind::PleLayer: {
