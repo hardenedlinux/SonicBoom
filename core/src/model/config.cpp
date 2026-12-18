@@ -72,7 +72,9 @@ LayerConfig Gemma4Config::layer_config(uint32_t layer) const {
 
 uint32_t Gemma4Config::n_layer_kv() const noexcept {
   if (shared_kv_layers >= block_count) return 0;
-  return block_count - shared_kv_layers;
+  // The MTP tower's blocks (n_layer_nextn, immediately after the trunk) own a
+  // full-attention KV layer each; they are never shared.
+  return block_count - shared_kv_layers + n_layer_nextn;
 }
 
 bool Gemma4Config::has_kv(uint32_t layer) const noexcept {

@@ -154,9 +154,10 @@ struct Gemma4Config {
 
   // The first `block_count - shared_kv_layers` layers own a K/V projection and
   // KV cache; the remaining `shared_kv_layers` layers reuse one (Gemma 4
-  // attention is "shared KV": layers 24..41 read layers 22/23's KV). Returns 0
-  // when the model declares no sharing (shared_kv_layers == 0), in which case
-  // every layer has its own KV.
+  // attention is "shared KV": layers 24..41 read layers 22/23's KV). The MTP
+  // tower's `n_layer_nextn` layers follow and each owns a full-attention KV
+  // layer. Returns 0 when the model declares no sharing (shared_kv_layers == 0),
+  // in which case every layer has its own KV.
   uint32_t n_layer_kv() const noexcept;
 
   // true if `layer` has its own K/V (a KV layer, not a shared layer).

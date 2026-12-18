@@ -299,7 +299,10 @@ std::vector<StateDims> state_dims_for_config(const model::Gemma4Config& mc,
                              mc.rms_epsilon};
   const bool has_indexer =
       mc.indexer_head_count > 0 && mc.indexer_key_length > 0;
-  for (uint32_t l = 0; l < mc.block_count; ++l) {
+  // The MTP tower's layers follow the trunk: full attention + QSA indexer, so
+  // each appends one QSA state slot after the trunk's states.
+  const uint32_t total_layers = mc.block_count + mc.n_layer_nextn;
+  for (uint32_t l = 0; l < total_layers; ++l) {
     if (l < mc.ple_layers.size() && mc.ple_layers[l] &&
         mc.ple_conv_kernel > 0 && mc.ple_ngram_size >= 2) {
       StateDims sd;

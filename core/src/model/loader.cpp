@@ -1301,13 +1301,14 @@ std::expected<Gemma4Config, std::string> load_qwen4exp_config(
     for (uint32_t i = 0; i < c.block_count; ++i)
       c.recurrent_layers[i] = (i + 1) % c.full_attention_interval != 0;
   }
+  const uint32_t total_layers = c.block_count + c.n_layer_nextn;
   if (compress) {
-    if (compress->size() < c.block_count)
+    if (compress->size() < total_layers)
       return invalid("qwen4exp.attention.compress_ratios (too short)");
-    for (uint32_t i = 0; i < c.block_count; ++i)
+    for (uint32_t i = 0; i < total_layers; ++i)
       c.compress_ratios.push_back(uint32_t((*compress)[i]));
   } else {
-    c.compress_ratios.resize(c.block_count, 0);
+    c.compress_ratios.resize(total_layers, 0);
   }
   if (!idx_heads || !idx_key_len || !idx_top_k)
     return invalid("qwen4exp.attention.indexer.*");
