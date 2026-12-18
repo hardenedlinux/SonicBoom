@@ -1600,6 +1600,301 @@ __global__ void dequant_iq2_s_f16(const uint8_t* __restrict__ w,
   out[idx] = __float2half_rn(dequant_iq2_s_value(w + b * 82, int(idx & 255)));
 }
 
+// ---------------------------------------------------------------------------
+// Fused IQ prefill MMQ: dequantize one 256-value IQ super-block per row into
+// shared fp16 and run fp16 tensor-core mma.m16n8k16 (fp32 accumulate).
+//
+// The cuBLAS fallback for IQ types materializes the whole dequantized fp16
+// tensor in global memory once per matmul and then streams it into the GEMM;
+// at Qwen4's expert shapes (32-token groups, 512-wide FF) dequant + fp16 GEMM
+// dominated pp512. Here a block owns a [32 rows x 32 tokens] output tile and
+// walks K in 256-value super-blocks:
+//   * weights: each thread dequantizes the 32 values of one (row, ib32=0..7)
+//     slice, hoisting the block scale/grid/sign bytes (same arithmetic as
+//     dequant_iq*_value, stored as fp16 exactly like dequant_iq*_f16);
+//   * activations: each thread converts 32 f32 values of one token to fp16;
+//   * 8 warps = 2 m16 tiles x 4 n8 tiles run 16 mma per warp per K block.
+// Shared layout [32][264] halves (264 = 256 + 8 pad) is bank-conflict-free for
+// the fragment loads (bank = 4*g + t covers 0..31).
+constexpr int kIqMmaPad = 264;  // 256 + 8 halves; 132 words => 4*g+t banks
+
+__device__ __forceinline__ uint32_t iq_pack_half2(float a, float b) {
+  __half2 h = __floats2half2_rn(a, b);
+  return *reinterpret_cast<uint32_t*>(&h);
+}
+
+// Dequantize the 32 values l = ib32*32 .. ib32*32+31 of one block into 16
+// packed half2 words, in element order. Same arithmetic as dequant_iq*_value.
+__device__ inline void iq_dequant32_iq2_s(const uint8_t* blk, int ib32,
+                                          uint32_t* out) {
+  const float d = half_to_float(ld_u16(blk));
+  const uint8_t* qs = blk + 2;
+  const uint8_t* qh = blk + 66;
+  const uint8_t* scales = blk + 74;
+  const uint8_t sc = scales[ib32];
+  const int qhv = qh[ib32];
+#pragma unroll
+  for (int l4 = 0; l4 < 4; ++l4) {
+    const float db = (l4 < 2) ? d * (0.5f + float(sc & 0x0F)) * 0.25f
+                              : d * (0.5f + float(sc >> 4)) * 0.25f;
+    const uint8_t qb = qs[4 * ib32 + l4];
+    const uint64_t g =
+        ggml_derived::iq2s_grid[qb | ((qhv << (8 - 2 * l4)) & 0x300)];
+    const uint8_t sb = qs[32 + 4 * ib32 + l4];
+#pragma unroll
+    for (int e2 = 0; e2 < 4; ++e2) {
+      const int e = 2 * e2;
+      const float gv0 = float((g >> (8 * e)) & 0xffull);
+      const float gv1 = float((g >> (8 * (e + 1))) & 0xffull);
+      const float v0 = db * gv0 *
+                       ((sb & ggml_derived::kmask_iq2xs[e]) ? -1.f : 1.f);
+      const float v1 = db * gv1 *
+                       ((sb & ggml_derived::kmask_iq2xs[e + 1]) ? -1.f : 1.f);
+      out[l4 * 4 + e2] = iq_pack_half2(v0, v1);
+    }
+  }
+}
+
+__device__ inline void iq_dequant32_iq3_xxs(const uint8_t* blk, int ib32,
+                                            uint32_t* out) {
+  const float d = half_to_float(ld_u16(blk));
+  const uint8_t* qs = blk + 2;
+  const uint8_t* sas = qs + 64;
+  const uint32_t aux32 = ld_u32(sas + 4 * ib32);
+  const float db = d * (0.5f + float(aux32 >> 28)) * 0.5f;
+#pragma unroll
+  for (int l4 = 0; l4 < 4; ++l4) {
+    const uint8_t signs = ggml_derived::ksigns_iq2xs[(aux32 >> (7 * l4)) & 127];
+    const uint32_t g0 =
+        ggml_derived::iq3xxs_grid[qs[8 * ib32 + 2 * l4]];
+    const uint32_t g1 =
+        ggml_derived::iq3xxs_grid[qs[8 * ib32 + 2 * l4 + 1]];
+#pragma unroll
+    for (int e2 = 0; e2 < 4; ++e2) {
+      const int e = 2 * e2;
+      const uint32_t gvbits = (e < 4) ? g0 : g1;
+      const int sh = 8 * (e & 3);
+      const float gv0 = float((gvbits >> sh) & 0xffu);
+      const float gv1 = float((gvbits >> (sh + 8)) & 0xffu);
+      const float v0 = db * gv0 *
+                       ((signs & ggml_derived::kmask_iq2xs[e]) ? -1.f : 1.f);
+      const float v1 = db * gv1 *
+                       ((signs & ggml_derived::kmask_iq2xs[e + 1]) ? -1.f : 1.f);
+      out[l4 * 4 + e2] = iq_pack_half2(v0, v1);
+    }
+  }
+}
+
+__device__ inline void iq_dequant32_iq3_s(const uint8_t* blk, int ib32,
+                                          uint32_t* out) {
+  const float d = half_to_float(ld_u16(blk));
+  const uint8_t* qs = blk + 2;
+  const uint8_t* qh = blk + 66;
+  const uint8_t* signs = blk + 74;
+  const uint8_t* scales = blk + 106;
+  const int c = ib32 >> 1;
+  const int h = ib32 & 1;
+  const float db = (h == 0) ? d * float(1 + 2 * (scales[c] & 0x0F))
+                            : d * float(1 + 2 * (scales[c] >> 4));
+  const uint8_t qhv = qh[2 * c + h];
+#pragma unroll
+  for (int l4 = 0; l4 < 4; ++l4) {
+    const uint8_t sb = signs[8 * c + 4 * h + l4];
+    const int base = 16 * c + 8 * h + 2 * l4;
+    const uint32_t g0 = ggml_derived::iq3s_grid
+        [qs[base] | ((qhv << (8 - 2 * l4)) & 256)];
+    const uint32_t g1 = ggml_derived::iq3s_grid
+        [qs[base + 1] | ((qhv << (7 - 2 * l4)) & 256)];
+#pragma unroll
+    for (int e2 = 0; e2 < 4; ++e2) {
+      const int e = 2 * e2;
+      const uint32_t gvbits = (e < 4) ? g0 : g1;
+      const int sh = 8 * (e & 3);
+      const float gv0 = float((gvbits >> sh) & 0xffu);
+      const float gv1 = float((gvbits >> (sh + 8)) & 0xffu);
+      const float v0 = db * gv0 *
+                       ((sb & ggml_derived::kmask_iq2xs[e]) ? -1.f : 1.f);
+      const float v1 = db * gv1 *
+                       ((sb & ggml_derived::kmask_iq2xs[e + 1]) ? -1.f : 1.f);
+      out[l4 * 4 + e2] = iq_pack_half2(v0, v1);
+    }
+  }
+}
+
+__device__ __forceinline__ void iq_mma_m16n8k16(float c[4], const uint32_t a[4],
+                                                const uint32_t b[2]) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// QT: 0 = iq2_s (82 B), 1 = iq3_xxs (98 B), 2 = iq3_s (110 B).
+template <int QT>
+__global__ void __launch_bounds__(256) mul_mat_iq_mma_kernel(
+    const uint8_t* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ y, int rows, int cols, int n) {
+  constexpr int kBlk = (QT == 0) ? 82 : (QT == 1 ? 98 : 110);
+  __shared__ __align__(16) __half sw[32 * kIqMmaPad];
+  __shared__ __align__(16) __half sa[32 * kIqMmaPad];
+
+  const int tid = threadIdx.x;
+  const int row_l = tid >> 3;   // 0..31: weight row / token row
+  const int seg = tid & 7;      // 0..7: ib32 (32 values) within the 256 block
+  const int row = blockIdx.x * 32 + row_l;
+  const int kb_n = blockIdx.y;
+  const int n0 = kb_n * 32;
+  const int nt = (n - n0 < 32) ? (n - n0) : 32;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int m_tile = warp >> 2;  // 0..1 -> 16 rows
+  const int n_tile = warp & 3;   // 0..3 -> 8 tokens
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int blocks_per_row = cols >> 8;
+  const bool row_ok = row < rows;
+  const bool tok_ok = (n0 + row_l) < n;
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const bool warp_active = (n_tile * 8) < nt;
+
+  for (int kb = 0; kb < blocks_per_row; ++kb) {
+    // --- dequantize this block's weight super-blocks into shared fp16 -------
+    uint32_t wpack[16];
+    if (row_ok) {
+      const uint8_t* blk =
+          w + ((size_t)row * blocks_per_row + kb) * kBlk;
+      if (QT == 0)
+        iq_dequant32_iq2_s(blk, seg, wpack);
+      else if (QT == 1)
+        iq_dequant32_iq3_xxs(blk, seg, wpack);
+      else
+        iq_dequant32_iq3_s(blk, seg, wpack);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 16; ++i) wpack[i] = 0u;
+    }
+    uint2* wdst = reinterpret_cast<uint2*>(sw + row_l * kIqMmaPad + seg * 32);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      wdst[i] = make_uint2(wpack[2 * i], wpack[2 * i + 1]);
+
+    // --- convert this block's activation slice to fp16 in shared -----------
+    uint32_t apack[16];
+    if (tok_ok) {
+      const float4* src = reinterpret_cast<const float4*>(
+          x + (size_t)(n0 + row_l) * cols + kb * 256 + seg * 32);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float4 v = src[i];
+        apack[2 * i] = iq_pack_half2(v.x, v.y);
+        apack[2 * i + 1] = iq_pack_half2(v.z, v.w);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 16; ++i) apack[i] = 0u;
+    }
+    uint2* adst = reinterpret_cast<uint2*>(sa + row_l * kIqMmaPad + seg * 32);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      adst[i] = make_uint2(apack[2 * i], apack[2 * i + 1]);
+
+    __syncthreads();
+
+    if (warp_active) {
+      const int arow0 = m_tile * 16 + g;
+      const int arow1 = arow0 + 8;
+      const int brow = n_tile * 8 + g;
+      const __half* wp0 = sw + arow0 * kIqMmaPad;
+      const __half* wp1 = sw + arow1 * kIqMmaPad;
+      const __half* bp = sa + brow * kIqMmaPad;
+#pragma unroll
+      for (int k = 0; k < 256; k += 16) {
+        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(
+            wp0 + k + 2 * t);
+        const uint32_t a1 = *reinterpret_cast<const uint32_t*>(
+            wp1 + k + 2 * t);
+        const uint32_t a2 = *reinterpret_cast<const uint32_t*>(
+            wp0 + k + 2 * t + 8);
+        const uint32_t a3 = *reinterpret_cast<const uint32_t*>(
+            wp1 + k + 2 * t + 8);
+        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(
+            bp + k + 2 * t);
+        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(
+            bp + k + 2 * t + 8);
+        const uint32_t a[4] = {a0, a1, a2, a3};
+        const uint32_t b[2] = {b0, b1};
+        iq_mma_m16n8k16(acc, a, b);
+      }
+    }
+    __syncthreads();
+  }
+
+  if (warp_active) {
+    const int r0 = blockIdx.x * 32 + m_tile * 16 + g;
+    const int r1 = r0 + 8;
+    const int c0 = n0 + n_tile * 8 + 2 * t;
+    const int c1 = c0 + 1;
+    if (r0 < rows) {
+      if (c0 < n) y[(size_t)c0 * rows + r0] = acc[0];
+      if (c1 < n) y[(size_t)c1 * rows + r0] = acc[1];
+    }
+    if (r1 < rows) {
+      if (c0 < n) y[(size_t)c0 * rows + r1] = acc[2];
+      if (c1 < n) y[(size_t)c1 * rows + r1] = acc[3];
+    }
+  }
+}
+
+bool iq_mma_enabled() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("SONICBOOM_IQ_MMA");
+    return e == nullptr || std::string_view(e) != "0";
+  }();
+  return enabled;
+}
+
+bool matmul_iq_mma_weight_dev(const QuantizedTensor& W, const void* d_w,
+                              const float* X, float* Y, int n) {
+  const uint64_t cols = W.dims()[0];
+  const uint64_t rows = W.dims()[1];
+  if (!d_w || !X || !Y || n <= 0 || rows == 0 || cols < 256 || cols % 256 != 0)
+    return false;
+  if (rows > INT32_MAX || cols > INT32_MAX) return false;
+  const dim3 grid(unsigned((rows + 31) / 32), unsigned((n + 31) / 32));
+  const uint8_t* wp = static_cast<const uint8_t*>(d_w);
+  const int ri = int(rows), ci = int(cols);
+  switch (W.type()) {
+    case QuantType::IQ2_S:
+      BOOM_NOTE_LAUNCH_TP("mul_mat_iq_mma_kernel", "iq2_s", grid, 256, 0,
+                          cur_stream());
+      mul_mat_iq_mma_kernel<0><<<grid, 256, 0, cur_stream()>>>(wp, X, Y, ri, ci,
+                                                              n);
+      break;
+    case QuantType::IQ3_XXS:
+      BOOM_NOTE_LAUNCH_TP("mul_mat_iq_mma_kernel", "iq3_xxs", grid, 256, 0,
+                          cur_stream());
+      mul_mat_iq_mma_kernel<1><<<grid, 256, 0, cur_stream()>>>(wp, X, Y, ri, ci,
+                                                              n);
+      break;
+    case QuantType::IQ3_S:
+      BOOM_NOTE_LAUNCH_TP("mul_mat_iq_mma_kernel", "iq3_s", grid, 256, 0,
+                          cur_stream());
+      mul_mat_iq_mma_kernel<2><<<grid, 256, 0, cur_stream()>>>(wp, X, Y, ri, ci,
+                                                              n);
+      break;
+    default:
+      return false;
+  }
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool is_iq_mma_type(QuantType t) {
+  return t == QuantType::IQ2_S || t == QuantType::IQ3_XXS ||
+         t == QuantType::IQ3_S;
+}
+
 // f32 -> fp16 (round-to-nearest), elementwise, for the activation operand.
 __global__ void cast_f32_f16(const float* __restrict__ x, __half* __restrict__ y,
                              int64_t n) {
@@ -6291,9 +6586,16 @@ bool matmul_f32_weight_dev(const QuantizedTensor& W, const void* d_w,
   // per-column invariant, so a position computes the same whether its segment
   // is long or short (prefix-reuse identity). Only when q8_1 is active — the
   // fp32 fallback is the CPU-matching differential path and must stay fp32.
-  if (!identity && q8_1_enabled() && cublas_enabled() && n >= mmq_min_n())
+  if (!identity && q8_1_enabled() && cublas_enabled() && n >= mmq_min_n()) {
+    // IQ types have no int8 MMQ kernel; run the fused fp16 tensor-core
+    // dequant+MMA tile instead of materializing the fp16 weight in global
+    // memory for cuBLAS. SONICBOOM_IQ_MMA=0 restores the cuBLAS path.
+    if (iq_mma_enabled() && is_iq_mma_type(W.type()) &&
+        matmul_iq_mma_weight_dev(W, d_w, X, Y, n))
+      return true;
     return matmul_f16_cublas_weight_dev(W, d_w, X, Y, n,
                                         /*force_blocked=*/true);
+  }
 
   const uint8_t* wp = static_cast<const uint8_t*>(d_w);
   const int ic = int(cols), ir = int(rows);
