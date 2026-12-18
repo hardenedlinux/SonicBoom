@@ -294,7 +294,7 @@ std::expected<ResourceSnapshot, PlannerError> CpuResourceProvider::snapshot(
       // Qwen4 hyper-connections, per-layer token embedding and indexer
       // attention run the SonicBoom-owned CPU kernels.
       OpKind::HcInit, OpKind::HcMix, OpKind::HcCombine, OpKind::PleLayer,
-      OpKind::QsaAttention,
+      OpKind::QsaAttention, OpKind::MtpPrelude, OpKind::MtpCapture,
       // Style steering's residual add (nn::add_bias broadcasting the session's
       // vector). Only a graph built for a steering session carries the node.
       OpKind::Steer,
@@ -394,7 +394,7 @@ std::expected<ResourceSnapshot, PlannerError> CpuResourceProvider::snapshot(
         // Qwen4 hyper-connections, per-layer token embedding and indexer
         // attention run the SonicBoom-owned CUDA kernels.
         OpKind::HcInit, OpKind::HcMix, OpKind::HcCombine, OpKind::PleLayer,
-        OpKind::QsaAttention,
+        OpKind::QsaAttention, OpKind::MtpPrelude, OpKind::MtpCapture,
         // Style steering's residual add: add_bias_dev over the backend's
         // persistent steering slot (the vector is staged there, so the add
         // never moves a host buffer per step).

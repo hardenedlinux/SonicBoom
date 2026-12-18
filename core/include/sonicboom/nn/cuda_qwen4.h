@@ -89,6 +89,16 @@ bool hc_sigmoid_reduce_dev(const float* x, const float* gate, float* y,
 bool hc_scale_silu_quant_dev(const float* x, float alpha, void* yq,
                              int nblocks);
 
+// --- MTP tower --------------------------------------------------------------
+
+// Interleave the normalized embedding and hidden rows for the MTP entry
+// projection: for row r and stream s, `xcat[(r*streams + s)*2*dim + i]` is
+// `e_norm[r*dim + i]` for i < dim and `h_norm[(r*streams + s)*dim + (i-dim)]`
+// for i >= dim. `e_norm` is [rows, dim], `h_norm` is [rows, streams*dim],
+// `xcat` is [rows, streams, 2*dim]. A pure copy (no arithmetic).
+bool mtp_concat_dev(const float* e_norm, const float* h_norm, float* xcat,
+                    int rows, int dim, int streams);
+
 // --- PLE (per-layer token embedding block) ----------------------------------
 
 // Per (row, stream): the normalized key and query dot product, the signed-magnitude

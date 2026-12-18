@@ -115,6 +115,8 @@ inline BackendTag route_op(OpKind op) noexcept {
     case OpKind::HcCombine:
     case OpKind::PleLayer:
     case OpKind::QsaAttention:
+    case OpKind::MtpPrelude:
+    case OpKind::MtpCapture:
     case OpKind::RmsNormBwd:
     case OpKind::RopeBwd:
     case OpKind::SiluMulBwd:

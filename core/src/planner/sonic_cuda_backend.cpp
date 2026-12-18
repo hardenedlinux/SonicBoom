@@ -990,6 +990,9 @@ std::unique_ptr<hal::StepProgram> SonicCudaBackend::record_step(
   capture_res_.sample_cands = sample_cands_.id;
   capture_res_.steer = steer_buf_.id;
   capture_res_.steer_n = steer_n_;
+  capture_res_.mtp_pending = mtp_hidden_ ? mtp_hidden_->pending_buf().id : 0;
+  capture_res_.mtp_hin = mtp_hidden_ ? mtp_hidden_->hin_buf().id : 0;
+  capture_res_.mtp_hcap = mtp_hidden_ ? mtp_hidden_->hcap_buf().id : 0;
   capture_res_.scratch_epoch = sonicboom::cuda::scratch_epoch();
   return prog;
 }
@@ -1008,6 +1011,10 @@ bool SonicCudaBackend::capture_resources_ok(
       c.sample_window != sample_window_.id ||
       c.sample_cands != sample_cands_.id || c.steer != steer_buf_.id ||
       c.steer_n != steer_n_)
+    return false;
+  if (c.mtp_pending != (mtp_hidden_ ? mtp_hidden_->pending_buf().id : 0) ||
+      c.mtp_hin != (mtp_hidden_ ? mtp_hidden_->hin_buf().id : 0) ||
+      c.mtp_hcap != (mtp_hidden_ ? mtp_hidden_->hcap_buf().id : 0))
     return false;
   // The two .cu files' file-static scratch: unchanged epoch is confirmed
   // identity; a change is acceptable only when the old allocation was retained
@@ -1130,14 +1137,28 @@ void SonicCudaBackend::ensure_states() {
   // state slot, in the order the blocks appear (the same numbering the CPU
   // backend's StateSet uses). A model with no stateful block gets an empty
   // set, so a graph with no state op never allocates anything.
-  if (states_ || !model_) return;
-  states_ = std::make_shared<StateSetDev>(
-      state_dims_for_config(model_->config, n_ctx_));
+  if (!model_) return;
+  if (!states_)
+    states_ = std::make_shared<StateSetDev>(
+        state_dims_for_config(model_->config, n_ctx_));
+  // The MTP tower's hidden buffers: sized for the widest verify row set and
+  // the prefill segment extent, and allocated once with the state set so a
+  // captured step can bake their addresses.
+  if (mtp_hidden_) return;
+  const auto& mc = model_->config;
+  if (mc.n_layer_nextn > 0 && mc.hc_mult > 1) {
+    const uint64_t hc_dim = uint64_t(mc.hc_mult) * mc.embedding_length;
+    const uint64_t cap = std::max<uint64_t>(
+        uint64_t(kMaxVerifyRows), spec_.chunk != 0 ? spec_.chunk : 1);
+    auto hidden = std::make_shared<MtpHiddenDev>(hc_dim, cap);
+    if (hidden->valid()) mtp_hidden_ = std::move(hidden);
+  }
 }
 
 void SonicCudaBackend::share_caches(const SonicCudaBackend& other) {
   caches_ = other.caches_;
   states_ = other.states_;
+  mtp_hidden_ = other.mtp_hidden_;
   cache_id_ = other.cache_id_;
 }
 
@@ -1151,6 +1172,8 @@ void SonicCudaBackend::share_caches(const KvCacheSession& session) {
   // that ownership.
   if (session.states)
     states_ = std::static_pointer_cast<StateSetDev>(session.states);
+  if (session.mtp_hidden)
+    mtp_hidden_ = std::static_pointer_cast<MtpHiddenDev>(session.mtp_hidden);
 }
 
 void SonicCudaBackend::publish_cache(KvCacheSession& session) const {
@@ -1159,6 +1182,7 @@ void SonicCudaBackend::publish_cache(KvCacheSession& session) const {
   if (session.cache_id == 0) session.cache_id = cache_id_;
   session.n_ctx = n_ctx_;
   if (states_) session.states = states_;
+  if (mtp_hidden_) session.mtp_hidden = mtp_hidden_;
 }
 
 bool SonicCudaBackend::read_cache_row(const KvCacheDev& cache, bool is_k,
@@ -4358,6 +4382,116 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         const auto cr = qs.commit(uint32_t(layer), start, rows);
         if (!cr) return std::unexpected(fail(cr.error()));
       }
+      break;
+    }
+    case OpKind::MtpPrelude: {
+      // The MTP tower's entry projection (round 36): normalize the token
+      // embedding and every hidden stream (the resident `hin` buffer), then
+      // concatenate [e_norm; h_norm_s] per row and stream and project with
+      // eh_proj into stream-major residual rows. The input is the embedding
+      // [rows, dim]; the result is [rows, streams*dim].
+      int64_t dim_i = 0, streams_i = 0, slot_eh_i = 0, slot_en_i = 0,
+              slot_hn_i = 0;
+      double eps_d = eps;
+      attr_f(*node, "eps", eps_d);
+      if (!attr_i(*node, "dim", dim_i) || !attr_i(*node, "streams", streams_i) ||
+          !attr_i(*node, "slot_enorm", slot_en_i) ||
+          !attr_i(*node, "slot_hnorm", slot_hn_i) ||
+          !attr_i(*node, "slot_eh_proj", slot_eh_i) || dim_i <= 0 ||
+          streams_i <= 0 || !mtp_hidden_ || !mtp_hidden_->valid() ||
+          in.empty() || !in[0].on_device ||
+          mtp_hidden_->hc_dim() != uint64_t(dim_i) * uint64_t(streams_i)) {
+        ok = false;
+        break;
+      }
+      const uint64_t dim = uint64_t(dim_i), streams = uint64_t(streams_i);
+      const uint64_t hc_dim = dim * streams;
+      const uint64_t emb_bytes = in[0].device.size_bytes;
+      if (emb_bytes == 0 || emb_bytes % (dim * sizeof(float)) != 0) {
+        ok = false;
+        break;
+      }
+      const uint64_t rows = emb_bytes / (dim * sizeof(float));
+      if (rows == 0 || rows > mtp_hidden_->capacity() ||
+          uint64_t(out_n) != rows * hc_dim) {
+        ok = false;
+        break;
+      }
+      const std::span<const float> enorm =
+          fweight(static_cast<model::WeightSlot>(slot_en_i));
+      const std::span<const float> hnorm =
+          fweight(static_cast<model::WeightSlot>(slot_hn_i));
+      const quant::QuantizedTensor& eh =
+          qweight(static_cast<model::WeightSlot>(slot_eh_i));
+      if (enorm.size() < dim || hnorm.size() < hc_dim || !eh.valid()) {
+        ok = false;
+        break;
+      }
+      const uint64_t en_bytes = rows * dim * sizeof(float);
+      const uint64_t hn_bytes = rows * hc_dim * sizeof(float);
+      const uint64_t cat_bytes = rows * streams * 2 * dim * sizeof(float);
+      const uint64_t bufs[3] = {device::acquire(en_bytes),
+                                device::acquire(hn_bytes),
+                                device::acquire(cat_bytes)};
+      const uint64_t bsz[3] = {en_bytes, hn_bytes, cat_bytes};
+      bool alloc_ok = true;
+      for (int i = 0; i < 3; ++i)
+        if (bufs[i] == 0) alloc_ok = false;
+      if (!alloc_ok) {
+        for (int i = 0; i < 3; ++i)
+          if (bufs[i]) device::release(bufs[i], bsz[i]);
+        ok = false;
+        break;
+      }
+      ok = nn::cuda::rms_norm_dev(enorm.first(dim), dev(in[0]), float(eps_d),
+                                  dev_mut(bufs[0]), int(dim), nullptr,
+                                  int(rows)) &&
+           nn::cuda::hc_group_norm_dev(
+               hnorm.first(hc_dim), dev_mut(mtp_hidden_->hin_buf().id),
+               float(eps_d), dev_mut(bufs[1]), int(rows), int(streams),
+               int(dim)) &&
+           nn::cuda::mtp_concat_dev(dev_mut(bufs[0]), dev_mut(bufs[1]),
+                                    dev_mut(bufs[2]), int(rows), int(dim),
+                                    int(streams));
+      if (ok) {
+        const int n = int(rows * streams);
+        if (!quant::cuda::matvec_f32_rows_dev(eh, dev_mut(bufs[2]), out, n)) {
+          ok = true;
+          for (int r = 0; r < n && ok; ++r)
+            ok = quant::cuda::matvec_f32_dev(
+                eh, dev_mut(bufs[2]) + uint64_t(r) * 2 * dim,
+                out + uint64_t(r) * dim);
+        }
+      }
+      for (int i = 0; i < 3; ++i) device::release(bufs[i], bsz[i]);
+      break;
+    }
+    case OpKind::MtpCapture: {
+      // Side-effect-only: copy the trunk / draft residual rows into the MTP
+      // hidden buffers (dest 0: hcap, dest 1: hin), stream-major as given.
+      int64_t dest = 0;
+      if (!attr_i(*node, "dest", dest) || !mtp_hidden_ ||
+          !mtp_hidden_->valid() || in.empty() || !in[0].on_device ||
+          (dest != 0 && dest != 1)) {
+        ok = false;
+        break;
+      }
+      const uint64_t hc_dim = mtp_hidden_->hc_dim();
+      const uint64_t bytes = in[0].device.size_bytes;
+      if (bytes == 0 || bytes % (hc_dim * sizeof(float)) != 0) {
+        ok = false;
+        break;
+      }
+      const uint64_t rows = bytes / (hc_dim * sizeof(float));
+      if (rows > mtp_hidden_->capacity()) {
+        ok = false;
+        break;
+      }
+      const auto cr =
+          dest == 0
+              ? mtp_hidden_->copy_device_to_hcap(0, dev(in[0]), rows)
+              : mtp_hidden_->copy_device_to_hin(0, dev(in[0]), rows);
+      if (!cr) ok = false;
       break;
     }
     default:

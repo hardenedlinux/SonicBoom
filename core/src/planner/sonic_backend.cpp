@@ -124,6 +124,7 @@ void SonicBackend::bind_segment_extent(uint64_t extent) {
 void SonicBackend::share_caches(const SonicBackend& other) {
   caches_ = other.caches_;
   states_ = other.states_;
+  mtp_hidden_ = other.mtp_hidden_;
 }
 
 void SonicBackend::ensure_caches(uint64_t n_ctx) {
@@ -148,6 +149,14 @@ void SonicBackend::ensure_caches(uint64_t n_ctx) {
   // with no stateful block gets an empty set.
   states_ = std::make_shared<StateSet>(
       state_dims_for_config(model_.config, n_ctx));
+  // The MTP tower's hidden buffers, when the model has one.
+  mtp_hidden_.reset();
+  if (model_.config.n_layer_nextn > 0 && model_.config.hc_mult > 1) {
+    mtp_hidden_ = std::make_shared<MtpHiddenHost>();
+    mtp_hidden_->hc_dim =
+        uint64_t(model_.config.hc_mult) * model_.config.embedding_length;
+    mtp_hidden_->pending.assign(size_t(mtp_hidden_->hc_dim), 0.0f);
+  }
 }
 
 std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
@@ -1379,6 +1388,99 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
       if (!ok) break;
       const auto cr = qs.commit(uint32_t(layer), start, rows);
       if (!cr) return std::unexpected(fail(cr.error()));
+      break;
+    }
+    case OpKind::MtpPrelude: {
+      // The MTP tower's entry projection: normalise the token embedding and
+      // every hidden stream, concatenate [e_norm; h_norm_s] per (row, stream)
+      // and project with eh_proj ([2*width -> width]) into stream-major
+      // residual rows.
+      int64_t dim_i = 0, streams_i = 0, slot_eh_i = 0, slot_en_i = 0,
+              slot_hn_i = 0;
+      double eps_d = eps;
+      attr_f(*node, "eps", eps_d);
+      if (!attr_i(*node, "dim", dim_i) || !attr_i(*node, "streams", streams_i) ||
+          !attr_i(*node, "slot_enorm", slot_en_i) ||
+          !attr_i(*node, "slot_hnorm", slot_hn_i) ||
+          !attr_i(*node, "slot_eh_proj", slot_eh_i) || dim_i <= 0 ||
+          streams_i <= 0 || !mtp_hidden_ || mtp_hidden_->hc_dim == 0 ||
+          inputs.empty()) {
+        ok = false;
+        break;
+      }
+      const uint64_t dim = uint64_t(dim_i), streams = uint64_t(streams_i);
+      if (mtp_hidden_->hc_dim != dim * streams) {
+        ok = false;
+        break;
+      }
+      const std::span<const float> emb = f32(inputs[0]);
+      std::span<float> o = f32_mut(out);
+      if (emb.empty() || emb.size() % dim != 0) {
+        ok = false;
+        break;
+      }
+      const uint64_t rows = emb.size() / dim;
+      if (o.size() != rows * streams * dim) {
+        ok = false;
+        break;
+      }
+      mtp_hidden_->ensure_rows(rows);
+      const std::span<const float> enorm =
+          fweight(static_cast<model::WeightSlot>(slot_en_i));
+      const std::span<const float> hnorm =
+          fweight(static_cast<model::WeightSlot>(slot_hn_i));
+      const quant::QuantizedTensor& eh =
+          qweight(static_cast<model::WeightSlot>(slot_eh_i));
+      if (enorm.size() < dim || hnorm.size() < streams * dim) {
+        ok = false;
+        break;
+      }
+      const float eps_f = float(eps_d);
+      std::vector<float> en(dim), hn(dim), cat(2 * dim), y(dim);
+      for (uint64_t r = 0; r < rows && ok; ++r) {
+        if (!nn::rms_norm({emb.data() + r * dim, dim}, enorm.first(dim),
+                          eps_f, en)) {
+          ok = false;
+          break;
+        }
+        for (uint64_t s = 0; s < streams; ++s) {
+          const float* hs =
+              mtp_hidden_->hin.data() + (r * streams + s) * dim;
+          if (!nn::rms_norm({hs, dim}, hnorm.subspan(s * dim, dim), eps_f,
+                            hn)) {
+            ok = false;
+            break;
+          }
+          std::copy_n(en.begin(), dim, cat.begin());
+          std::copy_n(hn.begin(), dim, cat.begin() + dim);
+          if (!quant::matvec(eh, cat, y, quant::MatmulBackend::CpuQ8K)) {
+            ok = false;
+            break;
+          }
+          std::copy_n(y.begin(), dim, o.begin() + (r * streams + s) * dim);
+        }
+      }
+      break;
+    }
+    case OpKind::MtpCapture: {
+      // Side-effect-only: copy the trunk / draft residual rows into the MTP
+      // hidden buffers (dest 0: hcap, dest 1: hin), stream-major as given.
+      int64_t dest = 0;
+      if (!attr_i(*node, "dest", dest) || !mtp_hidden_ ||
+          mtp_hidden_->hc_dim == 0 || inputs.empty()) {
+        ok = false;
+        break;
+      }
+      const uint64_t hc_dim = mtp_hidden_->hc_dim;
+      const std::span<const float> x = f32(inputs[0]);
+      if (x.empty() || x.size() % hc_dim != 0 || (dest != 0 && dest != 1)) {
+        ok = false;
+        break;
+      }
+      const uint64_t rows = x.size() / hc_dim;
+      mtp_hidden_->ensure_rows(rows);
+      std::vector<float>& dst = dest == 0 ? mtp_hidden_->hcap : mtp_hidden_->hin;
+      std::copy_n(x.begin(), rows * hc_dim, dst.begin());
       break;
     }
     default:

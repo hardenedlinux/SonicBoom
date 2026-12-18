@@ -344,6 +344,11 @@ public:
     return states_;
   }
 
+  // The MTP tower's device hidden buffers (null for a model without one).
+  const std::shared_ptr<MtpHiddenDev>& mtp_hidden() const noexcept {
+    return mtp_hidden_;
+  }
+
   // The identity of the cache set this backend is bound to (see
   // KvCacheSession::cache_id). Runtime registries and capture checks compare
   // this value, never the caches pointer.
@@ -371,6 +376,9 @@ public:
     uint64_t sample_cands = 0;
     uint64_t steer = 0;        // 0 when no vector was staged at capture time
     uint64_t steer_n = 0;
+    uint64_t mtp_pending = 0;  // 0 when the model has no MTP tower
+    uint64_t mtp_hin = 0;
+    uint64_t mtp_hcap = 0;
     uint64_t scratch_epoch = 0;
   };
   const CaptureResources& capture_resources() const noexcept {
@@ -424,6 +432,9 @@ private:
   // GdnScan node's `state` attribute numbers them; null until bind_model(), and
   // shared with the session's other backends alongside caches_.
   std::shared_ptr<StateSetDev> states_;
+  // The MTP tower's hidden buffers, allocated with the state set and shared
+  // with the session alongside it; null for a model without an MTP tower.
+  std::shared_ptr<MtpHiddenDev> mtp_hidden_;
   uint64_t cache_id_ = 0;           // identity of caches_ (KvCacheSession::cache_id)
   CaptureResources capture_res_;    // set by record_step() on a successful capture
   hal::Buffer token_buf_;           // persistent device buffer: current token id (float)

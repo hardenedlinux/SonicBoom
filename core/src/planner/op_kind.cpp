@@ -211,6 +211,10 @@ std::optional<OpKind> op_kind_from_name(std::string_view name) noexcept {
     return OpKind::PleLayer;
   if (name == "qsa_attention")
     return OpKind::QsaAttention;
+  if (name == "mtp_prelude")
+    return OpKind::MtpPrelude;
+  if (name == "mtp_capture")
+    return OpKind::MtpCapture;
   return std::nullopt;
 }
 
@@ -313,6 +317,8 @@ const char* op_kind_name(OpKind k) noexcept {
     case OpKind::HcCombine: return "hc_combine";
     case OpKind::PleLayer: return "ple_layer";
     case OpKind::QsaAttention: return "qsa_attention";
+    case OpKind::MtpPrelude: return "mtp_prelude";
+    case OpKind::MtpCapture: return "mtp_capture";
   }
   return "?";
 }

@@ -264,6 +264,25 @@ __global__ void hc_scale_silu_quant_kernel(
   yq[ib].qs[lane] = (d == 0.0f) ? int8_t(0) : int8_t(roundf(v / d));
 }
 
+// --- MTP tower --------------------------------------------------------------
+
+// One block per (row, stream): copy the row's normalized embedding into the
+// front dim and the stream's normalized hidden into the back dim of the
+// projection input.
+__global__ void mtp_concat_kernel(const float* __restrict__ e_norm,
+                                  const float* __restrict__ h_norm,
+                                  float* __restrict__ xcat, int rows, int dim,
+                                  int streams) {
+  const int rs = blockIdx.x;
+  const int r = rs / streams;
+  if (r >= rows) return;
+  const float* e = e_norm + size_t(r) * dim;
+  const float* h = h_norm + size_t(rs) * dim;
+  float* out = xcat + size_t(rs) * 2 * dim;
+  for (int i = threadIdx.x; i < 2 * dim; i += blockDim.x)
+    out[i] = i < dim ? e[i] : h[i - dim];
+}
+
 // --- PLE --------------------------------------------------------------------
 
 template <typename R>
@@ -903,6 +922,19 @@ bool hc_scale_silu_quant_dev(const float* x, float alpha, void* yq,
   hc_scale_silu_quant_kernel<<<grid, kBlock, 0, stream>>>(
       x, alpha, static_cast<::sonicboom::quant::cuda::BlockQ8_1*>(yq),
       nblocks);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool mtp_concat_dev(const float* e_norm, const float* h_norm, float* xcat,
+                    int rows, int dim, int streams) {
+  if (rows < 0 || dim <= 0 || streams <= 0) return false;
+  if (uint64_t(rows) * uint64_t(streams) > 0x7fffffffULL) return false;
+  if (rows == 0) return true;
+  if (!e_norm || !h_norm || !xcat) return false;
+  const cudaStream_t stream = sonicboom::cuda::boom_current_stream();
+  const unsigned grid = unsigned(uint64_t(rows) * uint64_t(streams));
+  mtp_concat_kernel<<<grid, kBlock, 0, stream>>>(e_norm, h_norm, xcat, rows,
+                                                 dim, streams);
   return cudaGetLastError() == cudaSuccess;
 }
 

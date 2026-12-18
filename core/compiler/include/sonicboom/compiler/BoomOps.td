@@ -561,6 +561,15 @@ def Boom_PleLayerOp : Boom_Op<"ple_layer",
 def Boom_QsaAttentionOp : Boom_Op<"qsa_attention",
     "indexer-selected grouped attention over the KV cache and its key state",
     [Boom_KvStateReadWrite]>;
+// Qwen4 MTP tower ops (Round 36). mtp_prelude reads the embedding and the
+// previous trunk hidden, normalises both, concatenates and projects; it carries
+// no purity trait so nothing reorders or removes it against the captures.
+// mtp_capture copies the trunk hidden into the MTP hidden buffer (a side effect
+// on backend-owned device state); its output is a dummy never read.
+def Boom_MtpPreludeOp : Boom_Op<"mtp_prelude",
+    "MTP tower entry: norm embedding + hidden, concat and eh_proj">;
+def Boom_MtpCaptureOp : Boom_Op<"mtp_capture",
+    "copy the trunk hidden into the MTP hidden buffer">;
 def Boom_ScaleOp : Boom_Op<"scale",
     "multiply by the `scale` attribute",
     [NoMemoryEffect, Boom_Elementwise, Boom_RowIndependent]>;

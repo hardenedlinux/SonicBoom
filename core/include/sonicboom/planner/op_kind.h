@@ -373,6 +373,23 @@ enum class OpKind : uint8_t {
   HcCombine,
   PleLayer,
   QsaAttention,
+  // Qwen4 multi-token-prediction (MTP) auxiliary ops (Round 36).
+  //
+  // mtp_prelude: the MTP tower's entry projection: operand [emb [rows, width]]
+  //   (the token embedding); result [rows, streams*width], stream-major. The
+  //   previous trunk/draft hidden rows are the backend's resident MTP hidden
+  //   buffer (`hin`, rows aligned with the embedding rows). It normalises the
+  //   embedding with `slot_enorm`, each hidden stream with `slot_hnorm`,
+  //   concatenates [e_norm; h_norm_s] per row and stream, and projects it with
+  //   `slot_eh_proj` ([2*width -> width]); `dim`, `streams`, `eps` and the
+  //   three weight slots ride on node_attrs.
+  // mtp_capture: copy the trunk or draft residual rows into the MTP hidden
+  //   buffer: operand [hidden [rows, streams*width]]; result [dummy []]. The
+  //   rows come from the execution (the `verify` / `batch` extent or the input
+  //   tensor size); `dest` (0: capture buffer `hcap`, 1: draft input `hin`)
+  //   rides on node_attrs.
+  MtpPrelude,
+  MtpCapture,
 };
 
 // Map a canonical operator name (e.g. "conv", "rms_norm") to its OpKind;

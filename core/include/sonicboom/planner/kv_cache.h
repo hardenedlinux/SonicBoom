@@ -158,6 +158,11 @@ struct KvCacheSession {
   // way it shares `caches`. Null for a model with no recurrent block.
   std::shared_ptr<void> states;
 
+  // The MTP tower's hidden buffers (pending/hin/hcap), owned opaquely like
+  // `states`: the device backend publishes its MtpHiddenDev here and adopts it
+  // back. Null for a model without an MTP tower.
+  std::shared_ptr<void> mtp_hidden;
+
   // Host checkpoints of that state, one per prefill segment boundary
   // (position -> copy of the state set), owned opaquely for the same reason.
   // The prefill path creates and fills it; a rollback restores the highest

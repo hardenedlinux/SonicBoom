@@ -4960,7 +4960,8 @@ public:
           name == "boom.flash_attention" ||
           name == "boom.flash_masked_attention" ||
           name == "boom.gdn_scan" || name == "boom.ple_layer" ||
-          name == "boom.qsa_attention" ||
+          name == "boom.qsa_attention" || name == "boom.mtp_prelude" ||
+          name == "boom.mtp_capture" ||
           name == "boom.async_weight_prefetch" ||
           name == "boom.sync_prefetch" || name == "boom.sample_select" ||
           name == "boom.sample" || name == "boom.argmax" ||

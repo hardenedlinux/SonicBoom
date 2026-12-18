@@ -291,6 +291,79 @@ class QsaStateDev {
   uint64_t pending_ = 0;
 };
 
+// The MTP tower's device hidden buffers: `pending` holds the last trunk hidden
+// row (1 x hc_dim), `hin` the draft-input rows and `hcap` the captured trunk
+// hidden rows (both capacity x hc_dim). All three are taken fresh from the
+// device pool (never a reused free-list block), because a captured step bakes
+// their addresses; the capacity is fixed at construction. Movable, not
+// copyable; the last owner frees the buffers.
+class MtpHiddenDev {
+ public:
+  MtpHiddenDev() = default;
+  MtpHiddenDev(uint64_t hc_dim, uint64_t capacity);
+  ~MtpHiddenDev();
+
+  MtpHiddenDev(MtpHiddenDev&& other) noexcept { swap(other); }
+  MtpHiddenDev& operator=(MtpHiddenDev&& other) noexcept {
+    swap(other);
+    return *this;
+  }
+  MtpHiddenDev(const MtpHiddenDev&) = delete;
+  MtpHiddenDev& operator=(const MtpHiddenDev&) = delete;
+
+  void swap(MtpHiddenDev& other) noexcept;
+
+  bool valid() const noexcept {
+    return hc_dim_ != 0 && pending_ && hin_ && hcap_;
+  }
+  uint64_t hc_dim() const noexcept { return hc_dim_; }
+  uint64_t capacity() const noexcept { return capacity_; }
+  hal::Buffer& pending_buf() noexcept { return pending_; }
+  const hal::Buffer& pending_buf() const noexcept { return pending_; }
+  hal::Buffer& hin_buf() noexcept { return hin_; }
+  const hal::Buffer& hin_buf() const noexcept { return hin_; }
+  hal::Buffer& hcap_buf() noexcept { return hcap_; }
+  const hal::Buffer& hcap_buf() const noexcept { return hcap_; }
+
+  // Device copies on the current stream (capturable).
+  // pending -> hin row 0.
+  std::expected<void, std::string> copy_pending_to_hin();
+  // hcap rows [src_row, src_row + rows) -> hin rows [dst_row, ...).
+  std::expected<void, std::string> copy_hcap_to_hin(uint64_t dst_row,
+                                                    uint64_t src_row,
+                                                    uint64_t rows);
+  // hcap row `src_row` -> pending.
+  std::expected<void, std::string> copy_hcap_to_pending(uint64_t src_row);
+  // Device [rows, hc_dim] -> hcap rows [dst_row, ...).
+  std::expected<void, std::string> copy_device_to_hcap(uint64_t dst_row,
+                                                       const float* src_device,
+                                                       uint64_t rows);
+  // Device [rows, hc_dim] -> hin rows [dst_row, ...).
+  std::expected<void, std::string> copy_device_to_hin(uint64_t dst_row,
+                                                      const float* src_device,
+                                                      uint64_t rows);
+  // Device [hc_dim] -> pending.
+  std::expected<void, std::string> copy_device_to_pending(
+      const float* src_device);
+
+  // Zero every buffer.
+  void zero();
+
+ private:
+  std::expected<void, std::string> copy_rows(hal::Buffer& dst,
+                                             uint64_t dst_row,
+                                             const float* src_device,
+                                             uint64_t rows);
+
+  uint64_t hc_dim_ = 0;
+  uint64_t capacity_ = 0;
+  uint64_t row_bytes_ = 0;
+  uint64_t rows_bytes_ = 0;
+  hal::Buffer pending_;
+  hal::Buffer hin_;
+  hal::Buffer hcap_;
+};
+
 // One device state per slot, in the order the recipe numbers them.
 class StateSetDev {
  public:

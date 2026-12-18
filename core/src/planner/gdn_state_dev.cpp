@@ -816,6 +816,138 @@ std::expected<void, std::string> QsaStateDev::restore(
   return {};
 }
 
+MtpHiddenDev::MtpHiddenDev(uint64_t hc_dim, uint64_t capacity) {
+  if (hc_dim == 0 || capacity == 0) return;
+  hc_dim_ = hc_dim;
+  capacity_ = capacity;
+  row_bytes_ = hc_dim * sizeof(float);
+  rows_bytes_ = capacity * row_bytes_;
+  device::PurposeScope purpose("mtp");
+  const uint64_t p = device::acquire_fresh(row_bytes_);
+  const uint64_t h = device::acquire_fresh(rows_bytes_);
+  const uint64_t c = device::acquire_fresh(rows_bytes_);
+  if (p)
+    pending_ = hal::Buffer{p, row_bytes_, hal::DeviceId{0},
+                           hal::MemoryKind::DeviceLocal};
+  if (h)
+    hin_ = hal::Buffer{h, rows_bytes_, hal::DeviceId{0},
+                       hal::MemoryKind::DeviceLocal};
+  if (c)
+    hcap_ = hal::Buffer{c, rows_bytes_, hal::DeviceId{0},
+                        hal::MemoryKind::DeviceLocal};
+  if (!valid()) {
+    if (p) device::release(p, row_bytes_);
+    if (h) device::release(h, rows_bytes_);
+    if (c) device::release(c, rows_bytes_);
+    pending_ = {};
+    hin_ = {};
+    hcap_ = {};
+    hc_dim_ = 0;
+    capacity_ = 0;
+    row_bytes_ = 0;
+    rows_bytes_ = 0;
+    return;
+  }
+  zero();
+}
+
+MtpHiddenDev::~MtpHiddenDev() {
+  if (!hc_dim_) return;
+  if (pending_) device::release(pending_.id, row_bytes_);
+  if (hin_) device::release(hin_.id, rows_bytes_);
+  if (hcap_) device::release(hcap_.id, rows_bytes_);
+  pending_ = {};
+  hin_ = {};
+  hcap_ = {};
+}
+
+void MtpHiddenDev::swap(MtpHiddenDev& other) noexcept {
+  std::swap(hc_dim_, other.hc_dim_);
+  std::swap(capacity_, other.capacity_);
+  std::swap(row_bytes_, other.row_bytes_);
+  std::swap(rows_bytes_, other.rows_bytes_);
+  std::swap(pending_, other.pending_);
+  std::swap(hin_, other.hin_);
+  std::swap(hcap_, other.hcap_);
+}
+
+void MtpHiddenDev::zero() {
+  if (!valid()) return;
+  device::memset_device(pending_.id, 0, row_bytes_);
+  device::memset_device(hin_.id, 0, rows_bytes_);
+  device::memset_device(hcap_.id, 0, rows_bytes_);
+}
+
+std::expected<void, std::string> MtpHiddenDev::copy_rows(
+    hal::Buffer& dst, uint64_t dst_row, const float* src_device,
+    uint64_t rows) {
+  if (!valid() || !src_device)
+    return std::unexpected("mtp_hidden: the device buffers are not allocated");
+  if (rows == 0) return {};
+  if (dst_row > capacity_ || rows > capacity_ - dst_row)
+    return std::unexpected("mtp_hidden: row range out of bounds");
+  const uint64_t bytes = rows * row_bytes_;
+  if (!device::device_copy(reinterpret_cast<uint64_t>(src_device),
+                           dst.id + dst_row * row_bytes_, bytes))
+    return std::unexpected("mtp_hidden: the device copy failed");
+  return {};
+}
+
+std::expected<void, std::string> MtpHiddenDev::copy_pending_to_hin() {
+  if (!valid())
+    return std::unexpected("mtp_hidden: the device buffers are not allocated");
+  if (!device::device_copy(pending_.id, hin_.id, row_bytes_))
+    return std::unexpected("mtp_hidden: the device copy failed");
+  return {};
+}
+
+std::expected<void, std::string> MtpHiddenDev::copy_hcap_to_hin(
+    uint64_t dst_row, uint64_t src_row, uint64_t rows) {
+  if (!valid())
+    return std::unexpected("mtp_hidden: the device buffers are not allocated");
+  if (rows == 0) return {};
+  if (src_row > capacity_ || rows > capacity_ - src_row ||
+      dst_row > capacity_ || rows > capacity_ - dst_row)
+    return std::unexpected("mtp_hidden: row range out of bounds");
+  const uint64_t bytes = rows * row_bytes_;
+  if (!device::device_copy(hcap_.id + src_row * row_bytes_,
+                           hin_.id + dst_row * row_bytes_, bytes))
+    return std::unexpected("mtp_hidden: the device copy failed");
+  return {};
+}
+
+std::expected<void, std::string> MtpHiddenDev::copy_hcap_to_pending(
+    uint64_t src_row) {
+  if (!valid())
+    return std::unexpected("mtp_hidden: the device buffers are not allocated");
+  if (src_row >= capacity_)
+    return std::unexpected("mtp_hidden: row range out of bounds");
+  if (!device::device_copy(hcap_.id + src_row * row_bytes_, pending_.id,
+                           row_bytes_))
+    return std::unexpected("mtp_hidden: the device copy failed");
+  return {};
+}
+
+std::expected<void, std::string> MtpHiddenDev::copy_device_to_hcap(
+    uint64_t dst_row, const float* src_device, uint64_t rows) {
+  return copy_rows(hcap_, dst_row, src_device, rows);
+}
+
+std::expected<void, std::string> MtpHiddenDev::copy_device_to_hin(
+    uint64_t dst_row, const float* src_device, uint64_t rows) {
+  return copy_rows(hin_, dst_row, src_device, rows);
+}
+
+std::expected<void, std::string> MtpHiddenDev::copy_device_to_pending(
+    const float* src_device) {
+  if (!valid() || !src_device)
+    return std::unexpected("mtp_hidden: the device buffers are not allocated");
+  if (!device::device_copy(reinterpret_cast<uint64_t>(src_device),
+                           pending_.id, row_bytes_))
+    return std::unexpected("mtp_hidden: the device copy failed");
+  return {};
+}
+
 StateSetDev::StateSetDev(std::vector<nn::GdnDims> dims) {
   slots_.reserve(dims.size());
   for (const nn::GdnDims& d : dims) {

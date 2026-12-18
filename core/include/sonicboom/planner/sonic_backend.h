@@ -77,6 +77,24 @@ public:
   // across backends.
   const std::shared_ptr<StateSet>& states() const noexcept { return states_; }
 
+  // Host buffers for the MTP tower's hidden state (the CPU twin of
+  // MtpHiddenDev): pending [hc_dim], hin and hcap [rows, hc_dim], grown on
+  // demand. Null for a model without an MTP tower.
+  struct MtpHiddenHost {
+    uint64_t hc_dim = 0;
+    std::vector<float> pending;
+    std::vector<float> hin;
+    std::vector<float> hcap;
+    void ensure_rows(uint64_t rows) {
+      if (hc_dim == 0) return;
+      if (hin.size() < rows * hc_dim) hin.resize(rows * hc_dim, 0.0f);
+      if (hcap.size() < rows * hc_dim) hcap.resize(rows * hc_dim, 0.0f);
+    }
+  };
+  const std::shared_ptr<MtpHiddenHost>& mtp_hidden() const noexcept {
+    return mtp_hidden_;
+  }
+
 private:
   // One KV layer's persistent decode cache (K is RoPE'd + per-head-normed then
   // fp16-rounded; V is per-head-normed then fp16-rounded — the llama.cpp
@@ -96,6 +114,8 @@ private:
   // One state per recurrent block of the graph, indexed the way a gdn_scan
   // node's `state` attribute numbers them; null for a graph with no scan.
   std::shared_ptr<StateSet> states_;
+  // The MTP tower's hidden buffers, shared alongside the state set.
+  std::shared_ptr<MtpHiddenHost> mtp_hidden_;
   uint64_t segment_extent_ = 0;  // bound prefill segment length (0: static)
   std::unique_ptr<NodeDump> dump_;  // null unless the debug dump is on
 
