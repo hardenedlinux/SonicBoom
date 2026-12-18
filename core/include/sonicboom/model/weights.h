@@ -140,6 +140,16 @@ enum class WeightSlot : uint8_t {
   HeadHcUp,
   // Qwen4 PLE hash table (model-level, borrowed host mapping, never uploaded).
   PleTable,
+  // Qwen4 MTP (multi-token prediction) tower, model-level. The tower block
+  // itself (blk.40.*) uses the ordinary block roles with layer == block_count;
+  // these are the nextn projections that combine the token embedding with the
+  // trunk's last hidden state and mix the MTP head.
+  MtpEhProj,
+  MtpEnorm,
+  MtpHnorm,
+  MtpHeadHcNorm,
+  MtpHeadHcDown,
+  MtpHeadHcUp,
 };
 
 // One transformer block's weights (block_count of these, layers 0..41).
@@ -287,6 +297,21 @@ struct Gemma4Weights {
   quant::QuantizedTensor head_hc_up;            // [low_rank, hc * width]
 
   std::vector<BlockWeights> blocks;  // size == block_count
+
+  // Qwen4 MTP (multi-token prediction) tower; empty/zero when the model has no
+  // nextn layer. `mtp_block` is the nextn block (layer index block_count); its
+  // tensors use the ordinary block roles addressed with layer == blocks.size().
+  BlockWeights mtp_block;
+  bool has_mtp = false;
+  // The nextn prelude and head mixer:
+  //   eh_proj(concat(e_norm(token_embd), hnorm(hidden))) -> hidden
+  //   head_hc_{norm,down,up} -> output (lm head) -> logits.
+  quant::QuantizedTensor mtp_eh_proj;           // [2 * width, width]
+  std::span<const float> mtp_enorm;             // [width] (f32)
+  std::span<const float> mtp_hnorm;             // [hc * width] (f32)
+  std::span<const float> mtp_head_hc_norm;      // [hc * width] (f32)
+  quant::QuantizedTensor mtp_head_hc_down;      // [hc * width, low_rank]
+  quant::QuantizedTensor mtp_head_hc_up;        // [low_rank, hc * width]
 
   bool empty() const noexcept { return blocks.empty(); }
 };

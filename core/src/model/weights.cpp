@@ -22,11 +22,14 @@ namespace sonicboom::model {
 
 namespace {
 
-// The block a key addresses; null when the layer is out of range.
+// The block a key addresses; null when the layer is out of range. An MTP
+// tower's block sits at layer == blocks.size() as long as the model binds one.
 const BlockWeights* block_of(const Gemma4Weights& weights,
                              WeightKey key) noexcept {
-  return key.layer < weights.blocks.size() ? &weights.blocks[key.layer]
-                                           : nullptr;
+  if (key.layer < weights.blocks.size()) return &weights.blocks[key.layer];
+  if (weights.has_mtp && key.layer == weights.blocks.size())
+    return &weights.mtp_block;
+  return nullptr;
 }
 
 } // namespace
@@ -42,6 +45,9 @@ std::span<const float> weight_f32(const Gemma4Weights& weights,
     case WeightSlot::OutputNorm: return weights.output_norm;
     case WeightSlot::RopeFreqs: return weights.rope_freqs;
     case WeightSlot::HeadHcNorm: return weights.head_hc_norm;
+    case WeightSlot::MtpEnorm: return weights.mtp_enorm;
+    case WeightSlot::MtpHnorm: return weights.mtp_hnorm;
+    case WeightSlot::MtpHeadHcNorm: return weights.mtp_head_hc_norm;
     default: break;
   }
   const BlockWeights* block = block_of(weights, key);
@@ -107,6 +113,12 @@ const quant::QuantizedTensor& weight_quant(const Gemma4Weights& weights,
       return key.index == 0 ? weights.head_hc_down : kEmpty;
     case WeightSlot::HeadHcUp:
       return key.index == 0 ? weights.head_hc_up : kEmpty;
+    case WeightSlot::MtpEhProj:
+      return key.index == 0 ? weights.mtp_eh_proj : kEmpty;
+    case WeightSlot::MtpHeadHcDown:
+      return key.index == 0 ? weights.mtp_head_hc_down : kEmpty;
+    case WeightSlot::MtpHeadHcUp:
+      return key.index == 0 ? weights.mtp_head_hc_up : kEmpty;
     default: break;
   }
   const BlockWeights* block = block_of(weights, key);

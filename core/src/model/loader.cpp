@@ -1776,8 +1776,10 @@ std::expected<Gemma4Model, std::string> load_qwen35(const gguf::Reader& r) {
 // projections bind on the blocks ple.layers names, and the PLE hash table is
 // borrowed from the host mapping as a file-backed view (never uploaded whole).
 // The fused tensors the file stores (attn_qkv_gate, ssm_beta_alpha,
-// hc_*_down_inject) are bound whole and row-sliced into their roles. The MTP
-// tail block's tensors are left unbound.
+// hc_*_down_inject) are bound whole and row-sliced into their roles. When the
+// file carries nextn (MTP) layers, the tower's block (blk.<block_count>.*) and
+// its nextn prelude/head weights are bound as well; additional nextn layers
+// beyond the first are left unbound.
 std::expected<Gemma4Model, std::string> load_qwen4exp(const gguf::Reader& r) {
   Gemma4Model m;
 
@@ -1871,7 +1873,14 @@ std::expected<Gemma4Model, std::string> load_qwen4exp(const gguf::Reader& r) {
 
   w.blocks.clear();
   w.blocks.reserve(c.block_count);
-  for (uint32_t l = 0; l < c.block_count; ++l) {
+  // The MTP tower's block follows the trunk's blocks (layer == block_count) and
+  // is bound like a full-attention trunk block: HC + QSA attention + MoE.
+  const uint32_t mtp_layer =
+      c.n_layer_nextn > 0 ? c.block_count + c.n_layer_nextn - 1 : 0;
+  const uint32_t bind_blocks = c.n_layer_nextn > 0 ? c.block_count + 1
+                                                   : c.block_count;
+  for (uint32_t l = 0; l < bind_blocks; ++l) {
+    const bool is_mtp_block = c.n_layer_nextn > 0 && l == mtp_layer;
     const LayerConfig lc = c.layer_config(l);
     const uint64_t head_width = uint64_t(lc.n_heads_q) * lc.head_dim;
     const uint64_t q_width = 2 * head_width;
@@ -1884,7 +1893,7 @@ std::expected<Gemma4Model, std::string> load_qwen4exp(const gguf::Reader& r) {
     bind_hc(p, "hc_ffn", bw.hc_ffn_norm, bw.hc_ffn_down, bw.hc_ffn_inject,
             bw.hc_ffn_up);
 
-    const bool recurrent = l < c.recurrent_layers.size() &&
+    const bool recurrent = !is_mtp_block && l < c.recurrent_layers.size() &&
                            c.recurrent_layers[l];
     if (recurrent) {
       // The QKV+gate projections are fused in one tensor: the leading
@@ -1954,7 +1963,7 @@ std::expected<Gemma4Model, std::string> load_qwen4exp(const gguf::Reader& r) {
         bw.indexer_k_norm = *s;
     }
 
-    if (c.ple_layers[l]) {
+    if (!is_mtp_block && c.ple_layers[l]) {
       if (auto s = bind_bf16(r, p + "ple_key.weight", {d, hc_dim},
                              uint64_t(d) * hc_dim, errs))
         bw.ple_key = *s;
@@ -1999,7 +2008,34 @@ std::expected<Gemma4Model, std::string> load_qwen4exp(const gguf::Reader& r) {
     if (auto s = bind_f32(r, p + "ffn_gate_inp_shexp.weight", d, errs))
       bw.shared_gate_in = *s;
 
-    w.blocks.push_back(bw);
+    if (is_mtp_block) {
+      w.mtp_block = std::move(bw);
+      w.has_mtp = true;
+    } else {
+      w.blocks.push_back(bw);
+    }
+  }
+
+  if (w.has_mtp) {
+    // The nextn tower: eh_proj (concat of the normalized token embedding and
+    // the stream-normalized trunk hidden -> hidden), enorm (token stream
+    // norm), hnorm (per-stream hidden norm), and the nextn head HC mixer.
+    const std::string np = "blk." + std::to_string(mtp_layer) + ".nextn.";
+    if (auto q = bind_quant(r, np + "eh_proj.weight", {}, {2 * uint64_t(d), d},
+                            errs, m.owned_quant_buffers, converted))
+      w.mtp_eh_proj = *q;
+    if (auto s = bind_f32(r, np + "enorm.weight", d, errs)) w.mtp_enorm = *s;
+    if (auto s = bind_f32(r, np + "hnorm.weight", hc_dim, errs))
+      w.mtp_hnorm = *s;
+    if (auto s = bind_f32(r, np + "hc_head_norm.weight", hc_dim, errs))
+      w.mtp_head_hc_norm = *s;
+    if (auto q = bind_quant(r, np + "hc_head_down.weight", {},
+                            {hc_dim, rank}, errs, m.owned_quant_buffers,
+                            converted))
+      w.mtp_head_hc_down = *q;
+    if (auto q = bind_quant(r, np + "hc_head_up.weight", {}, {rank, hc_dim},
+                            errs, m.owned_quant_buffers, converted))
+      w.mtp_head_hc_up = *q;
   }
 
   if (!errs.empty()) return std::unexpected(std::move(errs));
