@@ -1984,6 +1984,59 @@ static bool spec_enabled_for(const Gemma4Model& m) {
          mode == SpecMode::Reckless;
 }
 
+// MTP speculative decoding (models with a `mtp` recipe section, e.g. Qwen4):
+// the draft block proposes k tokens and the trunk verify step confirms them.
+// SONICBOOM_MTP=off disables it, on/auto enables it (auto is enabled after the
+// greedy identity validation passed). SONICBOOM_MTP_DRAFTS selects k in 1..3.
+enum class MtpMode { Off, On, Auto };
+
+static MtpMode mtp_env_mode() {
+  static const MtpMode mode = [] {
+    const char* e = std::getenv("SONICBOOM_MTP");
+    if (!e || !*e) return MtpMode::Auto;
+    if (std::string_view(e) == "off") return MtpMode::Off;
+    if (std::string_view(e) == "on") return MtpMode::On;
+    if (std::string_view(e) == "auto") return MtpMode::Auto;
+    std::cerr << "[mtp] unknown SONICBOOM_MTP='" << e
+              << "' (expected off|on|auto); using off\n";
+    return MtpMode::Off;
+  }();
+  return mode;
+}
+
+static uint32_t mtp_draft_count() {
+  static const uint32_t v = [] {
+    const char* e = std::getenv("SONICBOOM_MTP_DRAFTS");
+    if (!e || !*e) return 2u;
+    char* end = nullptr;
+    const unsigned long n = std::strtoul(e, &end, 10);
+    if (end == e || *end != '\0' || n < 1 || n > 3) {
+      std::cerr << "[mtp] ignoring SONICBOOM_MTP_DRAFTS='" << e
+                << "' (expected 1..3)\n";
+      return 2u;
+    }
+    return uint32_t(n);
+  }();
+  return v;
+}
+
+static bool mtp_diag_enabled() {
+  static const bool v = [] {
+    const char* e = std::getenv("SONICBOOM_MTP_DIAG");
+    return e && *e && std::string_view(e) != "0";
+  }();
+  return v;
+}
+
+static bool model_has_mtp(const Gemma4Model& m) {
+  return recipe_for(m).mtp.has_value();
+}
+
+static bool mtp_enabled(const Gemma4Model& m) {
+  if (!model_has_mtp(m)) return false;
+  return mtp_env_mode() != MtpMode::Off;
+}
+
 // One line per process, the first time a guarded recipe is generated from, so
 // what the loop gives up for it is visible. A guarded recipe still speculates
 // under an explicit mode or under auto; its recurrent state makes each verify
@@ -5159,21 +5212,23 @@ static std::unique_ptr<DecodeRuntime> build_decode_runtime(
   rt->cpu = std::make_unique<planner::SonicBackend>(m, rt->graph);
   if (session) {
     if (!session->caches) return nullptr;
+    const uint64_t spec_chunk = prefill_chunk_for_session(m.config, session);
     rt->cuda = std::make_unique<planner::SonicCudaBackend>(
-        kv_cache_spec(m.config), rt->graph, n_ctx, session->caches,
+        kv_cache_spec(m.config, spec_chunk), rt->graph, n_ctx, session->caches,
         session->cache_id);
     if (!rt->cuda->has_caches()) return nullptr;
   } else {
     rt->cuda = std::make_unique<planner::SonicCudaBackend>(
         kv_cache_spec(m.config), rt->graph, n_ctx);
   }
-  rt->cuda->bind_model(m);
   // A session that already published its recurrent state set hands it to the
   // runtime being built. The state set is the session's memory, not a
   // runtime's: it outlives a KV growth, which replaces the cache identity and
-  // with it every bound runtime. bind_model's fresh zeroed set would restart
-  // the scans at position 0 while the cache resumes further on.
-  if (session && session->states) rt->cuda->share_caches(*session);
+  // with it every bound runtime. Sharing before bind_model keeps it in place
+  // (bind_model only allocates when none was adopted).
+  if (session && (session->states || session->mtp_hidden))
+    rt->cuda->share_caches(*session);
+  rt->cuda->bind_model(m);
   rt->exec = std::make_unique<planner::RuntimeExecutor>(
       std::map<planner::BackendTag, planner::Backend*>{
           {planner::BackendTag::Sonic, rt->cuda.get()}});
@@ -5392,13 +5447,18 @@ uintptr_t decode_runtime_identity(const Gemma4Model& m, uint64_t n_ctx,
 bool kv_session_publish_states(const Gemma4Model& m,
                                planner::KvCacheSession& session) {
   if (!model_has_recurrent_state(m)) return false;
-  if (session.states) return true;
   if (!session.caches || session.cache_id == 0 || session.n_ctx == 0)
     return false;
+  // An MTP model also publishes its hidden-capture buffers with the states.
+  const bool need_hidden = model_has_mtp(m);
+  if (session.states && (!need_hidden || session.mtp_hidden)) return true;
   std::lock_guard<std::recursive_mutex> exec_lock(g_exec_mutex);
   DecodeRuntime* drt = get_decode_runtime(m, session.n_ctx, &session);
   if (!drt || !drt->cuda->states()) return false;
-  session.states = drt->cuda->states();
+  if (need_hidden && !drt->cuda->mtp_hidden()) return false;
+  if (!session.states) session.states = drt->cuda->states();
+  if (!session.mtp_hidden && drt->cuda->mtp_hidden())
+    session.mtp_hidden = drt->cuda->mtp_hidden();
   return true;
 }
 
@@ -5954,6 +6014,39 @@ static std::map<std::tuple<const Gemma4Model*, uint64_t, uint64_t, uint64_t>,
                 std::unique_ptr<VerifySet>>
     g_verify_runtimes;
 
+// One executable graph for the MTP tower: a single-step draft, a single-step
+// trunk capture, or an n-row hidden batch. Each is a complete plan + device
+// backend bound to the session cache and its published recurrent state set.
+struct MtpStepRuntime {
+  planner::Graph graph;
+  planner::ExecutionPlan plan;
+  planner::ResourceSnapshot snap;
+  std::unique_ptr<planner::SonicBackend> cpu;
+  std::unique_ptr<planner::SonicCudaBackend> cuda;
+  std::unique_ptr<planner::RuntimeExecutor> exec;
+  std::shared_ptr<void> cache;
+  uint64_t cache_id = 0;
+};
+
+// The MTP tower's runtimes for one (model, n_ctx, cache identity): the draft
+// step, the one-token trunk capture step (used before the first draft when no
+// trunk hidden exists yet), the hidden-batch graphs keyed by row count, and
+// the verify buckets with hidden capture enabled.
+struct MtpRuntime {
+  std::unique_ptr<MtpStepRuntime> draft;
+  std::unique_ptr<MtpStepRuntime> capture1;
+  std::map<uint64_t, std::unique_ptr<MtpStepRuntime>> batches;
+  std::map<int, std::unique_ptr<VerifyRuntime>> verifies;
+  PlannerEnv batch_env{};
+  bool batch_env_set = false;
+  std::shared_ptr<void> cache;
+  uint64_t cache_id = 0;
+};
+
+static std::map<std::tuple<const Gemma4Model*, uint64_t, uint64_t, uint64_t>,
+                std::unique_ptr<MtpRuntime>>
+    g_mtp_runtimes;
+
 // The widest verify the current mode can run. "on" verifies at one fixed cap,
 // so only that row count is reachable; "auto" and an undecided mode (the probe
 // may still select auto) can verify every length the policy proposes, up to
@@ -5986,11 +6079,13 @@ static bool verify_capturable(const Gemma4Model& m) {
 
 static std::unique_ptr<VerifyRuntime>
 build_verify_runtime(const Gemma4Model& m, uint64_t n_ctx, int rows,
-                     const planner::KvCacheSession& session) {
+                     const planner::KvCacheSession& session,
+                     bool capture_hidden = false) {
   diag::spec_diag_note_runtime_build();
   auto rt = std::make_unique<VerifyRuntime>();
   DecodeGraphSpec spec =
       device_decode_spec(DecodeConsumer::Argmax, uint64_t(rows));
+  spec.capture_hidden = capture_hidden;
   const bool steers = session.style_layer >= 0 && !session.style_vector.empty();
   if (steers) spec.steer_layer = session.style_layer;
   rt->graph = build_decode_graph(m, spec);
@@ -6007,9 +6102,11 @@ build_verify_runtime(const Gemma4Model& m, uint64_t n_ctx, int rows,
   }
   rt->cpu = std::make_unique<planner::SonicBackend>(m, rt->graph);
   rt->cuda = std::make_unique<planner::SonicCudaBackend>(
-      kv_cache_spec(m.config), rt->graph, n_ctx, session.caches,
-      session.cache_id);
+      kv_cache_spec(m.config, prefill_chunk_for_session(m.config, &session)),
+      rt->graph, n_ctx, session.caches, session.cache_id);
   if (!rt->cuda->has_caches()) return nullptr;
+  if ((session.states || session.mtp_hidden) && session.caches)
+    rt->cuda->share_caches(session);
   rt->cuda->bind_model(m);
   // Bound to the session cache from construction. The capture records its
   // device pointers; the warm-up (in get_verify_runtime) runs with KV stores
@@ -7200,9 +7297,11 @@ static bool run_verify_step(const Gemma4Model& m,
     // graph.
     if (tentative_states) {
       kv_session_publish_states(m, session);
-      if (session.states &&
-          rt->cuda->states().get() != session.states.get())
-        rt->cuda->share_caches(session);
+      const bool states_diff = session.states &&
+          rt->cuda->states().get() != session.states.get();
+      const bool hidden_diff = session.mtp_hidden &&
+          rt->cuda->mtp_hidden().get() != session.mtp_hidden.get();
+      if (states_diff || hidden_diff) rt->cuda->share_caches(session);
     }
     if (!rt->cuda->set_prefill_tokens(staged) ||
         !rt->cuda->set_verify_pos(start_pos, capacity))
@@ -7292,6 +7391,555 @@ bool verify_resolve_states(const Gemma4Model& m,
     }
   }
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// MTP speculative decoding (Qwen4 blk.40): the tower drafts k tokens, the
+// trunk's verify step confirms the longest matching prefix, and the tower's
+// hidden batch catches its KV/QSA state up to the accepted rows.
+// ---------------------------------------------------------------------------
+
+// Whether the model's MTP tower is usable: the recipe carries the tower and its
+// block is full attention with a QSA indexer (the tower's own state slot).
+static bool mtp_cfg_ok(const Gemma4Model& m) {
+  if (!model_has_mtp(m) || m.config.n_layer_nextn == 0 ||
+      m.config.hc_mult <= 1)
+    return false;
+  const Recipe& r = recipe_for(m);
+  const auto* at = std::get_if<SelfAttention>(&r.mtp->block.mixer);
+  return at && at->indexer.has_value();
+}
+
+// The tower's state invariants for one trunk position: the session states are
+// published, the tower's QSA slot is committed at `mtp_pos` with no tentative
+// rows, the set as a whole (slot 0, the trunk's PLE state) is at `trunk_pos`,
+// and the hidden buffers hold one hc_dim-wide row per capacity slot.
+static bool mtp_session_check(const Gemma4Model& m,
+                              const planner::KvCacheSession& session,
+                              uint64_t trunk_pos, uint64_t mtp_pos) {
+  if (!session.states || !session.mtp_hidden) return false;
+  auto* set = static_cast<planner::StateSetDev*>(session.states.get());
+  auto* hid = static_cast<planner::MtpHiddenDev*>(session.mtp_hidden.get());
+  if (!set->valid() || !hid->valid()) return false;
+  const uint64_t slot = std::get<SelfAttention>(recipe_for(m).mtp->block.mixer)
+                            .indexer->state;
+  if (slot >= set->size() || set->kind(slot) != planner::StateKind::Qsa)
+    return false;
+  planner::QsaStateDev& qs = set->qsa(slot);
+  if (!qs.valid() || qs.pending() != 0 || qs.pos() != mtp_pos) return false;
+  if (set->pos() != trunk_pos) return false;
+  const uint64_t hc_dim =
+      uint64_t(m.config.hc_mult) * m.config.embedding_length;
+  return hid->hc_dim() == hc_dim &&
+         hid->capacity() >= uint64_t(planner::kMaxVerifyRows);
+}
+
+// Fresh session: trunk and tower both at 0, nothing pending.
+static bool mtp_session_boot_ok(const Gemma4Model& m,
+                                const planner::KvCacheSession& session) {
+  return mtp_session_check(m, session, 0, 0);
+}
+
+// Live invariant after any prompt catch-up or decode iteration: the trunk
+// stands at `trunk_pos` with the last hidden row pending, the tower's KV/QSA
+// stand one row behind it (`mtp_pos = trunk_pos - 1`).
+static bool mtp_session_ready(const Gemma4Model& m,
+                              const planner::KvCacheSession& session,
+                              uint64_t trunk_pos, uint64_t mtp_pos) {
+  return trunk_pos > 0 && mtp_pos + 1 == trunk_pos &&
+         mtp_session_check(m, session, trunk_pos, mtp_pos);
+}
+
+// Build one executable tower graph bound to the session's cache, state set and
+// hidden buffers. The backend adopts the session state set before bind_model so
+// it stays in place (bind_model only allocates when none was adopted).
+static std::unique_ptr<MtpStepRuntime> build_mtp_step_runtime(
+    const Gemma4Model& m, uint64_t n_ctx,
+    const planner::KvCacheSession& session, planner::Graph graph) {
+  if (graph.nodes.empty()) return nullptr;
+  auto rt = std::make_unique<MtpStepRuntime>();
+  rt->graph = std::move(graph);
+  auto snap = planner::CpuResourceProvider::snapshot();
+  if (!snap) return nullptr;
+  rt->snap = std::move(*snap);
+  {
+    planner::AnalyticalCpuCostModel cost(rt->snap);
+    auto plan = planner::plan_execution(rt->graph, rt->snap, cost);
+    if (!plan) return nullptr;
+    rt->plan = std::move(*plan);
+  }
+  rt->cpu = std::make_unique<planner::SonicBackend>(m, rt->graph);
+  rt->cuda = std::make_unique<planner::SonicCudaBackend>(
+      kv_cache_spec(m.config, prefill_chunk_for_session(m.config, &session)),
+      rt->graph, n_ctx, session.caches, session.cache_id);
+  if (!rt->cuda->has_caches()) return nullptr;
+  if (session.states || session.mtp_hidden) rt->cuda->share_caches(session);
+  rt->cuda->bind_model(m);
+  rt->exec = std::make_unique<planner::RuntimeExecutor>(
+      std::map<planner::BackendTag, planner::Backend*>{
+          {planner::BackendTag::Sonic, rt->cuda.get()}});
+  route_host_tasks(*rt->exec, rt->plan, *rt->cpu);
+  rt->cache = session.caches;
+  rt->cache_id = session.cache_id;
+  return rt;
+}
+
+static planner::Graph lower_mtp_draft_graph(const Gemma4Model& m) {
+  GraphIr ir = emit_mtp_draft_ir(recipe_for(m));
+  DecodeGraphSpec spec = device_decode_spec(DecodeConsumer::Argmax, 1);
+  return lower_decode_graph(ir, spec);
+}
+
+static planner::Graph lower_mtp_batch_graph(const Gemma4Model& m,
+                                            uint64_t rows) {
+  GraphIr ir = emit_mtp_batch_ir(recipe_for(m), rows, /*dynamic_extent=*/false);
+  const uint64_t mmq_min_n =
+      std::max<uint64_t>(uint64_t(quant::cuda::mmq_min_n()), 1);
+  return lower_graph(
+      ir, planner::IrPassPhase::Prefill,
+      quant::cuda::q8_1_enabled() && quant::cuda::mmq_enabled() &&
+          rows >= mmq_min_n,
+      /*dynamic_extent=*/0, /*skip_kv_append_fusion=*/false,
+      /*fuse_silu_mul=*/numerics_profile() == NumericsProfile::Standard);
+}
+
+static MtpRuntime* get_mtp_runtime(const Gemma4Model& m, uint64_t n_ctx,
+                                   planner::KvCacheSession& session) {
+  if (!ensure_device_ready(m)) return nullptr;
+  if (!mtp_enabled(m) || !mtp_cfg_ok(m)) return nullptr;
+  if (!session.caches || session.cache_id == 0 || session.n_ctx == 0)
+    return nullptr;
+  if (!kv_session_publish_states(m, session)) return nullptr;
+  if (!session.states || !session.mtp_hidden) return nullptr;
+  const auto key = std::make_tuple(&m, n_ctx, session.cache_id, uint64_t(0));
+  {
+    std::lock_guard<std::mutex> lk(g_registry_mutex);
+    auto it = g_mtp_runtimes.find(key);
+    if (it != g_mtp_runtimes.end()) return it->second.get();
+  }
+  auto rt = std::make_unique<MtpRuntime>();
+  {
+    planner::Graph draft = lower_mtp_draft_graph(m);
+    rt->draft = build_mtp_step_runtime(m, n_ctx, session, std::move(draft));
+    if (!rt->draft) {
+      std::cerr << "[mtp] draft runtime build failed\n";
+      return nullptr;
+    }
+  }
+  {
+    // The one-token trunk capture: the full decode graph with hidden capture,
+    // run once when the session has no pending hidden row yet.
+    DecodeGraphSpec spec = device_decode_spec(DecodeConsumer::Argmax, 1);
+    spec.capture_hidden = true;
+    planner::Graph g = build_decode_graph(m, spec);
+    rt->capture1 = build_mtp_step_runtime(m, n_ctx, session, std::move(g));
+    if (!rt->capture1) {
+      std::cerr << "[mtp] capture runtime build failed\n";
+      return nullptr;
+    }
+  }
+  if (tune_resolution_failed("mtp runtime")) return nullptr;
+  rt->cache = session.caches;
+  rt->cache_id = session.cache_id;
+  std::lock_guard<std::mutex> lk(g_registry_mutex);
+  auto it = g_mtp_runtimes.find(key);
+  if (it != g_mtp_runtimes.end()) return it->second.get();
+  MtpRuntime* raw = rt.get();
+  g_mtp_runtimes.emplace(key, std::move(rt));
+  return raw;
+}
+
+static MtpStepRuntime* get_mtp_batch_runtime(MtpRuntime& mtp,
+                                             const Gemma4Model& m,
+                                             uint64_t n_ctx,
+                                             planner::KvCacheSession& session,
+                                             uint64_t rows) {
+  if (rows == 0) return nullptr;
+  const PlannerEnv env_now = planner_env();
+  if (!mtp.batch_env_set || !(mtp.batch_env == env_now)) {
+    mtp.batches.clear();
+    mtp.batch_env = env_now;
+    mtp.batch_env_set = true;
+  }
+  auto it = mtp.batches.find(rows);
+  if (it != mtp.batches.end()) return it->second.get();
+  planner::Graph g = lower_mtp_batch_graph(m, rows);
+  auto rt = build_mtp_step_runtime(m, n_ctx, session, std::move(g));
+  if (!rt || tune_resolution_failed("mtp batch runtime")) {
+    std::cerr << "[mtp] batch runtime build failed (rows=" << rows << ")\n";
+    return nullptr;
+  }
+  MtpStepRuntime* raw = rt.get();
+  mtp.batches.emplace(rows, std::move(rt));
+  return raw;
+}
+
+static VerifyRuntime* get_mtp_verify(MtpRuntime& mtp, const Gemma4Model& m,
+                                     uint64_t n_ctx,
+                                     planner::KvCacheSession& session,
+                                     int rows) {
+  if (rows < 2 || rows > planner::kMaxVerifyRows) return nullptr;
+  const int bucket = verify_bucket_of(rows);
+  if (bucket == 0) return nullptr;
+  auto it = mtp.verifies.find(bucket);
+  if (it != mtp.verifies.end()) return it->second.get();
+  auto rt = build_verify_runtime(m, n_ctx, bucket, session,
+                                 /*capture_hidden=*/true);
+  if (!rt || tune_resolution_failed("mtp verify runtime")) {
+    std::cerr << "[mtp] verify runtime build failed (rows=" << bucket << ")\n";
+    mtp.verifies.emplace(bucket, nullptr);
+    return nullptr;
+  }
+  VerifyRuntime* raw = rt.get();
+  mtp.verifies.emplace(bucket, std::move(rt));
+  return raw;
+}
+
+// One single-row tower step (capture1 or draft): seed the token and position
+// slots, execute, and read the float result.
+static bool mtp_exec1(MtpStepRuntime& rt, uint64_t token, uint64_t pos,
+                      float* out, const char* tag) {
+  if (!rt.cuda->seed_token(token) || !rt.cuda->set_pos(pos)) {
+    std::cerr << tag << "staging failed\n";
+    return false;
+  }
+  std::vector<sx::Bytes> in{encode_i64(token), encode_i64(pos)};
+  auto res = rt.exec->execute(rt.plan, rt.snap, in);
+  if (!res) {
+    std::cerr << tag << "execute failed: " << res.error().message << "\n";
+    clear_cuda_oom();
+    return false;
+  }
+  if (res->outputs.empty() || res->outputs[0].size() < sizeof(float)) {
+    std::cerr << tag << "no outputs\n";
+    return false;
+  }
+  *out = *reinterpret_cast<const float*>(res->outputs[0].data());
+  return true;
+}
+
+// Run the tower's hidden batch over `feed` at `start_pos`: advances the
+// tower's KV/QSA and captures the tower's residual rows into hcap.
+static bool mtp_run_batch(const Gemma4Model& m, planner::KvCacheSession& session,
+                          MtpRuntime& mtp, uint64_t n_ctx,
+                          std::span<const uint64_t> feed, uint64_t start_pos,
+                          const char* tag) {
+  const uint64_t rows = feed.size();
+  if (rows == 0) return true;
+  MtpStepRuntime* rt =
+      get_mtp_batch_runtime(mtp, m, n_ctx, session, rows);
+  if (!rt) {
+    std::cerr << tag << "no runtime (rows=" << rows << ")\n";
+    return false;
+  }
+  if (!rt->cuda->set_prefill_tokens(feed) || !rt->cuda->set_pos(start_pos)) {
+    std::cerr << tag << "staging failed\n";
+    return false;
+  }
+  std::vector<sx::Bytes> in{encode_tokens(feed), encode_i64(start_pos)};
+  auto res = rt->exec->execute(rt->plan, rt->snap, in,
+                               /*segment_extent=*/rows);
+  if (!res) {
+    std::cerr << tag << "execute failed: " << res.error().message << "\n";
+    clear_cuda_oom();
+    return false;
+  }
+  return true;
+}
+
+// Advance the tower through one prompt segment's captured trunk hidden rows.
+// The hidden-buffer invariant of the tower: row r of the tower's KV pairs H_r
+// (the trunk hidden at position r) with the embedding of token r+1, so a
+// segment ending at `pos + nseg` with the trunk now standing there leaves the
+// tower at `pos + nseg - 1` with the segment's last trunk hidden pending.
+static bool mtp_prompt_catchup(const Gemma4Model& m,
+                               planner::KvCacheSession& session,
+                               MtpRuntime& mtp, uint64_t n_ctx,
+                               std::span<const uint64_t> prompt, uint64_t off,
+                               uint64_t nseg, uint64_t pos) {
+  if (!session.mtp_hidden) {
+    std::cerr << "[mtp] catch-up: no hidden buffers\n";
+    return false;
+  }
+  auto* hid = static_cast<planner::MtpHiddenDev*>(session.mtp_hidden.get());
+  auto copy_err = [](const char* what,
+                     const std::expected<void, std::string>& r) {
+    if (r) return true;
+    std::cerr << "[mtp] catch-up copy failed (" << what << "): " << r.error()
+              << "\n";
+    return false;
+  };
+  const bool first_segment = (pos == 0 && off == 0);
+  if (first_segment) {
+    // Positions 0..nseg-1 were captured into hcap rows 0..nseg-1 by the trunk
+    // segment. The tower consumes pairs (H_r, t_{r+1}) for r = 0..nseg-2; row
+    // nseg-1 stays pending for the next step.
+    const uint64_t rows = nseg > 1 ? nseg - 1 : 0;
+    if (rows > 0 &&
+        !copy_err("hcap->hin", hid->copy_hcap_to_hin(0, 0, rows)))
+      return false;
+    if (!copy_err("hcap->pending",
+                  hid->copy_hcap_to_pending(nseg - 1)))
+      return false;
+    if (rows > 0 &&
+        !mtp_run_batch(m, session, mtp, n_ctx,
+                       prompt.subspan(off + 1, rows), /*start_pos=*/0,
+                       "[mtp] prompt batch: "))
+      return false;
+    return true;
+  }
+  // A later segment continues from the pending row (H_{pos-1}) and the rows
+  // the trunk segment just captured into hcap[0..nseg-1].
+  if (!copy_err("pending->hin", hid->copy_pending_to_hin())) return false;
+  if (nseg > 1 && !copy_err("hcap->hin", hid->copy_hcap_to_hin(1, 0, nseg - 1)))
+    return false;
+  if (!copy_err("hcap->pending", hid->copy_hcap_to_pending(nseg - 1)))
+    return false;
+  if (!mtp_run_batch(m, session, mtp, n_ctx, prompt.subspan(off, nseg),
+                     pos - 1, "[mtp] prompt batch: "))
+    return false;
+  return true;
+}
+
+// Greedy MTP decode loop. `token` is the next input at position `pos`, and
+// `step` tokens have already been emitted; the loop emits into `tokens` until
+// full. Returns the number of tokens emitted.
+static uint64_t run_mtp_greedy_steps(const Gemma4Model& m,
+                                     planner::KvCacheSession& session,
+                                     MtpRuntime& mtp, uint64_t n_ctx,
+                                     uint64_t token, uint64_t pos,
+                                     std::span<int64_t> tokens, uint64_t step,
+                                     const EmitHook* on_emit,
+                                     std::chrono::steady_clock::time_point*
+                                         t_first) {
+  if (!session.states || !session.mtp_hidden) return step;
+  auto* set = static_cast<planner::StateSetDev*>(session.states.get());
+  auto* hid = static_cast<planner::MtpHiddenDev*>(session.mtp_hidden.get());
+  const uint32_t mtp_layer = uint32_t(recipe_for(m).blocks.size());
+  const uint32_t k_max = mtp_draft_count();
+  const uint64_t limit = kv_position_limit(session);
+  uint64_t steps = 0, emitted = 0, drafts_n = 0, accepted_n = 0;
+  auto fail = [](const char* what, const std::string& err) {
+    std::cerr << "[mtp] " << what << ": " << err << "\n";
+    return false;
+  };
+  while (step < tokens.size()) {
+    // Boot (no prompt): one trunk capture at position 0 produces the first
+    // token and the first trunk hidden row, which becomes the pending row.
+    if (pos == 0 && step == 0) {
+      if (!mtp.capture1) break;
+      float next_f = -1.0f;
+      if (!mtp_exec1(*mtp.capture1, token, 0, &next_f, "[mtp] capture: "))
+        break;
+      if (next_f < 0.0f) break;
+      const int64_t next = int64_t(next_f);
+      auto cr = hid->copy_hcap_to_pending(0);
+      if (!cr) {
+        fail("boot pending copy failed", cr.error());
+        break;
+      }
+      const size_t took = emit_take(on_emit, &next, 1);
+      if (took == 0) break;
+      if (t_first && step == 0) *t_first = std::chrono::steady_clock::now();
+      tokens[step] = next;
+      token = uint64_t(next);
+      pos = 1;
+      step += 1;
+      emitted += 1;
+      ++steps;
+      continue;
+    }
+    if (!mtp_session_ready(m, session, pos, pos - 1)) {
+      std::cerr << "[mtp] tower state out of step (pos=" << pos
+                << "); stopping\n";
+      break;
+    }
+    // Pick the largest draft count whose verify bucket fits the cache and
+    // whose verify runtime can be built.
+    uint32_t k = k_max;
+    VerifyRuntime* vrt = nullptr;
+    while (k > 0) {
+      const int bucket = verify_bucket_of(int(k) + 1);
+      if (bucket == 0 || pos + uint64_t(bucket) > limit) {
+        --k;
+        continue;
+      }
+      if (mtp.verifies.count(bucket) && !mtp.verifies[bucket]) {
+        --k;
+        continue;
+      }
+      vrt = get_mtp_verify(mtp, m, n_ctx, session, int(k) + 1);
+      if (vrt) break;
+      --k;
+    }
+    bool draft_failed = false;
+    std::vector<int64_t> drafts;
+    if (k > 0) {
+      if (!mtp.draft) break;
+      planner::QsaStateDev& qs =
+          set->qsa(std::get<SelfAttention>(recipe_for(m).mtp->block.mixer)
+                       .indexer->state);
+      auto mr = qs.mark(mtp_layer);
+      if (!mr) {
+        if (fail("mark failed", mr.error())) break;
+        break;
+      }
+      bool marked = true;
+      auto rw = [&]() {
+        if (!marked) return true;
+        marked = false;
+        auto r = qs.rewind(mtp_layer, 0);
+        if (!r) {
+          fail("rewind failed", r.error());
+          return false;
+        }
+        return true;
+      };
+      auto cr = hid->copy_pending_to_hin();
+      if (!cr) {
+        fail("pending->hin failed", cr.error());
+        rw();
+        break;
+      }
+      uint64_t cur = token;
+      drafts.reserve(k);
+      for (uint32_t j = 0; j < k; ++j) {
+        float d_f = -1.0f;
+        if (!mtp_exec1(*mtp.draft, cur, pos - 1 + j, &d_f,
+                       "[mtp] draft: ")) {
+          draft_failed = true;
+          break;
+        }
+        if (d_f < 0.0f) {
+          draft_failed = true;
+          break;
+        }
+        const int64_t d = int64_t(d_f);
+        drafts.push_back(d);
+        cur = uint64_t(d);
+        ++drafts_n;
+      }
+      if (!rw()) break;
+      if (draft_failed || drafts.size() != k) {
+        clear_cuda_oom();
+        drafts.clear();
+        k = 0;
+      }
+    }
+    if (k == 0) {
+      // Single plain step: capture the trunk hidden row, advance the tower
+      // through the one pending pair, emit the token.
+      if (!mtp.capture1) break;
+      float next_f = -1.0f;
+      if (!mtp_exec1(*mtp.capture1, token, pos, &next_f, "[mtp] step: "))
+        break;
+      if (next_f < 0.0f) break;
+      const int64_t next = int64_t(next_f);
+      auto cr = hid->copy_pending_to_hin();
+      if (!cr) {
+        fail("pending->hin failed", cr.error());
+        break;
+      }
+      cr = hid->copy_hcap_to_pending(0);
+      if (!cr) {
+        fail("hcap->pending failed", cr.error());
+        break;
+      }
+      const uint64_t feed1 = token;
+      if (!mtp_run_batch(m, session, mtp, n_ctx,
+                         std::span<const uint64_t>(&feed1, 1), pos - 1,
+                         "[mtp] step batch: "))
+        break;
+      if (emit_take(on_emit, &next, 1) == 0) break;
+      if (t_first && step == 0) *t_first = std::chrono::steady_clock::now();
+      tokens[step] = next;
+      token = uint64_t(next);
+      pos += 1;
+      step += 1;
+      emitted += 1;
+      ++steps;
+      continue;
+    }
+    // Verify the feed [token, drafts...] through the trunk, tentatively.
+    std::vector<uint64_t> feed(k + 1);
+    feed[0] = token;
+    for (uint32_t j = 0; j < k; ++j) feed[1 + j] = uint64_t(drafts[j]);
+    std::vector<int64_t> out_v(k + 1, -1);
+    if (!run_verify_step(m, session, feed, pos, vrt, out_v,
+                         "[mtp] verify: ", /*tentative_states=*/true)) {
+      (void)verify_resolve_states(m, session, 0);
+      break;
+    }
+    uint32_t a = 0;
+    while (a < k && out_v[a] == drafts[a]) ++a;
+    if (a > 0) accepted_n += a;
+    if (mtp_diag_enabled()) {
+      std::fprintf(stderr, "[mtp] step pos=%llu step=%llu k=%u a=%u drafts=",
+                   (unsigned long long)pos, (unsigned long long)step,
+                   unsigned(k), unsigned(a));
+      for (uint32_t j = 0; j < drafts.size(); ++j)
+        std::fprintf(stderr, "%s%lld", j ? "," : "", (long long)drafts[j]);
+      std::fprintf(stderr, " out=");
+      for (uint32_t j = 0; j < out_v.size(); ++j)
+        std::fprintf(stderr, "%s%lld", j ? "," : "", (long long)out_v[j]);
+      std::fprintf(stderr, "\n");
+    }
+    std::vector<int64_t> E;
+    E.reserve(a + 1);
+    for (uint32_t j = 0; j < a; ++j) E.push_back(drafts[j]);
+    E.push_back(out_v[a]);
+    const uint64_t remaining = tokens.size() - step;
+    const size_t e = size_t(std::min<uint64_t>(a + 1, remaining));
+    const size_t m_emit = emit_take(on_emit, E.data(), e);
+    // The trunk state must stand where the last emitted token is pending:
+    // `m_emit` rows consumed from the verify feed.
+    const uint64_t rows_keep = uint64_t(m_emit);
+    if (!verify_resolve_states(m, session, rows_keep)) break;
+    for (size_t j = 0; j < m_emit; ++j) tokens[step + j] = E[j];
+    if (m_emit > 0 && t_first && step == 0)
+      *t_first = std::chrono::steady_clock::now();
+    if (rows_keep == 0) break;
+    // Catch the tower up through the accepted rows: row 0 uses the previous
+    // pending hidden, rows 1.. use the verify's captured trunk hidden rows.
+    auto cr = hid->copy_pending_to_hin();
+    if (!cr) {
+      fail("pending->hin failed", cr.error());
+      break;
+    }
+    if (rows_keep > 1) {
+      cr = hid->copy_hcap_to_hin(1, 0, rows_keep - 1);
+      if (!cr) {
+        fail("hcap->hin failed", cr.error());
+        break;
+      }
+    }
+    cr = hid->copy_hcap_to_pending(rows_keep - 1);
+    if (!cr) {
+      fail("hcap->pending failed", cr.error());
+      break;
+    }
+    if (!mtp_run_batch(m, session, mtp, n_ctx,
+                       std::span<const uint64_t>(feed.data(), rows_keep),
+                       pos - 1, "[mtp] catch-up: "))
+      break;
+    token = uint64_t(E[rows_keep - 1]);
+    pos += rows_keep;
+    step += m_emit;
+    emitted += m_emit;
+    ++steps;
+    if (m_emit < e) break;
+  }
+  if (mtp_diag_enabled()) {
+    std::fprintf(stderr,
+                 "[mtp] steps=%llu emitted=%llu drafts=%llu accepted=%llu "
+                 "avg_emit_per_step=%.3f avg_accept=%.3f\n",
+                 (unsigned long long)steps, (unsigned long long)emitted,
+                 (unsigned long long)drafts_n,
+                 (unsigned long long)accepted_n,
+                 steps ? double(emitted) / double(steps) : 0.0,
+                 drafts_n ? double(accepted_n) / double(drafts_n) : 0.0);
+  }
+  return step;
 }
 
 // One batch of forced tokens: rows 2..15, the same per-row arithmetic as plain
@@ -7470,6 +8118,16 @@ void release_session_runtimes(const Gemma4Model& m, uint64_t n_ctx,
         std::get<2>(it->first) == cache_id &&
         (n_ctx == 0 || std::get<1>(it->first) == n_ctx))
       it = g_reckless_verify_runtimes.erase(it);
+    else
+      ++it;
+  }
+  // The MTP tower's runtimes are keyed like the decode runtimes and hold the
+  // session's caches and states.
+  for (auto it = g_mtp_runtimes.begin(); it != g_mtp_runtimes.end();) {
+    if (std::get<0>(it->first) == &m &&
+        std::get<2>(it->first) == cache_id &&
+        (n_ctx == 0 || std::get<1>(it->first) == n_ctx))
+      it = g_mtp_runtimes.erase(it);
     else
       ++it;
   }
@@ -7942,12 +8600,29 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
   }
 
   const uint32_t chunk = rt->cuda->decode_chunk();
+  // MTP speculative decoding: a model with the tower and a session whose state
+  // set carries it runs the draft/verify loop instead of the plain step.
+  MtpRuntime* mtp_rt = nullptr;
+  bool use_mtp = false;
+  if (!masked && session &&
+      !(session->style_layer >= 0 && !session->style_vector.empty()) &&
+      mtp_enabled(m) && mtp_cfg_ok(m) &&
+      kv_session_publish_states(m, *session)) {
+    mtp_rt = get_mtp_runtime(m, n_ctx, *session);
+    const bool ready = (pos == 0 && step == 0)
+                           ? mtp_session_boot_ok(m, *session)
+                           : mtp_session_ready(m, *session, pos, pos - 1);
+    use_mtp = mtp_rt && ready;
+  }
   // §10: a recipe with recurrent state runs the speculative program too, but
   // only under a mode that resolves to auto (spec_enabled_for): its verifies
   // are tentative and resolved by the run length, and its draft length is the
   // shadow gate's decision, never a fixed cap.
   if (masked) {
     // the masked single step above already produced the call's one token
+  } else if (use_mtp) {
+    step = run_mtp_greedy_steps(m, *session, *mtp_rt, n_ctx, token, pos, tokens,
+                                step, on_emit, &t_first);
   } else if (ir_program_enabled() && rt->program.valid &&
              rt->program.speculative && spec_enabled_for(m)) {
     // The speculative program drives the loop. Its proposals are verified,
@@ -8793,6 +9468,8 @@ static uint64_t prefill_decode_cuda_impl(
     }
     if (reset_state) {
       st->reset();
+      if (const auto& mh = rt->cuda->mtp_hidden(); mh && mh->valid())
+        mh->zero();
     } else if (auto r = st->restore(*restore_state); !r) {
       std::cerr << "[prefill-cuda] state restore failed: " << r.error() << "\n";
       return 0;
@@ -8808,6 +9485,8 @@ static uint64_t prefill_decode_cuda_impl(
   uint64_t step = 0;
 
   int64_t first = -1;
+  MtpRuntime* mtp_rt = nullptr;
+  bool mtp_active = false;
   // SONICBOOM_REPRO_PREFILL=decode replaces the batched segments with the
   // row-invariant verify graph (see prefill_in_decode_arithmetic). It needs a
   // session cache to be meaningful; without one the batched path runs.
@@ -8836,6 +9515,22 @@ static uint64_t prefill_decode_cuda_impl(
     // where the model has a window, the MoE override for a window-less mixture
     // of experts, else the fixed default segment.
     const uint64_t chunk = prefill_chunk_for_session(m.config, session);
+    // MTP speculative decoding: the trunk segments capture their residual rows
+    // into the tower's hidden buffer and the tower catches up after every
+    // segment, so the decode loop continues with the tower at `pos - 1`.
+    if (!dump_logits && !masked && !repro_prefill && !restore_state && session &&
+        session->caches && session->cache_id != 0 && rt->cuda->states() &&
+        rt->cuda->mtp_hidden() && mtp_enabled(m) && mtp_cfg_ok(m) &&
+        !rt->steers &&
+        !(session->style_layer >= 0 && !session->style_vector.empty()) &&
+        kv_session_publish_states(m, *session)) {
+      const bool ready =
+          (start_pos == 0 && mtp_session_boot_ok(m, *session)) ||
+          (start_pos > 0 &&
+           mtp_session_ready(m, *session, start_pos, start_pos - 1));
+      if (ready) mtp_rt = get_mtp_runtime(m, n_ctx, *session);
+      mtp_active = mtp_rt != nullptr;
+    }
 
     // One symbolic plan per shape class (the full chunk; the final segment is
     // usually shorter but stays in the chunk's class and binds its own length
@@ -8895,18 +9590,20 @@ static uint64_t prefill_decode_cuda_impl(
     // it outlives the call with the segment that recorded it.
     std::map<uint64_t, std::unique_ptr<PrefillSegment>> call_segments;
     std::map<uint64_t, hal::StepProgram*> progs;
-    // The extent and the variant, in one key: `extent << 1 | interior`.
-    auto segment_key = [](uint64_t extent, bool interior) {
-      return (extent << 1) | (interior ? 1u : 0u);
+    // The extent, the variant and the hidden capture, in one key:
+    // `extent << 2 | interior | capture << 1`.
+    auto segment_key = [](uint64_t extent, bool interior, bool capture) {
+      return (extent << 2) | (interior ? 1u : 0u) | (capture ? 2u : 0u);
     };
     // `layer_only` >= 0 builds the one-block graph a layer-major sweep runs
     // (keys carry the layer above bit 63, out of every chunk-major key's
     // range); -1 is the whole-model segment.
     auto segment_for = [&](uint64_t nseg, bool interior,
-                           int64_t layer_only = -1) -> PrefillSegment* {
+                           int64_t layer_only = -1,
+                           bool capture = false) -> PrefillSegment* {
       const uint64_t extent = plan_extent_for(nseg);
       const uint64_t key =
-          segment_key(extent, interior) |
+          segment_key(extent, interior, capture) |
           (layer_only >= 0
                ? (uint64_t(1) << 63) | (uint64_t(layer_only) << 40)
                : 0);
@@ -8946,7 +9643,8 @@ static uint64_t prefill_decode_cuda_impl(
                       (session && session->style_layer >= 0 &&
                        !session->style_vector.empty())
                           ? session->style_layer
-                          : -1);
+                          : -1,
+                      /*stop_layer=*/-1, /*capture_hidden=*/capture);
         // The interior variant's output is read by nothing: the declaration
         // lets the compiler keep only the writes (KV appends, state scans).
         if (interior && (!seg_ir.module ||
@@ -9072,7 +9770,7 @@ static uint64_t prefill_decode_cuda_impl(
     // sweep also reuses a prefix: the suffix is the unit below, so a reused
     // turn sweeps only the tokens it added.
     const bool layer_major =
-        layer_major_enabled() && n > chunk && !repro_prefill &&
+        layer_major_enabled() && n > chunk && !repro_prefill && !mtp_active &&
         recipe_for(m).hyper_streams == 0 && model_has_routed_experts(m) &&
         !model_has_shared_kv(m) && !rt->steers;
     if (layer_major) {
@@ -9282,7 +9980,7 @@ static uint64_t prefill_decode_cuda_impl(
   // for the decode step).
   const bool use_graphs = cuda_graph_prefill_enabled() &&
                           !model_has_routed_experts(m) &&
-                          !model_has_recurrent_state(m);
+                          !model_has_recurrent_state(m) && !mtp_active;
     if (use_graphs && n > chunk && start_pos == 0) {
       Phase _cap("prefill:capture_graph", phase_timing);
       // The captured graph is replayed only for non-final segments, which read
@@ -9346,7 +10044,7 @@ static uint64_t prefill_decode_cuda_impl(
     // waits for. A model with no recurrent state has no store and takes this
     // path unchanged.
     planner::StateCheckpointStoreDev* state_checkpoints = nullptr;
-    if (model_has_recurrent_state(m) && session) {
+    if (model_has_recurrent_state(m) && session && !mtp_active) {
       if (!session->state_checkpoints)
         session->state_checkpoints =
             std::make_shared<planner::StateCheckpointStoreDev>();
@@ -9400,7 +10098,8 @@ static uint64_t prefill_decode_cuda_impl(
       // Nothing reads a non-final segment's output; the effects treatment
       // plans it for its cache writes. The final segment always produces the
       // hidden row the lm_head tail reads.
-      PrefillSegment* seg = segment_for(nseg, effects_segments && !is_final);
+      PrefillSegment* seg = segment_for(nseg, effects_segments && !is_final,
+                                        /*layer_only=*/-1, mtp_active);
       if (!seg)
         return 0;
 
@@ -9482,6 +10181,10 @@ static uint64_t prefill_decode_cuda_impl(
                            std::span<const float>(z, vocab));
         }
       }
+      if (mtp_active && mtp_rt &&
+          !mtp_prompt_catchup(m, *session, *mtp_rt, n_ctx, prompt, off, nseg,
+                              pos))
+        return 0;
       checkpoint_segment(pos + nseg);
       off += nseg;
     }
@@ -9561,7 +10264,11 @@ static uint64_t prefill_decode_cuda_impl(
     log_capture_refusal("prefill-decode", m, n_ctx, rt->cuda->cache_id());
   // §10: a recipe with recurrent state runs the speculative program under the
   // mode spec_mode_for resolves for it (auto when undecided).
-  if (!dump_logits && ir_program_enabled() && rt->program.valid &&
+  if (!dump_logits && mtp_active && mtp_rt && session &&
+      mtp_session_ready(m, *session, pos, pos - 1)) {
+    step = run_mtp_greedy_steps(m, *session, *mtp_rt, n_ctx, token, pos, tokens,
+                                step, nullptr, nullptr);
+  } else if (!dump_logits && ir_program_enabled() && rt->program.valid &&
       rt->program.speculative && spec_enabled_for(m)) {
     // The speculative program drives the loop over the same cache the prefill
     // filled: the session's when the caller passed one, otherwise a session
@@ -10237,10 +10944,18 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
   const bool state_pos_known =
       model_has_recurrent_state(m) && start_pos == 0 && common > 0 &&
       session_state_pos(m, session, state_pos);
+  // Under MTP the session's tower state is only reconstructible at its live
+  // end (there are no host checkpoints for the tower cache), so a request
+  // either continues the whole recorded session or restarts from 0.
+  const bool mtp_path = mtp_enabled(m) && mtp_cfg_ok(m);
   const bool live_continue =
       !repro_continue_replay() && model_has_recurrent_state(m) &&
       start_pos == 0 && common > 0 && common == session.filled_tokens.size() &&
-      prompt.size() > common && state_pos_known && state_pos == common;
+      prompt.size() > common && state_pos_known && state_pos == common &&
+      (!mtp_path ||
+       (session.caches && session.cache_id != 0 &&
+        kv_session_publish_states(m, session) &&
+        mtp_session_ready(m, session, common, common - 1)));
   uint64_t prefix_len =
       live_continue ? common
                     : accepted_reuse_len(m, session, prompt.size(), common);
@@ -10261,7 +10976,12 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
   // segments actually holds.
   const std::vector<planner::GdnStateSnapshot>* restore_state = nullptr;
   bool reset_state = false;
-  if (model_has_recurrent_state(m) && start_pos == 0) {
+  if (mtp_path && model_has_recurrent_state(m) && start_pos == 0) {
+    if (!live_continue) {
+      prefix_len = 0;
+      reset_state = true;
+    }
+  } else if (model_has_recurrent_state(m) && start_pos == 0) {
     if (!session.state_checkpoints)
       session.state_checkpoints =
           std::make_shared<planner::StateCheckpointStoreDev>();
@@ -10350,7 +11070,8 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
     // forced-closed seam builds the set like any auto run: it forces the
     // gate, not the session setup, and skipping the set would move that
     // setup (measured at 3% of decode) into the cell it measures.
-    if (spec_mode() != SpecMode::Off && spec_mode() != SpecMode::Reckless)
+    if (!mtp_path && spec_mode() != SpecMode::Off &&
+        spec_mode() != SpecMode::Reckless)
       warm_verify_set(m, session.n_ctx, session);
   } else if (session.capacity != 0 &&
              session.capacity < session.n_ctx && required > session.capacity) {
