@@ -56,12 +56,16 @@ uint64_t align_up(uint64_t n) {
 // Copy `tail` zero bytes to a slot's read-ahead tail. A mixed-type slot can
 // have a tail many multiples of kSlotAlignment (a narrower member in a slot
 // sized for the widest type), so the zero source is chunked, not assumed to
-// be at least `tail` bytes long.
+// be at least `tail` bytes long. The chunk is large enough that an ordinary
+// tail goes out as one upload: a 256-byte chunk made every miss issue a
+// thousand tiny copies and event records, which dominated select().
+constexpr uint64_t kZeroChunk = 1 << 20;
 template <typename Put>
 bool put_zero_tail(Put&& put, uint64_t base, uint64_t tail) {
-  static const std::byte zeros[kSlotAlignment] = {};
-  for (uint64_t off = 0; off < tail; off += kSlotAlignment) {
-    const uint64_t chunk = std::min<uint64_t>(kSlotAlignment, tail - off);
+  // Zero-initialized .bss, not a one-megabyte .rodata run.
+  static std::byte zeros[kZeroChunk];
+  for (uint64_t off = 0; off < tail; off += kZeroChunk) {
+    const uint64_t chunk = std::min<uint64_t>(kZeroChunk, tail - off);
     if (!put(zeros, base + off, chunk)) return false;
   }
   return true;
