@@ -447,6 +447,12 @@ add_executable(test_wan_vae test_wan_vae.cpp)
 target_link_libraries(test_wan_vae PRIVATE sonicboom)
 boom_add_cpp_test(test_wan_vae)
 
+# Wan2.2-TI2V-5B pipeline: FlowUniPC schedule/solver properties, image
+# preparation, and a synthetic DiT + VAE pipeline exercising sample/decode.
+add_executable(test_wan_pipeline test_wan_pipeline.cpp)
+target_link_libraries(test_wan_pipeline PRIVATE sonicboom)
+boom_add_cpp_test(test_wan_pipeline)
+
 # Boom IR dialect test: op registration against planner::OpKind, the generated
 # assembly formats, the type verifiers. It links the compiler library
 # (sonicboom_compiler), which is always built — MLIR is a required dependency
