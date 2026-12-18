@@ -421,6 +421,12 @@ add_executable(test_checkpoint test_checkpoint.cpp)
 target_link_libraries(test_checkpoint PRIVATE sonicboom)
 boom_add_cpp_test(test_checkpoint)
 
+# Wan2.2 DiT CPU reference: synthetic F32 sharded checkpoint, forward output,
+# context and first-block tokens against float64 goldens, determinism.
+add_executable(test_wan_dit test_wan_dit.cpp)
+target_link_libraries(test_wan_dit PRIVATE sonicboom)
+boom_add_cpp_test(test_wan_dit)
+
 # Boom IR dialect test: op registration against planner::OpKind, the generated
 # assembly formats, the type verifiers. It links the compiler library
 # (sonicboom_compiler), which is always built — MLIR is a required dependency
