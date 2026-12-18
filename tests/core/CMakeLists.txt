@@ -483,6 +483,15 @@ target_link_libraries(test_moss_dit_plan PRIVATE sonicboom sonicboom_compiler
                                                    MLIRAsmParser)
 boom_add_cpp_test(test_moss_dit_plan)
 
+# Round 36 Part 2b: Wan2.2 DiT lowering into Boom IR (pre-fused Wan regions,
+# shared QKV / context Quantize, buffer reuse, validation). CPU-only.
+add_executable(test_wan_dit_plan test_wan_dit_plan.cpp)
+target_include_directories(test_wan_dit_plan PRIVATE
+  ${CMAKE_SOURCE_DIR}/core/src/model)
+target_link_libraries(test_wan_dit_plan PRIVATE sonicboom sonicboom_compiler
+                                                   MLIRAsmParser)
+boom_add_cpp_test(test_wan_dit_plan)
+
 # Graph -> Boom IR -> graph smoke test on the six model/mode cases: the
 # emitter's graph comes back structurally identical (tensor table and every
 # node field, in order), and therefore with the same model fingerprint. The

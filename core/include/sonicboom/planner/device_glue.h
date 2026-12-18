@@ -84,6 +84,36 @@ inline constexpr const char *kMossCopyRows = "moss_copy_rows";
 inline constexpr const char *kMossMergeRows = "moss_merge_rows";
 inline constexpr const char *kMossGatherRows = "moss_gather_rows";
 
+// Wan2.2 DiT Forward regions (Round 36 Part 2b). The Wan block differs from
+// MOSS: non-affine LayerNorm before the modulation, full-dim RMSNorm on q/k,
+// GELU-tanh FFN, and per-timestep-group modulation vectors of shape
+// [groups, dim] selected by the row split (rows < group_split use group 0,
+// the rest group 1 when groups == 2):
+//   wan_ln_modulate  (x, shift, scale) -> y
+//       y = layer_norm_nonaffine(x, eps) * (1 + scale_g) + shift_g
+//   wan_ln_affine    (x, w, b) -> y
+//       y = layer_norm(x, eps, w, b)
+//   wan_rms_norm     (x, w) -> y
+//       y = rms_norm_rows(x, w, eps)                (full-dim weight)
+//   wan_rms_rope     (x, w, rcos, rsin) -> y
+//       y = rope3d_interleaved(rms_norm_rows(x, w, eps), rcos, rsin)
+//   wan_sdpa         (q, k, v) -> y
+//       non-causal attention; q [rows, dim], k/v [kv_rows, dim]
+//   wan_gated_add    (x, add, gate) -> y
+//       y = x + add * gate_g
+//   wan_add          (a, b) -> y
+//       y = a + b
+//   wan_gelu         (x) -> y
+//       y = gelu_tanh(x)
+inline constexpr const char *kWanLnModulate = "wan_ln_modulate";
+inline constexpr const char *kWanLnAffine = "wan_ln_affine";
+inline constexpr const char *kWanRmsNorm = "wan_rms_norm";
+inline constexpr const char *kWanRmsRope = "wan_rms_rope";
+inline constexpr const char *kWanSdpa = "wan_sdpa";
+inline constexpr const char *kWanGatedAdd = "wan_gated_add";
+inline constexpr const char *kWanAdd = "wan_add";
+inline constexpr const char *kWanGelu = "wan_gelu";
+
 // Bounds the pass enforces and every backend validates before running.
 inline constexpr int kMaxOperands = 16;
 inline constexpr int kMaxInstructions = 16;
