@@ -263,6 +263,12 @@ class QsaStateDev {
   }
   void discard() noexcept;
 
+  // MTP drafts advance the committed state; mark saves the raw ring and
+  // rewind restores it exactly (pooled entries past the mark position are
+  // never selected, and the next process pass rewrites the active pool slot).
+  std::expected<void, std::string> mark(uint32_t layer);
+  std::expected<void, std::string> rewind(uint32_t layer, uint64_t keep);
+
   // Zero the pooled keys and the raw ring.
   void reset();
 
@@ -289,6 +295,8 @@ class QsaStateDev {
   uint64_t journal_pos_ = 0;
   uint32_t journal_layer_ = 0;
   uint64_t pending_ = 0;
+  bool marked_ = false;
+  uint64_t mark_pos_ = 0;
 };
 
 // The MTP tower's device hidden buffers: `pending` holds the last trunk hidden

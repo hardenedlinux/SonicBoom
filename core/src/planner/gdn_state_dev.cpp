@@ -629,6 +629,8 @@ void QsaStateDev::swap(QsaStateDev& other) noexcept {
   std::swap(journal_pos_, other.journal_pos_);
   std::swap(journal_layer_, other.journal_layer_);
   std::swap(pending_, other.pending_);
+  std::swap(marked_, other.marked_);
+  std::swap(mark_pos_, other.mark_pos_);
 }
 
 std::expected<void, std::string> QsaStateDev::commit(uint32_t layer,
@@ -746,9 +748,58 @@ void QsaStateDev::discard() noexcept {
   pending_ = 0;
 }
 
+std::expected<void, std::string> QsaStateDev::mark(uint32_t layer) {
+  if (!valid())
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " has no device state (allocation failed)");
+  if (pending_ != 0)
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " marks while a batch of " +
+                           std::to_string(pending_) + " row(s) is pending");
+  if (marked_)
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " is already marked at position " +
+                           std::to_string(mark_pos_));
+  if (raw_floats_ != 0) {
+    device::PurposeScope purpose("qsa");
+    if (!saved_raw_) saved_raw_ = alloc_->allocate(raw_floats_ * sizeof(float));
+    if (!saved_raw_ ||
+        !alloc_->device_copy(saved_raw_, raw_, raw_floats_ * sizeof(float)))
+      return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                             " could not back up its raw ring");
+  }
+  mark_pos_ = pos_;
+  marked_ = true;
+  return {};
+}
+
+std::expected<void, std::string> QsaStateDev::rewind(uint32_t layer,
+                                                     uint64_t keep) {
+  if (!valid())
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " has no device state (allocation failed)");
+  if (!marked_)
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " rewinds without a mark");
+  if (keep != 0)
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " rewinds to the mark only (keep=" +
+                           std::to_string(keep) + ")");
+  if (raw_floats_ != 0 &&
+      (!saved_raw_ ||
+       !alloc_->device_copy(raw_, saved_raw_, raw_floats_ * sizeof(float))))
+    return std::unexpected("qsa_state: layer " + std::to_string(layer) +
+                           " could not restore its raw ring");
+  pos_ = mark_pos_;
+  marked_ = false;
+  return {};
+}
+
 void QsaStateDev::reset() {
   pending_ = 0;
   pos_ = 0;
+  marked_ = false;
+  mark_pos_ = 0;
   if (!alloc_) return;
   if (pooled_floats_ != 0)
     alloc_->fill(pooled_, 0, pooled_floats_ * sizeof(float));
@@ -813,6 +864,8 @@ std::expected<void, std::string> QsaStateDev::restore(
     return std::unexpected("qsa_restore: the copy to the device failed");
   pos_ = snapshot.pos;
   pending_ = 0;
+  marked_ = false;
+  mark_pos_ = 0;
   return {};
 }
 
