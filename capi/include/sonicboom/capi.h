@@ -1415,6 +1415,105 @@ boom_status boom_image_write_png(const char *path, const uint8_t *rgb,
                              uint32_t width, uint32_t height,
                              boom_error **err_out);
 
+/* --- Video generation (Wan2.2-TI2V-5B) -------------------------------------
+ *
+ * Wan2.2-TI2V-5B text-to-video and image-to-video through the same stable
+ * ABI: an opaque model (the staged DiT/UMT5/VAE pipeline), one request struct,
+ * RGB frame output and generation statistics. The model directory is the
+ * Wan2.2-TI2V-5B root (config.json, diffusion_pytorch_model.safetensors.index.json,
+ * models_t5_umt5-xxl-enc-bf16.pth, Wan2.2_VAE.pth and
+ * google/umt5-xxl/tokenizer.json); a directory the pipeline rejects is
+ * BOOM_ERR_UNSUPPORTED.
+ *
+ * Determinism: the same request (prompt, negative prompt, image, geometry,
+ * seed and weight quantization) produces byte-identical frames.
+ */
+
+typedef struct boom_video_model boom_video_model;
+
+/* One generation request. Fields beyond `struct_size` take their defaults, so
+ * a caller built against an older header keeps working. prompt is required
+ * (NUL-terminated UTF-8); negative_prompt NULL or empty selects the reference
+ * pipeline's default negative prompt. image_rgb non-NULL selects image-to-
+ * video: it holds image_width x image_height RGB pixels (HWC, 8 bits each),
+ * and width*height is the maximum output pixel area (the reference
+ * best_output_size picks multiples of 32 keeping the input aspect ratio).
+ * With image_rgb NULL the request is text-to-video and width/height are the
+ * output size, both multiples of 32. frames must be >= 1 and 1 mod 4 (e.g.
+ * 17, 33, 49); steps >= 1; guide_scale, shift finite (shift > 0, reference
+ * default 5.0). */
+typedef struct boom_video_request {
+  size_t struct_size;
+  const char *prompt;
+  const char *negative_prompt;
+  const uint8_t *image_rgb;
+  uint32_t image_width;
+  uint32_t image_height;
+  uint32_t width;
+  uint32_t height;
+  uint32_t frames;
+  uint32_t steps;
+  float guide_scale;
+  float shift;
+  uint64_t seed;
+} boom_video_request;
+
+/* Called after each denoising step with the steps completed (1-based) and the
+ * total. A non-zero return cancels: the generation stops after the current
+ * step and boom_video_generate returns BOOM_ERR_CANCELLED. */
+typedef int (*boom_video_progress_cb)(void *user, uint32_t step,
+                                      uint32_t total_steps);
+
+/* Generation statistics written by boom_video_generate when stats is
+ * non-NULL. The caller sets struct_size to sizeof(boom_video_stats) before
+ * the call; a smaller struct_size is BOOM_ERR_BINDING. */
+typedef struct boom_video_stats {
+  size_t struct_size;
+  int64_t forwards;
+  int64_t node_dispatches;
+  int64_t vae_tile_count;
+  int64_t vae_peak_device_bytes;
+  uint32_t width;
+  uint32_t height;
+  uint32_t frames;
+  uint32_t clo;
+  double text_seconds;
+  double sample_seconds;
+  double decode_seconds;
+} boom_video_stats;
+
+/* Load the Wan2.2-TI2V-5B pipeline from `dir`. */
+boom_status boom_video_model_load(const char *dir, boom_video_model **out,
+                                  boom_error **err_out);
+
+/* Release a video-model handle. Idempotent: NULL and an already-released
+ * handle are no-ops. A generation in flight holds the model, so the pipeline
+ * is destroyed only after it returns; a call through a released handle fails
+ * with BOOM_ERR_INTERNAL ("video model is freed"). */
+void boom_video_model_free(boom_video_model *model);
+
+/* The architecture name ("wan2.2-ti2v-5b"), two-call sizing like the other
+ * string outputs: a short cap returns BOOM_ERR_BINDING and the needed byte
+ * count (excluding the NUL). */
+boom_status boom_video_model_arch(const boom_video_model *model, char *out,
+                                  size_t cap, size_t *len_out,
+                                  boom_error **err_out);
+
+/* Generate a video. rgb_out receives out_frames x out_height x out_width x 3
+ * bytes, uint8 RGB HWC, frame-major, top row first, converted from the
+ * pipeline's [-1, 1] CHW floats with clamp and lrintf. Two-call sizing: pass
+ * rgb_out NULL (or a cap too small) to get the needed byte count in
+ * *bytes_out and the resolved output geometry in *out_width/*out_height/
+ * *out_frames, and BOOM_ERR_BINDING. cb and stats may be NULL. */
+boom_status boom_video_generate(boom_video_model *model,
+                                const boom_video_request *req,
+                                boom_video_progress_cb cb, void *user,
+                                uint8_t *rgb_out, size_t cap, size_t *bytes_out,
+                                uint32_t *out_width, uint32_t *out_height,
+                                uint32_t *out_frames,
+                                boom_video_stats *stats,
+                                boom_error **err_out);
+
 /* --- Decision registry (diagnostics) ---------------------------------------
  *
  * The runtime resolves every automatic choice -- reduction mode, spec probe,
