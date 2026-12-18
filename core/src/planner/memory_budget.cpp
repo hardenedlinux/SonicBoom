@@ -84,6 +84,34 @@ uint64_t non_expert_weight_bytes(const model::Gemma4Weights& weights) {
          tensor_bytes(b.gdn_gate) + tensor_bytes(b.gdn_beta) +
          tensor_bytes(b.gdn_alpha) + tensor_bytes(b.gdn_out);
   }
+  if (weights.has_mtp) {
+    const model::BlockWeights& b = weights.mtp_block;
+    n += span_bytes(weights.mtp_enorm) + span_bytes(weights.mtp_hnorm) +
+         span_bytes(weights.mtp_head_hc_norm) +
+         tensor_bytes(weights.mtp_eh_proj) +
+         tensor_bytes(weights.mtp_head_hc_down) +
+         tensor_bytes(weights.mtp_head_hc_up);
+    n += span_bytes(b.attn_norm) + span_bytes(b.ffn_norm) +
+         span_bytes(b.attn_q_norm) + span_bytes(b.attn_k_norm) +
+         span_bytes(b.post_attention_norm) + span_bytes(b.post_ffw_norm) +
+         span_bytes(b.post_norm) + span_bytes(b.attn_q_bias) +
+         span_bytes(b.attn_k_bias) + span_bytes(b.attn_v_bias) +
+         span_bytes(b.attn_output_bias) + span_bytes(b.inp_gate) +
+         span_bytes(b.proj) + span_bytes(b.layer_output_scale) +
+         span_bytes(b.expert_router_f32) + span_bytes(b.shared_gate_in) +
+         span_bytes(b.gdn_qkv_f32) + span_bytes(b.gdn_gate_f32) +
+         span_bytes(b.gdn_beta_f32) + span_bytes(b.gdn_alpha_f32) +
+         span_bytes(b.gdn_out_f32) + span_bytes(b.gdn_conv) +
+         span_bytes(b.gdn_dt) + span_bytes(b.gdn_a) + span_bytes(b.gdn_norm);
+    n += tensor_bytes(b.attn_q) + tensor_bytes(b.attn_k) +
+         tensor_bytes(b.attn_v) + tensor_bytes(b.attn_output) +
+         tensor_bytes(b.ffn_gate) + tensor_bytes(b.ffn_up) +
+         tensor_bytes(b.ffn_down) + tensor_bytes(b.expert_router) +
+         tensor_bytes(b.shared_gate) + tensor_bytes(b.shared_up) +
+         tensor_bytes(b.shared_down) + tensor_bytes(b.gdn_qkv) +
+         tensor_bytes(b.gdn_gate) + tensor_bytes(b.gdn_beta) +
+         tensor_bytes(b.gdn_alpha) + tensor_bytes(b.gdn_out);
+  }
   return n;
 }
 

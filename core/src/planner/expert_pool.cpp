@@ -560,11 +560,15 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   // The block/expert tables and the largest matrix of each role. blocks_ is
   // indexed by the node's layer, so a dense block keeps an empty entry and a
   // node that names it is rejected.
-  pool->blocks_.resize(weights.blocks.size());
+  const uint32_t n_layers =
+      uint32_t(weights.blocks.size()) + (weights.has_mtp ? 1u : 0u);
+  pool->blocks_.resize(n_layers);
   uint32_t max_experts = 0;
   uint32_t key_base = 0;
-  for (uint32_t layer = 0; layer < weights.blocks.size(); ++layer) {
-    const model::BlockWeights& b = weights.blocks[layer];
+  for (uint32_t layer = 0; layer < n_layers; ++layer) {
+    const model::BlockWeights& b = layer < weights.blocks.size()
+                                       ? weights.blocks[layer]
+                                       : weights.mtp_block;
     pool->blocks_[layer].key_base = key_base;
     const uint32_t n = block_experts(b, layer);
     if (n == 0) continue;  // a dense block has no routed experts
