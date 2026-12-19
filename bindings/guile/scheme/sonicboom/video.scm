@@ -38,8 +38,8 @@
 
 ;;; --- model ------------------------------------------------------------------
 
-(define (load-video-model dir)
-  "Load a video-generation model directory.
+(define* (load-video-model dir #:key (lora #f) (lora-scale 1.0))
+  "Load a video-generation model directory, optionally merging a LoRA.
 
 The directory is the Wan2.2-TI2V-5B model root, holding config.json,
 diffusion_pytorch_model.safetensors.index.json,
@@ -47,13 +47,20 @@ models_t5_umt5-xxl-enc-bf16.pth, Wan2.2_VAE.pth and
 google/umt5-xxl/tokenizer.json.
 Args:
   dir: the model directory.
+  lora: #f, or a safetensors LoRA file merged into the DiT F32 weights on the
+        host before quantization.
+  lora-scale: multiplier for the LoRA delta (default 1.0).
 Returns: an opaque video-model handle.
 PyTorch: none
 Note: Video diffusion inference is not part of PyTorch's core library."
   (let* ((model-slot (make-slot))
          (err-slot (make-slot))
-         (st ((proc 'boom_video_model_load) (string->pointer dir)
-              (slot-ptr model-slot) (slot-ptr err-slot))))
+         (st (if lora
+                 ((proc 'boom_video_model_load_lora) (string->pointer dir)
+                  (string->pointer lora) (exact->inexact lora-scale)
+                  (slot-ptr model-slot) (slot-ptr err-slot))
+                 ((proc 'boom_video_model_load) (string->pointer dir)
+                  (slot-ptr model-slot) (slot-ptr err-slot)))))
     (sb-check! st err-slot "load-video-model")
     (slot-ref model-slot)))
 

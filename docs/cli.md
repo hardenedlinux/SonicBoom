@@ -287,6 +287,10 @@ recognized from its metadata (see above), never from its name.
 | `--cfg X` | classifier-free guidance scale (default 5.0) |
 | `--seed N` | noise seed (default 0) |
 | `--quant Q` | DiT weight format: `q8_0` (default) or `q4_k` |
+| `--lora PATH` | safetensors LoRA merged into the DiT F32 weights at load, before quantization (`W += scale * (alpha/rank) * (up @ down)`); zero runtime overhead |
+| `--lora-scale F` | LoRA multiplier (default 1.0; requires `--lora`) |
+| `--step-cache T` | cross-step residual cache: `off` (default), `balanced` or `fast` |
+| `--fast` | shorthand for `--step-cache fast` |
 | `--out PATH` | output directory of PNG frames (`frame_0000.png`, ...), or a `.mp4` file wrapped with ffmpeg (required) |
 
 ```

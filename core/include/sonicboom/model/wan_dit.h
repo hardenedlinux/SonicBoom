@@ -35,6 +35,8 @@
 //
 // Layer 2: plain C++ types only.
 
+#include <sonicboom/model/wan_lora.h>
+
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -74,7 +76,8 @@ struct WanDitDebug {
 class WanDiffusionTransformer {
  public:
   static std::expected<std::unique_ptr<WanDiffusionTransformer>, std::string>
-  load(const std::filesystem::path& dir);
+  load(const std::filesystem::path& dir,
+           const WanLoraAdapter* lora = nullptr);
 
   WanDiffusionTransformer(const WanDiffusionTransformer&) = delete;
   WanDiffusionTransformer& operator=(const WanDiffusionTransformer&) = delete;

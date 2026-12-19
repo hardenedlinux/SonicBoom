@@ -524,6 +524,8 @@ PyTorch: none"
                ;; video generation (Wan2.2-TI2V-5B) — see capi.h boom_video_*
                (boom_video_model_load . ,(foreign-proc "boom_video_model_load" int
                                                        (list '* '* '*)))
+               (boom_video_model_load_lora . ,(foreign-proc "boom_video_model_load_lora" int
+                                                            (list '* '* float '* '*)))
                (boom_video_model_free . ,(foreign-proc "boom_video_model_free" void
                                                        (list '*)))
                (boom_video_model_arch . ,(foreign-proc "boom_video_model_arch" int

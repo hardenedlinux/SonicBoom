@@ -273,6 +273,9 @@ struct WanDiffusionTransformer::Impl {
   WanDitConfig cfg;
   std::unique_ptr<safetensors::ShardedReader> reader;
   int64_t weight_bytes = 0;
+  const WanLoraAdapter* lora = nullptr;
+  size_t lora_applied = 0;
+  std::map<std::string, std::vector<float>> lora_merged;
 
   struct Mat {
     const float* w = nullptr;  // [rows, cols], row-major (mmap)
@@ -341,6 +344,20 @@ struct WanDiffusionTransformer::Impl {
     m.cols = 1;
     for (size_t i = 1; i < shape.size(); ++i)
       m.cols *= static_cast<int64_t>(shape[i]);
+    if (lora != nullptr) {
+      auto it = lora->tensors.find(w);
+      if (it != lora->tensors.end()) {
+        const WanLoraTensor& lt = it->second;
+        if (lt.rows != static_cast<uint64_t>(m.rows) ||
+            lt.cols != static_cast<uint64_t>(m.cols))
+          return std::unexpected(w + ": LoRA shape mismatch");
+        auto slot = lora_merged.try_emplace(w).first;
+        slot->second.assign(m.w, m.w + m.rows * m.cols);
+        wan_lora_apply(lt, slot->second.data(), lt.rows, lt.cols);
+        m.w = slot->second.data();
+        ++lora_applied;
+      }
+    }
     if (!b.empty()) {
       auto bp = tensor_ptr(b);
       if (!bp) return std::unexpected(bp.error());
@@ -499,6 +516,17 @@ struct WanDiffusionTransformer::Impl {
       if (auto n = vec(p + "modulation", 6 * d); n)
         bl.mod = std::move(*n); else return std::unexpected(n.error());
     }
+    if (lora != nullptr && lora_applied != lora->tensors.size()) {
+      std::string missing;
+      for (const auto& [name, lt] : lora->tensors) {
+        (void)lt;
+        if (lora_merged.find(name) == lora_merged.end()) {
+          if (!missing.empty()) missing += ", ";
+          missing += name;
+        }
+      }
+      return std::unexpected("wan lora: target weight not found: " + missing);
+    }
     return {};
   }
 
@@ -640,8 +668,10 @@ struct WanDiffusionTransformer::Impl {
 WanDiffusionTransformer::~WanDiffusionTransformer() = default;
 
 std::expected<std::unique_ptr<WanDiffusionTransformer>, std::string>
-WanDiffusionTransformer::load(const std::filesystem::path& dir) {
+WanDiffusionTransformer::load(const std::filesystem::path& dir,
+                              const WanLoraAdapter* lora) {
   auto impl = std::make_unique<Impl>();
+  impl->lora = lora;
   if (auto r = impl->load_config(dir); !r) return std::unexpected(r.error());
   auto reader = safetensors::ShardedReader::load(
       dir / "diffusion_pytorch_model.safetensors.index.json");

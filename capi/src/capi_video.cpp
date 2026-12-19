@@ -123,8 +123,11 @@ boom_status cancelled(boom_error **err_out) {
 
 // --- Model -----------------------------------------------------------------
 
-boom_status boom_video_model_load(const char *dir, boom_video_model **out,
-                                  boom_error **err_out) {
+namespace {
+
+boom_status load_video_model_common(const char *dir, const char *lora_path,
+                                    float lora_scale, boom_video_model **out,
+                                    boom_error **err_out) {
   return guard(
       [&]() -> boom_status {
         if (out == nullptr || dir == nullptr || dir[0] == '\0')
@@ -134,8 +137,15 @@ boom_status boom_video_model_load(const char *dir, boom_video_model **out,
         auto model = std::make_unique<boom_video_model>();
         model->root = root;
         sonicboom::model::DeviceOwnerScope owner_scope(model->owner.owner);
+        wan::WanLoraSpec lora;
+        const wan::WanLoraSpec *lora_ptr = nullptr;
+        if (lora_path != nullptr) {
+          lora.path = std::filesystem::path(lora_path);
+          lora.scale = lora_scale;
+          lora_ptr = &lora;
+        }
         auto pipeline = wan::WanPipeline::load(root, /*with_text=*/true,
-                                               /*use_cuda=*/true);
+                                               /*use_cuda=*/true, {}, lora_ptr);
         if (!pipeline) {
           set_error(err_out, BOOM_ERRKIND_WEIGHT, pipeline.error().c_str());
           return BOOM_ERR_UNSUPPORTED;
@@ -150,6 +160,26 @@ boom_status boom_video_model_load(const char *dir, boom_video_model **out,
         return BOOM_OK;
       },
       err_out);
+}
+
+}  // namespace
+
+boom_status boom_video_model_load(const char *dir, boom_video_model **out,
+                                  boom_error **err_out) {
+  return load_video_model_common(dir, nullptr, 1.0f, out, err_out);
+}
+
+boom_status boom_video_model_load_lora(const char *dir, const char *lora_path,
+                                       float lora_scale,
+                                       boom_video_model **out,
+                                       boom_error **err_out) {
+  if (lora_path == nullptr || lora_path[0] == '\0' ||
+      !std::isfinite(lora_scale)) {
+    set_error(err_out, BOOM_ERRKIND_BINDING,
+              "lora_path must not be empty and lora_scale must be finite");
+    return BOOM_ERR_BINDING;
+  }
+  return load_video_model_common(dir, lora_path, lora_scale, out, err_out);
 }
 
 void boom_video_model_free(boom_video_model *model) {

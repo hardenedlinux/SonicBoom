@@ -325,6 +325,8 @@ struct CloNode {
 struct CudaWanDiffusionTransformer::Impl {
   WanDitConfig cfg;
   std::unique_ptr<safetensors::ShardedReader> reader;
+  const WanLoraAdapter* lora = nullptr;
+  size_t lora_applied = 0;
   int64_t weight_bytes = 0;
 
   struct QMat {
@@ -1312,6 +1314,19 @@ struct CudaWanDiffusionTransformer::Impl {
     QMat& m = *task.dst;
     if (elements != task.rows * task.cols)
       return std::unexpected(task.name + ": element count mismatch");
+    std::vector<float> lora_merged;
+    if (lora != nullptr) {
+      auto it = lora->tensors.find(task.name);
+      if (it != lora->tensors.end()) {
+        const WanLoraTensor& lt = it->second;
+        if (lt.rows != task.rows || lt.cols != task.cols)
+          return std::unexpected(task.name + ": LoRA shape mismatch");
+        lora_merged.assign(src, src + elements);
+        wan_lora_apply(lt, lora_merged.data(), lt.rows, lt.cols);
+        src = lora_merged.data();
+        ++lora_applied;
+      }
+    }
     const auto* qinfo = quant::quant_type_info(task.quant);
     if (qinfo == nullptr || task.cols % qinfo->block_size != 0)
       return std::unexpected(task.name + ": cols not a whole number of blocks");
@@ -1369,6 +1384,7 @@ struct CudaWanDiffusionTransformer::Impl {
   }
 
   std::expected<void, std::string> load_weights_pread(void* up) {
+    if (lora == nullptr) {
     if (auto cached = load_weights_cache(up)) {
       if (*cached) {
         if (!cdit::stream_sync(up))
@@ -1377,6 +1393,7 @@ struct CudaWanDiffusionTransformer::Impl {
       }
     } else {
       return std::unexpected(cached.error());
+    }
     }
     std::future<std::string> checkpoint_sha;
     if (weight_cache::directory())
@@ -2649,9 +2666,11 @@ struct CudaWanDiffusionTransformer::Impl {
 bool dit_cuda_available() noexcept { return cdit::device_available(); }
 
 std::expected<std::unique_ptr<CudaWanDiffusionTransformer>, std::string>
-CudaWanDiffusionTransformer::load(const std::filesystem::path& dir) {
+CudaWanDiffusionTransformer::load(const std::filesystem::path& dir,
+                                  const WanLoraAdapter* lora) {
   if (!dit_cuda_available()) return std::unexpected("CUDA is not available");
   auto impl = std::unique_ptr<Impl>(new Impl());
+  impl->lora = lora;
   if (auto r = impl->load_config(dir); !r) return std::unexpected(r.error());
 
   auto reader = safetensors::ShardedReader::load(
@@ -2676,6 +2695,20 @@ CudaWanDiffusionTransformer::load(const std::filesystem::path& dir) {
                                            : impl->load_weights_pread(up);
   cdit::stream_destroy(up);
   if (!r) return std::unexpected(r.error());
+  if (lora != nullptr && impl->lora_applied != lora->tensors.size()) {
+    std::string missing;
+    for (const auto& [name, lt] : lora->tensors) {
+      (void)lt;
+      bool found = false;
+      for (const auto& t : impl->tasks)
+        if (t.name == name) found = true;
+      if (!found) {
+        if (!missing.empty()) missing += ", ";
+        missing += name;
+      }
+    }
+    return std::unexpected("wan lora: target weight not found: " + missing);
+  }
   return std::unique_ptr<CudaWanDiffusionTransformer>(
       new CudaWanDiffusionTransformer(std::move(impl)));
 }

@@ -901,14 +901,25 @@ std::string WanPipeline::stage_summary() const {
 
 std::expected<std::unique_ptr<WanPipeline>, std::string> WanPipeline::load(
     const std::filesystem::path& root, bool with_text, bool use_cuda,
-    WanVaeConfig vae_config) {
+    WanVaeConfig vae_config, const WanLoraSpec* lora) {
   auto impl = std::make_unique<Impl>();
-  auto dit = WanDiffusionTransformer::load(root);
+  std::expected<WanLoraAdapter, std::string> lora_adapter;
+  if (lora != nullptr) {
+    auto loaded = load_wan_lora(lora->path, lora->scale);
+    if (!loaded) return std::unexpected(loaded.error());
+    lora_adapter = std::move(*loaded);
+    std::fprintf(stderr, "[wan.lora] path=%s scale=%.4f targets=%zu\n",
+                 lora->path.string().c_str(), double(lora->scale),
+                 lora_adapter->tensors.size());
+  }
+  const WanLoraAdapter* adapter =
+      lora != nullptr ? &*lora_adapter : nullptr;
+  auto dit = WanDiffusionTransformer::load(root, adapter);
   if (!dit) return std::unexpected("wan dit: " + dit.error());
   impl->dit = std::move(*dit);
 #if defined(SONICBOOM_USE_CUDA)
   if (use_cuda && dit_cuda_available()) {
-    auto dc = CudaWanDiffusionTransformer::load(root);
+    auto dc = CudaWanDiffusionTransformer::load(root, adapter);
     if (!dc) return std::unexpected("wan dit cuda: " + dc.error());
     impl->dit_cuda = std::move(*dc);
   }

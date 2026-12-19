@@ -48,6 +48,8 @@ Options:
   --cfg X           classifier-free guidance scale (default 5.0)
   --seed N          noise seed (default 0)
   --quant Q         DiT weight format: q8_0 (default) or q4_k
+  --lora PATH       merge a safetensors LoRA into the DiT weights before quant
+  --lora-scale F    LoRA multiplier (default 1.0)
   --step-cache T    cross-step residual cache: off (default), balanced or fast
   --fast            shorthand for --step-cache fast
   --out PATH        output directory of PNG frames, or .mp4 via ffmpeg
@@ -59,6 +61,7 @@ Options:
 (define %spec
   '(("model" #t) ("prompt" #t) ("negative" #t) ("image" #t) ("size" #t)
     ("frames" #t) ("steps" #t) ("cfg" #t) ("seed" #t) ("quant" #t)
+    ("lora" #t) ("lora-scale" #t)
     ("step-cache" #t) ("fast" #f) ("out" #t)))
 
 (define (parse-size text)
@@ -313,6 +316,8 @@ PyTorch: none"
              (cfg (opt-number opts "cfg" 5.0))
              (seed (opt-integer opts "seed" 0))
              (quant (opt-string opts "quant" "q8_0"))
+             (lora (opt-string opts "lora" #f))
+             (lora-scale (opt-number opts "lora-scale" 1.0))
              (step-cache (opt-string opts "step-cache" "off"))
              (fast? (and (opt-value opts "fast") #t))
              (out (require-option opts "out" "output directory or .mp4")))
@@ -324,6 +329,10 @@ PyTorch: none"
           (die "--cfg must be a finite number"))
         (unless (member quant '("q8_0" "q4_k"))
           (die "--quant must be q8_0 or q4_k"))
+        (unless (and (real? lora-scale) (finite? lora-scale))
+          (die "--lora-scale must be a finite number"))
+        (when (and (not lora) (opt-value opts "lora-scale"))
+          (die "--lora-scale requires --lora"))
         (unless (member step-cache '("off" "balanced" "fast"))
           (die "--step-cache must be off, balanced or fast"))
         (when (and fast? (not (string=? step-cache "off")))
@@ -336,7 +345,8 @@ PyTorch: none"
                 (die "~a is not a Wan2.2 video model" model-path))
               (setenv "SONICBOOM_WAN_QUANT" quant)
               (setenv "SONICBOOM_WAN_STEP_CACHE" step-cache)
-              (let ((model (load-video-model model-path)))
+              (let ((model (load-video-model model-path #:lora lora
+                                             #:lora-scale lora-scale)))
                 (dynamic-wind
                   (lambda () #t)
                   (lambda ()

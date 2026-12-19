@@ -1486,6 +1486,17 @@ typedef struct boom_video_stats {
 boom_status boom_video_model_load(const char *dir, boom_video_model **out,
                                   boom_error **err_out);
 
+/* Load the pipeline and merge a safetensors LoRA adapter into the DiT F32
+ * weights on the host before quantization: W += lora_scale * (alpha/rank) *
+ * (up @ down). lora_path must name a single .safetensors file with
+ * lora_down/lora_up (or lora_A/lora_B) and optional alpha tensors;
+ * lora_scale must be finite. The merge runs once at load, so generation has
+ * no LoRA overhead. */
+boom_status boom_video_model_load_lora(const char *dir, const char *lora_path,
+                                       float lora_scale,
+                                       boom_video_model **out,
+                                       boom_error **err_out);
+
 /* Release a video-model handle. Idempotent: NULL and an already-released
  * handle are no-ops. A generation in flight holds the model, so the pipeline
  * is destroyed only after it returns; a call through a released handle fails

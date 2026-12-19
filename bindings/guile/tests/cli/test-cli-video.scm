@@ -80,6 +80,8 @@
          (string-contains text "--cfg")
          (string-contains text "--seed")
          (string-contains text "--quant")
+         (string-contains text "--lora")
+         (string-contains text "--lora-scale")
          (string-contains text "--step-cache")
          (string-contains text "--fast")
          (string-contains text "--out"))))
@@ -90,6 +92,25 @@
             (lambda ()
               (run '("--model" "/nonexistent" "--prompt" "x"
                      "--step-cache" "bogus" "--out" "/tmp/x"))
+              'returned)
+            (lambda args args))))
+
+(test-assert "--lora-scale requires --lora"
+  (equal? '(quit 1)
+          (catch 'quit
+            (lambda ()
+              (run '("--model" "/nonexistent" "--prompt" "x"
+                     "--lora-scale" "0.5" "--out" "/tmp/x"))
+              'returned)
+            (lambda args args))))
+
+(test-assert "a non-finite --lora-scale is refused"
+  (equal? '(quit 1)
+          (catch 'quit
+            (lambda ()
+              (run '("--model" "/nonexistent" "--prompt" "x"
+                     "--lora" "/nonexistent.safetensors"
+                     "--lora-scale" "nan" "--out" "/tmp/x"))
               'returned)
             (lambda args args))))
 

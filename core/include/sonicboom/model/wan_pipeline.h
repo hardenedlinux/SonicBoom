@@ -38,6 +38,7 @@
 #include <sonicboom/model/wan_dit.h>
 #include <sonicboom/model/wan_text.h>
 #include <sonicboom/model/wan_tokenizer.h>
+#include <sonicboom/model/wan_lora.h>
 #include <sonicboom/model/wan_vae.h>
 
 #include <cstdint>
@@ -187,7 +188,8 @@ class WanPipeline {
   // mapped as the reference/fallback.
   static std::expected<std::unique_ptr<WanPipeline>, std::string> load(
       const std::filesystem::path& root, bool with_text = true,
-      bool use_cuda = true, WanVaeConfig vae_config = {});
+      bool use_cuda = true, WanVaeConfig vae_config = {},
+      const WanLoraSpec* lora = nullptr);
 
   // Component injection for tests and custom loaders (CPU DiT; an optional
   // CUDA DiT is not created here). Text/tokenizer may be null.

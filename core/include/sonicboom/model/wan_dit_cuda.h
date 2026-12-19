@@ -36,6 +36,8 @@
 
 #include <sonicboom/model/wan_dit.h>
 
+#include <sonicboom/model/wan_lora.h>
+
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -69,7 +71,8 @@ struct WanCfgForwardResult {
 class CudaWanDiffusionTransformer {
  public:
   static std::expected<std::unique_ptr<CudaWanDiffusionTransformer>, std::string>
-  load(const std::filesystem::path& dir);
+  load(const std::filesystem::path& dir,
+           const WanLoraAdapter* lora = nullptr);
 
   CudaWanDiffusionTransformer(const CudaWanDiffusionTransformer&) = delete;
   CudaWanDiffusionTransformer& operator=(const CudaWanDiffusionTransformer&) =

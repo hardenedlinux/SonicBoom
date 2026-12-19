@@ -443,6 +443,10 @@ add_executable(test_wan_dit test_wan_dit.cpp)
 target_link_libraries(test_wan_dit PRIVATE sonicboom)
 boom_add_cpp_test(test_wan_dit)
 
+add_executable(test_wan_lora test_wan_lora.cpp)
+target_link_libraries(test_wan_lora PRIVATE sonicboom)
+boom_add_cpp_test(test_wan_lora)
+
 add_executable(test_wan_vae test_wan_vae.cpp)
 target_link_libraries(test_wan_vae PRIVATE sonicboom)
 boom_add_cpp_test(test_wan_vae)
