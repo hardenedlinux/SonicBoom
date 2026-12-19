@@ -11,7 +11,11 @@
 ;;;      DiT index, UMT5 encoder, VAE and tokenizer files is 'video;
 ;;;   2. a directory missing one required component file is not detected;
 ;;;   3. wrong metadata (_class_name) is not detected;
-;;;   4. `boom video' help names the command and its options.
+;;;   4. a Wan2.2-T2V-A14B directory detected from its metadata (high/low
+;;;      expert configs + GGUFs, Wan2.1 VAE, UMT5 encoder and tokenizer) is
+;;;      'video even though the directory name is arbitrary;
+;;;   5. an A14B directory missing a required GGUF expert is not detected;
+;;;   6. `boom video' help names the command and its options.
 
 (use-modules (srfi srfi-13)
              (srfi srfi-64)
@@ -58,6 +62,48 @@
               (lambda () (detect-model-kind missing) 'returned)
               (lambda args args)))))
 
+(define (make-a14b-dir dir)
+  (ensure-dir! (string-append dir "/google/umt5-xxl"))
+  (ensure-dir! (string-append dir "/high_noise_model"))
+  (ensure-dir! (string-append dir "/low_noise_model"))
+  (ensure-dir! (string-append dir "/HighNoise"))
+  (ensure-dir! (string-append dir "/LowNoise"))
+  (touch (string-append dir "/configuration.json")
+         "{\"framework\": \"Pytorch\", \"task\": \"image-to-video\"}")
+  (touch (string-append dir "/high_noise_model/config.json")
+         "{\"_class_name\": \"WanModel\", \"model_type\": \"t2v\"}")
+  (touch (string-append dir "/low_noise_model/config.json")
+         "{\"_class_name\": \"WanModel\", \"model_type\": \"t2v\"}")
+  (touch (string-append dir "/HighNoise/high.gguf") "x")
+  (touch (string-append dir "/LowNoise/low.gguf") "x")
+  (touch (string-append dir "/Wan2.1_VAE.pth") "x")
+  (touch (string-append dir "/models_t5_umt5-xxl-enc-bf16.pth") "x")
+  (touch (string-append dir "/google/umt5-xxl/tokenizer.json") "{}"))
+
+(let ((a14b (string-append tmp "/arbitrary-name")))
+  (make-a14b-dir a14b)
+  (test-equal "a Wan2.2-T2V-A14B metadata directory is video"
+    'video (detect-model-kind a14b)))
+
+(let ((missing (string-append tmp "/a14b-missing-gguf")))
+  (make-a14b-dir missing)
+  (delete-file (string-append missing "/LowNoise/low.gguf"))
+  (test-assert "an A14B directory missing an expert GGUF is refused"
+    (equal? '(quit 1)
+            (catch 'quit
+              (lambda () (detect-model-kind missing) 'returned)
+              (lambda args args)))))
+
+(let ((wrong-low (string-append tmp "/a14b-wrong-low")))
+  (make-a14b-dir wrong-low)
+  (touch (string-append wrong-low "/low_noise_model/config.json")
+         "{\"_class_name\": \"OtherModel\", \"model_type\": \"t2v\"}")
+  (test-assert "an A14B directory with wrong low-noise metadata is refused"
+    (equal? '(quit 1)
+            (catch 'quit
+              (lambda () (detect-model-kind wrong-low) 'returned)
+              (lambda args args)))))
+
 (let ((wrong (string-append tmp "/wrong-class")))
   (make-wan-dir wrong "OtherModel" "ti2v")
   (test-assert "wrong config metadata is refused instead of guessing"
@@ -69,6 +115,9 @@
 (let ((text (with-output-to-string (lambda () (help)))))
   (test-assert "the help text names the boom video command"
     (string-contains text "Usage: boom video"))
+  (test-assert "the help text mentions both Wan2.2 model families"
+    (and (string-contains text "TI2V-5B")
+         (string-contains text "T2V-A14B")))
   (test-assert "the help text lists the generation options"
     (and (string-contains text "--model")
          (string-contains text "--prompt")

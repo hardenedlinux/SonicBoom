@@ -92,6 +92,7 @@ class VideoModelRef {
   VideoModelRef(const VideoModelRef &) = delete;
   VideoModelRef &operator=(const VideoModelRef &) = delete;
   explicit operator bool() const { return h_ != nullptr; }
+  boom_video_model *operator->() const { return h_; }
 
  private:
   boom_video_model *h_ = nullptr;
@@ -202,15 +203,15 @@ boom_status boom_video_model_arch(const boom_video_model *model, char *out,
         if (model == nullptr || len_out == nullptr) return BOOM_ERR_INTERNAL;
         VideoModelRef ref(model);
         if (!ref) return fail_freed_video(err_out);
-        static constexpr char kArch[] = "wan2.2-ti2v-5b";
-        const size_t needed = sizeof kArch - 1;
+        const char *arch = ref->pipeline ? ref->pipeline->arch() : "";
+        const size_t needed = std::strlen(arch);
         *len_out = needed;
         if (out == nullptr || cap <= needed) {
           set_error(err_out, BOOM_ERRKIND_BINDING,
                     "the buffer is too small for the architecture name");
           return BOOM_ERR_BINDING;
         }
-        std::memcpy(out, kArch, needed + 1);
+        std::memcpy(out, arch, needed + 1);
         return BOOM_OK;
       },
       err_out);

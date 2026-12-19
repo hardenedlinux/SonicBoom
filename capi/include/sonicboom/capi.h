@@ -1519,7 +1519,7 @@ boom_status boom_video_model_load_lora(const char *dir, const char *lora_path,
  * with BOOM_ERR_INTERNAL ("video model is freed"). */
 void boom_video_model_free(boom_video_model *model);
 
-/* The architecture name ("wan2.2-ti2v-5b"), two-call sizing like the other
+/* The architecture name ("wan2.2-ti2v-5b" or "wan2.2-t2v-a14b"), two-call sizing like the other
  * string outputs: a short cap returns BOOM_ERR_BINDING and the needed byte
  * count (excluding the NUL). */
 boom_status boom_video_model_arch(const boom_video_model *model, char *out,
