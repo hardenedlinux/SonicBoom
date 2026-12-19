@@ -2441,6 +2441,12 @@ std::expected<ExpertPool*, std::string> expert_pool_for(
   return r.pool.get();
 }
 
+ExpertPool* expert_pool_if_exists(const model::Gemma4Weights& weights) {
+  Registry& r = registry();
+  std::lock_guard<std::mutex> lk(r.mutex);
+  return r.pool && r.key == &weights ? r.pool.get() : nullptr;
+}
+
 void clear_expert_pool() {
   Registry& r = registry();
   std::lock_guard<std::mutex> lk(r.mutex);

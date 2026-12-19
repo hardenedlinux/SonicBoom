@@ -300,6 +300,35 @@ int main() {
     CHECK(s1.stamp == s2.stamp);
   }
 
+  // MTP auto spill gate (Round 37 Part 1a): dense models speculate, MoE
+  // models only when the pool keeps >= 90% of the routed experts resident;
+  // explicit on/off always wins; a model without the tower never speculates.
+  using sonicboom::planner::expert_pool_policy::kMtpAutoMinExpertResidency;
+  using sonicboom::planner::expert_pool_policy::kMtpAutoMinExpertResidencyPercent;
+  using sonicboom::planner::expert_pool_policy::mtp_auto_residency_ok;
+  using sonicboom::planner::expert_pool_policy::mtp_gate_enabled;
+  using sonicboom::planner::expert_pool_policy::MtpGateMode;
+  CHECK(kMtpAutoMinExpertResidencyPercent == 90);
+  CHECK(std::fabs(kMtpAutoMinExpertResidency - 0.90) < 1e-12);
+  // Boundary: exactly 90% qualifies, one slot short does not.
+  CHECK(mtp_auto_residency_ok(900, 1000));
+  CHECK(!mtp_auto_residency_ok(899, 1000));
+  CHECK(mtp_auto_residency_ok(9447, 10496));   // 90.01%
+  CHECK(!mtp_auto_residency_ok(9446, 10496));  // 89.997%
+  // Dense + tower -> on.
+  CHECK(mtp_gate_enabled(MtpGateMode::Auto, /*has_tower=*/true,
+                         /*has_routed_experts=*/false, 0, 0));
+  // MoE with 95% residency -> on.
+  CHECK(mtp_gate_enabled(MtpGateMode::Auto, true, true, 950, 1000));
+  // MoE with 26% residency (RTX 3050 Qwen4: 2731/10496) -> off.
+  CHECK(!mtp_gate_enabled(MtpGateMode::Auto, true, true, 2731, 10496));
+  // Explicit on overrides the 26% spill; explicit off always wins.
+  CHECK(mtp_gate_enabled(MtpGateMode::On, true, true, 2731, 10496));
+  CHECK(!mtp_gate_enabled(MtpGateMode::Off, true, true, 10496, 10496));
+  // No tower -> off in every mode.
+  CHECK(!mtp_gate_enabled(MtpGateMode::On, false, false, 0, 0));
+  CHECK(!mtp_gate_enabled(MtpGateMode::Auto, false, false, 0, 0));
+
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);
     return 1;

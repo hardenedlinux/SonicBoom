@@ -195,6 +195,39 @@ inline int32_t pick_demotion_protected(uint64_t n_slots, KeyFn key_fn,
   return best;
 }
 
+// SONICBOOM_MTP=auto spill gate (Round 37 Part 1a): automatic MTP speculation
+// is enabled only when the expert pool can keep at least this share of the
+// model's routed experts resident. Below it, multi-row verifies disperse the
+// MoE routing and the extra PCIe expert traffic outweighs the drafts saved.
+inline constexpr uint64_t kMtpAutoMinExpertResidencyPercent = 90;
+inline constexpr double kMtpAutoMinExpertResidency =
+    double(kMtpAutoMinExpertResidencyPercent) / 100.0;
+
+// True when the pool's slot ceiling can hold at least the residency threshold
+// of the routed experts. Integer tenths, so an exact 90% qualifies.
+inline bool mtp_auto_residency_ok(uint64_t max_slots,
+                                  uint64_t total_expert_keys) noexcept {
+  if (total_expert_keys == 0) return true;  // dense: nothing to spill
+  return max_slots * 100 >=
+         total_expert_keys * kMtpAutoMinExpertResidencyPercent;
+}
+
+enum class MtpGateMode { Off, On, Auto };
+
+// The MTP enable gate shared by the plan and its unit test. A model without
+// the tower never speculates; explicit On/Off wins over the spill gate; Auto
+// admits a dense model, or a MoE model whose pool keeps the residency above
+// the threshold.
+inline bool mtp_gate_enabled(MtpGateMode mode, bool has_tower,
+                             bool has_routed_experts, uint64_t max_slots,
+                             uint64_t total_expert_keys) noexcept {
+  if (!has_tower) return false;
+  if (mode == MtpGateMode::Off) return false;
+  if (mode == MtpGateMode::On) return true;
+  if (!has_routed_experts) return true;
+  return mtp_auto_residency_ok(max_slots, total_expert_keys);
+}
+
 }  // namespace sonicboom::planner::expert_pool_policy
 
 #endif  // SONICBOOM_PLANNER_EXPERT_POOL_POLICY_H

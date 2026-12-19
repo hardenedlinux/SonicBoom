@@ -175,6 +175,9 @@ class ExpertPool {
   uint64_t floor_slots() const noexcept { return floor_slots_; }
   uint32_t max_experts_per_block() const noexcept { return max_experts_; }
   uint64_t total_keys() const noexcept { return total_keys_; }
+  // The device budget's slot ceiling (what the pool may hold at most, as
+  // opposed to the slots allocated now). The MTP auto gate reads it.
+  uint64_t max_slots() const noexcept { return max_slots_; }
   // Whole-model residency: every routed expert of every block has its own
   // slot, filled once at creation. When it fits, the pool never streams --
   // unless a KV set later needs the memory and make_room() trims it, after
@@ -599,6 +602,10 @@ void add_expert_timing(const ExpertTiming& t);
 // new address is a different weights object and so a different pool).
 std::expected<ExpertPool*, std::string> expert_pool_for(
     const model::Gemma4Weights& weights);
+
+// The existing pool for `weights`, or nullptr when none has been created yet
+// (or the pool belongs to another weights object). Never allocates.
+ExpertPool* expert_pool_if_exists(const model::Gemma4Weights& weights);
 
 // Drop the process's pool (tests, teardown).
 void clear_expert_pool();

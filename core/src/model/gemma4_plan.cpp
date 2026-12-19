@@ -1986,9 +1986,12 @@ static bool spec_enabled_for(const Gemma4Model& m) {
 
 // MTP speculative decoding (models with a `mtp` recipe section, e.g. Qwen4):
 // the draft block proposes k tokens and the trunk verify step confirms them.
-// SONICBOOM_MTP=off disables it, on/auto enables it (auto is enabled after the
-// greedy identity validation passed). SONICBOOM_MTP_DRAFTS selects k in 1..3.
-enum class MtpMode { Off, On, Auto };
+// SONICBOOM_MTP=off disables it, on enables it, and auto (default) enables it
+// only for a dense model or a MoE model whose expert pool keeps at least
+// kMtpAutoMinExpertResidency of the routed experts resident. A spill-heavy
+// pool turns auto off because multi-row verifies disperse the routing and the
+// extra PCIe traffic outweighs the drafts. SONICBOOM_MTP_DRAFTS selects k.
+using MtpMode = planner::expert_pool_policy::MtpGateMode;
 
 static MtpMode mtp_env_mode() {
   static const MtpMode mode = [] {
@@ -2033,8 +2036,38 @@ static bool model_has_mtp(const Gemma4Model& m) {
 }
 
 static bool mtp_enabled(const Gemma4Model& m) {
+  namespace gate = planner::expert_pool_policy;
+  const MtpMode mode = mtp_env_mode();
   if (!model_has_mtp(m)) return false;
-  return mtp_env_mode() != MtpMode::Off;
+  if (mode == MtpMode::Off || mode == MtpMode::On)
+    return gate::mtp_gate_enabled(mode, /*has_tower=*/true,
+                                  /*has_routed_experts=*/false, 0, 0);
+  if (!model_has_routed_experts(m))
+    return gate::mtp_gate_enabled(mode, /*has_tower=*/true,
+                                  /*has_routed_experts=*/false, 0, 0);
+  // MoE + auto: read the live pool's slot ceiling. Without a pool yet the
+  // residency is unknown, which keeps auto off (conservative).
+  const planner::ExpertPool* pool = planner::expert_pool_if_exists(m.weights);
+  const uint64_t max_slots = pool ? pool->max_slots() : 0;
+  const uint64_t total_keys = pool ? pool->total_keys() : 0;
+  const bool ok =
+      pool != nullptr &&
+      gate::mtp_gate_enabled(mode, /*has_tower=*/true,
+                             /*has_routed_experts=*/true, max_slots,
+                             total_keys);
+  if (!ok) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+      if (pool) {
+        std::cerr << "[mtp] auto disabled: expert residency " << max_slots
+                  << "/" << total_keys << " < "
+                  << gate::kMtpAutoMinExpertResidencyPercent << "%\n";
+      } else {
+        std::cerr << "[mtp] auto disabled: expert pool not created\n";
+      }
+    }
+  }
+  return ok;
 }
 
 // One line per process, the first time a guarded recipe is generated from, so
