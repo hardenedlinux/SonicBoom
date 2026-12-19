@@ -645,9 +645,21 @@ void sdpa_release_scratch() {
 // decision registry. No model-name check and no token-count branch live here:
 // this function hands the op to the core dispatch and keeps the fused fp32
 // kernel only as the fallback for a shape the core has no class for.
+// SONICBOOM_MOSS_ATTN selects the full-attention kernel for the DiT blocks:
+// "fattn" routes head_dim 128 through the tensor-core boom_fattn_full kernel,
+// "own" (default) keeps flash_attention_full_dev with the fused fallback.
+bool moss_attn_use_fattn() {
+  const char* env = std::getenv("SONICBOOM_MOSS_ATTN");
+  return env != nullptr && std::strcmp(env, "fattn") == 0;
+}
+
 bool sdpa_full(const float* q, const float* k, const float* v, int tokens,
                int heads, int head_dim, float scale, float* out) {
   if (tokens <= 0) return true;
+  if (head_dim == 128 && moss_attn_use_fattn() &&
+      nn::cuda::boom_fattn_full_f32_dev(q, k, v, tokens, tokens, heads,
+                                        head_dim, scale, out))
+    return true;
   if (nn::cuda::flash_attention_full_dev(q, k, v, tokens, heads, head_dim,
                                          scale, out))
     return true;
