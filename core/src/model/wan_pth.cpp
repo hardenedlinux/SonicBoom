@@ -802,6 +802,13 @@ PthArchive::~PthArchive() {
   if (base_) ::munmap(const_cast<uint8_t*>(base_), size_);
 }
 
+void PthArchive::release_pages() const noexcept {
+  if (base_ != nullptr && size_ != 0) {
+    (void)::madvise(const_cast<uint8_t*>(base_), static_cast<size_t>(size_),
+                    MADV_DONTNEED);
+  }
+}
+
 const PthTensor* PthArchive::find(std::string_view name) const noexcept {
   auto it = index_.find(std::string(name));
   if (it == index_.end()) return nullptr;

@@ -432,6 +432,27 @@ void stream_destroy(void* stream) {
 bool stream_sync(void* stream) {
   return cudaStreamSynchronize(static_cast<cudaStream_t>(stream)) == cudaSuccess;
 }
+void* event_create() {
+  cudaEvent_t e = nullptr;
+  return cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess
+             ? static_cast<void*>(e)
+             : nullptr;
+}
+void event_destroy(void* ev) {
+  if (ev != nullptr) cudaEventDestroy(static_cast<cudaEvent_t>(ev));
+}
+bool event_record(void* ev, void* stream) {
+  return cudaEventRecord(static_cast<cudaEvent_t>(ev),
+                         static_cast<cudaStream_t>(stream)) == cudaSuccess;
+}
+bool stream_wait_event(void* stream, void* ev) {
+  return cudaStreamWaitEvent(static_cast<cudaStream_t>(stream),
+                             static_cast<cudaEvent_t>(ev), 0) == cudaSuccess;
+}
+bool event_sync(void* ev) {
+  return cudaEventSynchronize(static_cast<cudaEvent_t>(ev)) == cudaSuccess;
+}
+bool device_sync() { return cudaDeviceSynchronize() == cudaSuccess; }
 const char* last_error() {
   const cudaError_t e = cudaGetLastError();
   return e == cudaSuccess ? "" : cudaGetErrorString(e);

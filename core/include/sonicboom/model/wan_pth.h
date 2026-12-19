@@ -74,6 +74,10 @@ class PthArchive {
 
   uint64_t file_size() const noexcept { return size_; }
 
+  // Drop resident pages of the mapping (MADV_DONTNEED); bytes remain valid
+  // and re-fault from the file on next access.
+  void release_pages() const noexcept;
+
  private:
   PthArchive() = default;
 

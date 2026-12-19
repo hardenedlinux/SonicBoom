@@ -186,6 +186,12 @@ class WanPipeline {
   // With CUDA available and use_cuda, the CUDA DiT (with the
   // SONICBOOM_WAN_QUANT cache) and CUDA VAE are used; the f32 CPU DiT stays
   // mapped as the reference/fallback.
+  // A Wan2.2-T2V-A14B root is detected from its metadata
+  // (high_noise_model/low_noise_model configs with _class_name=WanModel and
+  // model_type=t2v plus the HighNoise/LowNoise Q4_K GGUF experts): it loads
+  // the high-noise GGUF expert with two-block layer streaming and switches to
+  // the low-noise expert when the normalized sigma drops below the threshold
+  // (SONICBOOM_WAN_A14B_SWITCH, default 0.875). A14B requires CUDA.
   static std::expected<std::unique_ptr<WanPipeline>, std::string> load(
       const std::filesystem::path& root, bool with_text = true,
       bool use_cuda = true, WanVaeConfig vae_config = {},
@@ -210,6 +216,9 @@ class WanPipeline {
   int64_t spatial_scale() const noexcept;
   bool has_text() const noexcept;
   bool uses_cuda_dit() const noexcept;
+  // "wan2.2-ti2v-5b" or "wan2.2-t2v-a14b".
+  const char* arch() const noexcept;
+  bool uses_a14b() const noexcept;
   // The StageLifecycle accounting as text lines ("[stage-budget] ...").
   std::string stage_summary() const;
 

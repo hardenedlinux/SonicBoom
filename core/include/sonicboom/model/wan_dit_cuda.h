@@ -74,6 +74,20 @@ class CudaWanDiffusionTransformer {
   load(const std::filesystem::path& dir,
            const WanLoraAdapter* lora = nullptr);
 
+  // Load a quantized GGUF DiT (Wan2.2-T2V-A14B expert) with two-block
+  // ping-pong layer streaming: only two body blocks (Q4_K/Q6_K packed bytes)
+  // are device-resident, prefetched over a copy stream while the previous
+  // block computes. `config_path` is the expert's config.json.
+  static std::expected<std::unique_ptr<CudaWanDiffusionTransformer>, std::string>
+  load_gguf(const std::filesystem::path& config_path,
+            const std::filesystem::path& gguf_path,
+            const WanLoraAdapter* lora = nullptr);
+
+  // True for the GGUF layer-streaming path.
+  bool streaming() const noexcept;
+  // Activation workspace bytes the streaming path allocates for `tokens`.
+  int64_t streaming_workspace_bytes(int64_t tokens) const noexcept;
+
   CudaWanDiffusionTransformer(const CudaWanDiffusionTransformer&) = delete;
   CudaWanDiffusionTransformer& operator=(const CudaWanDiffusionTransformer&) =
       delete;

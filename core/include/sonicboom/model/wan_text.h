@@ -69,6 +69,9 @@ class WanTextEncoder {
   // Run the encoder over `ids` (1..text_len tokens). Deterministic.
   WanTextStates forward(std::span<const int32_t> ids) const;
 
+  // Drop the mapped weight pages that are not heap copies (RSS relief).
+  void drop_cache() const noexcept;
+
   const WanTextConfig& config() const noexcept;
   int64_t weight_bytes() const noexcept;
 

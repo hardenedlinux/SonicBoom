@@ -342,6 +342,10 @@ WanTextEncoder::WanTextEncoder(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 WanTextEncoder::~WanTextEncoder() = default;
 
+void WanTextEncoder::drop_cache() const noexcept {
+  if (impl_ && impl_->archive) impl_->archive->release_pages();
+}
+
 std::expected<std::unique_ptr<WanTextEncoder>, std::string> WanTextEncoder::load(
     const std::filesystem::path& pth_path) {
   auto archive = PthArchive::open(pth_path);

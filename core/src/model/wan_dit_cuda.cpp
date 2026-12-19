@@ -30,6 +30,7 @@
 #include <sonicboom/model/wan_dit_cuda.h>
 
 #include <sonicboom/dtype.h>
+#include <sonicboom/gguf/reader.h>
 #include <sonicboom/quant/quantized_matmul_cuda.h>
 #include <sonicboom/quant/quantized_tensor.h>
 #include <sonicboom/safetensors/reader.h>
@@ -53,6 +54,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <condition_variable>
@@ -75,6 +77,33 @@ namespace sonicboom::wan {
 namespace {
 
 namespace cdit = cuda_dit;
+
+float f16_bits_to_f32(uint16_t h) {
+  const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+  const uint32_t exp = (h >> 10) & 0x1fu;
+  uint32_t mant = h & 0x3ffu;
+  uint32_t bits = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      int e = -14;
+      while ((mant & 0x400u) == 0) {
+        mant <<= 1;
+        --e;
+      }
+      mant &= 0x3ffu;
+      bits = sign | (uint32_t(e + 127) << 23) | (mant << 13);
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7f800000u | (mant << 13);
+  } else {
+    bits = sign | (uint32_t(exp - 15 + 127) << 23) | (mant << 13);
+  }
+  float f = 0.0f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
 
 std::string shape_string(std::span<const uint64_t> shape) {
   std::string s = "[";
@@ -329,6 +358,32 @@ struct CudaWanDiffusionTransformer::Impl {
   size_t lora_applied = 0;
   int64_t weight_bytes = 0;
 
+  // --- A14B GGUF layer streaming ------------------------------------------
+  bool streaming = false;
+  std::unique_ptr<gguf::Reader> gguf_reader;
+  static constexpr int kStreamW = 10;
+  struct StreamW {
+    quant::QuantizedTensor tensor;
+    size_t bytes = 0;
+    size_t stage_offset = 0;
+  };
+  struct StreamBlock {
+    std::array<StreamW, kStreamW> w;
+  };
+  std::vector<StreamBlock> stream_blocks;
+  size_t stream_block_bytes = 0;
+  struct StreamSlot {
+    std::array<void*, kStreamW> d{};
+    void* staging = nullptr;
+    void* ev_loaded = nullptr;
+    void* ev_done = nullptr;
+    bool loaded_recorded = false;
+    bool done_recorded = false;
+  };
+  StreamSlot stream_slots[2];
+  void* stream_copy = nullptr;
+  bool stream_slots_ready = false;
+
   struct QMat {
     std::vector<std::byte> bytes;  // permanent quantized storage (pageable)
     quant::QuantizedTensor tensor;
@@ -544,6 +599,15 @@ struct CudaWanDiffusionTransformer::Impl {
     clo_next = 0;
   }
   void release_workspace() {
+    if (streaming) {
+      for (DevBuf* b :
+           {&d_x, &d_y, &d_q, &d_ffn, &d_ctx_k, &d_ctx_v, &d_hidden, &d_patch,
+            &d_text_in, &d_tx, &d_mod, &d_head_mod, &d_rcos, &d_rsin, &d_ctx})
+        b->release();
+      clear_ctx_cache();
+      clear_rope_cache();
+      return;
+    }
     if (clo_arena == nullptr) return;
     cdit::device_free(clo_arena);
     clo_arena = nullptr;
@@ -1087,8 +1151,9 @@ struct CudaWanDiffusionTransformer::Impl {
 
   // --- configuration -------------------------------------------------------
 
-  std::expected<void, std::string> load_config(const std::filesystem::path& dir) {
-    auto text = read_text(dir / "config.json");
+  std::expected<void, std::string> load_config_file(
+      const std::filesystem::path& file) {
+    auto text = read_text(file);
     if (!text) return std::unexpected(text.error());
     std::string error;
     auto root = safetensors::detail::parse_json(*text, &error);
@@ -1139,6 +1204,10 @@ struct CudaWanDiffusionTransformer::Impl {
     if (cfg.patch_t != 1 || cfg.patch_h <= 0 || cfg.patch_w <= 0)
       return std::unexpected("config.json: only patch_t=1 is supported");
     return {};
+  }
+
+  std::expected<void, std::string> load_config(const std::filesystem::path& dir) {
+    return load_config_file(dir / "config.json");
   }
 
   // --- small weights -------------------------------------------------------
@@ -1242,7 +1311,7 @@ struct CudaWanDiffusionTransformer::Impl {
     tasks.push_back(std::move(t));
   }
 
-  void plan_tasks() {
+  void plan_small_tasks() {
     body_quant = body_quant_from_env();
     const uint64_t d = uint64_t(cfg.dim), f = uint64_t(cfg.ffn_dim);
     const uint64_t td = uint64_t(cfg.text_dim), freq = uint64_t(cfg.freq_dim);
@@ -1252,6 +1321,7 @@ struct CudaWanDiffusionTransformer::Impl {
     const uint64_t head_out =
         uint64_t(cfg.out_dim) * uint64_t(cfg.patch_t) * uint64_t(cfg.patch_h) *
         uint64_t(cfg.patch_w);
+    (void)f;
     add_task("time_embedding.0.weight", d, freq, time0,
              "time_embedding.0.bias");
     add_task("time_embedding.2.weight", d, d, time2, "time_embedding.2.bias");
@@ -1261,6 +1331,11 @@ struct CudaWanDiffusionTransformer::Impl {
     add_task("text_embedding.2.weight", d, d, text2, "text_embedding.2.bias");
     add_task("patch_embedding.weight", d, kern, patch_w, "patch_embedding.bias");
     add_task("head.head.weight", head_out, d, head_w, "head.head.bias");
+  }
+
+  void plan_tasks() {
+    plan_small_tasks();
+    const uint64_t d = uint64_t(cfg.dim), f = uint64_t(cfg.ffn_dim);
     layers.resize(uint64_t(cfg.num_layers));
     for (int64_t l = 0; l < cfg.num_layers; ++l) {
       const std::string p = "blocks." + std::to_string(l) + ".";
@@ -2137,6 +2212,10 @@ struct CudaWanDiffusionTransformer::Impl {
     }
     mod_groups = groups;
 
+    if (streaming)
+      return stream_forward_impl(hidden, f_lat, h_lat, w_lat, text, tokens,
+                                 groups, split, ts_group, out);
+
     if (auto r = ensure_resident(); !r) return std::unexpected(r.error());
     if (!ensure_buffers(tokens, cfg.text_len, f_lat, h_lat, w_lat))
       return fail("wan device scratch allocation");
@@ -2337,7 +2416,8 @@ struct CudaWanDiffusionTransformer::Impl {
       return forward_impl(hidden, f_lat, h_lat, w_lat, token_timesteps,
                           text_uncond, out_uncond, step_index, step_total, 1);
     };
-    if (!cfg_batch_requested() || !clo_enabled() || !licm_enabled())
+    if (streaming || !cfg_batch_requested() || !clo_enabled() ||
+        !licm_enabled())
       return sequential();
     dispatch_count = 0;
     const int64_t dim = cfg.dim;
@@ -2608,8 +2688,589 @@ struct CudaWanDiffusionTransformer::Impl {
     return {};
   }
 
+
+  // --- A14B GGUF layer streaming -------------------------------------------
+
+  struct StreamSpec {
+    const char* suffix;
+    uint64_t rows, cols;
+  };
+  std::array<StreamSpec, 10> stream_specs() const {
+    const uint64_t d = uint64_t(cfg.dim), f = uint64_t(cfg.ffn_dim);
+    return std::array<StreamSpec, 10>{
+        StreamSpec{"self_attn.q.weight", d, d},
+        StreamSpec{"self_attn.k.weight", d, d},
+        StreamSpec{"self_attn.v.weight", d, d},
+        StreamSpec{"self_attn.o.weight", d, d},
+        StreamSpec{"cross_attn.q.weight", d, d},
+        StreamSpec{"cross_attn.k.weight", d, d},
+        StreamSpec{"cross_attn.v.weight", d, d},
+        StreamSpec{"cross_attn.o.weight", d, d},
+        StreamSpec{"ffn.0.weight", f, d},
+        StreamSpec{"ffn.2.weight", d, f}};
+  }
+
+  std::expected<std::vector<float>, std::string> gguf_f32_tensor(
+      const std::string& name, uint64_t n) {
+    const gguf::TensorInfo* ti = gguf_reader->tensor(name);
+    if (ti == nullptr)
+      return std::unexpected("wan gguf: missing tensor " + name);
+    if (ti->n_elements != n)
+      return std::unexpected("wan gguf: " + name + " has " +
+                             std::to_string(ti->n_elements) +
+                             " elements, expected " + std::to_string(n));
+    auto data = gguf_reader->tensor_data(*ti);
+    if (!data)
+      return std::unexpected("wan gguf: unreadable tensor " + name);
+    std::vector<float> out(static_cast<size_t>(n), 0.0f);
+    if (ti->type == 0) {  // F32
+      if (data->size() != size_t(n) * 4)
+        return std::unexpected("wan gguf: " + name + " bad F32 size");
+      std::memcpy(out.data(), data->data(), size_t(n) * 4);
+    } else if (ti->type == 1) {  // F16
+      if (data->size() != size_t(n) * 2)
+        return std::unexpected("wan gguf: " + name + " bad F16 size");
+      const std::byte* raw = data->data();
+      for (uint64_t i = 0; i < n; ++i) {
+        uint16_t h = 0;
+        std::memcpy(&h, raw + size_t(i) * 2, 2);
+        out[size_t(i)] = f16_bits_to_f32(h);
+      }
+    } else {
+      return std::unexpected("wan gguf: " + name + " has type " +
+                             std::string(gguf::ggml_type_name(ti->type)) +
+                             ", expected F16/F32");
+    }
+    (void)gguf_reader->release(*data);
+    return out;
+  }
+
+  std::expected<void, std::string> load_gguf_small_task(Task& task) {
+    const gguf::TensorInfo* ti = gguf_reader->tensor(task.name);
+    if (ti == nullptr)
+      return std::unexpected("wan gguf: missing tensor " + task.name);
+    if (ti->dims.size() < 2 || ti->dims.back() != task.rows)
+      return std::unexpected("wan gguf: " + task.name + " shape mismatch");
+    uint64_t prod = 1;
+    for (size_t i = 0; i + 1 < ti->dims.size(); ++i) prod *= ti->dims[i];
+    if (prod != task.cols)
+      return std::unexpected("wan gguf: " + task.name +
+                             " contiguous length mismatch");
+    if (ti->n_elements != task.rows * task.cols)
+      return std::unexpected("wan gguf: " + task.name +
+                             " element count mismatch");
+    auto flat = gguf_f32_tensor(task.name, task.rows * task.cols);
+    if (!flat) return std::unexpected(flat.error());
+    QMat& m = *task.dst;
+    m.rows = task.rows;
+    m.cols = task.cols;
+    const quant::QuantType qt = task.quant;
+    if (row_bytes_for(qt, task.cols) == 0 ||
+        task.cols % quant::quant_type_info(qt)->block_size != 0)
+      return std::unexpected("wan gguf: " + task.name +
+                             " columns not divisible by quant block");
+    m.bytes.resize(size_t(task.expected_bytes()));
+    const unsigned threads = convert_threads();
+    const uint64_t rows = task.rows;
+    if (threads <= 1 || rows < 2) {
+      convert_rows_f32(qt, flat->data(), task.cols, m.bytes.data(), 0, rows);
+    } else {
+      std::vector<std::thread> workers;
+      const uint64_t nthreads = std::min<uint64_t>(threads, rows);
+      for (uint64_t t = 0; t < nthreads; ++t) {
+        const uint64_t begin = rows * t / nthreads;
+        const uint64_t end = rows * (t + 1) / nthreads;
+        workers.emplace_back(convert_rows_f32, qt, flat->data(), task.cols,
+                             m.bytes.data(), begin, end);
+      }
+      for (auto& w : workers) w.join();
+    }
+    m.tensor = quant::QuantizedTensor(qt, {task.cols, task.rows}, m.bytes);
+    if (!m.tensor.valid())
+      return std::unexpected("wan gguf: invalid quantized tensor " +
+                             task.name);
+    if (!upload_qmat(m))
+      return std::unexpected("wan gguf: device upload failed for " +
+                             task.name);
+    if (task.has_bias) {
+      auto b = gguf_f32_tensor(task.bias, task.rows);
+      if (!b) return std::unexpected(b.error());
+      m.bias = std::move(*b);
+      m.d_bias = upload_f32(m.bias);
+      if (m.d_bias == nullptr)
+        return std::unexpected("wan gguf: bias upload failed for " +
+                               task.bias);
+    }
+    return {};
+  }
+
+  std::expected<void, std::string> load_gguf_norms() {
+    const uint64_t d = uint64_t(cfg.dim);
+    struct Field {
+      const char* suffix;
+      std::vector<float>* dst;
+      void** device;
+    };
+    for (int64_t l = 0; l < cfg.num_layers; ++l) {
+      const std::string p = "blocks." + std::to_string(l) + ".";
+      WanLayer& v = layers[size_t(l)];
+      for (Field fld :
+           {Field{"self_attn.norm_q.weight", &v.qn, &v.d_qn},
+            Field{"self_attn.norm_k.weight", &v.kn, &v.d_kn},
+            Field{"cross_attn.norm_q.weight", &v.ca_qn, &v.d_ca_qn},
+            Field{"cross_attn.norm_k.weight", &v.ca_kn, &v.d_ca_kn},
+            Field{"norm3.weight", &v.norm3_w, &v.d_norm3_w},
+            Field{"norm3.bias", &v.norm3_b, &v.d_norm3_b}}) {
+        auto got = gguf_f32_tensor(p + fld.suffix, d);
+        if (!got) return std::unexpected(got.error());
+        *fld.dst = std::move(*got);
+        *fld.device = upload_f32(*fld.dst);
+        if (*fld.device == nullptr)
+          return std::unexpected("wan gguf: norm upload failed");
+      }
+      auto mod = gguf_f32_tensor(p + "modulation", 6 * d);
+      if (!mod) return std::unexpected(mod.error());
+      v.mod = std::move(*mod);
+    }
+    auto hm = gguf_f32_tensor("head.modulation", 2 * d);
+    if (!hm) return std::unexpected(hm.error());
+    head_mod = std::move(*hm);
+    return {};
+  }
+
+  std::expected<void, std::string> load_gguf_layer_biases() {
+    const auto specs = stream_specs();
+    for (int64_t l = 0; l < cfg.num_layers; ++l) {
+      const std::string p = "blocks." + std::to_string(l) + ".";
+      WanLayer& v = layers[size_t(l)];
+      QMat* qm[kStreamW] = {&v.q, &v.k, &v.v, &v.o, &v.ca_q,
+                            &v.ca_k, &v.ca_v, &v.ca_o, &v.ffn0, &v.ffn2};
+      for (int j = 0; j < kStreamW; ++j) {
+        QMat& m = *qm[j];
+        m.rows = specs[size_t(j)].rows;
+        m.cols = specs[size_t(j)].cols;
+        std::string suffix = specs[size_t(j)].suffix;
+        const std::string bname =
+            p + suffix.substr(0, suffix.size() - strlen(".weight")) + ".bias";
+        auto b = gguf_f32_tensor(bname, m.rows);
+        if (!b) return std::unexpected(b.error());
+        m.bias = std::move(*b);
+        m.d_bias = upload_f32(m.bias);
+        if (m.d_bias == nullptr)
+          return std::unexpected("wan gguf: bias upload failed for " + bname);
+      }
+    }
+    return {};
+  }
+
+  std::expected<void, std::string> load_gguf_stream_blocks() {
+    const auto specs = stream_specs();
+    stream_blocks.clear();
+    stream_blocks.resize(size_t(cfg.num_layers));
+    stream_block_bytes = 0;
+    for (int64_t l = 0; l < cfg.num_layers; ++l) {
+      const std::string p = "blocks." + std::to_string(l) + ".";
+      StreamBlock& blk = stream_blocks[size_t(l)];
+      size_t offset = 0;
+      for (int j = 0; j < kStreamW; ++j) {
+        const std::string name = p + specs[size_t(j)].suffix;
+        const gguf::TensorInfo* ti = gguf_reader->tensor(name);
+        if (ti == nullptr)
+          return std::unexpected("wan gguf: missing tensor " + name);
+        if (ti->dims.size() != 2 || ti->dims[0] != specs[size_t(j)].cols ||
+            ti->dims[1] != specs[size_t(j)].rows ||
+            ti->n_elements !=
+                specs[size_t(j)].rows * specs[size_t(j)].cols)
+          return std::unexpected("wan gguf: " + name + " shape mismatch");
+        auto data = gguf_reader->tensor_data(*ti);
+        if (!data)
+          return std::unexpected("wan gguf: unreadable tensor " + name);
+        if (!ti->byte_size || *ti->byte_size != data->size())
+          return std::unexpected("wan gguf: " + name + " byte size mismatch");
+        auto qt = quant::quantized_tensor_from_gguf(ti->type, ti->dims,
+                                                    *data);
+        if (!qt)
+          return std::unexpected("wan gguf: " + name + " has unsupported type " +
+                                 std::string(gguf::ggml_type_name(ti->type)));
+        if (!qt->valid())
+          return std::unexpected("wan gguf: " + name +
+                                 " invalid quantized layout");
+        qt->set_file_backed(gguf_reader->is_mapped());
+        StreamW& w = blk.w[size_t(j)];
+        w.tensor = std::move(*qt);
+        w.bytes = data->size();
+        w.stage_offset = offset;
+        offset += w.bytes;
+      }
+      if (l == 0)
+        stream_block_bytes = offset;
+      else if (offset != stream_block_bytes)
+        return std::unexpected("wan gguf: inconsistent block byte sizes");
+    }
+    return {};
+  }
+
+  std::expected<void, std::string> load_gguf_impl(
+      const std::filesystem::path& config_path,
+      const std::filesystem::path& gguf_path) {
+    if (lora != nullptr)
+      return std::unexpected("wan A14B GGUF streaming does not support LoRA");
+    if (auto r = load_config_file(config_path); !r)
+      return std::unexpected(r.error());
+    auto rd = gguf::Reader::map(gguf_path);
+    if (!rd)
+      return std::unexpected("wan gguf: " + gguf_path.string() + ": " +
+                             rd.error().message);
+    gguf_reader = std::make_unique<gguf::Reader>(std::move(*rd));
+    streaming = true;
+    plan_small_tasks();
+    layers.resize(size_t(cfg.num_layers));
+    if (auto r = load_gguf_stream_blocks(); !r)
+      return std::unexpected(r.error());
+    if (auto r = load_gguf_norms(); !r) return std::unexpected(r.error());
+    if (auto r = load_gguf_layer_biases(); !r)
+      return std::unexpected(r.error());
+    for (Task& t : tasks) {
+      if (auto r = load_gguf_small_task(t); !r)
+        return std::unexpected(r.error());
+    }
+    const uint64_t d = uint64_t(cfg.dim);
+    const uint64_t f = uint64_t(cfg.ffn_dim);
+    int64_t bytes = 0;
+    for (const Task& t : tasks) {
+      bytes += int64_t(t.expected_bytes());
+      if (t.has_bias) bytes += int64_t(t.rows * 4);
+    }
+    bytes += cfg.num_layers * int64_t((9 * d + f) * 4 + 6 * d * 4);
+    for (int j = 0; j < kStreamW; ++j)
+      bytes += 2 * int64_t(stream_blocks[0].w[size_t(j)].bytes + 256);
+    weight_bytes = bytes;
+    weights_resident = true;
+    std::fprintf(stderr,
+                 "sonicboom: wan.dit gguf streaming: %lld layers, "
+                 "block=%.2f MiB, slots=2, small=%.2f MiB\n",
+                 (long long)cfg.num_layers,
+                 double(stream_block_bytes) / (1024.0 * 1024.0),
+                 double(bytes - int64_t(2 * stream_block_bytes) -
+                        int64_t(2 * kStreamW * 256)) /
+                     (1024.0 * 1024.0));
+    return {};
+  }
+
+  void release_stream_slots() {
+    if (stream_copy != nullptr || stream_slots_ready) (void)cdit::device_sync();
+    for (StreamSlot& sl : stream_slots) {
+      for (void* d : sl.d) cdit::device_free(d);
+      cdit::pinned_free(sl.staging);
+      cdit::event_destroy(sl.ev_loaded);
+      cdit::event_destroy(sl.ev_done);
+      sl = StreamSlot{};
+    }
+    cdit::stream_destroy(stream_copy);
+    stream_copy = nullptr;
+    stream_slots_ready = false;
+  }
+
+  std::expected<void, std::string> ensure_stream_slots() {
+    if (stream_slots_ready) return {};
+    if (stream_block_bytes == 0)
+      return std::unexpected("wan stream: empty block weight set");
+    stream_copy = cdit::stream_create();
+    if (stream_copy == nullptr) return fail("wan stream copy stream");
+    static const std::vector<std::byte> zeros(256, std::byte{0});
+    for (StreamSlot& sl : stream_slots) {
+      sl.staging = cdit::pinned_alloc(stream_block_bytes);
+      if (sl.staging == nullptr) {
+        release_stream_slots();
+        return fail("wan stream pinned staging allocation");
+      }
+      sl.ev_loaded = cdit::event_create();
+      sl.ev_done = cdit::event_create();
+      if (sl.ev_loaded == nullptr || sl.ev_done == nullptr) {
+        release_stream_slots();
+        return fail("wan stream event creation");
+      }
+      for (int j = 0; j < kStreamW; ++j) {
+        const size_t bytes = stream_blocks[0].w[size_t(j)].bytes;
+        sl.d[size_t(j)] = cdit::device_alloc(bytes + 256);
+        if (sl.d[size_t(j)] == nullptr ||
+            !cdit::upload(static_cast<std::byte*>(sl.d[size_t(j)]) + bytes,
+                          zeros.data(), zeros.size())) {
+          release_stream_slots();
+          return fail("wan stream slot allocation");
+        }
+      }
+    }
+    if (!cdit::device_sync()) {
+      release_stream_slots();
+      return fail("wan stream slot init sync");
+    }
+    stream_slots_ready = true;
+    return {};
+  }
+
+  std::expected<void, std::string> prefetch_block(int64_t l) {
+    if (!stream_slots_ready)
+      return std::unexpected("wan stream: slots not initialized");
+    StreamSlot& sl = stream_slots[size_t(l & 1)];
+    const StreamBlock& blk = stream_blocks[size_t(l)];
+    if (sl.loaded_recorded) {
+      if (!cdit::event_sync(sl.ev_loaded))
+        return fail("wan stream loaded event sync");
+    }
+    if (sl.done_recorded) {
+      if (!cdit::stream_wait_event(stream_copy, sl.ev_done))
+        return fail("wan stream reuse wait");
+    }
+    auto* st = static_cast<std::byte*>(sl.staging);
+    for (int j = 0; j < kStreamW; ++j) {
+      const StreamW& w = blk.w[size_t(j)];
+      if (w.tensor.data().size() != w.bytes)
+        return std::unexpected("wan stream: tensor byte mismatch");
+      std::memcpy(st + w.stage_offset, w.tensor.data().data(), w.bytes);
+      (void)gguf_reader->release(w.tensor.data());
+    }
+    for (int j = 0; j < kStreamW; ++j) {
+      const StreamW& w = blk.w[size_t(j)];
+      if (!cdit::upload_async(sl.d[size_t(j)], st + w.stage_offset, w.bytes,
+                              stream_copy))
+        return fail("wan stream H2D");
+    }
+    if (!cdit::event_record(sl.ev_loaded, stream_copy))
+      return fail("wan stream record loaded");
+    sl.loaded_recorded = true;
+    sl.done_recorded = false;
+    return {};
+  }
+
+  bool ensure_stream_buffers(int64_t tokens, int64_t text_len, int64_t f_lat,
+                             int64_t h_lat, int64_t w_lat) {
+    const size_t d = size_t(cfg.dim), f = size_t(cfg.ffn_dim);
+    const size_t tsz = size_t(tokens), tl = size_t(text_len);
+    const size_t kern = size_t(cfg.in_dim) * size_t(cfg.patch_t) *
+                        size_t(cfg.patch_h) * size_t(cfg.patch_w);
+    const size_t hid = size_t(std::max(cfg.in_dim, cfg.out_dim)) *
+                       size_t(f_lat * h_lat * w_lat);
+    const size_t head_out =
+        size_t(cfg.out_dim) * size_t(cfg.patch_t) * size_t(cfg.patch_h) *
+        size_t(cfg.patch_w);
+    const size_t q_cols = std::max(d, head_out);
+    const size_t layers_n = size_t(cfg.num_layers);
+    const size_t ffn_elems = std::max<size_t>(2 * tsz * d, tsz * f);
+    bool ok = d_x.ensure(tsz * d * 4) && d_y.ensure(tsz * d * 4) &&
+              d_q.ensure(tsz * q_cols * 4) &&
+              d_ffn.ensure(ffn_elems * 4) &&
+              d_ctx_k.ensure(tl * d * 4) && d_ctx_v.ensure(tl * d * 4) &&
+              d_hidden.ensure(hid * 4) &&
+              d_patch.ensure(tsz * kern * 4) &&
+              d_text_in.ensure(tl * size_t(cfg.text_dim) * 4) &&
+              d_tx.ensure(tl * d * 4) &&
+              d_mod.ensure(layers_n * 6 * 2 * d * 4) &&
+              d_head_mod.ensure(2 * 2 * d * 4);
+    if (!ok) return false;
+    if (!licm_enabled()) {
+      if (!d_rcos.ensure(tsz * size_t(cfg.head_dim() / 2) * 4) ||
+          !d_rsin.ensure(tsz * size_t(cfg.head_dim() / 2) * 4) ||
+          !d_ctx.ensure(tl * d * 4))
+        return false;
+    }
+    return true;
+  }
+
+  std::expected<void, std::string> stream_forward_impl(
+      std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
+      int64_t w_lat, std::span<const float> text, int64_t tokens,
+      int64_t groups, int64_t split, const float* ts_group,
+      std::vector<float>& out) {
+    const int dim = int(cfg.dim), ffn = int(cfg.ffn_dim);
+    const int heads = int(cfg.num_heads), hd = int(cfg.head_dim());
+    const int pt = int(cfg.patch_t), ph = int(cfg.patch_h),
+              pw = int(cfg.patch_w);
+    const int64_t hp = h_lat / cfg.patch_h, wp = w_lat / cfg.patch_w;
+    const int n = int(tokens);
+    const int64_t text_len = cfg.text_len;
+    const int text_rows = int(int64_t(text.size()) / cfg.text_dim);
+    const float eps = cfg.eps;
+    const float scale = 1.0f / std::sqrt(float(hd));
+    if (auto r = ensure_resident(); !r) return std::unexpected(r.error());
+    if (!ensure_stream_buffers(tokens, text_len, f_lat, h_lat, w_lat))
+      return fail("wan stream scratch allocation");
+    if (auto r = ensure_stream_slots(); !r)
+      return std::unexpected(r.error());
+
+    std::vector<float> mod_host, headmod_host;
+    if (auto r = prepare_modulation(groups, ts_group, mod_host, headmod_host);
+        !r)
+      return std::unexpected(r.error());
+    if (!cdit::upload(d_mod.p, mod_host.data(), mod_host.size() * 4) ||
+        !cdit::upload(d_head_mod.p, headmod_host.data(),
+                      headmod_host.size() * 4))
+      return fail("wan stream modulation upload");
+    if (auto r = prepare_rope(f_lat, hp, wp); !r)
+      return std::unexpected(r.error());
+    if (auto r = prepare_context(text, text_rows); !r)
+      return std::unexpected(r.error());
+
+    if (!cdit::upload(d_hidden.p, hidden.data(), hidden.size() * 4))
+      return fail("wan stream input upload");
+    if (!cdit::patchify(static_cast<const float*>(d_hidden.p),
+                        static_cast<float*>(d_patch.p), int(cfg.in_dim),
+                        long(f_lat), long(h_lat), long(w_lat), pt, ph, pw))
+      return fail("wan stream patchify");
+    ++dispatch_count;
+    if (!mm(patch_w, static_cast<const float*>(d_patch.p),
+            static_cast<float*>(d_x.p), n))
+      return std::unexpected("wan stream patch_embedding matmul failed");
+    ++dispatch_count;
+    if (!add_bias(patch_w, static_cast<float*>(d_x.p), n))
+      return fail("wan stream patch_embedding bias");
+    ++dispatch_count;
+
+    if (auto r = prefetch_block(0); !r) return std::unexpected(r.error());
+
+    const float* mod = static_cast<const float*>(d_mod.p);
+    const float* rcos = static_cast<const float*>(active_rcos);
+    const float* rsin = static_cast<const float*>(active_rsin);
+    const float* ctx = static_cast<const float*>(active_context);
+    auto mod_at = [&](int64_t layer, int64_t k) {
+      return mod + (size_t(layer) * 6 + size_t(k)) * size_t(groups) *
+                       size_t(dim);
+    };
+    float* x = static_cast<float*>(d_x.p);
+    float* y = static_cast<float*>(d_y.p);
+    float* q = static_cast<float*>(d_q.p);
+    float* ffn_buf = static_cast<float*>(d_ffn.p);
+    float* kbuf = ffn_buf;                 // [n, dim], dead after self-attn
+    float* vbuf = ffn_buf + size_t(n) * size_t(dim);
+    float* ctx_k = static_cast<float*>(d_ctx_k.p);
+    float* ctx_v = static_cast<float*>(d_ctx_v.p);
+    const long total = long(n) * dim;
+    auto bump = [&](bool ok) {
+      if (ok) ++dispatch_count;
+      return ok;
+    };
+    for (int64_t l = 0; l < cfg.num_layers; ++l) {
+      WanLayer& v = layers[size_t(l)];
+      StreamSlot& sl = stream_slots[size_t(l & 1)];
+      if (!sl.loaded_recorded)
+        return std::unexpected("wan stream: block not prefetched");
+      if (!cdit::stream_wait_event(nullptr, sl.ev_loaded))
+        return fail("wan stream wait loaded");
+      auto smm = [&](int j, const float* X, float* Y, int rows) {
+        const StreamW& w = stream_blocks[size_t(l)].w[size_t(j)];
+        return quant::cuda::matmul_f32_dev_device_weight(
+            w.tensor, sl.d[size_t(j)], X, Y, rows);
+      };
+      // self-attention
+      if (!bump(cdit::ln_modulate(x, mod_at(l, 0), mod_at(l, 1), eps, y, dim,
+                                  long(n), int(groups), long(split), 0)))
+        return fail("wan stream self ln1");
+      if (!bump(smm(0, y, q, n)) || !bump(add_bias(v.q, q, n)))
+        return std::unexpected("wan stream self q matmul failed");
+      if (!bump(smm(1, y, kbuf, n)) || !bump(add_bias(v.k, kbuf, n)))
+        return std::unexpected("wan stream self k matmul failed");
+      if (!bump(smm(2, y, vbuf, n)) || !bump(add_bias(v.v, vbuf, n)))
+        return std::unexpected("wan stream self v matmul failed");
+      if (!bump(cdit::rms_norm_rope(q, static_cast<const float*>(v.d_qn), rcos,
+                                    rsin, eps, q, heads, hd, long(n), long(n))))
+        return fail("wan stream self q norm+rope");
+      if (!bump(cdit::rms_norm_rope(kbuf, static_cast<const float*>(v.d_kn),
+                                    rcos, rsin, eps, kbuf, heads, hd, long(n),
+                                    long(n))))
+        return fail("wan stream self k norm+rope");
+      if (!bump(cdit::sdpa(q, kbuf, vbuf, long(n), long(n), heads, hd, scale,
+                           y, 1)))
+        return fail("wan stream self sdpa");
+      if (!bump(smm(3, y, q, n)) || !bump(add_bias(v.o, q, n)))
+        return std::unexpected("wan stream self o matmul failed");
+      if (!bump(cdit::gated_add(x, q, mod_at(l, 2), x, dim, long(n),
+                                int(groups), long(split), 0)))
+        return fail("wan stream self gate");
+      // cross-attention
+      if (!bump(cdit::ln_affine(x, static_cast<const float*>(v.d_norm3_w),
+                                static_cast<const float*>(v.d_norm3_b), eps, y,
+                                dim, long(n))))
+        return fail("wan stream cross ln");
+      if (!bump(smm(4, y, q, n)) || !bump(add_bias(v.ca_q, q, n)))
+        return std::unexpected("wan stream cross q matmul failed");
+      if (!bump(cdit::rms_norm(q, static_cast<const float*>(v.d_ca_qn), eps, q,
+                               dim, long(n))))
+        return fail("wan stream cross q norm");
+      if (!bump(smm(5, ctx, ctx_k, int(text_len))) ||
+          !bump(add_bias(v.ca_k, ctx_k, int(text_len))))
+        return std::unexpected("wan stream cross k matmul failed");
+      if (!bump(cdit::rms_norm(ctx_k, static_cast<const float*>(v.d_ca_kn),
+                               eps, ctx_k, dim, long(text_len))))
+        return fail("wan stream cross k norm");
+      if (!bump(smm(6, ctx, ctx_v, int(text_len))) ||
+          !bump(add_bias(v.ca_v, ctx_v, int(text_len))))
+        return std::unexpected("wan stream cross v matmul failed");
+      if (!bump(cdit::sdpa(q, ctx_k, ctx_v, long(n), long(text_len), heads, hd,
+                           scale, y, 1)))
+        return fail("wan stream cross sdpa");
+      if (!bump(smm(7, y, q, n)) || !bump(add_bias(v.ca_o, q, n)))
+        return std::unexpected("wan stream cross o matmul failed");
+      if (!bump(cdit::add(x, q, x, total))) return fail("wan stream cross add");
+      // ffn
+      if (!bump(cdit::ln_modulate(x, mod_at(l, 3), mod_at(l, 4), eps, y, dim,
+                                  long(n), int(groups), long(split), 0)))
+        return fail("wan stream ffn ln2");
+      if (!bump(smm(8, y, ffn_buf, n)) || !bump(add_bias(v.ffn0, ffn_buf, n)))
+        return std::unexpected("wan stream ffn0 matmul failed");
+      if (!bump(cdit::gelu_tanh(ffn_buf, ffn_buf, long(n) * ffn)))
+        return fail("wan stream ffn gelu");
+      if (!bump(smm(9, ffn_buf, q, n)) || !bump(add_bias(v.ffn2, q, n)))
+        return std::unexpected("wan stream ffn2 matmul failed");
+      if (!bump(cdit::gated_add(x, q, mod_at(l, 5), x, dim, long(n),
+                                int(groups), long(split), 0)))
+        return fail("wan stream ffn gate");
+      if (!cdit::event_record(sl.ev_done, nullptr))
+        return fail("wan stream record done");
+      sl.done_recorded = true;
+      if (l + 1 < cfg.num_layers) {
+        if (auto r = prefetch_block(l + 1); !r)
+          return std::unexpected(r.error());
+      }
+    }
+    // head
+    const float* head_modp = static_cast<const float*>(d_head_mod.p);
+    const float* head_scale = head_modp + groups * dim;
+    if (!bump(cdit::ln_modulate(x, head_modp, head_scale, eps, y, dim, long(n),
+                                int(groups), long(split), 0)))
+      return fail("wan stream head ln");
+    if (!bump(mm(head_w, y, q, n)) || !bump(add_bias(head_w, q, n)))
+      return std::unexpected("wan stream head matmul failed");
+    if (!bump(cdit::unpatchify(q, static_cast<float*>(d_hidden.p),
+                               int(cfg.out_dim), long(f_lat), long(h_lat),
+                               long(w_lat), pt, ph, pw)))
+      return fail("wan stream unpatchify");
+    out.resize(size_t(cfg.out_dim * f_lat * h_lat * w_lat));
+    if (!cdit::download(out.data(), d_hidden.p, out.size() * 4))
+      return fail("wan stream output download");
+    return {};
+  }
+
+  int64_t streaming_workspace_bytes(int64_t tokens) const noexcept {
+    const int64_t d = cfg.dim, f = cfg.ffn_dim, tl = cfg.text_len;
+    const int64_t kern = cfg.in_dim * cfg.patch_t * cfg.patch_h * cfg.patch_w;
+    const int64_t head_out =
+        cfg.out_dim * cfg.patch_t * cfg.patch_h * cfg.patch_w;
+    const int64_t q_cols = std::max(d, head_out);
+    const int64_t ffn_elems = std::max<int64_t>(2 * tokens * d, tokens * f);
+    int64_t bytes =
+        tokens * d * 4 + tokens * d * 4 + tokens * q_cols * 4 +
+        ffn_elems * 4 + tl * d * 4 * 2 + tokens * kern * 2 * 4 +
+        tl * int64_t(cfg.text_dim) * 4 + tl * d * 4 +
+        int64_t(cfg.num_layers) * 6 * 2 * d * 4 + 4 * d * 4;
+    if (!licm_enabled()) {
+      bytes += tokens * int64_t(cfg.head_dim() / 2) * 4 * 2 + tl * d * 4;
+    }
+    return bytes;
+  }
+
   void release_device() {
     clo_release();
+    if (streaming) release_stream_slots();
     if (!weights_resident) return;
     for (Task& t : tasks) {
       if (t.dst->loaded) {
@@ -2640,6 +3301,7 @@ struct CudaWanDiffusionTransformer::Impl {
 
   ~Impl() {
     clo_release();
+    if (streaming) release_stream_slots();
     clear_ctx_cache();
     clear_rope_cache();
     for (Task& t : tasks) {
@@ -2713,6 +3375,29 @@ CudaWanDiffusionTransformer::load(const std::filesystem::path& dir,
       new CudaWanDiffusionTransformer(std::move(impl)));
 }
 
+std::expected<std::unique_ptr<CudaWanDiffusionTransformer>, std::string>
+CudaWanDiffusionTransformer::load_gguf(
+    const std::filesystem::path& config_path,
+    const std::filesystem::path& gguf_path, const WanLoraAdapter* lora) {
+  if (!dit_cuda_available()) return std::unexpected("CUDA is not available");
+  auto impl = std::unique_ptr<Impl>(new Impl());
+  impl->lora = lora;
+  if (auto r = impl->load_gguf_impl(config_path, gguf_path); !r)
+    return std::unexpected(r.error());
+  return std::unique_ptr<CudaWanDiffusionTransformer>(
+      new CudaWanDiffusionTransformer(std::move(impl)));
+}
+
+bool CudaWanDiffusionTransformer::streaming() const noexcept {
+  return impl_->streaming;
+}
+
+int64_t CudaWanDiffusionTransformer::streaming_workspace_bytes(
+    int64_t tokens) const noexcept {
+  if (!impl_->streaming) return 0;
+  return impl_->streaming_workspace_bytes(tokens);
+}
+
 CudaWanDiffusionTransformer::CudaWanDiffusionTransformer(
     std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
@@ -2774,7 +3459,7 @@ CudaWanDiffusionTransformer::forward_cfg(
 WanForwardStats CudaWanDiffusionTransformer::last_stats() const noexcept {
   WanForwardStats s;
   s.node_dispatches = impl_->dispatch_count;
-  s.clo = clo_enabled();
+  s.clo = impl_->streaming ? false : clo_enabled();
   return s;
 }
 

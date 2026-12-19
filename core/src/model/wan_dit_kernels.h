@@ -42,6 +42,12 @@ void pinned_free(void* p);
 void* stream_create();
 void stream_destroy(void* stream);
 bool stream_sync(void* stream);
+void* event_create();
+void event_destroy(void* ev);
+bool event_record(void* ev, void* stream);
+bool stream_wait_event(void* stream, void* ev);
+bool event_sync(void* ev);
+bool device_sync();
 const char* last_error();
 
 // y = x * rsqrt(mean(x^2) + eps) * w over the full row width [rows, dim].

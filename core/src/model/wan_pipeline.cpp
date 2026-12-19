@@ -33,6 +33,7 @@
 
 #include "../planner/device_pool.h"
 #include "../planner/memory_budget.h"
+#include "../safetensors/json.h"
 
 #include <algorithm>
 #include <chrono>
@@ -505,6 +506,95 @@ struct CfgForwardResult {
 
 }  // namespace
 
+namespace {
+
+struct A14BPaths {
+  std::filesystem::path high_config;
+  std::filesystem::path low_config;
+  std::filesystem::path high_gguf;
+  std::filesystem::path low_gguf;
+};
+
+bool read_text_file(const std::filesystem::path& path, std::string* out) {
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (f == nullptr) return false;
+  out->clear();
+  char buf[8192];
+  size_t n = 0;
+  while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out->append(buf, n);
+  const bool ok = std::ferror(f) == 0;
+  std::fclose(f);
+  return ok;
+}
+
+bool is_t2v_wanmodel_config(const std::filesystem::path& path) {
+  std::string text;
+  if (!read_text_file(path, &text)) return false;
+  std::string err;
+  auto root = safetensors::detail::parse_json(text, &err);
+  if (!root) return false;
+  const auto* cls = root->find("_class_name");
+  const auto* mt = root->find("model_type");
+  return cls != nullptr &&
+         cls->type == safetensors::detail::JsonValue::Type::String &&
+         cls->string == "WanModel" && mt != nullptr &&
+         mt->type == safetensors::detail::JsonValue::Type::String &&
+         mt->string == "t2v";
+}
+
+std::expected<std::optional<A14BPaths>, std::string> detect_a14b(
+    const std::filesystem::path& root) {
+  const auto high_cfg = root / "high_noise_model" / "config.json";
+  const auto low_cfg = root / "low_noise_model" / "config.json";
+  std::error_code ec;
+  if (!std::filesystem::exists(high_cfg, ec) ||
+      !std::filesystem::exists(low_cfg, ec))
+    return std::optional<A14BPaths>{};
+  if (!is_t2v_wanmodel_config(high_cfg) ||
+      !is_t2v_wanmodel_config(low_cfg))
+    return std::optional<A14BPaths>{};
+  auto find_gguf = [&](const char* dir_name, const char* tag)
+      -> std::expected<std::filesystem::path, std::string> {
+    std::vector<std::filesystem::path> found;
+    const auto dir = root / dir_name;
+    if (std::filesystem::is_directory(dir, ec)) {
+      for (const auto& e :
+           std::filesystem::directory_iterator(dir, ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        if (e.path().extension() == ".gguf") found.push_back(e.path());
+      }
+    }
+    if (found.empty()) {
+      for (const auto& e : std::filesystem::recursive_directory_iterator(
+               root, std::filesystem::directory_options::skip_permission_denied,
+               ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        if (e.path().extension() != ".gguf") continue;
+        if (e.path().filename().string().find(tag) != std::string::npos)
+          found.push_back(e.path());
+      }
+    }
+    if (found.empty())
+      return std::unexpected(
+          std::string("Wan2.2-T2V-A14B: no ") + tag +
+          " *.gguf found under " + root.string() + "/" + dir_name);
+    std::sort(found.begin(), found.end());
+    return found.front();
+  };
+  auto hg = find_gguf("HighNoise", "HighNoise");
+  if (!hg) return std::unexpected(hg.error());
+  auto lg = find_gguf("LowNoise", "LowNoise");
+  if (!lg) return std::unexpected(lg.error());
+  A14BPaths paths;
+  paths.high_config = high_cfg;
+  paths.low_config = low_cfg;
+  paths.high_gguf = *hg;
+  paths.low_gguf = *lg;
+  return std::optional<A14BPaths>{std::move(paths)};
+}
+
+}  // namespace
+
 struct WanPipeline::Impl {
   std::unique_ptr<WanDiffusionTransformer> dit;
 #if defined(SONICBOOM_USE_CUDA)
@@ -517,6 +607,10 @@ struct WanPipeline::Impl {
   mutable planner::StageLifecycle stages;
   mutable int64_t vae_peak_seen = 0;
   int64_t vae_measured_latent_pixels = 0;
+  bool a14b = false;
+  A14BPaths a14b_paths;
+  int active_expert = -1;  // 0 = high noise, 1 = low noise
+  int a14b_switches = 0;
 
   const WanDitConfig& dit_config() const noexcept {
 #if defined(SONICBOOM_USE_CUDA)
@@ -531,6 +625,21 @@ struct WanPipeline::Impl {
 #else
     return false;
 #endif
+  }
+
+  float a14b_threshold() const {
+    const char* env = std::getenv("SONICBOOM_WAN_A14B_SWITCH");
+    if (env == nullptr || *env == '\0') return 0.875f;
+    char* end = nullptr;
+    const double v = std::strtod(env, &end);
+    if (end != env && *end == '\0' && std::isfinite(v) && v > 0.0 &&
+        v < 1.0)
+      return static_cast<float>(v);
+    std::fprintf(stderr,
+                 "sonicboom: SONICBOOM_WAN_A14B_SWITCH=%s invalid; using "
+                 "0.875\n",
+                 env);
+    return 0.875f;
   }
 
   int64_t spatial_scale() const noexcept {
@@ -635,7 +744,10 @@ struct WanPipeline::Impl {
 #if defined(SONICBOOM_USE_CUDA)
     if (!dit_cuda) return {};
     const WanDitConfig& dc = dit_cuda->config();
-    const uint64_t ws = dit_workspace_estimate(tokens, dc);
+    const uint64_t ws =
+        dit_cuda->streaming()
+            ? static_cast<uint64_t>(dit_cuda->streaming_workspace_bytes(tokens))
+            : dit_workspace_estimate(tokens, dc);
     const uint64_t wbytes = static_cast<uint64_t>(dit_cuda->weight_bytes());
     const bool was_resident = dit_cuda->device_resident() &&
                               stages.is_resident(planner::StageId::Dit);
@@ -782,6 +894,42 @@ struct WanPipeline::Impl {
     }
   }
 
+  std::expected<void, std::string> switch_expert(int desired,
+                                                 int64_t tokens) {
+#if defined(SONICBOOM_USE_CUDA)
+    if (!a14b || desired == active_expert) return {};
+    const bool to_low = desired == 1;
+    const auto& cfg_path =
+        to_low ? a14b_paths.low_config : a14b_paths.high_config;
+    const auto& gguf_path =
+        to_low ? a14b_paths.low_gguf : a14b_paths.high_gguf;
+    std::printf("[wan.a14b] switch expert=%s action=release_old\n",
+                to_low ? "low-noise" : "high-noise");
+    std::fflush(stdout);
+    dit_cuda.reset();
+    stages.mark_released(planner::StageId::Dit);
+    if (to_low && text) text->drop_cache();
+    auto dc = CudaWanDiffusionTransformer::load_gguf(cfg_path, gguf_path,
+                                                     nullptr);
+    if (!dc)
+      return std::unexpected("wan a14b expert load (" +
+                             gguf_path.filename().string() + "): " +
+                             dc.error());
+    dit_cuda = std::move(*dc);
+    active_expert = desired;
+    ++a14b_switches;
+    if (auto r = acquire_dit(tokens); !r)
+      return std::unexpected(r.error());
+    std::printf("[wan.a14b] switch expert=%s state=resident\n",
+                to_low ? "low-noise" : "high-noise");
+    std::fflush(stdout);
+#else
+    (void)desired;
+    (void)tokens;
+#endif
+    return {};
+  }
+
   std::expected<std::vector<float>, std::string> forward(
       std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
       int64_t w_lat, std::span<const float> timesteps,
@@ -826,6 +974,7 @@ struct WanPipeline::Impl {
       return out;
     }
 #endif
+    if (!dit) return std::unexpected("wan: DiT is not loaded");
     auto out = dit->forward(hidden, f_lat, h_lat, w_lat, timesteps, text,
                             nullptr);
     if (!out) return out;
@@ -928,6 +1077,14 @@ bool WanPipeline::uses_cuda_dit() const noexcept {
   return impl_->cuda_dit();
 }
 
+const char* WanPipeline::arch() const noexcept {
+  return impl_->a14b ? "wan2.2-t2v-a14b" : "wan2.2-ti2v-5b";
+}
+
+bool WanPipeline::uses_a14b() const noexcept {
+  return impl_->a14b;
+}
+
 std::string WanPipeline::stage_summary() const {
   return impl_->stages.format();
 }
@@ -947,16 +1104,43 @@ std::expected<std::unique_ptr<WanPipeline>, std::string> WanPipeline::load(
   }
   const WanLoraAdapter* adapter =
       lora != nullptr ? &*lora_adapter : nullptr;
-  auto dit = WanDiffusionTransformer::load(root, adapter);
-  if (!dit) return std::unexpected("wan dit: " + dit.error());
-  impl->dit = std::move(*dit);
+  auto a14b = detect_a14b(root);
+  if (!a14b) return std::unexpected(a14b.error());
+  if (*a14b) {
+    if (!use_cuda)
+      return std::unexpected(
+          "Wan2.2-T2V-A14B requires CUDA (use_cuda=false is unsupported)");
+    if (adapter != nullptr)
+      return std::unexpected("Wan2.2-T2V-A14B GGUF does not support LoRA");
 #if defined(SONICBOOM_USE_CUDA)
-  if (use_cuda && dit_cuda_available()) {
-    auto dc = CudaWanDiffusionTransformer::load(root, adapter);
-    if (!dc) return std::unexpected("wan dit cuda: " + dc.error());
+    if (!dit_cuda_available())
+      return std::unexpected("Wan2.2-T2V-A14B requires CUDA");
+    auto dc = CudaWanDiffusionTransformer::load_gguf(
+        (*a14b)->high_config, (*a14b)->high_gguf, nullptr);
+    if (!dc) return std::unexpected("wan dit a14b: " + dc.error());
     impl->dit_cuda = std::move(*dc);
-  }
+    impl->a14b = true;
+    impl->a14b_paths = **a14b;
+    impl->active_expert = 0;
+    std::printf("[wan.a14b] arch=wan2.2-t2v-a14b high=%s low=%s switch=%.3f\n",
+                impl->a14b_paths.high_gguf.filename().string().c_str(),
+                impl->a14b_paths.low_gguf.filename().string().c_str(),
+                double(impl->a14b_threshold()));
+#else
+    return std::unexpected("Wan2.2-T2V-A14B requires a CUDA build");
 #endif
+  } else {
+    auto dit = WanDiffusionTransformer::load(root, adapter);
+    if (!dit) return std::unexpected("wan dit: " + dit.error());
+    impl->dit = std::move(*dit);
+#if defined(SONICBOOM_USE_CUDA)
+    if (use_cuda && dit_cuda_available()) {
+      auto dc = CudaWanDiffusionTransformer::load(root, adapter);
+      if (!dc) return std::unexpected("wan dit cuda: " + dc.error());
+      impl->dit_cuda = std::move(*dc);
+    }
+#endif
+  }
   if (with_text) {
     auto tok = WanTokenizer::load(root / "google" / "umt5-xxl" /
                                   "tokenizer.json");
@@ -1013,7 +1197,9 @@ std::expected<WanTextStates, std::string> WanPipeline::encode_text(
   const int64_t max_len = impl_->text->config().text_len;
   auto ids = impl_->tokenizer->encode(text, max_len);
   if (ids.empty()) return std::unexpected("wan: tokenizer returned no ids");
-  return impl_->text->forward(ids);
+  auto states = impl_->text->forward(ids);
+  impl_->text->drop_cache();
+  return states;
 }
 
 std::expected<WanLatent, std::string> WanPipeline::encode_image(
@@ -1108,6 +1294,20 @@ std::expected<WanLatent, std::string> WanPipeline::sample(
   const auto t0 = std::chrono::steady_clock::now();
   for (int64_t step = 0; step < cfg.steps; ++step) {
     NvtxRange step_range("wan.step");
+    if (impl_->a14b) {
+      const float sigma = sched.sigmas()[static_cast<size_t>(step)];
+      const float thr = impl_->a14b_threshold();
+      const int desired = sigma >= thr ? 0 : 1;
+      if (desired != impl_->active_expert) {
+        std::printf("[wan.a14b] step=%lld sigma=%.6f threshold=%.4f "
+                    "expert=%s\n",
+                    static_cast<long long>(step), double(sigma), double(thr),
+                    desired == 0 ? "high-noise" : "low-noise");
+        std::fflush(stdout);
+        if (auto r = impl_->switch_expert(desired, tokens); !r)
+          return std::unexpected(r.error());
+      }
+    }
     const float t = sched.timesteps()[static_cast<size_t>(step)];
     for (int64_t f_i = 0; f_i < initial.frames; ++f_i) {
       const float m =
