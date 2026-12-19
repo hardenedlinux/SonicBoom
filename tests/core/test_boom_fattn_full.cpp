@@ -84,7 +84,13 @@ Stat compare(const std::vector<float>& got, const std::vector<float>& ref) {
   return st;
 }
 
-bool run_correctness(long q_rows, long kv_rows, int batch, uint64_t seed) {
+void set_prec(bool split) {
+  setenv("SONICBOOM_FATTN_FULL_PREC", split ? "split" : "f16", 1);
+}
+
+bool run_correctness(long q_rows, long kv_rows, int batch, uint64_t seed,
+                     bool split) {
+  set_prec(split);
   const size_t q_n =
       (size_t)batch * (size_t)q_rows * kHeads * kHeadDim;
   const size_t kv_n =
@@ -133,13 +139,15 @@ bool run_correctness(long q_rows, long kv_rows, int batch, uint64_t seed) {
                                      q_n * sizeof(float)) == 0;
     const Stat st = compare(h1, href);
     std::printf(
-        "shape q=%ld kv=%ld b=%d: max_abs=%.6g rel_l2=%.6g bitwise=%s\n",
-        q_rows, kv_rows, batch, st.max_abs, st.rel_l2,
-        bitwise ? "yes" : "NO");
+        "shape q=%ld kv=%ld b=%d prec=%s: max_abs=%.6g rel_l2=%.6g "
+        "bitwise=%s\n",
+        q_rows, kv_rows, batch, split ? "split" : "f16", st.max_abs,
+        st.rel_l2, bitwise ? "yes" : "NO");
     check(st.finite, "output finite");
     check(st.max_abs < 5e-3, "max_abs_diff < 5e-3");
     check(st.rel_l2 < 5e-4, "rel_l2 < 5e-4");
-    check(bitwise, "Run1 == Run2 bitwise");
+    check(bitwise, split ? "split Run1 == Run2 bitwise"
+                         : "f16 Run1 == Run2 bitwise");
   }
   cudaFree(dq);
   cudaFree(dk);
@@ -175,24 +183,29 @@ void bench_shape(long q_rows, long kv_rows) {
   cudaEventCreate(&ev0);
   cudaEventCreate(&ev1);
 
-  // Warm space and JIT/tune state.
-  sonicboom::nn::cuda::boom_fattn_full_f32_dev(
-      dq, dk, dv, q_rows, kv_rows, kHeads, kHeadDim, kScale, dout, 1);
-  cudaDeviceSynchronize();
+  auto time_boom = [&](bool split) {
+    set_prec(split);
+    // Warm space and JIT/tune state.
+    sonicboom::nn::cuda::boom_fattn_full_f32_dev(
+        dq, dk, dv, q_rows, kv_rows, kHeads, kHeadDim, kScale, dout, 1);
+    cudaDeviceSynchronize();
+    const int reps = 3;
+    cudaEventRecord(ev0);
+    for (int i = 0; i < reps; ++i)
+      sonicboom::nn::cuda::boom_fattn_full_f32_dev(
+          dq, dk, dv, q_rows, kv_rows, kHeads, kHeadDim, kScale, dout, 1);
+    cudaEventRecord(ev1);
+    cudaEventSynchronize(ev1);
+    float ms = 0.f;
+    cudaEventElapsedTime(&ms, ev0, ev1);
+    return ms / reps;
+  };
+  const float ms_f16 = time_boom(false);
+  const float ms_split = time_boom(true);
+  set_prec(false);
   sonicboom::wan::cuda_dit::sdpa(dq, dk, dv, q_rows, kv_rows, kHeads,
                                  kHeadDim, kScale, dout, 1);
   cudaDeviceSynchronize();
-
-  const int reps = 3;
-  cudaEventRecord(ev0);
-  for (int i = 0; i < reps; ++i)
-    sonicboom::nn::cuda::boom_fattn_full_f32_dev(
-        dq, dk, dv, q_rows, kv_rows, kHeads, kHeadDim, kScale, dout, 1);
-  cudaEventRecord(ev1);
-  cudaEventSynchronize(ev1);
-  float ms_boom = 0.f;
-  cudaEventElapsedTime(&ms_boom, ev0, ev1);
-  ms_boom /= reps;
 
   cudaEventRecord(ev0);
   sonicboom::wan::cuda_dit::sdpa(dq, dk, dv, q_rows, kv_rows, kHeads,
@@ -223,10 +236,11 @@ void bench_shape(long q_rows, long kv_rows) {
     }
   }
 
-  std::printf("bench %ldx%ld: boom=%.3f ms | scalar=%.3f ms | flash_full=%s\n",
-              q_rows, kv_rows, ms_boom, ms_scalar,
-              ms_flash >= 0.0 ? (std::to_string(ms_flash) + " ms").c_str()
-                              : "n/a");
+  std::printf(
+      "bench %ldx%ld: f16=%.3f ms | split=%.3f ms | scalar=%.3f ms | "
+      "flash_full=%s\n",
+      q_rows, kv_rows, ms_f16, ms_split, ms_scalar,
+      ms_flash >= 0.0 ? (std::to_string(ms_flash) + " ms").c_str() : "n/a");
   cudaEventDestroy(ev0);
   cudaEventDestroy(ev1);
   cudaFree(dq);
@@ -250,10 +264,12 @@ int main() {
   if (std::getenv("SONICBOOM_FATTN_FULL_MEMCHECK") != nullptr) {
     // Reduced shapes for the memcheck run: tile multiples, non-multiple tails
     // in both dimensions, cross-attention and batch=2.
-    run_correctness(64, 64, 1, 91);
-    run_correctness(100, 70, 1, 92);
-    run_correctness(512, 512, 2, 93);
-    run_correctness(1280, 512, 2, 94);
+    run_correctness(64, 64, 1, 91, false);
+    run_correctness(100, 70, 1, 92, false);
+    run_correctness(512, 512, 2, 93, false);
+    run_correctness(1280, 512, 2, 94, false);
+    run_correctness(64, 64, 1, 91, true);
+    run_correctness(100, 70, 1, 92, true);
     sonicboom::nn::cuda::boom_fattn_release_workspace();
     if (g_failures) {
       std::fprintf(stderr, "test_boom_fattn_full: %d failure(s)\n",
@@ -264,14 +280,16 @@ int main() {
     return 0;
   }
 
-  run_correctness(64, 64, 1, 11);
-  run_correctness(512, 512, 1, 22);
-  run_correctness(1280, 512, 1, 33);
-  run_correctness(3510, 3510, 1, 44);
-  run_correctness(4113, 4113, 1, 55);
-  run_correctness(8190, 8190, 1, 66);
-  run_correctness(1280, 512, 2, 77);
-  run_correctness(64, 64, 2, 88);
+  const long kShapes[][3] = {{64, 64, 1},    {512, 512, 1},  {1280, 512, 1},
+                             {3510, 3510, 1}, {4113, 4113, 1}, {8190, 8190, 1},
+                             {1280, 512, 2}, {64, 64, 2}};
+  const uint64_t kSeeds[] = {11, 22, 33, 44, 55, 66, 77, 88};
+  for (size_t i = 0; i < sizeof(kSeeds) / sizeof(kSeeds[0]); ++i) {
+    run_correctness(kShapes[i][0], kShapes[i][1], (int)kShapes[i][2],
+                    kSeeds[i], false);
+    run_correctness(kShapes[i][0], kShapes[i][1], (int)kShapes[i][2],
+                    kSeeds[i], true);
+  }
 
   std::printf("microbench (head_dim=128 heads=24):\n");
   bench_shape(3510, 3510);

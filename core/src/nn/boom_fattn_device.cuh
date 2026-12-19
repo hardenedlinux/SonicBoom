@@ -1620,13 +1620,16 @@ boom_fattn_fa2_kernel(
 
 
 // Non-causal full attention (head_dim 128, GQA 1) on the mma.m16n8k16 tensor
-// core with two-term f16 refinement of every operand. Each f32 input x is
-// staged as x_hi = half(x) and x_lo = half(x - float(x_hi)); the dot products
-// evaluate hi*hi + hi*lo + lo*hi and the probability/update product does the
-// same, keeping the result within a few ulps of the f32 reference while every
-// multiply still runs on the f16 tensor core. Layouts and determinism are the
-// same as the plain path: f32 [batch, rows, heads, dim] in, f32 out, fixed
+// core. SPLIT=true is the two-term f16 refinement: each f32 input x is staged
+// as x_hi = half(x) and x_lo = half(x - float(x_hi)); the dot products evaluate
+// hi*hi + hi*lo + lo*hi and the probability/update product does the same,
+// keeping the result within a few ulps of the f32 reference at 3 MMAs per tile
+// per operand. SPLIT=false stages only the f16 plane (half the workspace and
+// shared memory) and issues one MMA per QK/PV tile while keeping fp32 online
+// softmax and fp32 output accumulation. Layouts and determinism are the same
+// as the plain path: f32 [batch, rows, heads, dim] in, f32 out, fixed
 // reduction order, no atomics.
+template <bool SPLIT>
 __global__ void __launch_bounds__(256) boom_fattn_full_cast_kernel(
     const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, __half* __restrict__ q16,
@@ -1687,30 +1690,32 @@ __global__ void __launch_bounds__(256) boom_fattn_full_cast_kernel(
     const __half2 h1 = __floats2half2_rn(a.z, a.w);
     const __half2 h2 = __floats2half2_rn(bb.x, bb.y);
     const __half2 h3 = __floats2half2_rn(bb.z, bb.w);
-    const float2 f0 = __half22float2(h0);
-    const float2 f1 = __half22float2(h1);
-    const float2 f2 = __half22float2(h2);
-    const float2 f3 = __half22float2(h3);
-    const __half2 l0 = __floats2half2_rn(a.x - f0.x, a.y - f0.y);
-    const __half2 l1 = __floats2half2_rn(a.z - f1.x, a.w - f1.y);
-    const __half2 l2 = __floats2half2_rn(bb.x - f2.x, bb.y - f2.y);
-    const __half2 l3 = __floats2half2_rn(bb.z - f3.x, bb.w - f3.y);
     uint4 out;
     out.x = *reinterpret_cast<const uint32_t*>(&h0);
     out.y = *reinterpret_cast<const uint32_t*>(&h1);
     out.z = *reinterpret_cast<const uint32_t*>(&h2);
     out.w = *reinterpret_cast<const uint32_t*>(&h3);
-    uint4 lo;
-    lo.x = *reinterpret_cast<const uint32_t*>(&l0);
-    lo.y = *reinterpret_cast<const uint32_t*>(&l1);
-    lo.z = *reinterpret_cast<const uint32_t*>(&l2);
-    lo.w = *reinterpret_cast<const uint32_t*>(&l3);
     *reinterpret_cast<uint4*>(dst + doff) = out;
-    *reinterpret_cast<uint4*>(dst + plane + (long long)doff) = lo;
+    if constexpr (SPLIT) {
+      const float2 f0 = __half22float2(h0);
+      const float2 f1 = __half22float2(h1);
+      const float2 f2 = __half22float2(h2);
+      const float2 f3 = __half22float2(h3);
+      const __half2 l0 = __floats2half2_rn(a.x - f0.x, a.y - f0.y);
+      const __half2 l1 = __floats2half2_rn(a.z - f1.x, a.w - f1.y);
+      const __half2 l2 = __floats2half2_rn(bb.x - f2.x, bb.y - f2.y);
+      const __half2 l3 = __floats2half2_rn(bb.z - f3.x, bb.w - f3.y);
+      uint4 lo;
+      lo.x = *reinterpret_cast<const uint32_t*>(&l0);
+      lo.y = *reinterpret_cast<const uint32_t*>(&l1);
+      lo.z = *reinterpret_cast<const uint32_t*>(&l2);
+      lo.w = *reinterpret_cast<const uint32_t*>(&l3);
+      *reinterpret_cast<uint4*>(dst + plane + (long long)doff) = lo;
+    }
   }
 }
 
-template <int HEAD_DIM, int BR, int BC, int MINB>
+template <int HEAD_DIM, int BR, int BC, int MINB, bool SPLIT>
 __global__ void __launch_bounds__((BR / 16) * 32, MINB)
 boom_fattn_full_attn_kernel(const __half* __restrict__ q16,
                             const __half* __restrict__ k16,
@@ -1727,10 +1732,11 @@ boom_fattn_full_attn_kernel(const __half* __restrict__ q16,
   static_assert(BR % 16 == 0, "query tile is a whole number of 16-row units");
 
   extern __shared__ __half smem[];
-  __half* kbuf_hi = smem;                      // 2 * BC * KS
-  __half* kbuf_lo = kbuf_hi + 2 * BC * KS;     // 2 * BC * KS
-  __half* vbuf_hi = kbuf_lo + 2 * BC * KS;     // 2 * BC * KS
-  __half* vbuf_lo = vbuf_hi + 2 * BC * KS;     // 2 * BC * KS
+  constexpr int SLOT = 2 * BC * KS;
+  __half* kbuf_hi = smem;
+  __half* vbuf_hi = SPLIT ? smem + 2 * SLOT : smem + SLOT;
+  __half* kbuf_lo = SPLIT ? kbuf_hi + SLOT : nullptr;
+  __half* vbuf_lo = SPLIT ? vbuf_hi + SLOT : nullptr;
 
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -1757,11 +1763,11 @@ boom_fattn_full_attn_kernel(const __half* __restrict__ q16,
       (((size_t)b * (size_t)n_heads + (size_t)h) * (size_t)kv_rows) *
       (size_t)HEAD_DIM;
   const __half* qh = q16 + qoff;
-  const __half* ql = q16 + q_plane + qoff;
+  const __half* ql = SPLIT ? q16 + q_plane + qoff : q16;
   const __half* kh = k16 + kvoff;
-  const __half* kl = k16 + kv_plane + kvoff;
+  const __half* kl = SPLIT ? k16 + kv_plane + kvoff : k16;
   const __half* vh = v16 + kvoff;
-  const __half* vl = v16 + kv_plane + kvoff;
+  const __half* vl = SPLIT ? v16 + kv_plane + kvoff : v16;
 
   uint32_t qreg[KSTEPS][4];
   uint32_t qreg_lo[KSTEPS][4];
@@ -1770,27 +1776,27 @@ boom_fattn_full_attn_kernel(const __half* __restrict__ q16,
     const int k0 = j * 16;
     const __half* p0 = v0 ? qh + (size_t)iq0 * (size_t)HEAD_DIM + k0 : qh;
     const __half* p1 = v1 ? qh + (size_t)iq1 * (size_t)HEAD_DIM + k0 : qh;
-    const __half* l0 = v0 ? ql + (size_t)iq0 * (size_t)HEAD_DIM + k0 : ql;
-    const __half* l1 = v1 ? ql + (size_t)iq1 * (size_t)HEAD_DIM + k0 : ql;
     qreg[j][0] = v0 ? *reinterpret_cast<const uint32_t*>(p0 + t * 2) : 0u;
     qreg[j][1] = v1 ? *reinterpret_cast<const uint32_t*>(p1 + t * 2) : 0u;
     qreg[j][2] =
         v0 ? *reinterpret_cast<const uint32_t*>(p0 + t * 2 + 8) : 0u;
     qreg[j][3] =
         v1 ? *reinterpret_cast<const uint32_t*>(p1 + t * 2 + 8) : 0u;
-    qreg_lo[j][0] = v0 ? *reinterpret_cast<const uint32_t*>(l0 + t * 2) : 0u;
-    qreg_lo[j][1] = v1 ? *reinterpret_cast<const uint32_t*>(l1 + t * 2) : 0u;
-    qreg_lo[j][2] =
-        v0 ? *reinterpret_cast<const uint32_t*>(l0 + t * 2 + 8) : 0u;
-    qreg_lo[j][3] =
-        v1 ? *reinterpret_cast<const uint32_t*>(l1 + t * 2 + 8) : 0u;
+    if constexpr (SPLIT) {
+      const __half* l0 = v0 ? ql + (size_t)iq0 * (size_t)HEAD_DIM + k0 : ql;
+      const __half* l1 = v1 ? ql + (size_t)iq1 * (size_t)HEAD_DIM + k0 : ql;
+      qreg_lo[j][0] = v0 ? *reinterpret_cast<const uint32_t*>(l0 + t * 2) : 0u;
+      qreg_lo[j][1] = v1 ? *reinterpret_cast<const uint32_t*>(l1 + t * 2) : 0u;
+      qreg_lo[j][2] =
+          v0 ? *reinterpret_cast<const uint32_t*>(l0 + t * 2 + 8) : 0u;
+      qreg_lo[j][3] =
+          v1 ? *reinterpret_cast<const uint32_t*>(l1 + t * 2 + 8) : 0u;
+    }
   }
 
   auto stage = [&](int buf, long long j0) {
     __half* kdh = kbuf_hi + buf * (BC * KS);
-    __half* kdl = kbuf_lo + buf * (BC * KS);
     __half* vdh = vbuf_hi + buf * (BC * KS);
-    __half* vdl = vbuf_lo + buf * (BC * KS);
     for (int i = threadIdx.x; i < BC * HEAD_DIM / 8; i += WARPS * 32) {
       const int e = i * 8;
       const int key = e / HEAD_DIM;
@@ -1800,14 +1806,22 @@ boom_fattn_full_attn_kernel(const __half* __restrict__ q16,
       if (abs < kv_rows) {
         const size_t off = (size_t)abs * (size_t)HEAD_DIM + (size_t)dd;
         boom_cp_async_16(kdh + dst, kh + off);
-        boom_cp_async_16(kdl + dst, kl + off);
         boom_cp_async_16(vdh + dst, vh + off);
-        boom_cp_async_16(vdl + dst, vl + off);
       } else {
         *reinterpret_cast<uint4*>(kdh + dst) = make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(kdl + dst) = make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4*>(vdh + dst) = make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(vdl + dst) = make_uint4(0, 0, 0, 0);
+      }
+      if constexpr (SPLIT) {
+        __half* kdl = kbuf_lo + buf * (BC * KS);
+        __half* vdl = vbuf_lo + buf * (BC * KS);
+        if (abs < kv_rows) {
+          const size_t off = (size_t)abs * (size_t)HEAD_DIM + (size_t)dd;
+          boom_cp_async_16(kdl + dst, kl + off);
+          boom_cp_async_16(vdl + dst, vl + off);
+        } else {
+          *reinterpret_cast<uint4*>(kdl + dst) = make_uint4(0, 0, 0, 0);
+          *reinterpret_cast<uint4*>(vdl + dst) = make_uint4(0, 0, 0, 0);
+        }
       }
     }
   };
@@ -1839,21 +1853,27 @@ boom_fattn_full_attn_kernel(const __half* __restrict__ q16,
     for (int sp = 0; sp < SN; sp += 2) {
 #pragma unroll
       for (int j = 0; j < KSTEPS; ++j) {
-        uint32_t rh[4], rl[4];
+        uint32_t rh[4];
         const int krow = sp * 8 + (lane / 16) * 8 + lane % 8;
         const int kcol = j * 16 + ((lane / 8) % 2) * 8;
         boom_fa2_ldsm_x4(rh, kt_hi + krow * KS + kcol);
-        boom_fa2_ldsm_x4(rl, kt_lo + krow * KS + kcol);
         const uint32_t b0h[2] = {rh[0], rh[1]};
         const uint32_t b1h[2] = {rh[2], rh[3]};
-        const uint32_t b0l[2] = {rl[0], rl[1]};
-        const uint32_t b1l[2] = {rl[2], rl[3]};
-        boom_mma_f32(s[sp], qreg[j], b0h);
-        boom_mma_f32(s[sp], qreg[j], b0l);
-        boom_mma_f32(s[sp], qreg_lo[j], b0h);
-        boom_mma_f32(s[sp + 1], qreg[j], b1h);
-        boom_mma_f32(s[sp + 1], qreg[j], b1l);
-        boom_mma_f32(s[sp + 1], qreg_lo[j], b1h);
+        if constexpr (SPLIT) {
+          uint32_t rl[4];
+          boom_fa2_ldsm_x4(rl, kt_lo + krow * KS + kcol);
+          const uint32_t b0l[2] = {rl[0], rl[1]};
+          const uint32_t b1l[2] = {rl[2], rl[3]};
+          boom_mma_f32(s[sp], qreg[j], b0h);
+          boom_mma_f32(s[sp], qreg[j], b0l);
+          boom_mma_f32(s[sp], qreg_lo[j], b0h);
+          boom_mma_f32(s[sp + 1], qreg[j], b1h);
+          boom_mma_f32(s[sp + 1], qreg[j], b1l);
+          boom_mma_f32(s[sp + 1], qreg_lo[j], b1h);
+        } else {
+          boom_mma_f32(s[sp], qreg[j], b0h);
+          boom_mma_f32(s[sp + 1], qreg[j], b1h);
+        }
       }
     }
     if (j0 + (long long)BC <= kv_rows) {
@@ -1920,27 +1940,46 @@ boom_fattn_full_attn_kernel(const __half* __restrict__ q16,
 #pragma unroll
     for (int kk = 0; kk < BC / 16; ++kk) {
       uint32_t ah[4], al[4];
-      split_pack2(s[2 * kk][0], s[2 * kk][1], ah[0], al[0]);
-      split_pack2(s[2 * kk][2], s[2 * kk][3], ah[1], al[1]);
-      split_pack2(s[2 * kk + 1][0], s[2 * kk + 1][1], ah[2], al[2]);
-      split_pack2(s[2 * kk + 1][2], s[2 * kk + 1][3], ah[3], al[3]);
+      if constexpr (SPLIT) {
+        split_pack2(s[2 * kk][0], s[2 * kk][1], ah[0], al[0]);
+        split_pack2(s[2 * kk][2], s[2 * kk][3], ah[1], al[1]);
+        split_pack2(s[2 * kk + 1][0], s[2 * kk + 1][1], ah[2], al[2]);
+        split_pack2(s[2 * kk + 1][2], s[2 * kk + 1][3], ah[3], al[3]);
+      } else {
+        const __half2 h0 = __floats2half2_rn(s[2 * kk][0], s[2 * kk][1]);
+        const __half2 h1 = __floats2half2_rn(s[2 * kk][2], s[2 * kk][3]);
+        const __half2 h2 =
+            __floats2half2_rn(s[2 * kk + 1][0], s[2 * kk + 1][1]);
+        const __half2 h3 =
+            __floats2half2_rn(s[2 * kk + 1][2], s[2 * kk + 1][3]);
+        ah[0] = *reinterpret_cast<const uint32_t*>(&h0);
+        ah[1] = *reinterpret_cast<const uint32_t*>(&h1);
+        ah[2] = *reinterpret_cast<const uint32_t*>(&h2);
+        ah[3] = *reinterpret_cast<const uint32_t*>(&h3);
+      }
 #pragma unroll
       for (int i = 0; i < NT; i += 2) {
-        uint32_t rh[4], rl[4];
+        uint32_t rh[4];
         const int vrow = kk * 16 + ((lane / 8) % 2) * 8 + lane % 8;
         const int vcol = i * 8 + (lane / 16) * 8;
         boom_fa2_ldsm_x4_trans(rh, vt_hi + vrow * KS + vcol);
-        boom_fa2_ldsm_x4_trans(rl, vt_lo + vrow * KS + vcol);
         const uint32_t b0h[2] = {rh[0], rh[1]};
         const uint32_t b1h[2] = {rh[2], rh[3]};
-        const uint32_t b0l[2] = {rl[0], rl[1]};
-        const uint32_t b1l[2] = {rl[2], rl[3]};
-        boom_mma_f32(o[i], ah, b0h);
-        boom_mma_f32(o[i], ah, b0l);
-        boom_mma_f32(o[i], al, b0h);
-        boom_mma_f32(o[i + 1], ah, b1h);
-        boom_mma_f32(o[i + 1], ah, b1l);
-        boom_mma_f32(o[i + 1], al, b1h);
+        if constexpr (SPLIT) {
+          uint32_t rl[4];
+          boom_fa2_ldsm_x4_trans(rl, vt_lo + vrow * KS + vcol);
+          const uint32_t b0l[2] = {rl[0], rl[1]};
+          const uint32_t b1l[2] = {rl[2], rl[3]};
+          boom_mma_f32(o[i], ah, b0h);
+          boom_mma_f32(o[i], ah, b0l);
+          boom_mma_f32(o[i], al, b0h);
+          boom_mma_f32(o[i + 1], ah, b1h);
+          boom_mma_f32(o[i + 1], ah, b1l);
+          boom_mma_f32(o[i + 1], al, b1h);
+        } else {
+          boom_mma_f32(o[i], ah, b0h);
+          boom_mma_f32(o[i + 1], ah, b1h);
+        }
       }
     }
   };
