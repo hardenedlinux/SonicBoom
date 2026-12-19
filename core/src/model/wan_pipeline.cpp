@@ -492,6 +492,19 @@ std::vector<float> FlowUniPC::step(const std::vector<float>& model_output,
 // ---------------------------------------------------------------------------
 // WanPipeline
 
+namespace {
+
+// CPU-side result of one CFG step. The CUDA path uses its own
+// WanCfgForwardResult from wan_dit_cuda.h and converts into this shape so the
+// pipeline compiles without CUDA headers.
+struct CfgForwardResult {
+  std::vector<float> cond;
+  std::vector<float> uncond;
+  bool batched = false;
+};
+
+}  // namespace
+
 struct WanPipeline::Impl {
   std::unique_ptr<WanDiffusionTransformer> dit;
 #if defined(SONICBOOM_USE_CUDA)
@@ -768,6 +781,9 @@ struct WanPipeline::Impl {
       const WanTextStates& st, WanSampleStats* stats,
       int64_t step_index = -1, int64_t step_total = 0,
       int64_t branch = 0) const {
+    (void)step_index;
+    (void)step_total;
+    (void)branch;
     const WanDitConfig& dc = dit_config();
     const int64_t tokens = f_lat * (h_lat / dc.patch_h) * (w_lat / dc.patch_w);
     if (static_cast<int64_t>(timesteps.size()) != tokens)
@@ -817,11 +833,13 @@ struct WanPipeline::Impl {
   // One CFG step: cond and uncond for the same latent/timesteps. On the CUDA
   // DiT this asks for the merged batch=2 pass (which falls back internally to
   // sequential when disabled or over budget); the CPU DiT runs two forwards.
-  std::expected<WanCfgForwardResult, std::string> forward_cfg(
+  std::expected<CfgForwardResult, std::string> forward_cfg(
       std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
       int64_t w_lat, std::span<const float> timesteps,
       const WanTextStates& cond, const WanTextStates& uncond,
       WanSampleStats* stats, int64_t step_index, int64_t step_total) const {
+    (void)step_index;
+    (void)step_total;
     const WanDitConfig& dc = dit_config();
     const int64_t tokens = f_lat * (h_lat / dc.patch_h) * (w_lat / dc.patch_w);
     if (static_cast<int64_t>(timesteps.size()) != tokens)
@@ -853,17 +871,21 @@ struct WanPipeline::Impl {
       auto out = dit_cuda->forward_cfg(hidden, f_lat, h_lat, w_lat, timesteps,
                                        text_cond, text_uncond, step_index,
                                        step_total);
-      if (!out) return out;
+      if (!out) return std::unexpected(out.error());
       const WanForwardStats fs = dit_cuda->last_stats();
       if (stats) {
         stats->forwards += 2;
         stats->node_dispatches = fs.node_dispatches;
         stats->clo = fs.clo;
       }
-      return out;
+      CfgForwardResult res;
+      res.cond = std::move(out->cond);
+      res.uncond = std::move(out->uncond);
+      res.batched = out->batched;
+      return res;
     }
 #endif
-    WanCfgForwardResult out;
+    CfgForwardResult out;
     auto c = forward(hidden, f_lat, h_lat, w_lat, timesteps, cond, stats);
     if (!c) return std::unexpected("wan cond forward: " + c.error());
     auto u = forward(hidden, f_lat, h_lat, w_lat, timesteps, uncond, stats);
