@@ -77,6 +77,6 @@ struct WanPlanStats {
 std::expected<planner::Graph, std::string> build_wan_dit_plan(
     const WanPlanConfig& cfg, int64_t f_lat, int64_t h_lat, int64_t w_lat,
     int64_t text_len, int64_t groups, int64_t group_split,
-    WanPlanStats* stats = nullptr);
+    WanPlanStats* stats = nullptr, int64_t batch = 1);
 
 }  // namespace sonicboom::wan

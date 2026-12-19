@@ -765,7 +765,9 @@ struct WanPipeline::Impl {
   std::expected<std::vector<float>, std::string> forward(
       std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
       int64_t w_lat, std::span<const float> timesteps,
-      const WanTextStates& st, WanSampleStats* stats) const {
+      const WanTextStates& st, WanSampleStats* stats,
+      int64_t step_index = -1, int64_t step_total = 0,
+      int64_t branch = 0) const {
     const WanDitConfig& dc = dit_config();
     const int64_t tokens = f_lat * (h_lat / dc.patch_h) * (w_lat / dc.patch_w);
     if (static_cast<int64_t>(timesteps.size()) != tokens)
@@ -790,7 +792,7 @@ struct WanPipeline::Impl {
                             dit_cuda->weight_bytes()));
       }
       auto out = dit_cuda->forward(hidden, f_lat, h_lat, w_lat, timesteps,
-                                   text);
+                                   text, step_index, step_total, branch);
       if (!out) return out;
       const WanForwardStats fs = dit_cuda->last_stats();
       if (stats) {
@@ -809,6 +811,66 @@ struct WanPipeline::Impl {
       stats->node_dispatches = 0;
       stats->clo = false;
     }
+    return out;
+  }
+
+  // One CFG step: cond and uncond for the same latent/timesteps. On the CUDA
+  // DiT this asks for the merged batch=2 pass (which falls back internally to
+  // sequential when disabled or over budget); the CPU DiT runs two forwards.
+  std::expected<WanCfgForwardResult, std::string> forward_cfg(
+      std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
+      int64_t w_lat, std::span<const float> timesteps,
+      const WanTextStates& cond, const WanTextStates& uncond,
+      WanSampleStats* stats, int64_t step_index, int64_t step_total) const {
+    const WanDitConfig& dc = dit_config();
+    const int64_t tokens = f_lat * (h_lat / dc.patch_h) * (w_lat / dc.patch_w);
+    if (static_cast<int64_t>(timesteps.size()) != tokens)
+      return std::unexpected("wan sample: invalid token_timesteps");
+    for (const WanTextStates* st : {&cond, &uncond}) {
+      if (st->tokens < 1 || st->tokens > dc.text_len || st->dim != dc.text_dim ||
+          static_cast<int64_t>(st->values.size()) != st->tokens * st->dim)
+        return std::unexpected("wan sample: invalid text states");
+    }
+    const std::span<const float> text_cond(cond.values.data(),
+                                           cond.values.size());
+    const std::span<const float> text_uncond(uncond.values.data(),
+                                             uncond.values.size());
+#if defined(SONICBOOM_USE_CUDA)
+    if (dit_cuda) {
+      if (!dit_cuda->device_resident() ||
+          !stages.is_resident(planner::StageId::Dit)) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (auto r = dit_cuda->ensure_device_resident(); !r)
+          return std::unexpected("wan dit reload: " + r.error());
+        const double ms = ms_since(t0);
+        stages.mark_resident(planner::StageId::Dit,
+                             static_cast<uint64_t>(dit_cuda->weight_bytes()));
+        std::printf("[wan.stage] wan.dit reload_ms=%.3f state=resident "
+                    "device_resident_bytes=%llu\n",
+                    ms, static_cast<unsigned long long>(
+                            dit_cuda->weight_bytes()));
+      }
+      auto out = dit_cuda->forward_cfg(hidden, f_lat, h_lat, w_lat, timesteps,
+                                       text_cond, text_uncond, step_index,
+                                       step_total);
+      if (!out) return out;
+      const WanForwardStats fs = dit_cuda->last_stats();
+      if (stats) {
+        stats->forwards += 2;
+        stats->node_dispatches = fs.node_dispatches;
+        stats->clo = fs.clo;
+      }
+      return out;
+    }
+#endif
+    WanCfgForwardResult out;
+    auto c = forward(hidden, f_lat, h_lat, w_lat, timesteps, cond, stats);
+    if (!c) return std::unexpected("wan cond forward: " + c.error());
+    auto u = forward(hidden, f_lat, h_lat, w_lat, timesteps, uncond, stats);
+    if (!u) return std::unexpected("wan uncond forward: " + u.error());
+    out.cond = std::move(*c);
+    out.uncond = std::move(*u);
+    out.batched = false;
     return out;
   }
 };
@@ -1003,22 +1065,18 @@ std::expected<WanLatent, std::string> WanPipeline::sample(
       std::fill(token_ts.begin() + f_i * per_frame,
                 token_ts.begin() + (f_i + 1) * per_frame, v);
     }
-    auto cond_out = impl_->forward(x.values, initial.frames, initial.height,
-                                   initial.width, token_ts, cond, st);
-    if (!cond_out) return std::unexpected("wan cond forward: " + cond_out.error());
-    NvtxRange uncond_range("wan.dit_uncond");
-    auto uncond_out = impl_->forward(x.values, initial.frames, initial.height,
-                                     initial.width, token_ts, uncond, st);
-    if (!uncond_out)
-      return std::unexpected("wan uncond forward: " + uncond_out.error());
+    auto cfg_out = impl_->forward_cfg(x.values, initial.frames,
+                                      initial.height, initial.width, token_ts,
+                                      cond, uncond, st, step, cfg.steps);
+    if (!cfg_out) return std::unexpected(cfg_out.error());
     const size_t n = x.values.size();
-    if (cond_out->size() != n || uncond_out->size() != n)
+    if (cfg_out->cond.size() != n || cfg_out->uncond.size() != n)
       return std::unexpected("wan sample: DiT output size mismatch");
     std::vector<float> pred(n);
     const float g = cfg.guide_scale;
     for (size_t i = 0; i < n; ++i) {
-      const float uc = (*uncond_out)[i];
-      const float c = (*cond_out)[i];
+      const float uc = cfg_out->uncond[i];
+      const float c = cfg_out->cond[i];
       pred[i] = uc + g * (c - uc);
     }
     std::vector<float> next = sched.step(pred, x.values);

@@ -57,6 +57,15 @@ struct WanForwardStats {
   bool clo = false;
 };
 
+// Result of a CFG forward: the conditional and unconditional predictions are
+// produced by one batch=2 pass when `batched`, otherwise by two sequential
+// single passes on the same device.
+struct WanCfgForwardResult {
+  std::vector<float> cond;
+  std::vector<float> uncond;
+  bool batched = false;
+};
+
 class CudaWanDiffusionTransformer {
  public:
   static std::expected<std::unique_ptr<CudaWanDiffusionTransformer>, std::string>
@@ -83,10 +92,23 @@ class CudaWanDiffusionTransformer {
   // token_timesteps: [seq] f32 in token order; text: [text_rows, text_dim]
   // raw UMT5 states (padded with zero rows to text_len internally).
   // Returns the predicted clean latent [out_dim, f_lat, h_lat, w_lat].
+  // `step_index`/`step_total` opt into the residual-delta step cache when
+  // SONICBOOM_WAN_STEP_CACHE is balanced|fast; `branch` distinguishes CFG
+  // branches of the same step. Defaults run the uncached single forward.
   std::expected<std::vector<float>, std::string> forward(
       std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
       int64_t w_lat, std::span<const float> token_timesteps,
-      std::span<const float> text);
+      std::span<const float> text, int64_t step_index = -1,
+      int64_t step_total = 0, int64_t branch = 0);
+
+  // One CFG step: cond and uncond predictions for the same latent and
+  // timesteps. Merged into a batch=2 forward when SONICBOOM_WAN_CFG_BATCH
+  // allows and the device budget fits the batched plan, otherwise sequential.
+  std::expected<WanCfgForwardResult, std::string> forward_cfg(
+      std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
+      int64_t w_lat, std::span<const float> token_timesteps,
+      std::span<const float> text_cond, std::span<const float> text_uncond,
+      int64_t step_index = -1, int64_t step_total = 0);
 
   WanForwardStats last_stats() const noexcept;
 

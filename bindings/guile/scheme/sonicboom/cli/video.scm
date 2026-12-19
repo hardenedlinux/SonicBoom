@@ -48,6 +48,8 @@ Options:
   --cfg X           classifier-free guidance scale (default 5.0)
   --seed N          noise seed (default 0)
   --quant Q         DiT weight format: q8_0 (default) or q4_k
+  --step-cache T    cross-step residual cache: off (default), balanced or fast
+  --fast            shorthand for --step-cache fast
   --out PATH        output directory of PNG frames, or .mp4 via ffmpeg
                     (required)
   -h, --help        show this help
@@ -57,7 +59,7 @@ Options:
 (define %spec
   '(("model" #t) ("prompt" #t) ("negative" #t) ("image" #t) ("size" #t)
     ("frames" #t) ("steps" #t) ("cfg" #t) ("seed" #t) ("quant" #t)
-    ("out" #t)))
+    ("step-cache" #t) ("fast" #f) ("out" #t)))
 
 (define (parse-size text)
   (cond
@@ -311,6 +313,8 @@ PyTorch: none"
              (cfg (opt-number opts "cfg" 5.0))
              (seed (opt-integer opts "seed" 0))
              (quant (opt-string opts "quant" "q8_0"))
+             (step-cache (opt-string opts "step-cache" "off"))
+             (fast? (and (opt-value opts "fast") #t))
              (out (require-option opts "out" "output directory or .mp4")))
         (unless (and (>= frames 1) (zero? (modulo (- frames 1) 4)))
           (die "--frames must be >= 1 and 1 mod 4 (e.g. 17, 33, 49)"))
@@ -320,12 +324,18 @@ PyTorch: none"
           (die "--cfg must be a finite number"))
         (unless (member quant '("q8_0" "q4_k"))
           (die "--quant must be q8_0 or q4_k"))
+        (unless (member step-cache '("off" "balanced" "fast"))
+          (die "--step-cache must be off, balanced or fast"))
+        (when (and fast? (not (string=? step-cache "off")))
+          (die "--fast conflicts with --step-cache ~a" step-cache))
+        (let ((step-cache (if fast? "fast" step-cache)))
         (call-with-values (lambda () (parse-size size))
           (lambda (width height)
             (let ((image (and image-path (read-image-file image-path))))
               (unless (eq? 'video (detect-model-kind model-path))
                 (die "~a is not a Wan2.2 video model" model-path))
               (setenv "SONICBOOM_WAN_QUANT" quant)
+              (setenv "SONICBOOM_WAN_STEP_CACHE" step-cache)
               (let ((model (load-video-model model-path)))
                 (dynamic-wind
                   (lambda () #t)
@@ -366,4 +376,4 @@ vae tiles ~a, peak ~,1f MiB)~%"
                                 (assoc-ref info 'vae-tile-count)
                                 (/ (assoc-ref info 'vae-peak-device-bytes)
                                    (* 1024.0 1024.0))))))
-                  (lambda () (free-video-model! model)))))))))))
+                  (lambda () (free-video-model! model))))))))))))

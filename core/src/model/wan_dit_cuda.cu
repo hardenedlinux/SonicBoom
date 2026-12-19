@@ -78,7 +78,7 @@ __global__ void rms_norm_rope_kernel(const float* __restrict__ x,
                                      const float* __restrict__ rcos,
                                      const float* __restrict__ rsin, float eps,
                                      float* __restrict__ y, int heads,
-                                     int hd) {
+                                     int hd, long period) {
   __shared__ double s[8];
   const int tok = blockIdx.x;
   const int tid = threadIdx.x;
@@ -90,8 +90,9 @@ __global__ void rms_norm_rope_kernel(const float* __restrict__ x,
   for (int i = tid; i < dim; i += blockDim.x) ss += (double)row[i] * row[i];
   ss = block_sum_d(ss, s);
   const float inv = (float)(1.0 / sqrt(ss / (double)dim + (double)eps));
-  const float* rc = rcos + (long)tok * half;
-  const float* rs = rsin + (long)tok * half;
+  const long rtok = period > 0 ? (long)tok % period : (long)tok;
+  const float* rc = rcos + rtok * half;
+  const float* rs = rsin + rtok * half;
   const int pairs = heads * half;
   for (int idx = tid; idx < pairs; idx += blockDim.x) {
     const int head = idx / half;
@@ -112,7 +113,7 @@ __global__ void ln_modulate_kernel(const float* __restrict__ x,
                                    const float* __restrict__ shift,
                                    const float* __restrict__ scale, float eps,
                                    float* __restrict__ y, int dim, int groups,
-                                   long split) {
+                                   long split, long period) {
   __shared__ double s[8];
   const long r = blockIdx.x;
   const int tid = threadIdx.x;
@@ -128,7 +129,8 @@ __global__ void ln_modulate_kernel(const float* __restrict__ x,
   }
   var = block_sum_d(var, s) / (double)dim;
   const double inv = 1.0 / sqrt(var + (double)eps);
-  const long grp = (r < split) ? 0 : (groups > 1 ? 1 : 0);
+  const long rr = period > 0 ? r % period : r;
+  const long grp = (rr < split) ? 0 : (groups > 1 ? 1 : 0);
   const float* sh = shift + grp * dim;
   const float* sc = scale + grp * dim;
   for (int i = tid; i < dim; i += blockDim.x) {
@@ -179,6 +181,11 @@ __global__ void sdpa_kernel(const float* __restrict__ q,
                             const float* __restrict__ v, long q_rows,
                             long kv_rows, int n_heads, int head_dim,
                             float scale, float* __restrict__ out) {
+  const long batch_idx = blockIdx.z;
+  q += batch_idx * q_rows * n_heads * head_dim;
+  k += batch_idx * kv_rows * n_heads * head_dim;
+  v += batch_idx * kv_rows * n_heads * head_dim;
+  out += batch_idx * q_rows * n_heads * head_dim;
   extern __shared__ float s_sh[];
   float* sK = s_sh;                              // [head_dim][WAN_BK + 1]
   float* sV = sK + head_dim * (WAN_BK + 1);      // [WAN_BK][head_dim]
@@ -283,12 +290,13 @@ __global__ void gated_add_kernel(const float* __restrict__ x,
                                  const float* __restrict__ add,
                                  const float* __restrict__ gate,
                                  float* __restrict__ y, int dim, long total,
-                                 int groups, long split) {
+                                 int groups, long split, long period) {
   const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= total) return;
   const long row = i / dim;
   const int c = (int)(i - row * dim);
-  const long grp = (row < split) ? 0 : (groups > 1 ? 1 : 0);
+  const long rr = period > 0 ? row % period : row;
+  const long grp = (rr < split) ? 0 : (groups > 1 ? 1 : 0);
   y[i] = x[i] + add[i] * gate[grp * dim + c];
 }
 
@@ -436,20 +444,21 @@ bool rms_norm(const float* x, const float* w, float eps, float* y, int dim,
 
 bool rms_norm_rope(const float* x, const float* w, const float* rcos,
                    const float* rsin, float eps, float* y, int heads,
-                   int head_dim, long tokens) {
+                   int head_dim, long tokens, long period) {
   if (tokens <= 0) return true;
   if (head_dim % 2 != 0 || heads <= 0) return false;
   rms_norm_rope_kernel<<<(unsigned)tokens, kThreads>>>(x, w, rcos, rsin, eps,
-                                                       y, heads, head_dim);
+                                                       y, heads, head_dim,
+                                                       period);
   return cudaGetLastError() == cudaSuccess;
 }
 
 bool ln_modulate(const float* x, const float* shift, const float* scale,
                  float eps, float* y, int dim, long rows, int groups,
-                 long split) {
+                 long split, long period) {
   if (rows <= 0) return true;
   ln_modulate_kernel<<<(unsigned)rows, kThreads>>>(x, shift, scale, eps, y,
-                                                   dim, groups, split);
+                                                   dim, groups, split, period);
   return cudaGetLastError() == cudaSuccess;
 }
 
@@ -461,14 +470,16 @@ bool ln_affine(const float* x, const float* w, const float* b, float eps,
 }
 
 bool sdpa(const float* q, const float* k, const float* v, long q_rows,
-          long kv_rows, int heads, int head_dim, float scale, float* out) {
+          long kv_rows, int heads, int head_dim, float scale, float* out,
+          int batch) {
   if (q_rows <= 0) return true;
   if (head_dim % 32 != 0 || head_dim > 32 * 8 || kv_rows <= 0) return false;
-  if (heads <= 0) return false;
+  if (heads <= 0 || batch <= 0) return false;
   const int acc = head_dim / 32;
   const unsigned smem = unsigned(head_dim * (WAN_BK + 1) + WAN_BK * head_dim +
                                  WAN_WQ * WAN_BK) * 4u;
-  const dim3 grid(unsigned((q_rows + WAN_TQ - 1) / WAN_TQ), unsigned(heads));
+  const dim3 grid(unsigned((q_rows + WAN_TQ - 1) / WAN_TQ), unsigned(heads),
+                  unsigned(batch));
   switch (acc) {
     case 1: sdpa_kernel<1><<<grid, 256, smem>>>(q, k, v, q_rows, kv_rows, heads, head_dim, scale, out); break;
     case 2: sdpa_kernel<2><<<grid, 256, smem>>>(q, k, v, q_rows, kv_rows, heads, head_dim, scale, out); break;
@@ -483,11 +494,11 @@ bool sdpa(const float* q, const float* k, const float* v, long q_rows,
 }
 
 bool gated_add(const float* x, const float* add, const float* gate, float* y,
-               int dim, long rows, int groups, long split) {
+               int dim, long rows, int groups, long split, long period) {
   const long total = rows * (long)dim;
   if (total <= 0) return true;
   gated_add_kernel<<<grid_for(total), kThreads>>>(x, add, gate, y, dim, total,
-                                                  groups, split);
+                                                  groups, split, period);
   return cudaGetLastError() == cudaSuccess;
 }
 

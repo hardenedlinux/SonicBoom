@@ -50,21 +50,25 @@ bool rms_norm(const float* x, const float* w, float eps, float* y, int dim,
 // Fused full-dim RMSNorm + interleaved 3D RoPE: the head's `head_dim` floats
 // are head_dim/2 complex pairs (consecutive dims); rcos/rsin are
 // [tokens, head_dim/2].
+// `period` > 0 repeats the RoPE table every `period` rows (batched CFG).
 bool rms_norm_rope(const float* x, const float* w, const float* rcos,
                    const float* rsin, float eps, float* y, int heads,
-                   int head_dim, long tokens);
+                   int head_dim, long tokens, long period);
 // Non-affine LayerNorm * (1 + scale_g) + shift_g; shift/scale are [groups, dim]
 // and rows < split use group 0, the rest group 1 (groups == 1: all group 0).
+// `period` > 0 restarts the group split every `period` rows.
 bool ln_modulate(const float* x, const float* shift, const float* scale,
                  float eps, float* y, int dim, long rows, int groups,
-                 long split);
+                 long split, long period);
 bool ln_affine(const float* x, const float* w, const float* b, float eps,
                float* y, int dim, long rows);
-// Non-causal attention: q [q_rows, dim] attends to k/v [kv_rows, dim].
+// Non-causal attention: q [batch, q_rows, dim] attends to k/v
+// [batch, kv_rows, dim], independently per batch entry.
 bool sdpa(const float* q, const float* k, const float* v, long q_rows,
-          long kv_rows, int heads, int head_dim, float scale, float* out);
+          long kv_rows, int heads, int head_dim, float scale, float* out,
+          int batch);
 bool gated_add(const float* x, const float* add, const float* gate, float* y,
-               int dim, long rows, int groups, long split);
+               int dim, long rows, int groups, long split, long period);
 bool add(const float* a, const float* b, float* y, long total);
 bool gelu_tanh(const float* x, float* y, long total);
 // y[r*width + i] += bias[i] over `rows` rows.

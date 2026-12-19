@@ -38,6 +38,8 @@
 #include <sonicboom/planner/graph.h>
 #include <sonicboom/planner/op_kind.h>
 
+#include "../planner/device_pool.h"
+#include "../planner/memory_budget.h"
 #include "../quant/cuda_resident.h"
 #include "../quant/legacy_quants_q5_0_q8_0.h"
 #include "../quant/quantize_q5_k.h"
@@ -110,6 +112,53 @@ bool clo_enabled() {
   if (env == nullptr || *env == '\0') return true;
   return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
            std::strcmp(env, "false") == 0);
+}
+
+// CFG batching (cond+uncond merged into one batch=2 forward). Default auto:
+// requested unless disabled, and the batched plan falls back to sequential
+// when the device budget cannot hold its arena.
+bool cfg_batch_requested() {
+  const char* env = std::getenv("SONICBOOM_WAN_CFG_BATCH");
+  if (env == nullptr || *env == '\0') return true;
+  return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+           std::strcmp(env, "false") == 0);
+}
+
+enum class StepCacheTier { Off, Balanced, Fast };
+
+StepCacheTier step_cache_tier() {
+  const char* env = std::getenv("SONICBOOM_WAN_STEP_CACHE");
+  if (env == nullptr || *env == '\0') return StepCacheTier::Off;
+  if (std::strcmp(env, "balanced") == 0) return StepCacheTier::Balanced;
+  if (std::strcmp(env, "fast") == 0) return StepCacheTier::Fast;
+  return StepCacheTier::Off;
+}
+
+double step_cache_threshold(StepCacheTier tier) {
+  switch (tier) {
+    case StepCacheTier::Balanced: return 0.20;
+    case StepCacheTier::Fast: return 0.35;
+    default: return 0.0;
+  }
+}
+
+int64_t step_cache_max_age(StepCacheTier tier) {
+  switch (tier) {
+    case StepCacheTier::Balanced: return 1;
+    case StepCacheTier::Fast: return 2;
+    default: return 0;
+  }
+}
+
+double rel_l1(const float* a, const float* b, size_t n) {
+  double num = 0.0, den = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    const double x = double(a[i]);
+    const double y = double(b[i]);
+    num += std::fabs(x - y);
+    den += std::fabs(y);
+  }
+  return den > 0.0 ? num / den : (num > 0.0 ? 1.0 : 0.0);
 }
 
 uint64_t floats_hash(std::span<const float> v, int64_t rows) {
@@ -391,6 +440,13 @@ struct CudaWanDiffusionTransformer::Impl {
     bool built = false;
     int64_t f_lat = 0, h_lat = 0, w_lat = 0;
     int64_t text_len = 0, groups = 0, group_split = 0;
+    int64_t batch = 1, base_tokens = 0;
+    // Step-cache split point: nodes [0, final_begin) are the Transformer
+    // blocks whose output accumulates into `residual_class`; nodes
+    // [final_begin, end) are the final head.
+    int final_begin = -1;
+    int residual_class = -1;
+    uint64_t residual_elements = 0;
     std::vector<size_t> class_offsets;
     std::vector<size_t> class_sizes;
     std::vector<CloNode> nodes;
@@ -403,6 +459,78 @@ struct CudaWanDiffusionTransformer::Impl {
   void* clo_arena = nullptr;
   size_t clo_arena_bytes = 0;
   size_t clo_arena_high_water = 0;
+
+  // --- step-cache reuse state ----------------------------------------------
+  struct StepSlot {
+    bool valid = false;
+    bool cfg_batch = false;
+    int64_t branch = 0;
+    int64_t f_lat = 0, h_lat = 0, w_lat = 0, text_len = 0;
+    int64_t batch = 1, step_total = 0;
+    bool have_prev = false;
+    bool have_delta = false;
+    bool have_rate = false;
+    std::vector<float> xin_prev;
+    std::vector<float> delta;
+    int64_t delta_step = 0;
+    int64_t skip_age = 0;
+    double last_rate = 0.0;
+  };
+  static constexpr int kStepSlots = 4;
+  StepSlot step_slots[kStepSlots];
+  int step_next = 0;
+  // Shared cond/uncond gate decision for the sequential (non-CFG-batch)
+  // route, whose forward_impl runs branch 0 then branch 1 for one step.
+  int64_t seq_dec_step = -1;
+  int64_t seq_dec_total = 0;
+  int64_t seq_dec_f = 0, seq_dec_h = 0, seq_dec_w = 0, seq_dec_text = 0;
+  bool seq_dec_skip = false;
+  std::vector<float> step_xin;
+  std::vector<float> step_xafter;
+  StepSlot* find_step_slot(bool cfg_batch, int64_t branch, int64_t f_lat,
+                           int64_t h_lat, int64_t w_lat, int64_t text_len,
+                           int64_t batch, int64_t step_total, bool reset) {
+    for (int i = 0; i < kStepSlots; ++i) {
+      StepSlot& s = step_slots[i];
+      if (s.valid && s.cfg_batch == cfg_batch && s.branch == branch &&
+          s.f_lat == f_lat && s.h_lat == h_lat && s.w_lat == w_lat &&
+          s.text_len == text_len && s.batch == batch &&
+          s.step_total == step_total) {
+        if (reset) {
+          s.have_prev = false;
+          s.have_delta = false;
+          s.have_rate = false;
+          s.xin_prev.clear();
+          s.delta.clear();
+          s.delta_step = 0;
+          s.skip_age = 0;
+          s.last_rate = 0.0;
+        }
+        return &s;
+      }
+    }
+    StepSlot& s = step_slots[step_next];
+    step_next = (step_next + 1) % kStepSlots;
+    s = StepSlot{};
+    s.valid = true;
+    s.cfg_batch = cfg_batch;
+    s.branch = branch;
+    s.f_lat = f_lat;
+    s.h_lat = h_lat;
+    s.w_lat = w_lat;
+    s.text_len = text_len;
+    s.batch = batch;
+    s.step_total = step_total;
+    return &s;
+  }
+
+  // Last CFG-batch plan rejected by the device memory budget (retried only if
+  // free device memory grows meaningfully).
+  struct CfgDenied {
+    bool set = false;
+    int64_t f_lat = 0, h_lat = 0, w_lat = 0, groups = 0, split = 0;
+    uint64_t free_at = 0;
+  } cfg_denied;
 
   static void clo_release_slot(CloState& st) { st = CloState{}; }
   void clo_release() {
@@ -438,7 +566,8 @@ struct CudaWanDiffusionTransformer::Impl {
 
   std::expected<void, std::string> clo_build_impl(
       CloState& clo, int64_t f_lat, int64_t h_lat, int64_t w_lat,
-      int64_t text_len, int64_t groups, int64_t group_split) {
+      int64_t text_len, int64_t groups, int64_t group_split,
+      int64_t batch, bool* budget_denied = nullptr) {
     clo_release_slot(clo);
     WanPlanConfig pc;
     pc.dim = cfg.dim;
@@ -452,7 +581,7 @@ struct CudaWanDiffusionTransformer::Impl {
     pc.eps = double(cfg.eps);
     WanPlanStats stats;
     auto plan = build_wan_dit_plan(pc, f_lat, h_lat, w_lat, text_len, groups,
-                                   group_split, &stats);
+                                   group_split, &stats, batch);
     if (!plan) return std::unexpected("Wan CLO plan: " + plan.error());
     const planner::Graph& g = *plan;
 
@@ -631,6 +760,29 @@ struct CudaWanDiffusionTransformer::Impl {
       nodes[i].mmq_ds4 = it != q8_ds.end() && it->second == 2;
     }
 
+    // Step-cache split point: the final head starts at the node that reads
+    // head_shift (the head LayerNorm+modulate); its first operand is the
+    // residual stream the blocks produced.
+    int final_begin = -1;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      bool reads_head = false;
+      for (const CloLoc& loc : nodes[i].ins)
+        if (loc.kind == CloKind::HeadShift) reads_head = true;
+      if (reads_head) {
+        final_begin = int(i);
+        break;
+      }
+    }
+    int residual_class = -1;
+    uint64_t residual_elements = 0;
+    if (final_begin > 0 && !nodes[size_t(final_begin)].ins.empty() &&
+        nodes[size_t(final_begin)].ins[0].kind == CloKind::Buffer) {
+      residual_class = nodes[size_t(final_begin)].ins[0].cls;
+      residual_elements = nodes[size_t(final_begin)].in_elements[0];
+    } else {
+      final_begin = -1;
+    }
+
     std::vector<size_t> class_offsets(class_sizes.size(), 0);
     size_t arena_need = 0;
     for (size_t i = 0; i < class_sizes.size(); ++i) {
@@ -641,6 +793,24 @@ struct CudaWanDiffusionTransformer::Impl {
     }
     if (arena_need == 0)
       return std::unexpected("Wan CLO plan: no activation buffers");
+    if (batch > 1 && (clo_arena == nullptr || arena_need > clo_arena_bytes)) {
+      uint64_t free_now = 0;
+      const bool have_free = planner::device::free_bytes(&free_now);
+      const uint64_t reclaim = clo_arena != nullptr ? clo_arena_bytes : 0;
+      const uint64_t avail = have_free ? free_now + reclaim : 0;
+      const uint64_t margin = planner::kMemorySafetyMargin;
+      if (!have_free || avail < arena_need + margin) {
+        std::fprintf(stderr,
+                     "[wan.cfg_batch] fallback f=%lld h=%lld w=%lld "
+                     "arena_bytes=%zu free_bytes=%llu margin_bytes=%llu "
+                     "reason=budget\n",
+                     (long long)f_lat, (long long)h_lat, (long long)w_lat,
+                     arena_need, (unsigned long long)free_now,
+                     (unsigned long long)margin);
+        if (budget_denied != nullptr) *budget_denied = true;
+        return {};
+      }
+    }
     if (clo_arena == nullptr || arena_need > clo_arena_bytes) {
       // Grow-only: an existing slot's offsets remain valid in the larger
       // arena. Free before allocating so the peak stays at one arena.
@@ -672,6 +842,11 @@ struct CudaWanDiffusionTransformer::Impl {
     clo.text_len = text_len;
     clo.groups = groups;
     clo.group_split = group_split;
+    clo.batch = batch;
+    clo.base_tokens = f_lat * (h_lat / cfg.patch_h) * (w_lat / cfg.patch_w);
+    clo.final_begin = final_begin;
+    clo.residual_class = residual_class;
+    clo.residual_elements = residual_elements;
     clo.built = true;
     std::fprintf(stderr,
                  "[wan.clo] plan f=%lld h=%lld w=%lld text=%lld groups=%lld "
@@ -688,6 +863,16 @@ struct CudaWanDiffusionTransformer::Impl {
                  (long long)stats.buffer_classes, arena_need,
                  (unsigned long long)stats.activation_bytes,
                  (unsigned long long)stats.buffer_class_bytes);
+    if (batch > 1) {
+      uint64_t free_now = 0;
+      (void)planner::device::free_bytes(&free_now);
+      std::fprintf(stderr,
+                   "[wan.cfg_batch] plan f=%lld h=%lld w=%lld batch=%lld "
+                   "arena_bytes=%zu free_bytes=%llu final_begin=%d\n",
+                   (long long)f_lat, (long long)h_lat, (long long)w_lat,
+                   (long long)batch, arena_need,
+                   (unsigned long long)free_now, final_begin);
+    }
     return {};
   }
 
@@ -832,9 +1017,11 @@ struct CudaWanDiffusionTransformer::Impl {
           if (dim <= 0) return std::unexpected("Wan CLO: bad region shape");
           if (node.region == kWanLnModulate) {
             const int64_t rows = elems / dim;
+            const int64_t period = clo.batch > 1 ? rows / clo.batch : 0;
             ok = cdit::ln_modulate(f0, f1, static_cast<const float*>(in[2]),
                                    float(node.eps), o0, int(dim), long(rows),
-                                   int(node.groups), long(node.group_split));
+                                   int(node.groups), long(node.group_split),
+                                   long(period));
           } else if (node.region == kWanLnAffine) {
             const int64_t rows = elems / dim;
             ok = cdit::ln_affine(f0, f1, static_cast<const float*>(in[2]),
@@ -848,22 +1035,25 @@ struct CudaWanDiffusionTransformer::Impl {
             if (heads <= 0 || hd <= 0)
               return std::unexpected("Wan CLO: bad rms_rope geometry");
             const int64_t tokens = elems / (heads * hd);
+            const int64_t period = clo.batch > 1 ? tokens / clo.batch : tokens;
             ok = cdit::rms_norm_rope(
                 f0, f1, static_cast<const float*>(in[2]),
                 static_cast<const float*>(in[3]), float(node.eps), o0,
-                int(heads), int(hd), long(tokens));
+                int(heads), int(hd), long(tokens), long(period));
           } else if (node.region == kWanSdpa) {
-            const int64_t q_rows = node.out_meta[0].shape[0];
-            if (node.kv_rows <= 0)
+            const int64_t q_rows = node.out_meta[0].shape[0] / clo.batch;
+            if (node.kv_rows <= 0 || q_rows <= 0)
               return std::unexpected("Wan CLO: bad sdpa kv_rows");
             ok = cdit::sdpa(f0, f1, static_cast<const float*>(in[2]),
                             long(q_rows), long(node.kv_rows), int(node.heads),
-                            int(node.head_dim), float(node.scale), o0);
+                            int(node.head_dim), float(node.scale), o0,
+                            int(clo.batch));
           } else if (node.region == kWanGatedAdd) {
             const int64_t rows = elems / dim;
+            const int64_t period = clo.batch > 1 ? rows / clo.batch : 0;
             ok = cdit::gated_add(f0, f1, static_cast<const float*>(in[2]), o0,
                                  int(dim), long(rows), int(node.groups),
-                                 long(node.group_split));
+                                 long(node.group_split), long(period));
           } else if (node.region == kWanAdd) {
             ok = cdit::add(f0, f1, o0, long(elems));
           } else if (node.region == kWanGelu) {
@@ -1804,7 +1994,7 @@ struct CudaWanDiffusionTransformer::Impl {
       WanLayer& v = layers[size_t(l)];
       // self-attention
       if (!bump(cdit::ln_modulate(x, mod_at(l, 0), mod_at(l, 1), eps, y, dim,
-                                  long(n), int(groups), long(split))))
+                                  long(n), int(groups), long(split), 0)))
         return fail("wan self ln1");
       if (!bump(mm(v.q, y, q, n)) || !bump(add_bias(v.q, q, n)))
         return std::unexpected("wan self q matmul failed");
@@ -1813,18 +2003,18 @@ struct CudaWanDiffusionTransformer::Impl {
       if (!bump(mm(v.v, y, vv, n)) || !bump(add_bias(v.v, vv, n)))
         return std::unexpected("wan self v matmul failed");
       if (!bump(cdit::rms_norm_rope(q, static_cast<const float*>(v.d_qn), rcos,
-                                    rsin, eps, q, heads, hd, long(n))))
+                                    rsin, eps, q, heads, hd, long(n), long(n))))
         return fail("wan self q norm+rope");
       if (!bump(cdit::rms_norm_rope(k, static_cast<const float*>(v.d_kn), rcos,
-                                    rsin, eps, k, heads, hd, long(n))))
+                                    rsin, eps, k, heads, hd, long(n), long(n))))
         return fail("wan self k norm+rope");
       if (!bump(cdit::sdpa(q, k, vv, long(n), long(n), heads, hd, scale,
-                           attn)))
+                           attn, 1)))
         return fail("wan self sdpa");
       if (!bump(mm(v.o, attn, proj, n)) || !bump(add_bias(v.o, proj, n)))
         return std::unexpected("wan self o matmul failed");
       if (!bump(cdit::gated_add(x, proj, mod_at(l, 2), x, dim, long(n),
-                                int(groups), long(split))))
+                                int(groups), long(split), 0)))
         return fail("wan self gate");
       // cross-attention
       if (!bump(cdit::ln_affine(x, static_cast<const float*>(v.d_norm3_w),
@@ -1846,14 +2036,14 @@ struct CudaWanDiffusionTransformer::Impl {
           !bump(add_bias(v.ca_v, ctx_v, int(text_len))))
         return std::unexpected("wan cross v matmul failed");
       if (!bump(cdit::sdpa(q, ctx_k, ctx_v, long(n), long(text_len), heads, hd,
-                           scale, attn)))
+                           scale, attn, 1)))
         return fail("wan cross sdpa");
       if (!bump(mm(v.ca_o, attn, proj, n)) || !bump(add_bias(v.ca_o, proj, n)))
         return std::unexpected("wan cross o matmul failed");
       if (!bump(cdit::add(x, proj, x, total))) return fail("wan cross add");
       // ffn
       if (!bump(cdit::ln_modulate(x, mod_at(l, 3), mod_at(l, 4), eps, y, dim,
-                                  long(n), int(groups), long(split))))
+                                  long(n), int(groups), long(split), 0)))
         return fail("wan ffn ln2");
       if (!bump(mm(v.ffn0, y, ffn_buf, n)) || !bump(add_bias(v.ffn0, ffn_buf, n)))
         return std::unexpected("wan ffn0 matmul failed");
@@ -1862,14 +2052,14 @@ struct CudaWanDiffusionTransformer::Impl {
       if (!bump(mm(v.ffn2, ffn_buf, proj, n)) || !bump(add_bias(v.ffn2, proj, n)))
         return std::unexpected("wan ffn2 matmul failed");
       if (!bump(cdit::gated_add(x, proj, mod_at(l, 5), x, dim, long(n),
-                                int(groups), long(split))))
+                                int(groups), long(split), 0)))
         return fail("wan ffn gate");
     }
     // head
     const float* head_modp = static_cast<const float*>(d_head_mod.p);
     const float* head_scale = head_modp + groups * dim;
     if (!bump(cdit::ln_modulate(x, head_modp, head_scale, eps, y, dim, long(n),
-                                int(groups), long(split))))
+                                int(groups), long(split), 0)))
       return fail("wan head ln");
     float* head_out = static_cast<float*>(d_head.p);
     if (!bump(mm(head_w, y, head_out, n)) || !bump(add_bias(head_w, head_out, n)))
@@ -1884,7 +2074,8 @@ struct CudaWanDiffusionTransformer::Impl {
   std::expected<void, std::string> forward_impl(
       std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
       int64_t w_lat, std::span<const float> token_timesteps,
-      std::span<const float> text, std::vector<float>& out) {
+      std::span<const float> text, std::vector<float>& out,
+      int64_t step_index = -1, int64_t step_total = 0, int64_t branch = 0) {
     dispatch_count = 0;
     const int64_t dim = cfg.dim;
     if (f_lat <= 0 || h_lat <= 0 || w_lat <= 0)
@@ -1978,14 +2169,116 @@ struct CudaWanDiffusionTransformer::Impl {
         slot = clo_next;
         clo_next = (clo_next + 1) % kCloSlots;
         if (auto r = clo_build_impl(clo_slots[slot], f_lat, h_lat, w_lat,
-                                    cfg.text_len, groups, split);
+                                    cfg.text_len, groups, split, 1);
             !r)
           return std::unexpected(r.error());
       }
       CloState& clo = clo_slots[slot];
       if (auto r = ensure_workspace(); !r) return std::unexpected(r.error());
-      if (auto r = clo_forward_range(clo, 0, clo.nodes.size()); !r)
-        return std::unexpected(r.error());
+      const StepCacheTier tier = step_cache_tier();
+      const size_t residual_elements = size_t(clo.residual_elements);
+      const bool cache_ctx =
+          tier != StepCacheTier::Off && step_index >= 0 && step_total >= 1 &&
+          clo.final_begin > 0 && clo.residual_class >= 0 &&
+          residual_elements == size_t(tokens) * size_t(dim);
+      bool step_skip = false;
+      StepSlot* slotp = nullptr;
+      if (cache_ctx) {
+        slotp = find_step_slot(false, branch, f_lat, h_lat, w_lat,
+                               cfg.text_len, 1, step_total, step_index == 0);
+        step_xin.resize(residual_elements);
+        if (!cdit::download(step_xin.data(), d_x.p, residual_elements * 4))
+          return fail("step cache input download");
+        const bool middle = step_index >= 2 && step_index < step_total - 2;
+        const double thr = step_cache_threshold(tier);
+        const int64_t max_age = step_cache_max_age(tier);
+        if (middle && slotp->have_delta &&
+            slotp->delta.size() == residual_elements && slotp->have_rate &&
+            slotp->last_rate <= thr && slotp->skip_age < max_age) {
+          step_skip = true;
+          ++slotp->skip_age;
+        } else {
+          slotp->skip_age = 0;
+        }
+        if (branch == 0) {
+          seq_dec_step = step_index;
+          seq_dec_total = step_total;
+          seq_dec_f = f_lat;
+          seq_dec_h = h_lat;
+          seq_dec_w = w_lat;
+          seq_dec_text = cfg.text_len;
+          seq_dec_skip = step_skip;
+        } else if (seq_dec_step == step_index &&
+                   seq_dec_total == step_total &&
+                   seq_dec_f == f_lat && seq_dec_h == h_lat &&
+                   seq_dec_w == w_lat && seq_dec_text == cfg.text_len) {
+          if (!seq_dec_skip) {
+            step_skip = false;
+            slotp->skip_age = 0;
+          } else if (slotp->have_delta &&
+                     slotp->delta.size() == residual_elements &&
+                     !step_skip) {
+            step_skip = true;
+            ++slotp->skip_age;
+          }
+        }
+        std::fprintf(stderr,
+                     "[wan.step_cache] step=%lld/%lld branch=%lld "
+                     "rate=%.6f age=%lld threshold=%.4f action=%s\n",
+                     (long long)step_index, (long long)step_total,
+                     (long long)branch, slotp->last_rate,
+                     (long long)slotp->skip_age, thr,
+                     step_skip ? "skip" : "full");
+        slotp->xin_prev.swap(step_xin);
+        slotp->have_prev = true;
+      }
+      if (step_skip) {
+        step_xafter.resize(residual_elements);
+        for (size_t i = 0; i < residual_elements; ++i)
+          step_xafter[i] = slotp->xin_prev[i] + slotp->delta[i];
+        void* residual = clo_buf_ptr(clo, clo.residual_class);
+        if (residual == nullptr)
+          return std::unexpected("Wan step cache: residual buffer missing");
+        if (!cdit::upload(residual, step_xafter.data(),
+                          residual_elements * 4))
+          return fail("step cache residual upload");
+        if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                       clo.nodes.size());
+            !r)
+          return std::unexpected(r.error());
+      } else if (slotp != nullptr) {
+        if (auto r = clo_forward_range(clo, 0, size_t(clo.final_begin)); !r)
+          return std::unexpected(r.error());
+        void* residual = clo_buf_ptr(clo, clo.residual_class);
+        if (residual == nullptr)
+          return std::unexpected("Wan step cache: residual buffer missing");
+        step_xafter.resize(residual_elements);
+        if (!cdit::download(step_xafter.data(), residual,
+                            residual_elements * 4))
+          return fail("step cache residual download");
+        std::vector<float> new_delta(residual_elements);
+        for (size_t i = 0; i < residual_elements; ++i)
+          new_delta[i] = step_xafter[i] - slotp->xin_prev[i];
+        if (slotp->have_delta && slotp->delta.size() == residual_elements &&
+            slotp->delta_step < step_index) {
+          slotp->last_rate =
+              rel_l1(new_delta.data(), slotp->delta.data(),
+                     residual_elements) /
+              double(step_index - slotp->delta_step);
+          slotp->have_rate = true;
+        }
+        slotp->delta.swap(new_delta);
+        slotp->delta_step = step_index;
+        slotp->have_delta = true;
+        slotp->skip_age = 0;
+        if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                       clo.nodes.size());
+            !r)
+          return std::unexpected(r.error());
+      } else {
+        if (auto r = clo_forward_range(clo, 0, clo.nodes.size()); !r)
+          return std::unexpected(r.error());
+      }
       const float* op =
           static_cast<const float*>(clo_buf_ptr(clo, clo.output_class));
       if (op == nullptr)
@@ -2004,6 +2297,297 @@ struct CudaWanDiffusionTransformer::Impl {
     out.resize(size_t(cfg.out_dim * f_lat * h_lat * w_lat));
     if (!cdit::download(out.data(), d_hidden.p, out.size() * 4))
       return fail("wan output download");
+    return {};
+  }
+
+  // Cond+uncond CFG forward merged into one batch=2 pass (shared timestep
+  // modulation and RoPE, concatenated contexts and residual rows). Falls back
+  // to two sequential forward_impl calls when disabled, on the hand route,
+  // without LICM scratch reuse, or when the device budget rejects the arena.
+  std::expected<void, std::string> forward_cfg_impl(
+      std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
+      int64_t w_lat, std::span<const float> token_timesteps,
+      std::span<const float> text_cond, std::span<const float> text_uncond,
+      std::vector<float>& out_cond, std::vector<float>& out_uncond,
+      int64_t step_index, int64_t step_total, bool& batched) {
+    batched = false;
+    auto sequential = [&]() -> std::expected<void, std::string> {
+      if (auto r = forward_impl(hidden, f_lat, h_lat, w_lat,
+                                token_timesteps, text_cond, out_cond,
+                                step_index, step_total, 0);
+          !r)
+        return r;
+      return forward_impl(hidden, f_lat, h_lat, w_lat, token_timesteps,
+                          text_uncond, out_uncond, step_index, step_total, 1);
+    };
+    if (!cfg_batch_requested() || !clo_enabled() || !licm_enabled())
+      return sequential();
+    dispatch_count = 0;
+    const int64_t dim = cfg.dim;
+    if (f_lat <= 0 || h_lat <= 0 || w_lat <= 0)
+      return std::unexpected("wan dit: bad latent geometry");
+    if (h_lat % cfg.patch_h != 0 || w_lat % cfg.patch_w != 0)
+      return std::unexpected(
+          "wan dit: latent grid must divide by the patch size");
+    const int64_t hp = h_lat / cfg.patch_h, wp = w_lat / cfg.patch_w;
+    const int64_t tokens = f_lat * hp * wp;
+    if (hidden.size() != size_t(cfg.in_dim * f_lat * h_lat * w_lat))
+      return std::unexpected("wan dit: hidden size mismatch");
+    if (token_timesteps.size() != size_t(tokens))
+      return std::unexpected("wan dit: token_timesteps size mismatch");
+    if (text_cond.size() % size_t(cfg.text_dim) != 0 ||
+        text_uncond.size() % size_t(cfg.text_dim) != 0)
+      return std::unexpected("wan dit: text size mismatch");
+    const int64_t cond_rows = int64_t(text_cond.size()) / cfg.text_dim;
+    const int64_t uncond_rows = int64_t(text_uncond.size()) / cfg.text_dim;
+    if (cond_rows <= 0 || cond_rows > cfg.text_len || uncond_rows <= 0 ||
+        uncond_rows > cfg.text_len)
+      return std::unexpected("wan dit: text rows out of range");
+
+    const float ts0 = token_timesteps[0];
+    int64_t split = tokens;
+    for (int64_t t = 0; t < tokens; ++t) {
+      if (token_timesteps[size_t(t)] != ts0) {
+        split = t;
+        break;
+      }
+    }
+    int64_t groups = 1;
+    float ts_group[2] = {ts0, ts0};
+    if (split < tokens) {
+      const float ts1 = token_timesteps[size_t(split)];
+      for (int64_t t = split; t < tokens; ++t)
+        if (token_timesteps[size_t(t)] != ts1)
+          return std::unexpected(
+              "wan dit: token timesteps must form at most two contiguous groups");
+      groups = 2;
+      ts_group[1] = ts1;
+    }
+    mod_groups = groups;
+
+    if (cfg_denied.set && cfg_denied.f_lat == f_lat &&
+        cfg_denied.h_lat == h_lat && cfg_denied.w_lat == w_lat &&
+        cfg_denied.groups == groups && cfg_denied.split == split) {
+      uint64_t free_now = 0;
+      if (!planner::device::free_bytes(&free_now) ||
+          free_now < cfg_denied.free_at + 64ull * 1024 * 1024)
+        return sequential();
+    }
+
+    if (auto r = ensure_resident(); !r) return std::unexpected(r.error());
+    if (!ensure_buffers(tokens * 2, cfg.text_len, f_lat, h_lat, w_lat))
+      return fail("wan device scratch allocation");
+    if (!d_ctx.ensure(size_t(2 * cfg.text_len * dim) * 4))
+      return fail("batched context allocation");
+
+    std::vector<float> mod_host, headmod_host;
+    if (auto r = prepare_modulation(groups, ts_group, mod_host, headmod_host);
+        !r)
+      return std::unexpected(r.error());
+    if (!cdit::upload(d_mod.p, mod_host.data(), mod_host.size() * 4) ||
+        !cdit::upload(d_head_mod.p, headmod_host.data(),
+                      headmod_host.size() * 4))
+      return fail("modulation upload");
+    if (auto r = prepare_rope(f_lat, hp, wp); !r)
+      return std::unexpected(r.error());
+    if (auto r = prepare_context(text_cond, cond_rows); !r)
+      return std::unexpected(r.error());
+    const float* c_ctx = static_cast<const float*>(active_context);
+    if (auto r = prepare_context(text_uncond, uncond_rows); !r)
+      return std::unexpected(r.error());
+    const float* u_ctx = static_cast<const float*>(active_context);
+    if (c_ctx == nullptr || u_ctx == nullptr)
+      return std::unexpected("wan dit: missing context");
+    const size_t ctx_bytes = size_t(cfg.text_len * dim) * 4;
+    if (!cdit::copy_d2d(d_ctx.p, c_ctx, ctx_bytes) ||
+        !cdit::copy_d2d(static_cast<std::byte*>(d_ctx.p) + ctx_bytes, u_ctx,
+                        ctx_bytes))
+      return fail("batched context copy");
+    active_context = d_ctx.p;
+
+    // Patch embedding of both CFG halves into one [2*tokens, dim] residual.
+    const size_t patch_f = size_t(tokens) * size_t(cfg.in_dim) *
+                           size_t(cfg.patch_t) * size_t(cfg.patch_h) *
+                           size_t(cfg.patch_w);
+    if (!cdit::upload(d_hidden.p, hidden.data(), hidden.size() * 4) ||
+        !cdit::patchify(static_cast<const float*>(d_hidden.p),
+                        static_cast<float*>(d_patch.p), int(cfg.in_dim),
+                        long(f_lat), long(h_lat), long(w_lat), int(cfg.patch_t),
+                        int(cfg.patch_h), int(cfg.patch_w)))
+      return fail("wan patchify cond");
+    if (!cdit::upload(d_hidden.p, hidden.data(), hidden.size() * 4) ||
+        !cdit::patchify(static_cast<const float*>(d_hidden.p),
+                        static_cast<float*>(d_patch.p) + patch_f,
+                        int(cfg.in_dim), long(f_lat), long(h_lat), long(w_lat),
+                        int(cfg.patch_t), int(cfg.patch_h), int(cfg.patch_w)))
+      return fail("wan patchify uncond");
+    ++dispatch_count;
+    if (!mm(patch_w, static_cast<const float*>(d_patch.p),
+            static_cast<float*>(d_x.p), int(tokens * 2)))
+      return std::unexpected("wan patch_embedding matmul failed");
+    ++dispatch_count;
+    if (!add_bias(patch_w, static_cast<float*>(d_x.p), int(tokens * 2)))
+      return fail("wan patch_embedding bias");
+    ++dispatch_count;
+
+    int slot = -1;
+    for (int i = 0; i < kCloSlots; ++i) {
+      CloState& c = clo_slots[i];
+      if (c.built && c.batch == 2 && c.f_lat == f_lat && c.h_lat == h_lat &&
+          c.w_lat == w_lat && c.text_len == cfg.text_len &&
+          c.groups == groups && c.group_split == split) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot < 0) {
+      slot = clo_next;
+      clo_next = (clo_next + 1) % kCloSlots;
+      bool denied = false;
+      if (auto r = clo_build_impl(clo_slots[slot], f_lat, h_lat, w_lat,
+                                  cfg.text_len, groups, split, 2, &denied);
+          !r)
+        return std::unexpected(r.error());
+      if (denied) {
+        uint64_t free_now = 0;
+        (void)planner::device::free_bytes(&free_now);
+        cfg_denied = CfgDenied{true, f_lat, h_lat, w_lat, groups, split,
+                               free_now};
+        return sequential();
+      }
+    }
+    CloState& clo = clo_slots[slot];
+    if (!clo.built) return sequential();
+    if (auto r = ensure_workspace(); !r) return std::unexpected(r.error());
+
+    const StepCacheTier tier = step_cache_tier();
+    const size_t half_elems = size_t(tokens) * size_t(dim);
+    const size_t residual_elements = size_t(clo.residual_elements);
+    const bool cache_ctx =
+        tier != StepCacheTier::Off && step_index >= 0 && step_total >= 1 &&
+        clo.final_begin > 0 && clo.residual_class >= 0 &&
+        residual_elements == 2 * half_elems;
+    bool step_skip = false;
+    StepSlot* cond_slot = nullptr;
+    StepSlot* uncond_slot = nullptr;
+    if (cache_ctx) {
+      cond_slot = find_step_slot(true, 0, f_lat, h_lat, w_lat, cfg.text_len, 2,
+                                 step_total, step_index == 0);
+      uncond_slot = find_step_slot(true, 1, f_lat, h_lat, w_lat, cfg.text_len,
+                                   2, step_total, step_index == 0);
+      step_xin.resize(residual_elements);
+      if (!cdit::download(step_xin.data(), d_x.p, residual_elements * 4))
+        return fail("step cache input download");
+      const bool middle = step_index >= 2 && step_index < step_total - 2;
+      const double thr = step_cache_threshold(tier);
+      const int64_t max_age = step_cache_max_age(tier);
+      const bool have_both =
+          cond_slot->have_delta && cond_slot->delta.size() == half_elems &&
+          uncond_slot->have_delta && uncond_slot->delta.size() == half_elems;
+      const bool stable_both =
+          cond_slot->have_rate && uncond_slot->have_rate &&
+          cond_slot->last_rate <= thr && uncond_slot->last_rate <= thr;
+      if (have_both && middle && stable_both &&
+          cond_slot->skip_age < max_age && uncond_slot->skip_age < max_age) {
+        step_skip = true;
+        ++cond_slot->skip_age;
+        ++uncond_slot->skip_age;
+      } else {
+        cond_slot->skip_age = 0;
+        uncond_slot->skip_age = 0;
+      }
+      std::fprintf(stderr,
+                   "[wan.step_cache] step=%lld/%lld branch=cfg "
+                   "rate_cond=%.6f rate_uncond=%.6f age=%lld "
+                   "threshold=%.4f action=%s\n",
+                   (long long)step_index, (long long)step_total,
+                   cond_slot->last_rate, uncond_slot->last_rate,
+                   (long long)cond_slot->skip_age, thr,
+                   step_skip ? "skip" : "full");
+      cond_slot->xin_prev.assign(step_xin.begin(),
+                                 step_xin.begin() + long(half_elems));
+      uncond_slot->xin_prev.assign(step_xin.begin() + long(half_elems),
+                                   step_xin.end());
+      cond_slot->have_prev = true;
+      uncond_slot->have_prev = true;
+    }
+    if (step_skip) {
+      step_xafter.resize(residual_elements);
+      for (size_t i = 0; i < half_elems; ++i) {
+        step_xafter[i] = cond_slot->xin_prev[i] + cond_slot->delta[i];
+        step_xafter[half_elems + i] =
+            uncond_slot->xin_prev[i] + uncond_slot->delta[i];
+      }
+      void* residual = clo_buf_ptr(clo, clo.residual_class);
+      if (residual == nullptr)
+        return std::unexpected("Wan step cache: residual buffer missing");
+      if (!cdit::upload(residual, step_xafter.data(), residual_elements * 4))
+        return fail("step cache residual upload");
+      if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                     clo.nodes.size());
+          !r)
+        return std::unexpected(r.error());
+    } else if (cond_slot != nullptr) {
+      if (auto r = clo_forward_range(clo, 0, size_t(clo.final_begin)); !r)
+        return std::unexpected(r.error());
+      void* residual = clo_buf_ptr(clo, clo.residual_class);
+      if (residual == nullptr)
+        return std::unexpected("Wan step cache: residual buffer missing");
+      step_xafter.resize(residual_elements);
+      if (!cdit::download(step_xafter.data(), residual,
+                          residual_elements * 4))
+        return fail("step cache residual download");
+      auto update_slot = [&](StepSlot* s, size_t off) {
+        std::vector<float> new_delta(half_elems);
+        for (size_t i = 0; i < half_elems; ++i)
+          new_delta[i] = step_xafter[off + i] - s->xin_prev[i];
+        if (s->have_delta && s->delta.size() == half_elems &&
+            s->delta_step < step_index) {
+          s->last_rate =
+              rel_l1(new_delta.data(), s->delta.data(), half_elems) /
+              double(step_index - s->delta_step);
+          s->have_rate = true;
+        }
+        s->delta.swap(new_delta);
+        s->delta_step = step_index;
+        s->have_delta = true;
+        s->skip_age = 0;
+      };
+      update_slot(cond_slot, 0);
+      update_slot(uncond_slot, half_elems);
+      if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                     clo.nodes.size());
+          !r)
+        return std::unexpected(r.error());
+    } else {
+      if (auto r = clo_forward_range(clo, 0, clo.nodes.size()); !r)
+        return std::unexpected(r.error());
+    }
+
+    const float* op =
+        static_cast<const float*>(clo_buf_ptr(clo, clo.output_class));
+    if (op == nullptr)
+      return std::unexpected("Wan CLO: output buffer missing");
+    const size_t out_half = size_t(tokens) * size_t(cfg.out_dim) *
+                            size_t(cfg.patch_t) * size_t(cfg.patch_h) *
+                            size_t(cfg.patch_w);
+    const size_t out_size = size_t(cfg.out_dim * f_lat * h_lat * w_lat);
+    out_cond.resize(out_size);
+    out_uncond.resize(out_size);
+    if (!cdit::unpatchify(op, static_cast<float*>(d_hidden.p), int(cfg.out_dim),
+                          long(f_lat), long(h_lat), long(w_lat),
+                          int(cfg.patch_t), int(cfg.patch_h),
+                          int(cfg.patch_w)) ||
+        !cdit::download(out_cond.data(), d_hidden.p, out_size * 4))
+      return fail("wan unpatchify cond");
+    if (!cdit::unpatchify(op + out_half, static_cast<float*>(d_hidden.p),
+                          int(cfg.out_dim), long(f_lat), long(h_lat),
+                          long(w_lat), int(cfg.patch_t), int(cfg.patch_h),
+                          int(cfg.patch_w)) ||
+        !cdit::download(out_uncond.data(), d_hidden.p, out_size * 4))
+      return fail("wan unpatchify uncond");
+    ++dispatch_count;
+    batched = true;
     return {};
   }
 
@@ -2126,10 +2710,29 @@ CudaWanDiffusionTransformer::forward(std::span<const float> hidden,
                                      int64_t f_lat, int64_t h_lat,
                                      int64_t w_lat,
                                      std::span<const float> token_timesteps,
-                                     std::span<const float> text) {
+                                     std::span<const float> text,
+                                     int64_t step_index, int64_t step_total,
+                                     int64_t branch) {
   std::vector<float> out;
   if (auto r = impl_->forward_impl(hidden, f_lat, h_lat, w_lat,
-                                   token_timesteps, text, out);
+                                   token_timesteps, text, out, step_index,
+                                   step_total, branch);
+      !r)
+    return std::unexpected(r.error());
+  return out;
+}
+
+std::expected<WanCfgForwardResult, std::string>
+CudaWanDiffusionTransformer::forward_cfg(
+    std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
+    int64_t w_lat, std::span<const float> token_timesteps,
+    std::span<const float> text_cond, std::span<const float> text_uncond,
+    int64_t step_index, int64_t step_total) {
+  WanCfgForwardResult out;
+  if (auto r = impl_->forward_cfg_impl(hidden, f_lat, h_lat, w_lat,
+                                       token_timesteps, text_cond, text_uncond,
+                                       out.cond, out.uncond, step_index,
+                                       step_total, out.batched);
       !r)
     return std::unexpected(r.error());
   return out;

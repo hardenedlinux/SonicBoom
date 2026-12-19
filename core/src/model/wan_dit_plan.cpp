@@ -89,7 +89,7 @@ mlir::Value emit_node(compiler::BoomBuilder& b, planner::OpKind op,
 std::expected<planner::Graph, std::string> build_wan_dit_plan(
     const WanPlanConfig& cfg, int64_t f_lat, int64_t h_lat, int64_t w_lat,
     int64_t text_len, int64_t groups, int64_t group_split,
-    WanPlanStats* stats) {
+    WanPlanStats* stats, int64_t batch) {
   if (f_lat <= 0 || h_lat <= 0 || w_lat <= 0)
     return std::unexpected("Wan plan: bad latent geometry");
   if (cfg.patch_t <= 0 || cfg.patch_h <= 0 || cfg.patch_w <= 0)
@@ -108,8 +108,11 @@ std::expected<planner::Graph, std::string> build_wan_dit_plan(
     return std::unexpected("Wan plan: head_dim must be even and at least 6");
   if (groups < 1 || groups > 2)
     return std::unexpected("Wan plan: groups must be 1 or 2");
+  if (batch < 1 || batch > 2)
+    return std::unexpected("Wan plan: batch must be 1 or 2");
   const int64_t hp = h_lat / cfg.patch_h, wp = w_lat / cfg.patch_w;
   const int64_t tokens = f_lat * hp * wp;
+  const int64_t rows = tokens * batch;
   if (group_split < 0 || group_split > tokens)
     return std::unexpected("Wan plan: group_split out of range");
   if (groups == 1 && group_split != tokens)
@@ -127,11 +130,11 @@ std::expected<planner::Graph, std::string> build_wan_dit_plan(
 
   const std::vector<int64_t> vec_dim = {dim};
   const std::vector<int64_t> mod_dim = {groups, dim};
-  const std::vector<int64_t> tok_dim = {tokens, dim};
-  const std::vector<int64_t> tok_ffn = {tokens, ffn};
-  const std::vector<int64_t> ctx_dim = {text_len, dim};
-  const std::vector<int64_t> tok_half = {tokens, half};
-  const std::vector<int64_t> out_shape = {tokens, head_out};
+  const std::vector<int64_t> tok_dim = {rows, dim};
+  const std::vector<int64_t> tok_ffn = {rows, ffn};
+  const std::vector<int64_t> ctx_dim = {text_len * batch, dim};
+  const std::vector<int64_t> tok_half = {rows, half};
+  const std::vector<int64_t> out_shape = {rows, head_out};
 
   mlir::Value x = b.input("x", tok_dim, sx::DType::Float32);
   mlir::Value context_in = b.input("context", ctx_dim, sx::DType::Float32);
@@ -201,7 +204,7 @@ std::expected<planner::Graph, std::string> build_wan_dit_plan(
          attr_f("scale", attn_scale), attr_i("kv_rows", tokens)});
     mlir::Value proj = emit_node(
         b, planner::OpKind::QuantizedMatmul, {attn}, p + "sa_o", tok_dim,
-        {attr_i("layer", l), attr_s("weight", "o"), attr_i("batch", tokens)});
+        {attr_i("layer", l), attr_s("weight", "o"), attr_i("batch", rows)});
     mlir::Value xmid = emit_node(
         b, planner::OpKind::FusedRegion, {x_in, proj, v.gate1}, p + "xmid",
         tok_dim,
@@ -219,7 +222,7 @@ std::expected<planner::Graph, std::string> build_wan_dit_plan(
     mlir::Value caq = emit_node(
         b, planner::OpKind::QuantizedMatmul, {cn}, p + "ca_q", tok_dim,
         {attr_i("layer", l), attr_s("weight", "ca_q"),
-         attr_i("batch", tokens)});
+         attr_i("batch", rows)});
     mlir::Value caqr = emit_node(
         b, planner::OpKind::FusedRegion, {caq, v.ca_qn}, p + "ca_qr.out",
         tok_dim,
@@ -251,7 +254,7 @@ std::expected<planner::Graph, std::string> build_wan_dit_plan(
     mlir::Value caproj = emit_node(
         b, planner::OpKind::QuantizedMatmul, {cattn}, p + "ca_o", tok_dim,
         {attr_i("layer", l), attr_s("weight", "ca_o"),
-         attr_i("batch", tokens)});
+         attr_i("batch", rows)});
     mlir::Value xca = emit_node(
         b, planner::OpKind::FusedRegion, {xmid, caproj}, p + "xca", tok_dim,
         {attr_i("layer", l),
@@ -268,7 +271,7 @@ std::expected<planner::Graph, std::string> build_wan_dit_plan(
     mlir::Value up = emit_node(
         b, planner::OpKind::QuantizedMatmul, {ln2}, p + "ffn0.out", tok_ffn,
         {attr_i("layer", l), attr_s("weight", "ffn0"),
-         attr_i("batch", tokens)});
+         attr_i("batch", rows)});
     mlir::Value act = emit_node(
         b, planner::OpKind::FusedRegion, {up}, p + "act", tok_ffn,
         {attr_i("layer", l),
@@ -276,7 +279,7 @@ std::expected<planner::Graph, std::string> build_wan_dit_plan(
     mlir::Value down = emit_node(
         b, planner::OpKind::QuantizedMatmul, {act}, p + "ffn2.out", tok_dim,
         {attr_i("layer", l), attr_s("weight", "ffn2"),
-         attr_i("batch", tokens)});
+         attr_i("batch", rows)});
     return emit_node(
         b, planner::OpKind::FusedRegion, {xca, down, v.gate2}, p + "xout",
         tok_dim,
@@ -298,7 +301,7 @@ std::expected<planner::Graph, std::string> build_wan_dit_plan(
        attr_i("group_split", group_split)});
   mlir::Value out = emit_node(
       b, planner::OpKind::QuantizedMatmul, {hm}, "head.out", out_shape,
-      {attr_s("weight", "head"), attr_i("batch", tokens)});
+      {attr_s("weight", "head"), attr_i("batch", rows)});
   b.set_output(out);
 
   mlir::OwningOpRef<mlir::ModuleOp> module = b.finish();
@@ -317,7 +320,7 @@ std::expected<planner::Graph, std::string> build_wan_dit_plan(
   if (!graph) return std::unexpected("Wan plan: Boom IR -> graph failed");
 
   WanPlanStats st;
-  st.tokens = tokens;
+  st.tokens = rows;
   st.latent_h = h_lat;
   st.latent_w = w_lat;
   st.text_len = text_len;
