@@ -87,9 +87,15 @@ export LC_ALL=C LANG=C
 # SonicBoom arms from a fresh temporary tune directory, so the table holds the
 # model under test only.
 #
+# [SonicBoom autotune] and [SonicBoom autotune JSON] detail lines are routed to
+# ${TMPDIR:-/tmp}/sb-autotune-<pid>.log by default and the path is printed once
+# at the end; pass --verbose-autotune (or set SONICBOOM_FATTN_REPORT=1) to see
+# them on stderr as they happen.
+#
 # Usage: tools/bench.sh <model.gguf> [--label NAME] [--runs N] [--no-build]
 #                                       [--gpu-clock MHZ] [--no-lock-clocks]
 #                                       [--long] [--spec] [--no-llama]
+#                                       [--verbose-autotune]
 #                                       [--tune-export FILE] [--tune-import FILE]
 # Env:   LLAMA_BIN=/path/to/llama.cpp/build/bin
 #            the llama.cpp build (bin) directory, or any path inside it (a file
@@ -124,6 +130,7 @@ SPEC=0
 NO_LLAMA=0
 TUNE_EXPORT=""
 TUNE_IMPORT=""
+VERBOSE_AUTOTUNE=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -137,6 +144,7 @@ while [ $# -gt 0 ]; do
     --no-llama) NO_LLAMA=1; shift ;;
     --tune-export) TUNE_EXPORT="$2"; shift 2 ;;
     --tune-import) TUNE_IMPORT="$2"; shift 2 ;;
+    --verbose-autotune) VERBOSE_AUTOTUNE=1; shift ;;
     -h|--help) awk '/^# SPDX/{f=1;next} /^set -euo pipefail/{f=0} f' "$0"; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *)  GGUF="$1"; shift ;;
@@ -503,6 +511,15 @@ lock_clocks
 report_governor
 echo "speculation: off (decode/prefill tiers)"
 
+# --- autotune output --------------------------------------------------------
+# [SonicBoom autotune] detail lines are stderr noise in a benchmark log. Unless
+# asked for (--verbose-autotune, or an explicit SONICBOOM_FATTN_REPORT=1),
+# route them to one temporary log and point at it at the end of the run.
+AUTOTUNE_QUIET=1
+[ "$VERBOSE_AUTOTUNE" = 1 ] && AUTOTUNE_QUIET=0
+[ "${SONICBOOM_FATTN_REPORT:-}" = "1" ] && AUTOTUNE_QUIET=0
+AUTOTUNE_LOG="${BENCH_AUTOTUNE_LOG:-${TMPDIR:-/tmp}/sb-autotune-$$.log}"
+
 # --- helpers ---------------------------------------------------------------
 res_field() { # KEY ; RESULT line on stdin -> value of KEY
   awk -v k="$1" '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]==k){print a[2]; exit}}}'
@@ -557,10 +574,27 @@ bench_stats() { # KEY CMD... ; "<median> <stdev>" of RUNS runs of CMD's RESULT K
     v=$("$@" 2>>"$log" | grep '^RESULT ' | res_field "$key") || v=""
     [ -n "$v" ] && vals="$vals$v\n"
   done
+  if [ "$AUTOTUNE_QUIET" = 1 ] && [ -s "$log" ]; then
+    grep -E '^\[SonicBoom autotune( JSON)?\]' "$log" >> "$AUTOTUNE_LOG" || true
+    grep -Ev '^\[SonicBoom autotune( JSON)?\]' "$log" > "$log.rest" || true
+    mv "$log.rest" "$log"
+  fi
   if [ -z "$vals" ]; then # no run produced the value: this cell stays empty
     printf '%s\t%s\t%s\n' "$key" "$*" "$log" >>"$(bench_failed_file)"
   fi
   printf '%b' "$vals" | stats
+}
+
+# Move autotune report lines from a captured stderr file into $AUTOTUNE_LOG and
+# print the other lines to stderr; verbose mode passes the capture through.
+split_autotune() { # ERRFILE
+  [ -s "$1" ] || return 0
+  if [ "$AUTOTUNE_QUIET" = 1 ]; then
+    grep -E '^\[SonicBoom autotune( JSON)?\]' "$1" >> "$AUTOTUNE_LOG" || true
+    grep -Ev '^\[SonicBoom autotune( JSON)?\]' "$1" >&2 || true
+  else
+    cat "$1" >&2
+  fi
 }
 
 bench_failures() { # print the last words of every metric that produced no value
@@ -961,19 +995,20 @@ if [ "$SPEC" = 1 ]; then
   echo
   echo "code editing: $LABEL, $turns turns, greedy, reps=$RUNS"
   echo "  (median = the ten turns' decode-only rates; pooled = tokens over summed decode time)"
-  printf '%-28s%8s%8s  %8s  %s\n' "arm" "tok/s" "pooled" "OD %" "identical to spec off (per rep)"
-  printf '%-28s%8s%8s  %8s  %s\n' "SonicBoom spec off" "$(num1 "$boom_off_med")" "$(num1 "$boom_off_ts")" "-" "-"
-  printf '%-28s%8s%8s  %8s  %s\n' "SonicBoom spec auto" "$(num1 "$boom_auto_med")" "$(num1 "$boom_auto_ts")" "$od_auto" "$boom_ident"
+  echo "| Arm | Median tok/s | Pooled tok/s | OD % | Identical to spec off |"
+  echo "| --- | --- | --- | --- | --- |"
+  echo "| SonicBoom spec off | $(num1 "$boom_off_med") | $(num1 "$boom_off_ts") | - | - |"
+  echo "| SonicBoom spec auto | $(num1 "$boom_auto_med") | $(num1 "$boom_auto_ts") | $od_auto | $boom_ident |"
   if [ "$LLAMA_OK" = 1 ]; then
-    printf '%-28s%8s%8s  %8s  %s\n' "llama.cpp no spec" "$(num1 "$ll_off_med")" "$(num1 "$ll_off_ts")" "-" "-"
-    printf '%-28s%8s%8s  %8s  %s\n' "llama.cpp ngram-mod" "$(num1 "$ll_ngram_med")" "$(num1 "$ll_ngram_ts")" "-" "$ll_ident"
+    echo "| llama.cpp no spec | $(num1 "$ll_off_med") | $(num1 "$ll_off_ts") | - | - |"
+    echo "| llama.cpp ngram-mod | $(num1 "$ll_ngram_med") | $(num1 "$ll_ngram_ts") | - | $ll_ident |"
   else
-    printf '%-28s%8s%8s  %8s  %s\n' "llama.cpp no spec" "skipped" "skipped" "-" "-"
-    printf '%-28s%8s%8s  %8s  %s\n' "llama.cpp ngram-mod" "skipped" "skipped" "-" "-"
+    echo "| llama.cpp no spec | skipped | skipped | - | - |"
+    echo "| llama.cpp ngram-mod | skipped | skipped | - | - |"
   fi
+  echo "SonicBoom auto / llama.cpp ngram-mod: $([ "$LLAMA_OK" = 1 ] && ratio "$boom_auto_med" "$ll_ngram_med" || echo skipped)"
   echo "Output Decay over the turns' text: spec auto vs spec off ${od_auto}%, run-to-run floor ${od_floor}$([ "$RUNS" -ge 2 ] || echo ' (a floor needs --runs >= 2)')"
   echo "  (OD = 1 - common text prefix / reference length, per docs/output-decay.md; 0% is identical)"
-  echo "SonicBoom auto / llama.cpp ngram-mod: $([ "$LLAMA_OK" = 1 ] && ratio "$boom_auto_med" "$ll_ngram_med" || echo skipped)"
   if [ "$LLAMA_OK" = 1 ]; then
     ll_off_r=$ll_off_ts; ll_ngram_r=$ll_ngram_ts
     ll_off_med_r=$ll_off_med; ll_ngram_med_r=$ll_ngram_med
@@ -1009,4 +1044,8 @@ fi
 
 if [ -n "$TUNE_EXPORT" ]; then
   boom_tune export --out "$TUNE_EXPORT" >&2
+fi
+
+if [ "$AUTOTUNE_QUIET" = 1 ] && [ -s "$AUTOTUNE_LOG" ]; then
+  echo "autotune details: $AUTOTUNE_LOG (pass --verbose-autotune to print them here)"
 fi

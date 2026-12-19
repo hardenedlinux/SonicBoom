@@ -264,10 +264,17 @@ LLAMA_BIN="$LLAMA" tools/bench.sh "$MODEL" --runs 3 --spec
 LLAMA_BIN="$LLAMA" tools/bench.sh "$MODEL" --runs 3 --long
 ```
 
-Both `llama-bench` and `llama-server` come from `LLAMA_BIN`; add `--no-llama`
-to measure SonicBoom alone, in which case every llama.cpp cell reads
-`skipped`. The script prints its own command line, the llama.cpp version and
-commit, and the SM clock sampled inside each measurement window.
+Both `llama-bench` and `llama-server` come from `LLAMA_BIN`; build them with
+`cmake --build build -j --target llama-bench llama-server` (from your
+llama.cpp checkout). Add `--no-llama` to measure SonicBoom alone, in which
+case every llama.cpp cell reads `skipped`; use it when a third large model
+does not fit alongside llama.cpp `-ngl 99` on your card (SonicBoom still runs
+it with zero OOM). The script prints its own command line, the llama.cpp
+version and commit, and the SM clock sampled inside each measurement window.
+`[SonicBoom autotune]` detail lines are diverted to a temporary
+`${TMPDIR:-/tmp}/sb-autotune-<pid>.log` (path printed at the end) unless
+`--verbose-autotune` or `SONICBOOM_FATTN_REPORT=1` is set; the code-editing
+summary is printed as a Markdown table.
 
 The `--long` run prints the decode and prefill rows for your GPU. The
 code-editing rows are the `--spec` step's: SonicBoom runs in-process through

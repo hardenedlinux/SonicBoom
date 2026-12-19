@@ -27,9 +27,13 @@ export LC_ALL=C LANG=C
 # supported toolkit) and the llama.cpp side is that commit's build-cuda13, so
 # both arms are built with the same toolkit.
 #
+# [SonicBoom autotune] / [SonicBoom autotune JSON] detail lines are diverted to
+# ${TMPDIR:-/tmp}/sb-autotune-<pid>.log and the path is printed at the end;
+# --verbose-autotune (or SONICBOOM_FATTN_REPORT=1) keeps them in the log.
+#
 # Usage: tools/community-bench.sh <model.gguf> <llama.cpp/build/bin>
 #                                 [--runs N] [--no-llama] [--out FILE] [--serve]
-#                                 [--toolcall] [--od]
+#                                 [--toolcall] [--od] [--verbose-autotune]
 #        <llama.cpp/build/bin> may be omitted with --no-llama.
 #        --runs N   independent process runs per metric (default 3).
 #        --no-llama measure SonicBoom alone: skip the llama.cpp commit and pass
@@ -45,6 +49,8 @@ export LC_ALL=C LANG=C
 #                   rows (docs/benchmarks.md). Needs llama.cpp (the prompt
 #                   snapshot is its template); PolyStrata is run when
 #                   SONICBOOM_POLYSTRATA_BIN or --poly-strata PATH names it.
+#        --verbose-autotune keep [SonicBoom autotune] detail lines in the log
+#                   instead of the temporary autotune log.
 # Env:   CUDA_VISIBLE_DEVICES defaults to 0, as in the README block.
 #        SONICBOOM_OD_HARNESS, SONICBOOM_POLYSTRATA_BIN: see --od.
 #
@@ -62,6 +68,7 @@ TOOLCALL=0
 OD=0
 OD_HARNESS="${SONICBOOM_OD_HARNESS:-}"
 POLY="${SONICBOOM_POLYSTRATA_BIN:-}"
+VERBOSE_AUTOTUNE=0
 
 usage() {
   sed -n '/^# Usage:/,/^#$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -78,6 +85,7 @@ while [ $# -gt 0 ]; do
     --od) OD=1; shift ;;
     --od-harness) OD=1; OD_HARNESS="${2:-}"; shift 2 ;;
     --poly-strata) POLY="${2:-}"; shift 2 ;;
+    --verbose-autotune) VERBOSE_AUTOTUNE=1; shift ;;
     -h|--help) usage ;;
     -*) echo "community-bench: unknown option $1" >&2; usage ;;
     *)
@@ -144,8 +152,24 @@ case "$OUT" in
   *) OUT="$PWD/$OUT" ;;
 esac
 
-# One log, in order, on the terminal at the same time.
-exec > >(tee "$OUT") 2>&1
+# Autotune detail lines are noisy in a benchmark log; route them to a separate
+# temporary log unless --verbose-autotune or SONICBOOM_FATTN_REPORT=1.
+AUTOTUNE_QUIET=1
+[ "$VERBOSE_AUTOTUNE" = 1 ] && AUTOTUNE_QUIET=0
+[ "${SONICBOOM_FATTN_REPORT:-}" = "1" ] && AUTOTUNE_QUIET=0
+AUTOTUNE_LOG="${TMPDIR:-/tmp}/sb-autotune-$$.log"
+if [ "$AUTOTUNE_QUIET" = 1 ]; then
+  : > "$AUTOTUNE_LOG"
+  export BENCH_AUTOTUNE_LOG="$AUTOTUNE_LOG"
+  # One log, in order, on the terminal at the same time, with autotune detail
+  # lines split into $AUTOTUNE_LOG.
+  exec > >(awk -v alog="$AUTOTUNE_LOG" '
+    /^\[SonicBoom autotune/ { print >> alog; fflush(alog); next }
+    { print; fflush() }' | tee "$OUT") 2>&1
+else
+  # One log, in order, on the terminal at the same time.
+  exec > >(tee "$OUT") 2>&1
+fi
 
 STEP=0
 step() { # TITLE
@@ -181,6 +205,7 @@ fi
 
 LLAMA_ARGS=()
 [ "$NO_LLAMA" = 1 ] && LLAMA_ARGS+=(--no-llama)
+[ "$VERBOSE_AUTOTUNE" = 1 ] && LLAMA_ARGS+=(--verbose-autotune)
 
 step "code-editing comparison"
 if ! LLAMA_BIN="$LLAMA" "$ROOT/tools/bench.sh" "$GGUF" --runs "$RUNS" --spec \
@@ -233,5 +258,8 @@ echo
 echo "== done"
 echo
 echo "log: $OUT"
+if [ "$AUTOTUNE_QUIET" = 1 ]; then
+  echo "autotune details: $AUTOTUNE_LOG (pass --verbose-autotune to keep them in the log)"
+fi
 echo
 echo "Paste this file into the community benchmark issue."
