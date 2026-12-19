@@ -308,21 +308,31 @@ boom_status boom_video_generate(boom_video_model *model,
             return BOOM_ERR_BINDING;
           }
           const auto &dc = model->pipeline->dit_config();
+          const int64_t scale = model->pipeline->spatial_scale();
+          const int64_t dw = dc.patch_w * scale;
+          const int64_t dh = dc.patch_h * scale;
           const auto [ow, oh] = wan::wan_best_output_size(
               static_cast<int64_t>(image_width),
-              static_cast<int64_t>(image_height), dc.patch_w * 16,
-              dc.patch_h * 16, static_cast<int64_t>(width) * height);
-          if (ow <= 0 || oh <= 0 || ow % 32 != 0 || oh % 32 != 0) {
+              static_cast<int64_t>(image_height), dw, dh,
+              static_cast<int64_t>(width) * height);
+          if (ow <= 0 || oh <= 0 || ow % dw != 0 || oh % dh != 0) {
             set_error(err_out, BOOM_ERRKIND_BINDING,
                       "I2V output geometry is invalid for the requested area");
             return BOOM_ERR_BINDING;
           }
           out_w = ow;
           out_h = oh;
-        } else if (width % 32 != 0 || height % 32 != 0) {
-          set_error(err_out, BOOM_ERRKIND_BINDING,
-                    "width and height must be multiples of 32 for T2V");
-          return BOOM_ERR_BINDING;
+        } else {
+          const auto &dc = model->pipeline->dit_config();
+          const int64_t scale = model->pipeline->spatial_scale();
+          const int64_t dw = dc.patch_w * scale;
+          const int64_t dh = dc.patch_h * scale;
+          if (width % dw != 0 || height % dh != 0) {
+            set_error(err_out, BOOM_ERRKIND_BINDING,
+                      "width and height must be multiples of the model token "
+                      "stride for T2V");
+            return BOOM_ERR_BINDING;
+          }
         }
 
         // Two-call sizing: the output geometry and byte count are known from

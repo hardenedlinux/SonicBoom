@@ -205,6 +205,9 @@ class WanPipeline {
 
   const WanDitConfig& dit_config() const noexcept;
   const WanVaeConfig& vae_config() const noexcept;
+  // VAE spatial downsample factor: 16 (Wan2.2 5B, patch 2) or 8 (Wan2.1,
+  // patch 1). DiT token stride is patch * spatial_scale.
+  int64_t spatial_scale() const noexcept;
   bool has_text() const noexcept;
   bool uses_cuda_dit() const noexcept;
   // The StageLifecycle accounting as text lines ("[stage-budget] ...").

@@ -70,6 +70,52 @@ const std::vector<float>& builtin_std() {
   return v;
 }
 
+const std::vector<float>& builtin_mean16() {
+  static const std::vector<float> v = {
+      -0.7571f, -0.7089f, -0.9113f, 0.1075f, -0.1745f, 0.9653f,
+      -0.1517f, 1.5508f,  0.4134f,  -0.0715f, 0.5517f,  -0.3632f,
+      -0.1922f, -0.9497f, 0.2503f,  -0.2921f};
+  return v;
+}
+
+const std::vector<float>& builtin_std16() {
+  static const std::vector<float> v = {
+      2.8184f, 1.4541f, 2.3275f, 2.6558f, 1.2196f, 1.7708f,
+      2.6052f, 2.0743f, 3.2687f, 2.1526f, 2.8652f, 1.5579f,
+      1.6382f, 1.1253f, 2.8251f, 1.9160f};
+  return v;
+}
+
+// Flattened Wan2.1 checkpoint names: encoder.downsamples.<flat> and
+// decoder.upsamples.<flat> index the concatenated stage sequences. Map them
+// onto the nested layout; already-nested names pass through unchanged.
+std::string normalize_pth_name(const std::string& name, int64_t nrb) {
+  auto split_flat = [&](const std::string& prefix, const std::string& inner,
+                        int64_t per_stage) -> std::string {
+    if (name.compare(0, prefix.size(), prefix) != 0) return {};
+    const size_t p0 = prefix.size();
+    size_t p1 = p0;
+    while (p1 < name.size() && name[p1] >= '0' && name[p1] <= '9') ++p1;
+    if (p1 == p0 || p1 >= name.size() || name[p1] != '.') return {};
+    const std::string rest = name.substr(p1 + 1);
+    if (rest.rfind("upsamples.", 0) == 0 || rest.rfind("downsamples.", 0) == 0)
+      return {};
+    int64_t flat = 0;
+    for (size_t k = p0; k < p1; ++k) flat = flat * 10 + (name[k] - '0');
+    const int64_t stage = flat / per_stage;
+    const int64_t rem = flat % per_stage;
+    return prefix + std::to_string(stage) + "." + inner + "." +
+           std::to_string(rem) + "." + rest;
+  };
+  if (auto n = split_flat("encoder.downsamples.", "downsamples", nrb + 1);
+      !n.empty())
+    return n;
+  if (auto n = split_flat("decoder.upsamples.", "upsamples", nrb + 2);
+      !n.empty())
+    return n;
+  return name;
+}
+
 int64_t numel_of(const std::vector<int64_t>& shape) {
   int64_t n = 1;
   for (int64_t d : shape) n *= d;
@@ -401,7 +447,7 @@ Buf cpu_attention(const CpuCtx& ctx, const Buf& x, const std::string& prefix,
 }
 
 Buf cpu_upsample2x_conv(const CpuCtx& ctx, const Buf& x,
-                        const std::string& base) {
+                        const std::string& base, int64_t out_c) {
   const int64_t T = x.t, C = x.c, H = x.h, W = x.w;
   Buf up = Buf::make(T, C, 2 * H, 2 * W);
   for (int64_t t = 0; t < T; ++t) {
@@ -431,11 +477,12 @@ Buf cpu_upsample2x_conv(const CpuCtx& ctx, const Buf& x,
   sp.out_h = 2 * H;
   sp.out_w = 2 * W;
   return cpu_conv3d(up, ctx.w(base + ".resample.1.weight"),
-                    ctx.w(base + ".resample.1.bias"), C, sp, nullptr);
+                    ctx.w(base + ".resample.1.bias"), out_c, sp, nullptr);
 }
 
 Buf cpu_resample_upsample3d(const CpuCtx& ctx, const Buf& x,
-                            const std::string& base, CpuResampleCache& rc) {
+                            const std::string& base, CpuResampleCache& rc,
+                            int64_t out_c) {
   const int64_t C = x.c, T = x.t, H = x.h, W = x.w;
   Buf y;
   if (rc.state == 0) {
@@ -499,7 +546,7 @@ Buf cpu_resample_upsample3d(const CpuCtx& ctx, const Buf& x,
       }
     }
   }
-  return cpu_upsample2x_conv(ctx, y, base);
+  return cpu_upsample2x_conv(ctx, y, base, out_c);
 }
 
 Buf cpu_downsample_spatial(const CpuCtx& ctx, const Buf& x,
@@ -605,7 +652,13 @@ std::vector<float> cpu_encode_impl(const Network& net,
                                    const std::vector<float>& mean,
                                    const std::vector<float>& stdv) {
   CpuCtx ctx{net, tm};
-  Buf x = cpu_patchify(image, H, W);
+  Buf x;
+  if (net.patch == 2) {
+    x = cpu_patchify(image, H, W);
+  } else {
+    x = Buf::make(1, 3, H, W);
+    std::copy(image, image + static_cast<size_t>(3) * H * W, x.v.data());
+  }
   const int64_t nb = net.nb;
   {
     ConvParams p;
@@ -623,7 +676,8 @@ std::vector<float> cpu_encode_impl(const Network& net,
   for (int64_t i = 0; i < nb; ++i) {
     const int64_t in = net.enc_dims[i], out = net.enc_dims[i + 1];
     const bool down_flag = i != nb - 1;
-    Buf x_copy = x;
+    Buf x_copy;
+    if (net.skip_add) x_copy = x;
     for (int64_t j = 0; j < net.num_res_blocks; ++j) {
       const int64_t rin = (j == 0) ? in : out;
       const std::string pfx = "encoder.downsamples." + std::to_string(i) +
@@ -636,9 +690,11 @@ std::vector<float> cpu_encode_impl(const Network& net,
                                std::to_string(net.num_res_blocks);
       x = cpu_downsample_spatial(ctx, x, base);
     }
-    Buf avg = cpu_avgdown3d(x_copy, out, net.t_down[i] ? 2 : 1,
-                            down_flag ? 2 : 1);
-    for (size_t k = 0; k < x.v.size(); ++k) x.v[k] += avg.v[k];
+    if (net.skip_add) {
+      Buf avg = cpu_avgdown3d(x_copy, out, net.t_down[i] ? 2 : 1,
+                              down_flag ? 2 : 1);
+      for (size_t k = 0; k < x.v.size(); ++k) x.v[k] += avg.v[k];
+    }
   }
   const int64_t C = net.enc_dims[nb];
   x = cpu_residual_block(ctx, x, "encoder.middle.0", C, C, nullptr, nullptr,
@@ -707,7 +763,8 @@ std::vector<float> cpu_decode_impl(const WanVaeConfig& cfg, const Network& net,
   dc.init(net);
   const int64_t z_dim = net.z_dim;
   const int64_t F = 4 * T_lat - 3;
-  const int64_t Hout = 16 * H_l, Wout = 16 * W_l;
+  const int64_t scale = 8 * net.patch;
+  const int64_t Hout = scale * H_l, Wout = scale * W_l;
   std::vector<float> out(static_cast<size_t>(3) * F * Hout * Wout, 0.f);
   const int64_t mult = net.num_res_blocks + 1;
   int64_t next_frame = 0;
@@ -744,9 +801,11 @@ std::vector<float> cpu_decode_impl(const WanVaeConfig& cfg, const Network& net,
                            &dc.mid2[1], true);
     const bool first_chunk = (ci_frame == 0);
     for (int64_t i = 0; i < net.nb; ++i) {
-      const int64_t in = net.dec_dims[i], outc = net.dec_dims[i + 1];
+      const int64_t in = vae_layout::dec_stage_in(net, i);
+      const int64_t outc = net.dec_dims[i + 1];
       const bool up_flag = i != net.nb - 1;
-      Buf x_shortcut_src = x;
+      Buf x_shortcut_src;
+      if (net.skip_add) x_shortcut_src = x;
       Buf xm = x;
       for (int64_t j = 0; j < mult; ++j) {
         const int64_t rin = (j == 0) ? in : outc;
@@ -758,14 +817,17 @@ std::vector<float> cpu_decode_impl(const WanVaeConfig& cfg, const Network& net,
       if (up_flag) {
         const std::string base = "decoder.upsamples." + std::to_string(i) +
                                  ".upsamples." + std::to_string(mult);
+        const int64_t rout = vae_layout::dec_resample_out(net, i);
         if (net.t_up[i]) {
-          xm = cpu_resample_upsample3d(ctx, xm, base, dc.res[i]);
+          xm = cpu_resample_upsample3d(ctx, xm, base, dc.res[i], rout);
         } else {
-          xm = cpu_upsample2x_conv(ctx, xm, base);
+          xm = cpu_upsample2x_conv(ctx, xm, base, rout);
         }
-        Buf sc = cpu_dupup3d(x_shortcut_src, outc, net.t_up[i] ? 2 : 1, 2,
-                             first_chunk);
-        for (size_t k = 0; k < xm.v.size(); ++k) xm.v[k] += sc.v[k];
+        if (net.skip_add) {
+          Buf sc = cpu_dupup3d(x_shortcut_src, rout, net.t_up[i] ? 2 : 1, 2,
+                               first_chunk);
+          for (size_t k = 0; k < xm.v.size(); ++k) xm.v[k] += sc.v[k];
+        }
       }
       x = std::move(xm);
     }
@@ -774,28 +836,44 @@ std::vector<float> cpu_decode_impl(const WanVaeConfig& cfg, const Network& net,
     h = conv_cached(h, ctx.w("decoder.head.2.weight"),
                     ctx.w("decoder.head.2.bias"), net.dec_out_ch, 1, 1, h.h,
                     h.w, dc.head);
-    // Head is [T_ch][12][H8][W8]; unpatchify (x2 spatial) into the output.
+    // Head is [T_ch][dec_out_ch][H8][W8]: patch 2 writes a 2x2 unpatchified
+    // RGB block per cell, patch 1 writes the pixel directly.
     const int64_t Tch = h.t, H8 = h.h, W8 = h.w;
     for (int64_t tc = 0; tc < Tch; ++tc) {
       const float* hf = h.frame(tc);
       const int64_t fo = next_frame + tc;
-      for (int64_t c = 0; c < 3; ++c) {
-        for (int64_t q = 0; q < 2; ++q) {
-          for (int64_t r = 0; r < 2; ++r) {
-            const int64_t ch = 4 * c + 2 * r + q;
-            const float* src =
-                hf + static_cast<size_t>(ch) * H8 * W8;
-            for (int64_t hh = 0; hh < H8; ++hh) {
-              for (int64_t ww = 0; ww < W8; ++ww) {
-                float v = src[hh * W8 + ww];
-                if (v > 1.f) v = 1.f;
-                if (v < -1.f) v = -1.f;
-                const size_t idx =
-                    ((static_cast<size_t>(c) * F + fo) * Hout + (2 * hh + q)) *
-                        Wout +
-                    (2 * ww + r);
-                out[idx] = v;
+      if (net.patch == 2) {
+        for (int64_t c = 0; c < 3; ++c) {
+          for (int64_t q = 0; q < 2; ++q) {
+            for (int64_t r = 0; r < 2; ++r) {
+              const int64_t ch = 4 * c + 2 * r + q;
+              const float* src = hf + static_cast<size_t>(ch) * H8 * W8;
+              float* dst_ch =
+                  out.data() + static_cast<size_t>(c) * F * Hout * Wout;
+              for (int64_t hh = 0; hh < H8; ++hh) {
+                for (int64_t ww = 0; ww < W8; ++ww) {
+                  float v = src[hh * W8 + ww];
+                  if (v > 1.f) v = 1.f;
+                  if (v < -1.f) v = -1.f;
+                  dst_ch[(static_cast<size_t>(fo) * Hout + (2 * hh + q)) *
+                             Wout +
+                         (2 * ww + r)] = v;
+                }
               }
+            }
+          }
+        }
+      } else {
+        for (int64_t c = 0; c < 3; ++c) {
+          const float* src = hf + static_cast<size_t>(c) * H8 * W8;
+          float* dst_ch =
+              out.data() + static_cast<size_t>(c) * F * Hout * Wout;
+          for (int64_t hh = 0; hh < H8; ++hh) {
+            for (int64_t ww = 0; ww < W8; ++ww) {
+              float v = src[hh * W8 + ww];
+              if (v > 1.f) v = 1.f;
+              if (v < -1.f) v = -1.f;
+              dst_ch[(static_cast<size_t>(fo) * Hout + hh) * Wout + ww] = v;
             }
           }
         }
@@ -843,12 +921,49 @@ struct WanVae::Impl {
     for (int64_t u : cfg.dim_mult) {
       if (u <= 0) return std::unexpected("wan_vae: invalid dim_mult entry");
     }
+    // Auto-detect the structural dimensions from the canonical weight shapes
+    // so Wan2.1 and Wan2.2 checkpoints load without a hand-written config.
+    if (auto it = map.find("conv2.weight"); it != map.end() &&
+        !it->second.shape.empty() && it->second.shape[0] > 0) {
+      cfg.z_dim = it->second.shape[0];
+    }
+    if (auto it = map.find("encoder.conv1.weight"); it != map.end() &&
+        it->second.shape.size() >= 2 && it->second.shape[0] > 0) {
+      cfg.dim = it->second.shape[0];
+      const int64_t in_ch = it->second.shape[1];
+      int64_t detected = 0;
+      if (in_ch == 3) detected = 1;
+      else if (in_ch == 12) detected = 2;
+      if (detected == 0) {
+        return std::unexpected(
+            "wan_vae: encoder.conv1 input channels must be 3 or 12");
+      }
+      if (cfg.patch != 0 && cfg.patch != detected) {
+        return std::unexpected(
+            "wan_vae: configured patch does not match encoder.conv1 input");
+      }
+      cfg.patch = detected;
+    }
+    if (cfg.patch == 0) cfg.patch = cfg.z_dim == 16 ? 1 : 2;
+    if (cfg.patch != 1 && cfg.patch != 2) {
+      return std::unexpected("wan_vae: unsupported patch size");
+    }
+    if (auto it = map.find("decoder.conv1.weight"); it != map.end() &&
+        it->second.shape.size() >= 1 && !cfg.dim_mult.empty()) {
+      const int64_t last_mult = cfg.dim_mult.back();
+      if (it->second.shape[0] > 0 && it->second.shape[0] % last_mult == 0) {
+        cfg.dec_dim = it->second.shape[0] / last_mult;
+      }
+    }
     net = vae_layout::make_network(cfg);
     // Latent normalization constants.
     if (cfg.latent_mean.empty() && cfg.latent_std.empty()) {
       if (cfg.z_dim == 48) {
         mean = builtin_mean();
         stdv = builtin_std();
+      } else if (cfg.z_dim == 16) {
+        mean = builtin_mean16();
+        stdv = builtin_std16();
       } else {
         mean.assign(static_cast<size_t>(cfg.z_dim), 0.f);
         stdv.assign(static_cast<size_t>(cfg.z_dim), 1.f);
@@ -898,7 +1013,8 @@ std::expected<std::unique_ptr<WanVae>, std::string> WanVae::from_tensors(
   auto impl = std::make_unique<Impl>();
   impl->cfg = std::move(config);
   impl->owned.reserve(tensors.size());
-  for (auto& [name, tensor] : tensors) {
+  for (auto& [raw_name, tensor] : tensors) {
+    const std::string name = normalize_pth_name(raw_name, impl->cfg.num_res_blocks);
     if (impl->map.count(name)) {
       return std::unexpected("wan_vae: duplicate tensor '" + name + "'");
     }
@@ -924,6 +1040,7 @@ std::expected<std::unique_ptr<WanVae>, std::string> WanVae::load(
   auto impl = std::make_unique<Impl>();
   impl->cfg = std::move(config);
   impl->archive = std::move(*archive);
+  impl->owned.reserve(impl->archive->tensors().size());
   for (const auto& t : impl->archive->tensors()) {
     if (t.dtype != PthDType::Float32) {
       return std::unexpected("wan_vae: tensor '" + t.name +
@@ -943,13 +1060,21 @@ std::expected<std::unique_ptr<WanVae>, std::string> WanVae::load(
       impl->owned.push_back(std::move(copy));
       ptr = impl->owned.back().data.data();
     }
-    impl->map.emplace(t.name, detail::TensorView{ptr, t.shape});
+    const std::string key =
+        normalize_pth_name(t.name, impl->cfg.num_res_blocks);
+    if (impl->map.count(key)) {
+      return std::unexpected("wan_vae: duplicate tensor '" + key + "'");
+    }
+    impl->map.emplace(key, detail::TensorView{ptr, t.shape});
   }
   if (auto r = impl->finish_init(); !r) return std::unexpected(r.error());
   return std::unique_ptr<WanVae>(new WanVae(std::move(impl)));
 }
 
 const WanVaeConfig& WanVae::config() const noexcept { return impl_->cfg; }
+int64_t WanVae::spatial_scale() const noexcept {
+  return 8 * impl_->net.patch;
+}
 bool WanVae::uses_cuda() const noexcept { return impl_->uses_cuda(); }
 int64_t WanVae::weight_bytes() const noexcept { return impl_->weight_bytes; }
 WanVaeStats WanVae::last_stats() const noexcept { return impl_->stats; }
@@ -1011,7 +1136,8 @@ std::expected<std::vector<float>, std::string> WanVae::decode(
     return std::unexpected("wan_vae: latent size does not match shape");
   }
   const int64_t F = 4 * f_lat - 3;
-  const int64_t Hout = 16 * h_lat, Wout = 16 * w_lat;
+  const int64_t scale = spatial_scale();
+  const int64_t Hout = scale * h_lat, Wout = scale * w_lat;
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<float> out(static_cast<size_t>(3) * F * Hout * Wout);
   bool cuda_ok = false;
@@ -1047,14 +1173,16 @@ std::expected<std::vector<float>, std::string> WanVae::decode(
 
 std::expected<std::vector<float>, std::string> WanVae::encode(
     std::span<const float> image, int64_t height, int64_t width) {
-  if (height <= 0 || width <= 0 || height % 16 != 0 || width % 16 != 0) {
+  const int64_t scale = spatial_scale();
+  if (height <= 0 || width <= 0 || height % scale != 0 || width % scale != 0) {
     return std::unexpected(
-        "wan_vae: encode height/width must be positive multiples of 16");
+        "wan_vae: encode height/width must be positive multiples of " +
+        std::to_string(scale));
   }
   if (static_cast<int64_t>(image.size()) != 3 * height * width) {
     return std::unexpected("wan_vae: image size does not match [3,1,H,W]");
   }
-  const int64_t hl = height / 16, wl = width / 16;
+  const int64_t hl = height / scale, wl = width / scale;
   std::vector<float> mu(
       static_cast<size_t>(impl_->net.z_dim) * hl * wl);
   const auto t0 = std::chrono::steady_clock::now();

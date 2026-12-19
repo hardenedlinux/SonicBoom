@@ -46,7 +46,8 @@ namespace av = ::sonicboom::vae::detail;
 
 namespace {
 
-constexpr int64_t kBandElems = 32ll * 1024 * 1024;  // im2col patch cap (halfs)
+constexpr int64_t kBandElems = 8ll * 1024 * 1024;  // im2col patch cap (halfs)
+constexpr int64_t kGemmElems = 4ll * 1024 * 1024;  // GEMM band cap (halfs)
 constexpr int64_t kSmallElems = 16384;
 
 struct DevBuf {
@@ -289,6 +290,11 @@ bool conv_gemm(CudaVaeState* st, std::string* err, const void* x, int64_t T,
   const int64_t out_hw = out_h * out_w;
   const int64_t per_row = out_w * K;
   int64_t band_rows = per_row > 0 ? kBandElems / per_row : out_h;
+  const int64_t gemm_row = out_w * cout;
+  if (gemm_row > 0) {
+    const int64_t gb = kGemmElems / gemm_row;
+    if (gb < band_rows) band_rows = gb;
+  }
   if (band_rows < 1) band_rows = 1;
   if (band_rows > out_h) band_rows = out_h;
   const int64_t max_band_pixels = band_rows * out_w;
@@ -396,6 +402,11 @@ bool conv_up2x(CudaVaeState* st, std::string* err, const void* src, int64_t T,
   const int64_t out_hw = out_h * out_w;
   const int64_t per_row = out_w * K;
   int64_t band_rows = per_row > 0 ? kBandElems / per_row : out_h;
+  const int64_t gemm_row = out_w * cout;
+  if (gemm_row > 0) {
+    const int64_t gb = kGemmElems / gemm_row;
+    if (gb < band_rows) band_rows = gb;
+  }
   if (band_rows < 1) band_rows = 1;
   if (band_rows > out_h) band_rows = out_h;
   const int64_t max_band_pixels = band_rows * out_w;
@@ -501,6 +512,13 @@ bool ring_conv(CudaVaeState* st, std::string* err, const void* x, int64_t T,
                int64_t pad_left, const std::string& wname,
                const std::string& bname, int64_t cout, int64_t cin, void* out,
                int64_t out_h, int64_t out_w) {
+  if (ring_data == nullptr) {
+    if (!conv_gemm(st, err, x, T, H, W, nullptr, 0, 2, kt, kh, kw, 1, 1,
+                   pad_top, pad_left, wname, bname, cout, cin, out, out_h,
+                   out_w))
+      return false;
+    return true;
+  }
   if (*ring_n < 0 || *ring_n > 2) {
     *err = "wan_vae_cuda: invalid ring state";
     return false;
@@ -628,58 +646,81 @@ bool attention_run(CudaVaeState* st, std::string* err,
                  base + ".to_qkv.weight", base + ".to_qkv.bias", 3 * C, C,
                  qkv.p, H, W))
     return false;
-  DevBuf& qf = st->ws_attn_qf;
   DevBuf& kf = st->ws_attn_kf;
   DevBuf& vf = st->ws_attn_vf;
-  DevBuf& scores = st->ws_attn_scores;
-  DevBuf& probs = st->ws_attn_probs;
-  DevBuf& attn = st->ws_attn_attn;
-  if (!qf.alloc(static_cast<size_t>(HW) * C * 4, err)) return false;
   if (!kf.alloc(static_cast<size_t>(HW) * C * 4, err)) return false;
   if (!vf.alloc(static_cast<size_t>(HW) * C * 4, err)) return false;
-  if (!scores.alloc(static_cast<size_t>(HW) * HW * 4, err)) return false;
-  if (!probs.alloc(static_cast<size_t>(HW) * HW * 4, err)) return false;
-  if (!attn.alloc(static_cast<size_t>(HW) * C * 4, err)) return false;
   const size_t slice = static_cast<size_t>(C) * HW * 2;
   char* qkv_bytes = static_cast<char*>(qkv.p);
-  if (!cv::transpose_half_to_f32(qkv_bytes, static_cast<float*>(qf.p), C, HW) ||
-      !cv::transpose_half_to_f32(qkv_bytes + slice,
+  if (!cv::transpose_half_to_f32(qkv_bytes + slice,
                                  static_cast<float*>(kf.p), C, HW) ||
       !cv::transpose_half_to_f32(qkv_bytes + 2 * slice,
                                  static_cast<float*>(vf.p), C, HW)) {
     *err = std::string("wan_vae_cuda: attn transpose: ") + cv::last_error();
     return false;
   }
-  if (!av::aten_vae_bmm_nt(static_cast<float*>(scores.p),
-                           static_cast<float*>(qf.p), static_cast<float*>(kf.p),
-                           1, HW, C, HW)) {
-    *err = "wan_vae_cuda: attention bmm_nt failed";
+  // Keep the Q slice in tmp and release the 3C qkv buffer before the chunked
+  // attention loop. tmp is overwritten in place with the attention result.
+  if (!cv::copy_half(tmp.p, qkv_bytes, static_cast<size_t>(C) * HW)) {
+    *err = std::string("wan_vae_cuda: attn Q copy: ") + cv::last_error();
     return false;
   }
-  st->note_peak();
-  if (!cv::scale_f32(static_cast<float*>(scores.p),
-                     static_cast<size_t>(HW) * HW,
-                     1.0f / std::sqrt(static_cast<float>(C)))) {
-    *err = std::string("wan_vae_cuda: attn scale: ") + cv::last_error();
-    return false;
+  qkv.reset();
+  DevBuf& qf = st->ws_attn_qf;
+  DevBuf& scores = st->ws_attn_scores;
+  DevBuf& probs = st->ws_attn_probs;
+  DevBuf& attn = st->ws_attn_attn;
+  const int64_t bq_cap = 4ll * 1024 * 1024;
+  int64_t BQ = (HW > 0) ? (bq_cap / (HW * 4)) : HW;
+  if (BQ < 1) BQ = 1;
+  if (BQ > HW) BQ = HW;
+  if (!qf.alloc(static_cast<size_t>(BQ) * C * 4, err)) return false;
+  if (!scores.alloc(static_cast<size_t>(BQ) * HW * 4, err)) return false;
+  if (!probs.alloc(static_cast<size_t>(BQ) * HW * 4, err)) return false;
+  if (!attn.alloc(static_cast<size_t>(BQ) * C * 4, err)) return false;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(C));
+  for (int64_t q0 = 0; q0 < HW; q0 += BQ) {
+    const int64_t b = std::min<int64_t>(BQ, HW - q0);
+    if (!cv::extract_q_chunk_f32(tmp.p, static_cast<float*>(qf.p), C, HW, q0,
+                                 b)) {
+      *err = std::string("wan_vae_cuda: attn extract Q: ") + cv::last_error();
+      return false;
+    }
+    if (!av::aten_vae_bmm_nt(static_cast<float*>(scores.p),
+                             static_cast<float*>(qf.p),
+                             static_cast<float*>(kf.p), 1, b, C, HW)) {
+      *err = "wan_vae_cuda: attention bmm_nt failed";
+      return false;
+    }
+    if (!cv::scale_f32(static_cast<float*>(scores.p),
+                       static_cast<size_t>(b) * HW, scale)) {
+      *err = std::string("wan_vae_cuda: attn scale: ") + cv::last_error();
+      return false;
+    }
+    if (!av::aten_vae_softmax(static_cast<float*>(probs.p),
+                              static_cast<float*>(scores.p), b, HW)) {
+      *err = "wan_vae_cuda: attention softmax failed";
+      return false;
+    }
+    if (!av::aten_vae_bmm(static_cast<float*>(attn.p),
+                          static_cast<float*>(probs.p),
+                          static_cast<float*>(vf.p), 1, b, HW, C)) {
+      *err = "wan_vae_cuda: attention bmm failed";
+      return false;
+    }
+    if (!cv::store_attn_chunk_half(static_cast<float*>(attn.p), tmp.p, C, HW,
+                                   q0, b)) {
+      *err = std::string("wan_vae_cuda: attn store: ") + cv::last_error();
+      return false;
+    }
   }
-  if (!av::aten_vae_softmax(static_cast<float*>(probs.p),
-                            static_cast<float*>(scores.p), HW, HW)) {
-    *err = "wan_vae_cuda: attention softmax failed";
-    return false;
-  }
-  if (!av::aten_vae_bmm(static_cast<float*>(attn.p),
-                        static_cast<float*>(probs.p),
-                        static_cast<float*>(vf.p), 1, HW, HW, C)) {
-    *err = "wan_vae_cuda: attention bmm failed";
-    return false;
-  }
-  st->note_peak();
-  if (!cv::transpose_f32_to_half(static_cast<float*>(attn.p), tmp.p, HW, C)) {
-    *err = std::string("wan_vae_cuda: attn transpose back: ") +
-           cv::last_error();
-    return false;
-  }
+  kf.reset();
+  vf.reset();
+  qf.reset();
+  scores.reset();
+  probs.reset();
+  attn.reset();
+  if (!qkv.alloc(static_cast<size_t>(C) * HW * 2, err)) return false;
   if (!conv_gemm(st, err, tmp.p, 1, H, W, nullptr, 0, 0, 1, 1, 1, 1, 1, 0, 0,
                  base + ".proj.weight", base + ".proj.bias", C, C, qkv.p, H,
                  W))
@@ -688,6 +729,8 @@ bool attention_run(CudaVaeState* st, std::string* err,
     *err = std::string("wan_vae_cuda: attn residual: ") + cv::last_error();
     return false;
   }
+  tmp.reset();
+  qkv.reset();
   st->note_peak();
   return true;
 }
@@ -809,17 +852,20 @@ struct StageCacheSpec {
 
 StageCacheSpec make_cache_spec(const vae_layout::Network& net, int64_t mult) {
   StageCacheSpec s;
+  const int64_t in1 = vae_layout::dec_stage_in(net, 1);
+  const int64_t in2 = vae_layout::dec_stage_in(net, 2);
+  const int64_t in3 = vae_layout::dec_stage_in(net, 3);
   for (int64_t j = 0; j < mult; ++j) {
-    s.b1_ch.push_back(j == 0 ? net.dec_dims[1] : net.dec_dims[2]);
+    s.b1_ch.push_back(j == 0 ? in1 : net.dec_dims[2]);
     s.b1_ch.push_back(net.dec_dims[2]);
   }
   s.b1_res_ch = net.dec_dims[2];
   for (int64_t j = 0; j < mult; ++j) {
-    s.b2_ch.push_back(j == 0 ? net.dec_dims[2] : net.dec_dims[3]);
+    s.b2_ch.push_back(j == 0 ? in2 : net.dec_dims[3]);
     s.b2_ch.push_back(net.dec_dims[3]);
   }
   for (int64_t j = 0; j < mult; ++j) {
-    s.b3_ch.push_back(j == 0 ? net.dec_dims[3] : net.dec_dims[4]);
+    s.b3_ch.push_back(j == 0 ? in3 : net.dec_dims[4]);
     s.b3_ch.push_back(net.dec_dims[4]);
   }
   s.b3_ch.push_back(net.dec_dims[4]);  // head conv cache
@@ -1106,7 +1152,8 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
   const int64_t mult = net.num_res_blocks + 1;
   const int64_t HL = h_lat, WL = w_lat;
   const int64_t F = 4 * f_lat - 3;
-  const int64_t Hout = 16 * HL, Wout = 16 * WL;
+  const int64_t patch = net.patch;
+  const int64_t Hout = 8 * patch * HL, Wout = 8 * patch * WL;
   if (out.size() != static_cast<size_t>(3) * F * Hout * Wout) {
     *err = "wan_vae_cuda: output buffer size mismatch";
     return false;
@@ -1116,6 +1163,9 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
     return false;
   }
   const StageCacheSpec spec = make_cache_spec(net, mult);
+  const int64_t res_out0 = vae_layout::dec_resample_out(net, 0);
+  const int64_t res_out1 = vae_layout::dec_resample_out(net, 1);
+  const int64_t res_out2 = vae_layout::dec_resample_out(net, 2);
   int64_t rows = 0, cols = 0;
   const std::vector<TileGeom> geoms =
       build_tiles(st->cfg, net, HL, WL, mult, spec, &rows, &cols, err);
@@ -1134,7 +1184,10 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
     if (!init_host_tile(host_tiles[i], spec, device_rings, err)) return false;
   }
 
-  // Persistent low-resolution (latent-grid) rings.
+  // Persistent low-resolution (latent-grid) rings. A single latent frame
+  // never crosses a temporal chunk boundary, so the causal ring state stays
+  // empty and no ring bytes are allocated.
+  const bool single_chunk = (f_lat == 1);
   LowRing conv1_ring;
   LowRing mid0_rings[2];
   LowRing mid2_rings[2];
@@ -1144,35 +1197,34 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
   const int64_t low_hw = HL * WL;
   const int64_t c_low0 = net.dec_dims[0];
   const int64_t c_low1 = net.dec_dims[1];
-  if (!alloc_ring(conv1_ring, z_dim * low_hw, err)) return false;
-  if (!alloc_ring(mid0_rings[0], c_low0 * low_hw, err)) return false;
-  if (!alloc_ring(mid0_rings[1], c_low0 * low_hw, err)) return false;
-  if (!alloc_ring(mid2_rings[0], c_low0 * low_hw, err)) return false;
-  if (!alloc_ring(mid2_rings[1], c_low0 * low_hw, err)) return false;
-  for (int64_t j = 0; j < mult; ++j) {
-    const int64_t c2 = (j == 0) ? c_low0 : c_low1;
-    const int64_t c6 = c_low1;
-    if (!alloc_ring(blk0_rings[static_cast<size_t>(2 * j)], c2 * low_hw, err))
-      return false;
-    if (!alloc_ring(blk0_rings[static_cast<size_t>(2 * j + 1)],
-                    c6 * low_hw, err))
-      return false;
+  if (!single_chunk) {
+    if (!alloc_ring(conv1_ring, z_dim * low_hw, err)) return false;
+    if (!alloc_ring(mid0_rings[0], c_low0 * low_hw, err)) return false;
+    if (!alloc_ring(mid0_rings[1], c_low0 * low_hw, err)) return false;
+    if (!alloc_ring(mid2_rings[0], c_low0 * low_hw, err)) return false;
+    if (!alloc_ring(mid2_rings[1], c_low0 * low_hw, err)) return false;
+    for (int64_t j = 0; j < mult; ++j) {
+      const int64_t c2 = (j == 0) ? c_low0 : c_low1;
+      const int64_t c6 = c_low1;
+      if (!alloc_ring(blk0_rings[static_cast<size_t>(2 * j)],
+                      c2 * low_hw, err))
+        return false;
+      if (!alloc_ring(blk0_rings[static_cast<size_t>(2 * j + 1)],
+                      c6 * low_hw, err))
+        return false;
+    }
+    if (!alloc_ring(res0_ring, c_low1 * low_hw, err)) return false;
   }
-  if (!alloc_ring(res0_ring, c_low1 * low_hw, err)) return false;
 
   const int64_t max_low_c = std::max(c_low0, c_low1);
-  DevBuf cur, next, block0_in, res_out, x1_s2;
+  DevBuf cur, next, block0_in, x1_s2;
   DevBuf zf_dev, z_in;
   if (!cur.alloc(static_cast<size_t>(max_low_c) * low_hw * 2, err))
     return false;
   if (!next.alloc(static_cast<size_t>(max_low_c) * low_hw * 2, err))
     return false;
-  if (!block0_in.alloc(static_cast<size_t>(c_low0) * low_hw * 2, err))
-    return false;
-  if (!res_out.alloc(static_cast<size_t>(2 * c_low1) * low_hw * 2, err))
-    return false;
-  if (!x1_s2.alloc(static_cast<size_t>(2 * c_low1) * (2 * HL) * (2 * WL) * 2,
-                   err))
+  if (net.skip_add &&
+      !block0_in.alloc(static_cast<size_t>(c_low0) * low_hw * 2, err))
     return false;
   if (!zf_dev.alloc(static_cast<size_t>(z_dim) * low_hw * 2, err))
     return false;
@@ -1207,28 +1259,38 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
                    HL, WL))
       return false;
     // conv1 cached.
-    if (!ring_conv(st, err, z_in.p, 1, HL, WL, conv1_ring.buf.p,
-                   conv1_ring.fe, &conv1_ring.n, 3, 3, 3, 1, 1,
+    if (!ring_conv(st, err, z_in.p, 1, HL, WL,
+                   single_chunk ? nullptr : conv1_ring.buf.p, conv1_ring.fe,
+                   single_chunk ? nullptr : &conv1_ring.n, 3, 3, 3, 1, 1,
                    "decoder.conv1.weight", "decoder.conv1.bias", c_low0, z_dim,
                    cur.p, HL, WL))
       return false;
     // middle.0 -> attention -> middle.2
     if (!residual_block(st, err, "decoder.middle.0", cur.p, 1, HL, WL, c_low0,
-                        c_low0, next.p, true, mid0_rings[0].buf.p,
-                        &mid0_rings[0].n, mid0_rings[1].buf.p,
-                        &mid0_rings[1].n, 0))
+                        c_low0, next.p, true,
+                        single_chunk ? nullptr : mid0_rings[0].buf.p,
+                        single_chunk ? nullptr : &mid0_rings[0].n,
+                        single_chunk ? nullptr : mid0_rings[1].buf.p,
+                        single_chunk ? nullptr : &mid0_rings[1].n, 0))
       return false;
     std::swap(cur, next);
+    // Release the residual scratch before attention peaks; middle.2 re-allocates
+    // it afterwards.
+    st->ws_a.reset();
+    st->ws_b.reset();
     if (!attention_run(st, err, "decoder.middle.1", cur.p, c_low0, HL, WL))
       return false;
     if (!residual_block(st, err, "decoder.middle.2", cur.p, 1, HL, WL, c_low0,
-                        c_low0, next.p, true, mid2_rings[0].buf.p,
-                        &mid2_rings[0].n, mid2_rings[1].buf.p,
-                        &mid2_rings[1].n, 0))
+                        c_low0, next.p, true,
+                        single_chunk ? nullptr : mid2_rings[0].buf.p,
+                        single_chunk ? nullptr : &mid2_rings[0].n,
+                        single_chunk ? nullptr : mid2_rings[1].buf.p,
+                        single_chunk ? nullptr : &mid2_rings[1].n, 0))
       return false;
     std::swap(cur, next);
     // Save block0 shortcut source (middle.2 output, c_low0 channels).
-    if (!cv::copy_half(block0_in.p, cur.p,
+    if (net.skip_add &&
+        !cv::copy_half(block0_in.p, cur.p,
                        static_cast<size_t>(c_low0) * low_hw)) {
       *err = std::string("wan_vae_cuda: block0 shortcut copy: ") +
              cv::last_error();
@@ -1240,11 +1302,17 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
       const int64_t rout = c_low1;
       const std::string rb = "decoder.upsamples.0.upsamples." +
                              std::to_string(j);
-      if (!residual_block(st, err, rb, cur.p, 1, HL, WL, rin, rout, next.p,
-                          true, blk0_rings[static_cast<size_t>(2 * j)].buf.p,
-                          &blk0_rings[static_cast<size_t>(2 * j)].n,
-                          blk0_rings[static_cast<size_t>(2 * j + 1)].buf.p,
-                          &blk0_rings[static_cast<size_t>(2 * j + 1)].n, 0))
+      if (!residual_block(
+              st, err, rb, cur.p, 1, HL, WL, rin, rout, next.p, true,
+              single_chunk ? nullptr
+                           : blk0_rings[static_cast<size_t>(2 * j)].buf.p,
+              single_chunk ? nullptr
+                           : &blk0_rings[static_cast<size_t>(2 * j)].n,
+              single_chunk ? nullptr
+                           : blk0_rings[static_cast<size_t>(2 * j + 1)].buf.p,
+              single_chunk ? nullptr
+                           : &blk0_rings[static_cast<size_t>(2 * j + 1)].n,
+              0))
         return false;
       std::swap(cur, next);
     }
@@ -1253,17 +1321,23 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
         "decoder.upsamples.0.upsamples." + std::to_string(mult);
     int64_t T0 = 0;
     bool skipped = false;
-    if (!upsample3d(st, err, base0, cur.p, 1, HL, WL, c_low1, res0_ring.buf.p,
+    if (!upsample3d(st, err, base0, cur.p, 1, HL, WL, c_low1,
+                    single_chunk ? nullptr : res0_ring.buf.p,
                     res0_ring.buf.bytes, res0_ring.fe, &res0_ring.n,
                     &res0_state, st->ws_tr_out, &T0, &skipped))
       return false;
     const void* spatial_src = skipped ? cur.p : st->ws_tr_out.p;
+    if (!x1_s2.alloc(static_cast<size_t>(T0) * res_out0 * (2 * HL) *
+                         (2 * WL) * 2,
+                     err))
+      return false;
     if (!conv_up2x(st, err, spatial_src, T0, c_low1, HL, WL, 0, 0, HL, WL,
                    base0 + ".resample.1.weight", base0 + ".resample.1.bias",
-                   c_low1, x1_s2.p, 2 * HL, 2 * WL, 0, 0))
+                   res_out0, x1_s2.p, 2 * HL, 2 * WL, 0, 0))
       return false;
-    if (!cv::dupup3d_add(x1_s2.p, block0_in.p, 1, c_low0, HL, WL, 0, 0,
-                         c_low1, T0, 2 * HL, 2 * WL, 0, 0, 2, 2,
+    if (net.skip_add &&
+        !cv::dupup3d_add(x1_s2.p, block0_in.p, 1, c_low0, HL, WL, 0, 0,
+                         res_out0, T0, 2 * HL, 2 * WL, 0, 0, 2, 2,
                          first_chunk ? 1 : 0)) {
       *err = std::string("wan_vae_cuda: block0 dupup: ") + cv::last_error();
       return false;
@@ -1284,16 +1358,17 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
           return false;
         DevBuf& crop_in = st->ws_crop;
         if (!crop_in.alloc(
-                static_cast<size_t>(T0) * c_low1 * g.rs2.area() * 2, err))
+                static_cast<size_t>(T0) * res_out0 * g.rs2.area() * 2, err))
           return false;
-        if (!cv::crop_half(x1_s2.p, crop_in.p, T0, c_low1, 2 * HL, 2 * WL,
+        if (!cv::crop_half(x1_s2.p, crop_in.p, T0, res_out0, 2 * HL, 2 * WL,
                            g.rs2.r0, g.rs2.c0, g.rs2.h(), g.rs2.w())) {
           *err = std::string("wan_vae_cuda: block1 crop: ") + cv::last_error();
           return false;
         }
         DevBuf& pingA = st->ws_ping_a;
         DevBuf& pingB = st->ws_ping_b;
-        const int64_t b1_max_c = std::max(net.dec_dims[1], net.dec_dims[2]);
+        const int64_t b1_in_c = vae_layout::dec_stage_in(net, 1);
+        const int64_t b1_max_c = std::max(b1_in_c, net.dec_dims[2]);
         const size_t b1_bytes =
             static_cast<size_t>(T0) * b1_max_c * g.rs2.area() * 2;
         if (!pingA.alloc(b1_bytes, err)) return false;
@@ -1301,7 +1376,7 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
         const void* src = crop_in.p;
         int out_idx = 0;
         for (int64_t j = 0; j < mult; ++j) {
-          const int64_t rin = (j == 0) ? net.dec_dims[1] : net.dec_dims[2];
+          const int64_t rin = (j == 0) ? b1_in_c : net.dec_dims[2];
           const int64_t rout = net.dec_dims[2];
           const std::string rb = "decoder.upsamples.1.upsamples." +
                                  std::to_string(j);
@@ -1388,17 +1463,17 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
         }
         const void* sp_src = b1_skipped ? ns2_buf.p : st->ws_tr_out.p;
         if (!b2_in.alloc(
-                static_cast<size_t>(T1) * net.dec_dims[2] * g.r4.area() * 2,
-                err))
+                static_cast<size_t>(T1) * res_out1 * g.r4.area() * 2, err))
           return false;
         if (!conv_up2x(st, err, sp_src, T1, net.dec_dims[2], g.ns2.h(),
                        g.ns2.w(), g.ns2.r0, g.ns2.c0, 2 * HL, 2 * WL,
                        base1 + ".resample.1.weight",
-                       base1 + ".resample.1.bias", net.dec_dims[2], b2_in.p,
+                       base1 + ".resample.1.bias", res_out1, b2_in.p,
                        g.r4.h(), g.r4.w(), g.r4.r0, g.r4.c0))
           return false;
-        if (!cv::dupup3d_add(b2_in.p, x1_s2.p, T0, c_low1, 2 * HL, 2 * WL, 0,
-                             0, net.dec_dims[2], T1, g.r4.h(), g.r4.w(),
+        if (net.skip_add &&
+            !cv::dupup3d_add(b2_in.p, x1_s2.p, T0, res_out0, 2 * HL, 2 * WL,
+                             0, 0, res_out1, T1, g.r4.h(), g.r4.w(),
                              g.r4.r0, g.r4.c0, 2, 2, first_chunk ? 1 : 0)) {
           *err = std::string("wan_vae_cuda: block1 dupup: ") +
                  cv::last_error();
@@ -1416,7 +1491,8 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
           return false;
         DevBuf& pingA = st->ws_ping_a;
         DevBuf& pingB = st->ws_ping_b;
-        const int64_t b2_max_c = std::max(net.dec_dims[2], net.dec_dims[3]);
+        const int64_t b2_in_c = vae_layout::dec_stage_in(net, 2);
+        const int64_t b2_max_c = std::max(b2_in_c, net.dec_dims[3]);
         const size_t b2_bytes =
             static_cast<size_t>(T1_all) * b2_max_c * g.r4.area() * 2;
         if (!pingA.alloc(b2_bytes, err)) return false;
@@ -1424,7 +1500,7 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
         const void* src = b2_in.p;
         int out_idx = 0;
         for (int64_t j = 0; j < mult; ++j) {
-          const int64_t rin = (j == 0) ? net.dec_dims[2] : net.dec_dims[3];
+          const int64_t rin = (j == 0) ? b2_in_c : net.dec_dims[3];
           const int64_t rout = net.dec_dims[3];
           const std::string rb = "decoder.upsamples.2.upsamples." +
                                  std::to_string(j);
@@ -1448,19 +1524,19 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
         const std::string base2 =
             "decoder.upsamples.2.upsamples." + std::to_string(mult);
         if (!b3_in.alloc(
-                static_cast<size_t>(T1_all) * net.dec_dims[3] * g.r8.area() *
-                    2,
+                static_cast<size_t>(T1_all) * res_out2 * g.r8.area() * 2,
                 err))
           return false;
         if (!conv_up2x(st, err, src, T1_all, net.dec_dims[3], g.r4.h(),
                        g.r4.w(), g.r4.r0, g.r4.c0, 4 * HL, 4 * WL,
                        base2 + ".resample.1.weight",
-                       base2 + ".resample.1.bias", net.dec_dims[3], b3_in.p,
+                       base2 + ".resample.1.bias", res_out2, b3_in.p,
                        g.r8.h(), g.r8.w(), g.r8.r0, g.r8.c0))
           return false;
-        if (!cv::dupup3d_add(b3_in.p, b2_in.p, T1_all, net.dec_dims[2],
+        if (net.skip_add &&
+            !cv::dupup3d_add(b3_in.p, b2_in.p, T1_all, res_out1,
                              g.r4.h(), g.r4.w(), g.r4.r0, g.r4.c0,
-                             net.dec_dims[3], T1_all, g.r8.h(), g.r8.w(),
+                             res_out2, T1_all, g.r8.h(), g.r8.w(),
                              g.r8.r0, g.r8.c0, 1, 2, 0)) {
           *err = std::string("wan_vae_cuda: block2 dupup: ") +
                  cv::last_error();
@@ -1477,7 +1553,8 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
           return false;
         DevBuf& pingA = st->ws_ping_a;
         DevBuf& pingB = st->ws_ping_b;
-        const int64_t b3_max_c = std::max(net.dec_dims[3], net.dec_dims[4]);
+        const int64_t b3_in_c = vae_layout::dec_stage_in(net, 3);
+        const int64_t b3_max_c = std::max(b3_in_c, net.dec_dims[4]);
         const size_t b3_bytes =
             static_cast<size_t>(T1_all) * b3_max_c * g.r8.area() * 2;
         if (!pingA.alloc(b3_bytes, err)) return false;
@@ -1485,7 +1562,7 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
         const void* src = b3_in.p;
         int out_idx = 0;
         for (int64_t j = 0; j < mult; ++j) {
-          const int64_t rin = (j == 0) ? net.dec_dims[3] : net.dec_dims[4];
+          const int64_t rin = (j == 0) ? b3_in_c : net.dec_dims[4];
           const int64_t rout = net.dec_dims[4];
           const std::string rb = "decoder.upsamples.3.upsamples." +
                                  std::to_string(j);
@@ -1548,28 +1625,51 @@ bool decode_impl(CudaVaeState* st, std::span<const float> latent,
           const float* hf =
               head_host.data() +
               static_cast<size_t>(tc) * net.dec_out_ch * g.r8.area();
-          for (int64_t c = 0; c < 3; ++c) {
-            for (int64_t q = 0; q < 2; ++q) {
-              for (int64_t r = 0; r < 2; ++r) {
-                const int64_t ch = 4 * c + 2 * r + q;
-                const float* sch = hf + static_cast<size_t>(ch) * g.r8.area();
-                float* dst_ch =
-                    out.data() + static_cast<size_t>(c) * F * Hout * Wout;
-                for (int64_t ll = 0; ll < ih; ++ll) {
-                  const int64_t hh = 8 * g.gr0 + ll;
-                  const int64_t row = 2 * hh + q;
-                  const float* srow =
-                      sch + static_cast<size_t>(lr0 + ll) * W8;
-                  float* drow =
-                      dst_ch + (static_cast<size_t>(fo) * Hout + row) * Wout;
-                  for (int64_t lc = 0; lc < iw; ++lc) {
-                    const int64_t ww = 8 * g.gc0 + lc;
-                    const int64_t col = 2 * ww + r;
-                    float v = srow[lc0 + lc];
-                    if (v > 1.f) v = 1.f;
-                    if (v < -1.f) v = -1.f;
-                    drow[col] = v;
+          if (patch == 2) {
+            for (int64_t c = 0; c < 3; ++c) {
+              for (int64_t q = 0; q < 2; ++q) {
+                for (int64_t r = 0; r < 2; ++r) {
+                  const int64_t ch = 4 * c + 2 * r + q;
+                  const float* sch =
+                      hf + static_cast<size_t>(ch) * g.r8.area();
+                  float* dst_ch =
+                      out.data() + static_cast<size_t>(c) * F * Hout * Wout;
+                  for (int64_t ll = 0; ll < ih; ++ll) {
+                    const int64_t hh = 8 * g.gr0 + ll;
+                    const int64_t row = 2 * hh + q;
+                    const float* srow =
+                        sch + static_cast<size_t>(lr0 + ll) * W8;
+                    float* drow =
+                        dst_ch + (static_cast<size_t>(fo) * Hout + row) * Wout;
+                    for (int64_t lc = 0; lc < iw; ++lc) {
+                      const int64_t ww = 8 * g.gc0 + lc;
+                      const int64_t col = 2 * ww + r;
+                      float v = srow[lc0 + lc];
+                      if (v > 1.f) v = 1.f;
+                      if (v < -1.f) v = -1.f;
+                      drow[col] = v;
+                    }
                   }
+                }
+              }
+            }
+          } else {
+            for (int64_t c = 0; c < 3; ++c) {
+              const float* sch = hf + static_cast<size_t>(c) * g.r8.area();
+              float* dst_ch =
+                  out.data() + static_cast<size_t>(c) * F * Hout * Wout;
+              for (int64_t ll = 0; ll < ih; ++ll) {
+                const int64_t row = 8 * g.gr0 + ll;
+                const float* srow =
+                    sch + static_cast<size_t>(lr0 + ll) * W8;
+                float* drow =
+                    dst_ch + (static_cast<size_t>(fo) * Hout + row) * Wout;
+                for (int64_t lc = 0; lc < iw; ++lc) {
+                  const int64_t col = 8 * g.gc0 + lc;
+                  float v = srow[lc0 + lc];
+                  if (v > 1.f) v = 1.f;
+                  if (v < -1.f) v = -1.f;
+                  drow[col] = v;
                 }
               }
             }
@@ -1600,36 +1700,47 @@ bool encode_impl(CudaVaeState* st, std::span<const float> image,
     return false;
   }
   const int64_t z_dim = net.z_dim;
-  const int64_t h2 = height / 2, w2 = width / 2;
-  if (mu.size() != static_cast<size_t>(z_dim) * (height / 16) * (width / 16)) {
+  const int64_t patch = net.patch;
+  const int64_t h2 = height / patch, w2 = width / patch;
+  if (mu.size() != static_cast<size_t>(z_dim) * (height / (8 * patch)) *
+                       (width / (8 * patch))) {
     *err = "wan_vae_cuda: encode mu size mismatch";
     return false;
   }
   av::aten_vae_release_cached_memory();
   st->peak_device = cv::device_used_bytes();
 
-  // Patchify the image on the host.
-  const size_t patch_n = static_cast<size_t>(12) * h2 * w2;
-  std::vector<float> patch_f32(patch_n);
-  for (int64_t c = 0; c < 3; ++c) {
-    for (int64_t q = 0; q < 2; ++q) {
-      for (int64_t r = 0; r < 2; ++r) {
-        const int64_t ch = 4 * c + 2 * r + q;
-        float* dst = patch_f32.data() + static_cast<size_t>(ch) * h2 * w2;
-        for (int64_t h = 0; h < h2; ++h) {
-          for (int64_t w = 0; w < w2; ++w) {
-            dst[h * w2 + w] =
-                image[(c * height + (2 * h + q)) * width + (2 * w + r)];
+  DevBuf x_in;
+  if (patch == 2) {
+    // Patchify the image on the host.
+    const size_t patch_n = static_cast<size_t>(12) * h2 * w2;
+    std::vector<float> patch_f32(patch_n);
+    for (int64_t c = 0; c < 3; ++c) {
+      for (int64_t q = 0; q < 2; ++q) {
+        for (int64_t r = 0; r < 2; ++r) {
+          const int64_t ch = 4 * c + 2 * r + q;
+          float* dst = patch_f32.data() + static_cast<size_t>(ch) * h2 * w2;
+          for (int64_t h = 0; h < h2; ++h) {
+            for (int64_t w = 0; w < w2; ++w) {
+              dst[h * w2 + w] =
+                  image[(c * height + (2 * h + q)) * width + (2 * w + r)];
+            }
           }
         }
       }
     }
-  }
-  DevBuf x_in;
-  if (!x_in.alloc(patch_n * 2, err)) return false;
-  if (!cv::upload_from_f32(x_in.p, patch_f32.data(), patch_n)) {
-    *err = std::string("wan_vae_cuda: patch upload: ") + cv::last_error();
-    return false;
+    if (!x_in.alloc(patch_n * 2, err)) return false;
+    if (!cv::upload_from_f32(x_in.p, patch_f32.data(), patch_n)) {
+      *err = std::string("wan_vae_cuda: patch upload: ") + cv::last_error();
+      return false;
+    }
+  } else {
+    const size_t patch_n = static_cast<size_t>(3) * h2 * w2;
+    if (!x_in.alloc(patch_n * 2, err)) return false;
+    if (!cv::upload_from_f32(x_in.p, image.data(), patch_n)) {
+      *err = std::string("wan_vae_cuda: image upload: ") + cv::last_error();
+      return false;
+    }
   }
   // Buffer capacities.
   int64_t max_elems = net.enc_dims[0] * h2 * w2;
@@ -1650,22 +1761,25 @@ bool encode_impl(CudaVaeState* st, std::span<const float> image,
   DevBuf cur, next, x_copy, avg;
   if (!cur.alloc(static_cast<size_t>(max_elems) * 2, err)) return false;
   if (!next.alloc(static_cast<size_t>(max_elems) * 2, err)) return false;
-  if (!x_copy.alloc(static_cast<size_t>(max_elems) * 2, err)) return false;
-  if (!avg.alloc(static_cast<size_t>(max_elems) * 2, err)) return false;
+  if (net.skip_add) {
+    if (!x_copy.alloc(static_cast<size_t>(max_elems) * 2, err)) return false;
+    if (!avg.alloc(static_cast<size_t>(max_elems) * 2, err)) return false;
+  }
   st->note_peak();
 
   int64_t H = h2, W = w2;
   // encoder.conv1 (causal 3x3x3, prefix 2).
   if (!conv_gemm(st, err, x_in.p, 1, H, W, nullptr, 0, 2, 3, 3, 3, 1, 1, 1, 1,
                  "encoder.conv1.weight", "encoder.conv1.bias", net.enc_dims[0],
-                 12, cur.p, H, W))
+                 net.enc_ch_in, cur.p, H, W))
     return false;
   x_in.reset();
   for (int64_t i = 0; i < net.nb; ++i) {
     const int64_t in = net.enc_dims[i], out = net.enc_dims[i + 1];
     const bool down_flag = (i != net.nb - 1);
     // Save pre-stage activation for the avgdown shortcut.
-    if (!cv::copy_half(x_copy.p, cur.p,
+    if (net.skip_add &&
+        !cv::copy_half(x_copy.p, cur.p,
                        static_cast<size_t>(in) * H * W)) {
       *err = std::string("wan_vae_cuda: enc shortcut copy: ") +
              cv::last_error();
@@ -1693,16 +1807,18 @@ bool encode_impl(CudaVaeState* st, std::span<const float> image,
       H = nh;
       W = nw;
     }
-    const int64_t ft = net.t_down[i] ? 2 : 1;
-    const int64_t fs = down_flag ? 2 : 1;
-    const int64_t xc_h = H * fs, xc_w = W * fs;  // pre-downsample shape
-    if (!cv::avgdown3d(x_copy.p, avg.p, in, out, 1, xc_h, xc_w, ft, fs)) {
-      *err = std::string("wan_vae_cuda: avgdown3d: ") + cv::last_error();
-      return false;
-    }
-    if (!cv::add_inplace(cur.p, avg.p, static_cast<size_t>(out) * H * W)) {
-      *err = std::string("wan_vae_cuda: enc avg add: ") + cv::last_error();
-      return false;
+    if (net.skip_add) {
+      const int64_t ft = net.t_down[i] ? 2 : 1;
+      const int64_t fs = down_flag ? 2 : 1;
+      const int64_t xc_h = H * fs, xc_w = W * fs;  // pre-downsample shape
+      if (!cv::avgdown3d(x_copy.p, avg.p, in, out, 1, xc_h, xc_w, ft, fs)) {
+        *err = std::string("wan_vae_cuda: avgdown3d: ") + cv::last_error();
+        return false;
+      }
+      if (!cv::add_inplace(cur.p, avg.p, static_cast<size_t>(out) * H * W)) {
+        *err = std::string("wan_vae_cuda: enc avg add: ") + cv::last_error();
+        return false;
+      }
     }
   }
   x_copy.reset();
@@ -1775,6 +1891,10 @@ CudaVaeState* cuda_vae_create(const WanVaeConfig& cfg,
   st->stdv = stdv;
   if (net.nb != 4) {
     *error = "wan_vae_cuda: unsupported network depth";
+    return nullptr;
+  }
+  if (net.patch != 1 && net.patch != 2) {
+    *error = "wan_vae_cuda: unsupported patch size";
     return nullptr;
   }
   if (static_cast<int64_t>(mean.size()) != net.z_dim ||

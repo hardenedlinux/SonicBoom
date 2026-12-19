@@ -533,10 +533,16 @@ struct WanPipeline::Impl {
 #endif
   }
 
+  int64_t spatial_scale() const noexcept {
+    if (vae) return vae->spatial_scale();
+    return 8 * (vae_cfg.patch == 1 ? 1 : 2);
+  }
+
   static uint64_t vae_workspace_estimate(int64_t h_lat, int64_t w_lat,
-                                         int64_t peak_seen) {
-    const uint64_t hout = static_cast<uint64_t>(h_lat) * 16ull;
-    const uint64_t wout = static_cast<uint64_t>(w_lat) * 16ull;
+                                         int64_t scale, int64_t peak_seen) {
+    const uint64_t s = static_cast<uint64_t>(scale);
+    const uint64_t hout = static_cast<uint64_t>(h_lat) * s;
+    const uint64_t wout = static_cast<uint64_t>(w_lat) * s;
     // Calibrated on the real 3D VAE: ~880 MiB base working set plus ~800 B per
     // output pixel; grows to the measured peak + 64 MiB headroom once observed.
     uint64_t est =
@@ -682,7 +688,8 @@ struct WanPipeline::Impl {
 
   std::expected<void, std::string> acquire_vae(
       const char* op, int64_t h_lat, int64_t w_lat) {
-    const uint64_t ws = vae_workspace_estimate(h_lat, w_lat, vae_peak_seen);
+    const uint64_t ws =
+        vae_workspace_estimate(h_lat, w_lat, spatial_scale(), vae_peak_seen);
 #if defined(SONICBOOM_USE_CUDA)
     if (dit_cuda && stages.is_resident(planner::StageId::Dit)) {
       // Free the DiT's transient CLO arena before measuring free device
@@ -909,6 +916,10 @@ const WanVaeConfig& WanPipeline::vae_config() const noexcept {
   return impl_->vae_cfg;
 }
 
+int64_t WanPipeline::spatial_scale() const noexcept {
+  return impl_->spatial_scale();
+}
+
 bool WanPipeline::has_text() const noexcept {
   return impl_->text != nullptr && impl_->tokenizer != nullptr;
 }
@@ -957,7 +968,12 @@ std::expected<std::unique_ptr<WanPipeline>, std::string> WanPipeline::load(
     impl->text = std::move(*te);
   }
   vae_config.use_cuda = use_cuda;
-  auto vae = WanVae::load(root / "Wan2.2_VAE.pth", vae_config);
+  std::filesystem::path vae_path = root / "Wan2.2_VAE.pth";
+  if (!std::filesystem::exists(vae_path)) {
+    const std::filesystem::path legacy = root / "Wan2.1_VAE.pth";
+    if (std::filesystem::exists(legacy)) vae_path = legacy;
+  }
+  auto vae = WanVae::load(vae_path, vae_config);
   if (!vae) return std::unexpected("wan vae: " + vae.error());
   impl->vae = std::move(*vae);
   impl->vae_cfg = impl->vae->config();
@@ -1005,14 +1021,16 @@ std::expected<WanLatent, std::string> WanPipeline::encode_image(
   if (!impl_->vae) return std::unexpected("wan: vae is not loaded");
   if (image.channels != 3)
     return std::unexpected("wan encode_image: expected 3 channels");
+  const int64_t scale = impl_->spatial_scale();
   if (image.height <= 0 || image.width <= 0 ||
-      image.height % 16 != 0 || image.width % 16 != 0 ||
+      image.height % scale != 0 || image.width % scale != 0 ||
       static_cast<int64_t>(image.values.size()) !=
           image.channels * image.height * image.width)
     return std::unexpected(
-        "wan encode_image: height/width must be positive multiples of 16");
-  const int64_t h_lat = image.height / 16;
-  const int64_t w_lat = image.width / 16;
+        "wan encode_image: height/width must be positive multiples of " +
+        std::to_string(scale));
+  const int64_t h_lat = image.height / scale;
+  const int64_t w_lat = image.width / scale;
   if (auto r = impl_->acquire_vae("encode", h_lat, w_lat); !r)
     return std::unexpected(r.error());
   NvtxRange range("wan.vae_encode");
@@ -1162,8 +1180,9 @@ std::expected<WanVideo, std::string> WanPipeline::decode(
   WanVideo video;
   video.channels = 3;
   video.frames = 4 * latent.frames - 3;
-  video.height = 16 * latent.height;
-  video.width = 16 * latent.width;
+  const int64_t scale = impl_->spatial_scale();
+  video.height = scale * latent.height;
+  video.width = scale * latent.width;
   if (static_cast<int64_t>(out->size()) !=
       video.channels * video.frames * video.height * video.width)
     return std::unexpected("vae decode: unexpected output size");
@@ -1177,17 +1196,22 @@ std::expected<WanVideo, std::string> WanPipeline::t2v(
     std::vector<WanLatent>* trace) const {
   if (cfg.frame_num < 1 || (cfg.frame_num - 1) % 4 != 0)
     return std::unexpected("wan t2v: frame_num must be 1 mod 4");
-  if (cfg.height <= 0 || cfg.height % 32 != 0 || cfg.width <= 0 ||
-      cfg.width % 32 != 0)
-    return std::unexpected("wan t2v: height/width must be multiples of 32");
+  const WanDitConfig& dc = impl_->dit_config();
+  const int64_t scale = impl_->spatial_scale();
+  const int64_t token_h = dc.patch_h * scale;
+  const int64_t token_w = dc.patch_w * scale;
+  if (cfg.height <= 0 || cfg.height % token_h != 0 || cfg.width <= 0 ||
+      cfg.width % token_w != 0)
+    return std::unexpected(
+        "wan t2v: height/width must be multiples of " +
+        std::to_string(token_h) + "x" + std::to_string(token_w));
   if (!has_text()) return std::unexpected("wan t2v: text encoder is not loaded");
   WanSampleStats local{};
   WanSampleStats* st = stats ? stats : &local;
   st->text_seconds = 0.0;
-  const WanDitConfig& dc = impl_->dit_config();
   const int64_t f_lat = (cfg.frame_num - 1) / 4 + 1;
-  const int64_t h_lat = cfg.height / 16;
-  const int64_t w_lat = cfg.width / 16;
+  const int64_t h_lat = cfg.height / scale;
+  const int64_t w_lat = cfg.width / scale;
   if (dc.in_dim != impl_->vae_cfg.z_dim)
     return std::unexpected("wan t2v: DiT in_dim != VAE z_dim");
   const std::string neg = cfg.negative_prompt.empty()
@@ -1228,17 +1252,18 @@ std::expected<WanVideo, std::string> WanPipeline::i2v(
   WanSampleStats* st = stats ? stats : &local;
   st->text_seconds = 0.0;
   const WanDitConfig& dc = impl_->dit_config();
-  const int64_t dh = dc.patch_h * 16;
-  const int64_t dw = dc.patch_w * 16;
+  const int64_t scale = impl_->spatial_scale();
+  const int64_t dh = dc.patch_h * scale;
+  const int64_t dw = dc.patch_w * scale;
   const auto [ow, oh] = wan_best_output_size(image.width, image.height, dw, dh,
                                              cfg.max_area);
-  if (ow <= 0 || oh <= 0 || ow % 32 != 0 || oh % 32 != 0)
+  if (ow <= 0 || oh <= 0 || ow % dw != 0 || oh % dh != 0)
     return std::unexpected("wan i2v: invalid output geometry");
   auto prepared = wan_prepare_i2v_image(image, ow, oh);
   if (!prepared) return std::unexpected("wan i2v image: " + prepared.error());
   const int64_t f_lat = (cfg.frame_num - 1) / 4 + 1;
-  const int64_t h_lat = oh / 16;
-  const int64_t w_lat = ow / 16;
+  const int64_t h_lat = oh / scale;
+  const int64_t w_lat = ow / scale;
   if (dc.in_dim != impl_->vae_cfg.z_dim)
     return std::unexpected("wan i2v: DiT in_dim != VAE z_dim");
   const std::string neg = cfg.negative_prompt.empty()

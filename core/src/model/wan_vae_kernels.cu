@@ -180,6 +180,45 @@ __global__ void k_transpose_h2f(const __half* src, float* dst, int64_t C,
   if (hh < HW && cc < C) dst[hh * C + cc] = tile[tx][ty];
 }
 
+// Channel-major [C][HW] half rows [q0, q0+b) -> row-major [b][C] f32 chunk.
+__global__ void k_extract_q_chunk(const __half* src, float* dst, int64_t C,
+                                  int64_t HW, int64_t q0, int64_t b) {
+  __shared__ float tile[32][33];
+  int64_t r0 = static_cast<int64_t>(blockIdx.x) * 32;
+  int64_t c0 = static_cast<int64_t>(blockIdx.y) * 32;
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  int64_t c = c0 + ty;
+  int64_t r = r0 + tx;
+  float v = 0.f;
+  if (c < C && r < b) v = f_from_half(src[c * HW + q0 + r]);
+  tile[ty][tx] = v;
+  __syncthreads();
+  int64_t rr = r0 + ty;
+  int64_t cc = c0 + tx;
+  if (rr < b && cc < C) dst[rr * C + cc] = tile[tx][ty];
+}
+
+// Row-major [b][C] f32 chunk -> channel-major [C][HW] half columns
+// [q0, q0+b), tiled transpose.
+__global__ void k_store_attn_chunk(const float* src, __half* dst, int64_t C,
+                                   int64_t HW, int64_t q0, int64_t b) {
+  __shared__ float tile[32][33];
+  int64_t r0 = static_cast<int64_t>(blockIdx.y) * 32;
+  int64_t c0 = static_cast<int64_t>(blockIdx.x) * 32;
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  int64_t r = r0 + ty;
+  int64_t c = c0 + tx;
+  float v = 0.f;
+  if (r < b && c < C) v = src[r * C + c];
+  tile[ty][tx] = v;
+  __syncthreads();
+  int64_t cc = c0 + ty;
+  int64_t rr = r0 + tx;
+  if (cc < C && rr < b) dst[cc * HW + q0 + rr] = h_from_float(tile[tx][ty]);
+}
+
 // [HW][C] f32 -> [C][HW] half, tiled transpose.
 __global__ void k_transpose_f2h(const float* src, __half* dst, int64_t HW,
                                 int64_t C) {
@@ -702,6 +741,24 @@ bool transpose_f32_to_half(const float* src_f32, void* dst_half, int64_t HW,
   k_transpose_f2h<<<grid, dim3(32, 32)>>>(src_f32,
                                           static_cast<__half*>(dst_half), HW, C);
   return check(cudaGetLastError(), "k_transpose_f2h");
+}
+
+bool extract_q_chunk_f32(const void* qkv_slice, float* dst_f32, int64_t C,
+                         int64_t HW, int64_t q0, int64_t b) {
+  dim3 grid(static_cast<unsigned>((b + 31) / 32),
+            static_cast<unsigned>((C + 31) / 32));
+  k_extract_q_chunk<<<grid, dim3(32, 32)>>>(
+      static_cast<const __half*>(qkv_slice), dst_f32, C, HW, q0, b);
+  return check(cudaGetLastError(), "k_extract_q_chunk");
+}
+
+bool store_attn_chunk_half(const float* src_f32, void* dst_half, int64_t C,
+                           int64_t HW, int64_t q0, int64_t b) {
+  dim3 grid(static_cast<unsigned>((C + 31) / 32),
+            static_cast<unsigned>((b + 31) / 32));
+  k_store_attn_chunk<<<grid, dim3(32, 32)>>>(
+      src_f32, static_cast<__half*>(dst_half), C, HW, q0, b);
+  return check(cudaGetLastError(), "k_store_attn_chunk");
 }
 
 struct LtAlgoEntry {

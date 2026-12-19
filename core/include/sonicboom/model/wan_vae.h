@@ -16,13 +16,15 @@
 
 #pragma once
 
-// Wan2.2-TI2V-5B causal 3D VAE (Wan2_2_VAE / WanVAE_ from the Apache-2.0
-// Wan2.2 reference). The decoder is chunked temporally (one latent frame per
-// chunk, causal feature caches across chunks) and tiled spatially at the two
-// highest resolution stages on CUDA so that 480p/720p decode stays under 2 GiB
-// of device memory. The CPU path is a direct f32 transcription of the
-// reference (untiled, exact chunk/cache semantics) and serves as the numeric
-// reference for the fp16 CUDA path.
+// Causal 3D VAE for the Wan2.2 model family: the Wan2.2-TI2V-5B 48-channel
+// VAE (patch 2, 16x spatial scale) and the Wan2.1 16-channel VAE used by
+// Wan2.2-T2V-A14B (patch 1, 8x spatial scale). The variant is auto-detected
+// from the weight shapes. The decoder is chunked temporally (one latent frame
+// per chunk, causal feature caches across chunks) and tiled spatially on CUDA
+// so that 480p/720p decode stays within a small device workspace. The CPU
+// path is a direct f32 transcription of the references (untiled, exact
+// chunk/cache semantics) and serves as the numeric reference for the fp16
+// CUDA path.
 //
 // Latent convention: decode() takes the DiT-space (normalized) latent and
 // applies z*std + mean internally; encode() returns the normalized mu,
@@ -45,6 +47,10 @@ struct WanVaeConfig {
   int64_t dim = 160;   // encoder base channels (c_dim)
   int64_t dec_dim = 256;
   int64_t z_dim = 48;
+  // RGB patch size: 2 (Wan2.2 5B, 12-channel patchify) or 1 (Wan2.1
+  // 16-channel, direct 3-channel input). 0 = auto-detect from weights
+  // (z_dim fallback: 16 -> 1, otherwise 2).
+  int64_t patch = 0;
   std::vector<int64_t> dim_mult{1, 2, 4, 4};
   int64_t num_res_blocks = 2;
   // Encoder temporal downsample flags, one per encoder stage (the trailing
@@ -59,7 +65,8 @@ struct WanVaeConfig {
   int64_t tile_cols = 0;
   int64_t tile_cache_budget_bytes = 512ll * 1024 * 1024;
   // Latent normalization. Empty: the Wan2.2 48-channel constants when
-  // z_dim == 48, otherwise mean 0 / std 1 (synthetic tests).
+  // z_dim == 48, the Wan2.1 16-channel constants when z_dim == 16,
+  // otherwise mean 0 / std 1 (synthetic tests).
   std::vector<float> latent_mean;
   std::vector<float> latent_std;
 };
@@ -94,6 +101,8 @@ class WanVae {
   ~WanVae();
 
   const WanVaeConfig& config() const noexcept;
+  // Output pixels per latent cell: 8 (patch 1, Wan2.1) or 16 (patch 2).
+  int64_t spatial_scale() const noexcept;
   bool uses_cuda() const noexcept;
   // Total f32 parameter bytes (host representation).
   int64_t weight_bytes() const noexcept;
@@ -108,14 +117,15 @@ class WanVae {
   std::expected<void, std::string> ensure_device_resident();
 
   // latent: [z_dim, f_lat, h_lat, w_lat] normalized latent, row-major f32.
-  // Returns the video [3, 4*f_lat - 3, 16*h_lat, 16*w_lat] f32 clamped to
-  // [-1, 1].
+  // Returns the video [3, 4*f_lat - 3, spatial_scale()*h_lat,
+  // spatial_scale()*w_lat] f32 clamped to [-1, 1].
   std::expected<std::vector<float>, std::string> decode(
       std::span<const float> latent, int64_t f_lat, int64_t h_lat,
       int64_t w_lat);
 
   // image: [3, 1, height, width] f32 in [-1, 1]; height/width must be
-  // multiples of 16. Returns the normalized mu [z_dim, 1, h/16, w/16].
+  // multiples of spatial_scale(). Returns the normalized mu
+  // [z_dim, 1, h/spatial_scale(), w/spatial_scale()].
   std::expected<std::vector<float>, std::string> encode(
       std::span<const float> image, int64_t height, int64_t width);
 

@@ -16,8 +16,12 @@
 
 #pragma once
 
-// Shape and tensor-name derivation for the Wan2.2 causal 3D VAE. Shared by
-// the host reference, the CUDA executor and the synthetic-weight test.
+// Shape and tensor-name derivation for the causal 3D VAE family: Wan2.1
+// (16-channel latent, patch 1, 8x spatial scale, halving decoder resamples,
+// no cross-stage skip adds) and Wan2.2-TI2V-5B (48-channel latent, patch 2,
+// 16x spatial scale, channel-preserving resamples, AvgDown3D/DupUp3D skip
+// adds). Shared by the host reference, the CUDA executor and the synthetic
+// weight test.
 
 #include <sonicboom/model/wan_vae.h>
 
@@ -38,10 +42,11 @@ struct Network {
   int64_t dec_base = 0;
   int64_t nb = 0;  // number of encoder/decoder stages (len(dim_mult))
   int64_t num_res_blocks = 0;
-  int64_t patch = 2;
-  int64_t enc_ch_in = 0;   // 3 * patch * patch = 12
+  int64_t patch = 2;       // 2 = Wan2.2 5B, 1 = Wan2.1 16-channel
+  bool skip_add = true;    // AvgDown3D/DupUp3D cross-stage skip adds (5B)
+  int64_t enc_ch_in = 0;   // 3 * patch * patch (12 or 3)
   int64_t enc_out_ch = 0;  // 2 * z_dim
-  int64_t dec_out_ch = 0;  // 3 * patch * patch = 12
+  int64_t dec_out_ch = 0;  // 3 * patch * patch (12 or 3)
   std::vector<int64_t> dim_mult;
   std::vector<int64_t> enc_dims;  // nb + 1, [enc_base * u for u in [1]+dim_mult]
   std::vector<int64_t> dec_dims;  // nb + 1, [dec_base * u for u in
@@ -49,6 +54,13 @@ struct Network {
   std::vector<int32_t> t_down;    // nb encoder stage flags
   std::vector<int32_t> t_up;      // nb decoder stage flags
 };
+
+inline int64_t resolve_patch(const WanVaeConfig& cfg) {
+  if (cfg.patch == 1 || cfg.patch == 2) return cfg.patch;
+  // Wan2.1 checkpoints use a 3-channel encoder conv1 (no 2x2 RGB patchify);
+  // Wan2.2-TI2V-5B uses 12 channels.
+  return cfg.z_dim == 16 ? 1 : 2;
+}
 
 inline Network make_network(const WanVaeConfig& cfg) {
   Network n;
@@ -58,6 +70,8 @@ inline Network make_network(const WanVaeConfig& cfg) {
   n.dim_mult = cfg.dim_mult;
   n.nb = static_cast<int64_t>(cfg.dim_mult.size());
   n.num_res_blocks = cfg.num_res_blocks;
+  n.patch = resolve_patch(cfg);
+  n.skip_add = n.patch == 2;
   n.enc_ch_in = 3 * n.patch * n.patch;
   n.enc_out_ch = 2 * cfg.z_dim;
   n.dec_out_ch = 3 * n.patch * n.patch;
@@ -82,6 +96,20 @@ inline Network make_network(const WanVaeConfig& cfg) {
     }
   }
   return n;
+}
+
+// Decoder stage i first-residual input channels. Wan2.1 halves the stage
+// input channels for stages 1..3 (the spatial resample halves them), while
+// Wan2.2 5B preserves channels and adds the DupUp3D shortcut instead.
+inline int64_t dec_stage_in(const Network& n, int64_t i) {
+  if (i <= 0) return n.dec_dims[0];
+  return n.patch == 1 ? n.dec_dims[i] / 2 : n.dec_dims[i];
+}
+
+// Spatial resample output channels for decoder stage i (i < nb - 1).
+inline int64_t dec_resample_out(const Network& n, int64_t i) {
+  const int64_t out = n.dec_dims[static_cast<size_t>(i + 1)];
+  return n.patch == 1 ? out / 2 : out;
 }
 
 inline std::vector<TensorSpec> required_tensors(const Network& n) {
@@ -159,7 +187,7 @@ inline std::vector<TensorSpec> required_tensors(const Network& n) {
   add_residual("decoder.middle.2", dmot, dmot);
   const int64_t mult = n.num_res_blocks + 1;
   for (int64_t i = 0; i < n.nb; ++i) {
-    const int64_t in = n.dec_dims[i];
+    const int64_t in = dec_stage_in(n, i);
     const int64_t out = n.dec_dims[i + 1];
     const bool up_flag = i != n.nb - 1;
     for (int64_t j = 0; j < mult; ++j) {
@@ -171,8 +199,9 @@ inline std::vector<TensorSpec> required_tensors(const Network& n) {
     if (up_flag) {
       const std::string p = "decoder.upsamples." + std::to_string(i) +
                             ".upsamples." + std::to_string(mult);
-      add(p + ".resample.1.weight", {out, out, 3, 3});
-      add(p + ".resample.1.bias", {out});
+      const int64_t rout = dec_resample_out(n, i);
+      add(p + ".resample.1.weight", {rout, out, 3, 3});
+      add(p + ".resample.1.bias", {rout});
       if (n.t_up[i]) {
         add(p + ".time_conv.weight", {2 * out, out, 3, 1, 1});
         add(p + ".time_conv.bias", {2 * out});

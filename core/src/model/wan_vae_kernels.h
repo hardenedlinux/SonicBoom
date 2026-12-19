@@ -60,6 +60,14 @@ bool transpose_half_to_f32(const void* src_half, float* dst_f32, int64_t C,
 // [HW][C] f32 -> [C][HW] half (one frame).
 bool transpose_f32_to_half(const float* src_f32, void* dst_half, int64_t HW,
                            int64_t C);
+// Extract query rows [q0, q0+b) from a channel-major [C][HW] half buffer into
+// a row-major [b][C] f32 chunk.
+bool extract_q_chunk_f32(const void* qkv_slice, float* dst_f32, int64_t C,
+                         int64_t HW, int64_t q0, int64_t b);
+// Write a row-major [b][C] f32 attention chunk into a channel-major [C][HW]
+// half buffer at columns [q0, q0+b).
+bool store_attn_chunk_half(const float* src_f32, void* dst_half, int64_t C,
+                           int64_t HW, int64_t q0, int64_t b);
 bool scale_f32(float* x, size_t n, float scale);
 
 // im2col of one output frame row band.

@@ -214,6 +214,8 @@ int main() {
   auto cpu_d1 = cpu_vae.decode(lat1, 1, HL, WL);
   auto cuda_d1 = cuda_vae.decode(lat1, 1, HL, WL);
   auto tiled_d1 = tiled_vae.decode(lat1, 1, HL, WL);
+  if (!cuda_d1) std::cerr << "cuda_d1: " << cuda_d1.error() << "\n";
+  if (!tiled_d1) std::cerr << "tiled_d1: " << tiled_d1.error() << "\n";
   check(cpu_d1.has_value() && cuda_d1.has_value() && tiled_d1.has_value(),
         "decode f=1 ok");
   if (cpu_d1 && cuda_d1 && tiled_d1) {
@@ -328,6 +330,80 @@ int main() {
   auto cuda_e2 = cuda_vae.encode(img, Hc, Wc);
   check(cuda_e && cuda_e2 && *cuda_e == *cuda_e2, "encode deterministic");
 
+  // ---- Wan2.1-style patch=1 tiny VAE parity (8x spatial scale) ----
+  {
+    auto p1_cpu_cfg = tiny_cfg(false);
+    p1_cpu_cfg.patch = 1;
+    auto p1_cuda_cfg = tiny_cfg(true);
+    p1_cuda_cfg.patch = 1;
+    auto p1_tiled_cfg = tiny_cfg(true);
+    p1_tiled_cfg.patch = 1;
+    p1_tiled_cfg.tile_rows = 2;
+    p1_tiled_cfg.tile_cols = 2;
+    const auto p1w = make_weights(p1_cpu_cfg, 888);
+    auto p1_cpu = wan::WanVae::from_tensors(p1w, p1_cpu_cfg);
+    auto p1_cuda = wan::WanVae::from_tensors(p1w, p1_cuda_cfg);
+    auto p1_tiled = wan::WanVae::from_tensors(p1w, p1_tiled_cfg);
+    check(p1_cpu.has_value() && p1_cuda.has_value() && p1_tiled.has_value(),
+          "Wan2.1 tiny load");
+    if (p1_cpu && p1_cuda && p1_tiled) {
+      check((*p1_cuda)->spatial_scale() == 8, "Wan2.1 CUDA scale 8");
+      const int64_t pz = p1_cpu_cfg.z_dim;
+      const int64_t PHL = 2, PWL = 3;
+      const auto pl1 = make_latent(pz, 1, PHL, PWL, 901);
+      auto pc1 = (*p1_cpu)->decode(pl1, 1, PHL, PWL);
+      auto pg1 = (*p1_cuda)->decode(pl1, 1, PHL, PWL);
+      check(pc1.has_value() && pg1.has_value(), "Wan2.1 decode f=1 ok");
+      if (pc1 && pg1) {
+        check(pg1->size() == static_cast<size_t>(3 * 1 * 8 * PHL * 8 * PWL),
+              "Wan2.1 decode f=1 shape");
+        auto d = compare(*pg1, *pc1);
+        check(d.finite && d.rel_l2 < 2e-2,
+              "Wan2.1 decode f=1 CUDA vs CPU rel_l2=" +
+                  std::to_string(d.rel_l2) + " max_abs=" +
+                  std::to_string(d.max_abs));
+      }
+      auto pt1 = (*p1_tiled)->decode(pl1, 1, PHL, PWL);
+      if (pg1 && pt1) {
+        auto d = compare(*pt1, *pg1);
+        check(d.finite && d.max_abs < 3e-3,
+              "Wan2.1 tiled vs untiled max_abs=" + std::to_string(d.max_abs));
+      }
+      const auto pl3 = make_latent(pz, 3, PHL, PWL, 902);
+      auto pc3 = (*p1_cpu)->decode(pl3, 3, PHL, PWL);
+      auto pg3 = (*p1_cuda)->decode(pl3, 3, PHL, PWL);
+      check(pc3.has_value() && pg3.has_value(), "Wan2.1 decode f=3 ok");
+      if (pc3 && pg3) {
+        check(pg3->size() == static_cast<size_t>(3 * 9 * 8 * PHL * 8 * PWL),
+              "Wan2.1 decode f=3 shape");
+        auto d = compare(*pg3, *pc3);
+        check(d.finite && d.rel_l2 < 3e-2,
+              "Wan2.1 decode f=3 CUDA vs CPU rel_l2=" +
+                  std::to_string(d.rel_l2) + " max_abs=" +
+                  std::to_string(d.max_abs));
+      }
+      const int64_t PHc = 8 * PHL, PWc = 8 * PWL;
+      std::vector<float> pimg(3 * PHc * PWc);
+      uint64_t ps = 903;
+      for (float& v : pimg) {
+        const double u =
+            static_cast<double>(lcg(ps)) / static_cast<double>(1ull << 53);
+        v = static_cast<float>((u - 0.5) * 2.0);
+      }
+      auto pec = (*p1_cpu)->encode(pimg, PHc, PWc);
+      auto peg = (*p1_cuda)->encode(pimg, PHc, PWc);
+      check(pec.has_value() && peg.has_value(), "Wan2.1 encode ok");
+      if (pec && peg) {
+        check(peg->size() == static_cast<size_t>(pz * PHL * PWL),
+              "Wan2.1 encode shape");
+        auto d = compare(*peg, *pec);
+        check(d.finite && d.rel_l2 < 2e-2,
+              "Wan2.1 encode CUDA vs CPU rel_l2=" + std::to_string(d.rel_l2) +
+                  " max_abs=" + std::to_string(d.max_abs));
+      }
+    }
+  }
+
   // ---- lifecycle ----
   check(cuda_vae.device_resident(), "device resident after decode");
   check(cuda_vae.device_weight_bytes() > 0, "device weight bytes > 0");
@@ -414,6 +490,42 @@ int main() {
     }
   }
 
+  // ---- Wan2.1 480p/720p tiled peak-VRAM smoke (tiny channels) ----
+  {
+    auto p1s_cfg = tiny_cfg(true);
+    p1s_cfg.patch = 1;
+    p1s_cfg.tile_rows = 0;
+    p1s_cfg.tile_cols = 0;
+    p1s_cfg.tile_cache_budget_bytes = 8ll * 1024 * 1024;
+    auto sw = make_weights(p1s_cfg, 777);
+    auto sv = wan::WanVae::from_tensors(sw, p1s_cfg);
+    check(sv.has_value(), "Wan2.1 smoke load");
+    if (sv) {
+      for (auto [Hl, Wl, label] :
+           std::vector<std::tuple<int64_t, int64_t, const char*>>{
+               {60, 104, "Wan2.1 480p"}, {88, 160, "Wan2.1 720p"}}) {
+        const auto lat = make_latent(4, 2, Hl, Wl, 405);
+        auto d = (*sv)->decode(lat, 2, Hl, Wl);
+        const auto st = (*sv)->last_stats();
+        check(d.has_value(), std::string(label) + " decode ok");
+        if (d) {
+          check(all_finite(*d), std::string(label) + " decode finite");
+          check(d->size() ==
+                    static_cast<size_t>(3 * 5 * 8 * Hl * 8 * Wl),
+                std::string(label) + " shape");
+        }
+        check(st.tile_count > 1, std::string(label) + " tiled");
+        check(st.peak_device_bytes < 200ll * 1024 * 1024,
+              std::string(label) + " peak < 200 MiB, got " +
+                  std::to_string(st.peak_device_bytes / (1024.0 * 1024.0)) +
+                  " MiB");
+        std::cout << label << ": tiles=" << st.tile_count
+                  << " peak_device="
+                  << (st.peak_device_bytes / (1024.0 * 1024.0)) << " MiB\n";
+      }
+    }
+  }
+
   // ---- optional real-checkpoint smoke ----
   if (const char* vae_path = std::getenv("SONICBOOM_WAN_VAE_PTH");
       vae_path && *vae_path) {
@@ -457,6 +569,82 @@ int main() {
       for (size_t i = 0; i < im.size(); ++i) im[i] = 0.1f;
       auto e = (*rv)->encode(im, 32, 32);
       check(e.has_value() && all_finite(*e), "real CUDA encode");
+    }
+  }
+
+  // ---- optional real Wan2.1 16-ch checkpoint smoke ----
+  if (const char* vae_path = std::getenv("SONICBOOM_WAN21_VAE_PTH");
+      vae_path && *vae_path) {
+    wan::WanVaeConfig auto_cfg;
+    auto_cfg.use_cuda = true;
+    auto_cfg.tile_rows = 0;
+    auto_cfg.tile_cols = 0;
+    auto_cfg.tile_cache_budget_bytes = 64ll * 1024 * 1024;
+    auto rv = wan::WanVae::load(vae_path, auto_cfg);
+    check(rv.has_value(), "Wan2.1 real CUDA VAE load");
+    if (!rv) std::cerr << rv.error() << "\n";
+    if (rv) {
+      check((*rv)->config().z_dim == 16 && (*rv)->config().patch == 1,
+            "Wan2.1 real auto-detected");
+      const auto lat = make_latent(16, 1, 2, 2, 506);
+      auto d = (*rv)->decode(lat, 1, 2, 2);
+      check(d.has_value(), "Wan2.1 real CUDA decode");
+      if (d) {
+        check(d->size() == static_cast<size_t>(3 * 1 * 16 * 16),
+              "Wan2.1 real CUDA decode shape");
+        check(all_finite(*d), "Wan2.1 real CUDA decode finite");
+      }
+      auto_cfg.use_cuda = false;
+      auto rvc = wan::WanVae::load(vae_path, auto_cfg);
+      check(rvc.has_value(), "Wan2.1 real CPU load");
+      if (rvc && d) {
+        auto dref = (*rvc)->decode(lat, 1, 2, 2);
+        check(dref.has_value(), "Wan2.1 real CPU decode");
+        if (dref) {
+          auto dd = compare(*d, *dref);
+          check(dd.finite && dd.rel_l2 < 2e-2,
+                "Wan2.1 real CUDA vs CPU rel_l2=" + std::to_string(dd.rel_l2) +
+                    " max_abs=" + std::to_string(dd.max_abs));
+        }
+      }
+      std::vector<float> im(3 * 16 * 16);
+      for (size_t i = 0; i < im.size(); ++i)
+        im[i] = static_cast<float>(static_cast<int>(i % 17) - 8) / 10.f;
+      auto e = (*rv)->encode(im, 16, 16);
+      check(e.has_value() && all_finite(*e), "Wan2.1 real CUDA encode");
+      if (rvc && e) {
+        auto eref = (*rvc)->encode(im, 16, 16);
+        check(eref.has_value(), "Wan2.1 real CPU encode");
+        if (eref) {
+          auto de = compare(*e, *eref);
+          check(de.finite && de.rel_l2 < 2e-2,
+                "Wan2.1 real encode CUDA vs CPU rel_l2=" +
+                    std::to_string(de.rel_l2) + " max_abs=" +
+                    std::to_string(de.max_abs));
+        }
+      }
+      // 480p / 720p real-channel tiled decode peak VRAM.
+      for (auto [Hl, Wl, label] :
+           std::vector<std::tuple<int64_t, int64_t, const char*>>{
+               {60, 104, "Wan2.1 real 480p"}, {88, 160, "Wan2.1 real 720p"}}) {
+        const auto blat = make_latent(16, 1, Hl, Wl, 507);
+        auto bd = (*rv)->decode(blat, 1, Hl, Wl);
+        const auto st = (*rv)->last_stats();
+        check(bd.has_value(), std::string(label) + " decode ok");
+        if (bd) {
+          check(bd->size() == static_cast<size_t>(3 * 1 * 8 * Hl * 8 * Wl),
+                std::string(label) + " shape");
+          check(all_finite(*bd), std::string(label) + " decode finite");
+        }
+        check(st.tile_count > 1, std::string(label) + " tiled");
+        check(st.peak_device_bytes < 200ll * 1024 * 1024,
+              std::string(label) + " peak < 200 MiB, got " +
+                  std::to_string(st.peak_device_bytes / (1024.0 * 1024.0)) +
+                  " MiB");
+        std::cout << label << ": tiles=" << st.tile_count
+                  << " peak_device="
+                  << (st.peak_device_bytes / (1024.0 * 1024.0)) << " MiB\n";
+      }
     }
   }
 
