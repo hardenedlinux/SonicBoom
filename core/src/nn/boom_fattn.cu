@@ -873,40 +873,21 @@ bool boom_fattn_full_f32_dev(const float* q, const float* k, const float* v,
   const bool split = prec_env != nullptr && std::string_view(prec_env) == "split";
   const long long q_rows = (long long)q_rows_long;
   const long long kv_rows = (long long)kv_rows_long;
-  const size_t q_elems =
-      (size_t)batch * (size_t)heads * (size_t)q_rows * (size_t)head_dim;
-  const size_t kv_elems =
-      (size_t)batch * (size_t)heads * (size_t)kv_rows * (size_t)head_dim;
   const size_t planes = split ? 2 : 1;
-  __half* q16 = static_cast<__half*>(
-      grow(g_full_q16, g_full_q16_bytes, planes * q_elems * sizeof(__half)));
-  if (!q16) return false;
-  __half* k16 = static_cast<__half*>(
-      grow(g_full_k16, g_full_k16_bytes, planes * kv_elems * sizeof(__half)));
-  if (!k16) return false;
-  __half* v16 = static_cast<__half*>(
-      grow(g_full_v16, g_full_v16_bytes, planes * kv_elems * sizeof(__half)));
-  if (!v16) return false;
+  // Bound the staged Q/K/V planes (f16 copies of the [batch, rows, heads, hd]
+  // activation) to a fixed budget. Attention is independent per head, so run
+  // head chunks through the same tensor-core kernel; this avoids ~1 GiB of
+  // staging at long-video token counts on 8 GiB GPUs.
+  constexpr size_t kStagingBudgetBytes = 96ull << 20;
+  const size_t per_head_bytes =
+      planes * sizeof(__half) * (size_t)batch * (size_t)head_dim *
+      (size_t)(q_rows + 2 * kv_rows);
+  int chunk_heads = int(kStagingBudgetBytes / std::max<size_t>(1, per_head_bytes));
+  if (chunk_heads < 1) chunk_heads = 1;
+  if (chunk_heads > heads) chunk_heads = heads;
 
   cudaStream_t stream = sonicboom::cuda::boom_current_stream();
   const long long vec = head_dim / 8;
-  const long long q_chunks = (long long)batch * heads * q_rows * vec;
-  const long long kv_chunks = (long long)batch * heads * kv_rows * vec;
-  const long long total_chunks = q_chunks + 2 * kv_chunks;
-  const unsigned cast_blocks =
-      (unsigned)((total_chunks + 255) / 256);  // at least 1 (q_rows > 0)
-  if (split) {
-    BOOM_NOTE_LAUNCH_TP("boom_fattn_full_cast_kernel", "split", cast_blocks, 256,
-                        0, stream);
-    boom_fattn_full_cast_kernel<true><<<cast_blocks, 256, 0, stream>>>(
-        q, k, v, q16, k16, v16, q_rows, kv_rows, heads, head_dim, batch);
-  } else {
-    BOOM_NOTE_LAUNCH_TP("boom_fattn_full_cast_kernel", "f16", cast_blocks, 256,
-                        0, stream);
-    boom_fattn_full_cast_kernel<false><<<cast_blocks, 256, 0, stream>>>(
-        q, k, v, q16, k16, v16, q_rows, kv_rows, heads, head_dim, batch);
-  }
-
   constexpr int kBR = 64;
   constexpr int kBC = 16;
   constexpr int kMinB = 2;
@@ -914,20 +895,59 @@ bool boom_fattn_full_f32_dev(const float* q, const float* k, const float* v,
   constexpr int kKS = 128 + 8;
   const size_t smem =
       (size_t)((split ? 8 : 4) * kBC * kKS) * sizeof(__half);
-  const dim3 grid((unsigned)((q_rows + kBR - 1) / kBR), (unsigned)heads,
-                  (unsigned)batch);
-  if (split) {
-    BOOM_NOTE_LAUNCH_TP("boom_fattn_full_attn_kernel", "hd=128,br=64,bc=16,split",
-                        grid.x * grid.y * grid.z, kWarps * 32, smem, stream);
-    boom_fattn_full_attn_kernel<128, kBR, kBC, kMinB, true>
-        <<<grid, kWarps * 32, smem, stream>>>(q16, k16, v16, q_rows, kv_rows,
-                                              heads, scale, out);
-  } else {
-    BOOM_NOTE_LAUNCH_TP("boom_fattn_full_attn_kernel", "hd=128,br=64,bc=16,f16",
-                        grid.x * grid.y * grid.z, kWarps * 32, smem, stream);
-    boom_fattn_full_attn_kernel<128, kBR, kBC, kMinB, false>
-        <<<grid, kWarps * 32, smem, stream>>>(q16, k16, v16, q_rows, kv_rows,
-                                              heads, scale, out);
+  for (int head_begin = 0; head_begin < heads; head_begin += chunk_heads) {
+    const int ch = std::min(chunk_heads, heads - head_begin);
+    const size_t q_elems =
+        (size_t)batch * (size_t)ch * (size_t)q_rows * (size_t)head_dim;
+    const size_t kv_elems =
+        (size_t)batch * (size_t)ch * (size_t)kv_rows * (size_t)head_dim;
+    __half* q16 = static_cast<__half*>(
+        grow(g_full_q16, g_full_q16_bytes, planes * q_elems * sizeof(__half)));
+    if (!q16) return false;
+    __half* k16 = static_cast<__half*>(
+        grow(g_full_k16, g_full_k16_bytes, planes * kv_elems * sizeof(__half)));
+    if (!k16) return false;
+    __half* v16 = static_cast<__half*>(
+        grow(g_full_v16, g_full_v16_bytes, planes * kv_elems * sizeof(__half)));
+    if (!v16) return false;
+
+    const long long q_chunks = (long long)batch * ch * q_rows * vec;
+    const long long kv_chunks = (long long)batch * ch * kv_rows * vec;
+    const long long total_chunks = q_chunks + 2 * kv_chunks;
+    const unsigned cast_blocks =
+        (unsigned)((total_chunks + 255) / 256);  // at least 1 (q_rows > 0)
+    if (split) {
+      BOOM_NOTE_LAUNCH_TP("boom_fattn_full_cast_kernel", "split", cast_blocks,
+                          256, 0, stream);
+      boom_fattn_full_cast_kernel<true><<<cast_blocks, 256, 0, stream>>>(
+          q, k, v, q16, k16, v16, q_rows, kv_rows, heads, ch, head_begin,
+          head_dim, batch);
+    } else {
+      BOOM_NOTE_LAUNCH_TP("boom_fattn_full_cast_kernel", "f16", cast_blocks,
+                          256, 0, stream);
+      boom_fattn_full_cast_kernel<false><<<cast_blocks, 256, 0, stream>>>(
+          q, k, v, q16, k16, v16, q_rows, kv_rows, heads, ch, head_begin,
+          head_dim, batch);
+    }
+
+    const dim3 grid((unsigned)((q_rows + kBR - 1) / kBR), (unsigned)ch,
+                    (unsigned)batch);
+    float* out_chunk = out + (size_t)head_begin * (size_t)head_dim;
+    if (split) {
+      BOOM_NOTE_LAUNCH_TP("boom_fattn_full_attn_kernel",
+                          "hd=128,br=64,bc=16,split", grid.x * grid.y * grid.z,
+                          kWarps * 32, smem, stream);
+      boom_fattn_full_attn_kernel<128, kBR, kBC, kMinB, true>
+          <<<grid, kWarps * 32, smem, stream>>>(q16, k16, v16, q_rows, kv_rows,
+                                                ch, scale, out_chunk, heads);
+    } else {
+      BOOM_NOTE_LAUNCH_TP("boom_fattn_full_attn_kernel",
+                          "hd=128,br=64,bc=16,f16", grid.x * grid.y * grid.z,
+                          kWarps * 32, smem, stream);
+      boom_fattn_full_attn_kernel<128, kBR, kBC, kMinB, false>
+          <<<grid, kWarps * 32, smem, stream>>>(q16, k16, v16, q_rows, kv_rows,
+                                                ch, scale, out_chunk, heads);
+    }
   }
   debug_check("full_attention", stream);
   return cudaGetLastError() == cudaSuccess;

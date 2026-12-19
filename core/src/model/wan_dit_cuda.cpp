@@ -3043,6 +3043,12 @@ struct CudaWanDiffusionTransformer::Impl {
     return {};
   }
 
+  // FFN rows are processed in bounded chunks so d_ffn never exceeds the
+  // self-attention K/V footprint (2*n*dim) at long video lengths.
+  static constexpr int64_t kFfnChunkRows = 16384;
+  static size_t ffn_chunk_rows(size_t tokens) {
+    return std::min(tokens, size_t(kFfnChunkRows));
+  }
   bool ensure_stream_buffers(int64_t tokens, int64_t text_len, int64_t f_lat,
                              int64_t h_lat, int64_t w_lat) {
     const size_t d = size_t(cfg.dim), f = size_t(cfg.ffn_dim);
@@ -3056,7 +3062,8 @@ struct CudaWanDiffusionTransformer::Impl {
         size_t(cfg.patch_w);
     const size_t q_cols = std::max(d, head_out);
     const size_t layers_n = size_t(cfg.num_layers);
-    const size_t ffn_elems = std::max<size_t>(2 * tsz * d, tsz * f);
+    const size_t ffn_elems =
+        std::max<size_t>(2 * tsz * d, ffn_chunk_rows(tsz) * f);
     bool ok = d_x.ensure(tsz * d * 4) && d_y.ensure(tsz * d * 4) &&
               d_q.ensure(tsz * q_cols * 4) &&
               d_ffn.ensure(ffn_elems * 4) &&
@@ -3211,19 +3218,30 @@ struct CudaWanDiffusionTransformer::Impl {
       if (!bump(smm(7, y, q, n)) || !bump(add_bias(v.ca_o, q, n)))
         return std::unexpected("wan stream cross o matmul failed");
       if (!bump(cdit::add(x, q, x, total))) return fail("wan stream cross add");
-      // ffn
+      // ffn (tile tokens so the FFN scratch stays within the K/V buffer)
       if (!bump(cdit::ln_modulate(x, mod_at(l, 3), mod_at(l, 4), eps, y, dim,
                                   long(n), int(groups), long(split), 0)))
         return fail("wan stream ffn ln2");
-      if (!bump(smm(8, y, ffn_buf, n)) || !bump(add_bias(v.ffn0, ffn_buf, n)))
-        return std::unexpected("wan stream ffn0 matmul failed");
-      if (!bump(cdit::gelu_tanh(ffn_buf, ffn_buf, long(n) * ffn)))
-        return fail("wan stream ffn gelu");
-      if (!bump(smm(9, ffn_buf, q, n)) || !bump(add_bias(v.ffn2, q, n)))
-        return std::unexpected("wan stream ffn2 matmul failed");
-      if (!bump(cdit::gated_add(x, q, mod_at(l, 5), x, dim, long(n),
-                                int(groups), long(split), 0)))
-        return fail("wan stream ffn gate");
+      const int64_t chunk = int64_t(ffn_chunk_rows(size_t(n)));
+      for (int64_t off = 0; off < n;) {
+        int64_t end = std::min<int64_t>(n, off + chunk);
+        if (groups > 1 && off < split && end > split) end = split;
+        const int64_t c = end - off;
+        const float* gate =
+            (groups > 1 && off >= split) ? mod_at(l, 5) + dim : mod_at(l, 5);
+        if (!bump(smm(8, y + off * dim, ffn_buf, int(c))) ||
+            !bump(add_bias(v.ffn0, ffn_buf, int(c))))
+          return std::unexpected("wan stream ffn0 matmul failed");
+        if (!bump(cdit::gelu_tanh(ffn_buf, ffn_buf, long(c) * ffn)))
+          return fail("wan stream ffn gelu");
+        if (!bump(smm(9, ffn_buf, q + off * dim, int(c))) ||
+            !bump(add_bias(v.ffn2, q + off * dim, int(c))))
+          return std::unexpected("wan stream ffn2 matmul failed");
+        if (!bump(cdit::gated_add(x + off * dim, q + off * dim, gate,
+                                  x + off * dim, dim, long(c), 1, 0, 0)))
+          return fail("wan stream ffn gate");
+        off = end;
+      }
       if (!cdit::event_record(sl.ev_done, nullptr))
         return fail("wan stream record done");
       sl.done_recorded = true;
@@ -3256,10 +3274,12 @@ struct CudaWanDiffusionTransformer::Impl {
     const int64_t head_out =
         cfg.out_dim * cfg.patch_t * cfg.patch_h * cfg.patch_w;
     const int64_t q_cols = std::max(d, head_out);
-    const int64_t ffn_elems = std::max<int64_t>(2 * tokens * d, tokens * f);
+    const int64_t ffn_elems = std::max<int64_t>(
+        2 * tokens * d,
+        int64_t(ffn_chunk_rows(size_t(tokens))) * f);
     int64_t bytes =
         tokens * d * 4 + tokens * d * 4 + tokens * q_cols * 4 +
-        ffn_elems * 4 + tl * d * 4 * 2 + tokens * kern * 2 * 4 +
+        ffn_elems * 4 + tl * d * 4 * 2 + tokens * kern * 4 +
         tl * int64_t(cfg.text_dim) * 4 + tl * d * 4 +
         int64_t(cfg.num_layers) * 6 * 2 * d * 4 + 4 * d * 4;
     if (!licm_enabled()) {

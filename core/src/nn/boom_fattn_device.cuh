@@ -1634,12 +1634,13 @@ __global__ void __launch_bounds__(256) boom_fattn_full_cast_kernel(
     const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, __half* __restrict__ q16,
     __half* __restrict__ k16, __half* __restrict__ v16, long long q_rows,
-    long long kv_rows, int n_heads, int head_dim, int batch) {
+    long long kv_rows, int src_heads, int chunk_heads, int head_begin,
+    int head_dim, int batch) {
   const int vec = head_dim / 8;
   const long long q_plane =
-      (long long)batch * n_heads * q_rows * (long long)head_dim;
+      (long long)batch * chunk_heads * q_rows * (long long)head_dim;
   const long long kv_plane =
-      (long long)batch * n_heads * kv_rows * (long long)head_dim;
+      (long long)batch * chunk_heads * kv_rows * (long long)head_dim;
   const long long q_chunks = q_plane / 8;
   const long long kv_chunks = kv_plane / 8;
   const long long total = q_chunks + 2 * kv_chunks;
@@ -1670,13 +1671,14 @@ __global__ void __launch_bounds__(256) boom_fattn_full_cast_kernel(
       c = idx - q_chunks - kv_chunks;
     }
     const int d = (int)(c % vec) * 8;
-    const long long i = c / vec;  // ((b * n_heads + h) * rows + row)
+    const long long i = c / vec;  // ((b * chunk_heads + h) * rows + row)
     const long long row = i % rows;
     const long long bh = i / rows;
-    const int h = (int)(bh % n_heads);
-    const int b = (int)(bh / n_heads);
+    const int h_chunk = (int)(bh % chunk_heads);
+    const int h = head_begin + h_chunk;
+    const int b = (int)(bh / chunk_heads);
     const size_t soff =
-        (((size_t)b * (size_t)rows + (size_t)row) * (size_t)n_heads +
+        (((size_t)b * (size_t)rows + (size_t)row) * (size_t)src_heads +
          (size_t)h) *
             (size_t)head_dim +
         (size_t)d;
@@ -1720,8 +1722,8 @@ __global__ void __launch_bounds__((BR / 16) * 32, MINB)
 boom_fattn_full_attn_kernel(const __half* __restrict__ q16,
                             const __half* __restrict__ k16,
                             const __half* __restrict__ v16, long long q_rows,
-                            long long kv_rows, int n_heads, float scale,
-                            float* __restrict__ out) {
+                            long long kv_rows, int chunk_heads, float scale,
+                            float* __restrict__ out, int out_heads) {
   constexpr int WARPS = BR / 16;
   constexpr int KS = HEAD_DIM + 8;
   constexpr int NT = HEAD_DIM / 8;
@@ -1751,16 +1753,16 @@ boom_fattn_full_attn_kernel(const __half* __restrict__ q16,
   const bool v1 = iq1 < q_rows;
 
   const size_t q_plane =
-      (size_t)gridDim.z * (size_t)n_heads * (size_t)q_rows *
+      (size_t)gridDim.z * (size_t)chunk_heads * (size_t)q_rows *
       (size_t)HEAD_DIM;
   const size_t kv_plane =
-      (size_t)gridDim.z * (size_t)n_heads * (size_t)kv_rows *
+      (size_t)gridDim.z * (size_t)chunk_heads * (size_t)kv_rows *
       (size_t)HEAD_DIM;
   const size_t qoff =
-      (((size_t)b * (size_t)n_heads + (size_t)h) * (size_t)q_rows) *
+      (((size_t)b * (size_t)chunk_heads + (size_t)h) * (size_t)q_rows) *
       (size_t)HEAD_DIM;
   const size_t kvoff =
-      (((size_t)b * (size_t)n_heads + (size_t)h) * (size_t)kv_rows) *
+      (((size_t)b * (size_t)chunk_heads + (size_t)h) * (size_t)kv_rows) *
       (size_t)HEAD_DIM;
   const __half* qh = q16 + qoff;
   const __half* ql = SPLIT ? q16 + q_plane + qoff : q16;
@@ -2007,7 +2009,7 @@ boom_fattn_full_attn_kernel(const __half* __restrict__ q16,
 
   const float inv0 = 1.0f / l[0];
   const float inv1 = 1.0f / l[1];
-  const size_t row_stride = (size_t)n_heads * HEAD_DIM;
+  const size_t row_stride = (size_t)out_heads * HEAD_DIM;
   const int dd0 = t * 2;
   if (v0) {
     float* out0 = out +
