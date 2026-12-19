@@ -144,11 +144,16 @@ loading one)."
 ;; boom_image_request as a native-layout bytevector (x86-64; see capi.h):
 ;;   struct_size size_t@0, prompt ptr@8, negative_prompt ptr@16,
 ;;   width u32@24, height u32@28, steps u32@32, guidance_scale f32@36,
-;;   seed u64@40, batch u32@48  → 56 bytes.
+;;   seed u64@40, batch u32@48, init_image_rgb ptr@56,
+;;   init_image_width u32@64, init_image_height u32@68,
+;;   mask_rgb ptr@72, mask_width u32@80, mask_height u32@84,
+;;   strength f32@88  → 96 bytes.
 (define (make-image-request-bv prompt-ptr negative-ptr width height steps
-                               guidance seed batch)
-  (let ((bv (make-bytevector 56 0)))
-    (bytevector-u64-native-set! bv 0 56)
+                               guidance seed batch
+                               init-ptr init-w init-h
+                               mask-ptr mask-w mask-h strength)
+  (let ((bv (make-bytevector 96 0)))
+    (bytevector-u64-native-set! bv 0 96)
     (bytevector-u64-native-set! bv 8 (pointer-address prompt-ptr))
     (bytevector-u64-native-set! bv 16
                                 (if negative-ptr
@@ -160,6 +165,13 @@ loading one)."
     (bytevector-ieee-single-native-set! bv 36 (exact->inexact guidance))
     (bytevector-u64-native-set! bv 40 seed)
     (bytevector-u32-native-set! bv 48 batch)
+    (bytevector-u64-native-set! bv 56 (if init-ptr (pointer-address init-ptr) 0))
+    (bytevector-u32-native-set! bv 64 (if init-ptr init-w 0))
+    (bytevector-u32-native-set! bv 68 (if init-ptr init-h 0))
+    (bytevector-u64-native-set! bv 72 (if mask-ptr (pointer-address mask-ptr) 0))
+    (bytevector-u32-native-set! bv 80 (if mask-ptr mask-w 0))
+    (bytevector-u32-native-set! bv 84 (if mask-ptr mask-h 0))
+    (bytevector-ieee-single-native-set! bv 88 (exact->inexact strength))
     bv))
 
 ;; The C progress callback returns non-zero to cancel; the Scheme procedure
@@ -190,6 +202,9 @@ loading one)."
                           (guidance 3.0)
                           (seed 0)
                           (batch 1)
+                          (image #f)
+                          (mask #f)
+                          (strength 0.75)
                           (progress #f))
   "Generate images from a prompt.
 
@@ -205,6 +220,12 @@ Args:
         image i of a batch starts from the same noise as a single image with
         that seed would.
   batch: the number of images to generate; 1 by default.
+  image: optional (width height rgb-bytevector) input for image-to-image
+         (SDEdit); #f is plain text-to-image.
+  mask: optional (width height rgb-bytevector) inpainting mask, requiring
+        image; white (>= 128) regenerates and black (< 128) is kept.
+  strength: SDEdit strength in (0, 1], 0.75 by default when image is given;
+            1.0 is pure text-to-image.
   progress: a procedure (image-index step total-steps) called after each
             denoising step; returning #f cancels the generation, which
             signals a &sonicboom-error of kind 'cancelled.
@@ -213,8 +234,16 @@ channels with 8 bits each.
 PyTorch: none"
   (let* ((prompt-ptr (string->pointer prompt))
          (negative-ptr (and negative (string->pointer negative)))
-         (req (make-image-request-bv prompt-ptr negative-ptr width height steps
-                                     guidance seed batch))
+         (image-bv (and image (caddr image)))
+         (mask-bv (and mask (caddr mask)))
+         (init-ptr (and image-bv (bytevector->pointer image-bv)))
+         (mask-ptr (and mask-bv (bytevector->pointer mask-bv)))
+         (req (make-image-request-bv
+               prompt-ptr negative-ptr width height steps
+               guidance seed batch
+               init-ptr (if image (car image) 0) (if image (cadr image) 0)
+               mask-ptr (if mask (car mask) 0) (if mask (cadr mask) 0)
+               strength))
          (failure #f)
          (cb (make-progress-callback progress
                                      (lambda (f) (set! failure f))))
@@ -245,7 +274,7 @@ PyTorch: none"
                       (bytevector-copy! rgb (* i stride) copy 0 stride)
                       (loop (- i 1)
                             (cons (list width height copy) acc)))))))
-        (keep! prompt-ptr negative-ptr cb)
+        (keep! prompt-ptr negative-ptr cb image-bv mask-bv image mask)
         images))))
 
 ;;; --- output -----------------------------------------------------------------

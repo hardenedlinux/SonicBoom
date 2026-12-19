@@ -447,6 +447,12 @@ add_executable(test_wan_lora test_wan_lora.cpp)
 target_link_libraries(test_wan_lora PRIVATE sonicboom)
 boom_add_cpp_test(test_wan_lora)
 
+add_executable(test_moss_vae_encode test_moss_vae_encode.cpp)
+target_link_libraries(test_moss_vae_encode PRIVATE sonicboom)
+boom_add_cpp_test(test_moss_vae_encode)
+set_tests_properties(test_moss_vae_encode PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
 add_executable(test_wan_vae test_wan_vae.cpp)
 target_link_libraries(test_wan_vae PRIVATE sonicboom)
 boom_add_cpp_test(test_wan_vae)
@@ -570,4 +576,5 @@ boom_mark_gpu(
   test_nn test_clip_grad_norm test_backward_ops test_fattn_poison
   test_capi_sampling test_capi_token_batch test_capi_image
   test_capi_expert_unpin test_capi_unload_lifecycle test_guarantees
-  test_prefill_large_ctx test_plan_record_smoke test_wan_dit_cuda)
+  test_prefill_large_ctx test_plan_record_smoke test_wan_dit_cuda
+  test_moss_vae_encode)

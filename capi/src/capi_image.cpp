@@ -208,6 +208,83 @@ boom_status cancelled(boom_error **err_out) {
   return BOOM_ERR_CANCELLED;
 }
 
+// Bilinear resize of an RGB8 HWC buffer to dw x dh CHW floats in [-1, 1].
+std::vector<float> resize_rgb_to_chw(const uint8_t *rgb, uint32_t sw,
+                                     uint32_t sh, uint32_t dw, uint32_t dh) {
+  std::vector<float> out(static_cast<size_t>(3) * dw * dh);
+  const size_t plane = static_cast<size_t>(dw) * dh;
+  if (sw == dw && sh == dh) {
+    for (uint32_t y = 0; y < dh; ++y)
+      for (uint32_t x = 0; x < dw; ++x) {
+        const uint8_t *px = rgb + (static_cast<size_t>(y) * sw + x) * 3;
+        for (int c = 0; c < 3; ++c)
+          out[static_cast<size_t>(c) * plane + static_cast<size_t>(y) * dw + x] =
+              static_cast<float>(px[c]) / 255.0f * 2.0f - 1.0f;
+      }
+    return out;
+  }
+  auto clampf = [](double v, double hi) {
+    return v < 0.0 ? 0.0 : (v > hi ? hi : v);
+  };
+  for (uint32_t y = 0; y < dh; ++y) {
+    const double fy = clampf(
+        (static_cast<double>(y) + 0.5) * sh / dh - 0.5, sh - 1.0);
+    const uint32_t y0 = static_cast<uint32_t>(fy);
+    const uint32_t y1 = std::min<uint32_t>(y0 + 1, sh - 1);
+    const double wy = fy - y0;
+    for (uint32_t x = 0; x < dw; ++x) {
+      const double fx = clampf(
+          (static_cast<double>(x) + 0.5) * sw / dw - 0.5, sw - 1.0);
+      const uint32_t x0 = static_cast<uint32_t>(fx);
+      const uint32_t x1 = std::min<uint32_t>(x0 + 1, sw - 1);
+      const double wx = fx - x0;
+      const uint8_t *p00 = rgb + (static_cast<size_t>(y0) * sw + x0) * 3;
+      const uint8_t *p01 = rgb + (static_cast<size_t>(y0) * sw + x1) * 3;
+      const uint8_t *p10 = rgb + (static_cast<size_t>(y1) * sw + x0) * 3;
+      const uint8_t *p11 = rgb + (static_cast<size_t>(y1) * sw + x1) * 3;
+      for (int c = 0; c < 3; ++c) {
+        const double top = p00[c] * (1.0 - wx) + p01[c] * wx;
+        const double bot = p10[c] * (1.0 - wx) + p11[c] * wx;
+        const double v = top * (1.0 - wy) + bot * wy;
+        out[static_cast<size_t>(c) * plane + static_cast<size_t>(y) * dw + x] =
+            static_cast<float>(v / 255.0 * 2.0 - 1.0);
+      }
+    }
+  }
+  return out;
+}
+
+// Threshold a RGB8 mask (>= 128 white = regenerate) at the target pixel grid,
+// then average every 16x16 cell into one diffusion-latent mask value in [0,1].
+std::vector<float> mask_to_latent(const uint8_t *mask, uint32_t mw,
+                                  uint32_t mh, uint32_t width, uint32_t height,
+                                  int64_t grid_h, int64_t grid_w) {
+  std::vector<float> out(static_cast<size_t>(grid_h * grid_w));
+  for (int64_t gy = 0; gy < grid_h; ++gy) {
+    for (int64_t gx = 0; gx < grid_w; ++gx) {
+      int count = 0;
+      for (uint32_t yy = 0; yy < 16; ++yy) {
+        const uint32_t ty = static_cast<uint32_t>(gy * 16 + yy);
+        const uint32_t my = std::min<uint32_t>(
+            mh - 1, static_cast<uint32_t>(
+                        (static_cast<double>(ty) + 0.5) * mh / height));
+        for (uint32_t xx = 0; xx < 16; ++xx) {
+          const uint32_t tx = static_cast<uint32_t>(gx * 16 + xx);
+          const uint32_t mx = std::min<uint32_t>(
+              mw - 1, static_cast<uint32_t>(
+                          (static_cast<double>(tx) + 0.5) * mw / width));
+          const uint8_t *px = mask + (static_cast<size_t>(my) * mw + mx) * 3;
+          const double luma = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+          if (luma >= 128.0) ++count;
+        }
+      }
+      out[static_cast<size_t>(gy * grid_w + gx)] =
+          static_cast<float>(count) / 256.0f;
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 // --- Model -----------------------------------------------------------------
@@ -463,6 +540,20 @@ boom_status boom_image_generate(boom_image_model *model, const boom_image_reques
             field<uint64_t>(req, offsetof(boom_image_request, seed), 0);
         const auto batch =
             field<uint32_t>(req, offsetof(boom_image_request, batch), 1);
+        const auto *init_image =
+            field<const uint8_t *>(req, offsetof(boom_image_request, init_image_rgb), nullptr);
+        const auto init_w =
+            field<uint32_t>(req, offsetof(boom_image_request, init_image_width), 0);
+        const auto init_h =
+            field<uint32_t>(req, offsetof(boom_image_request, init_image_height), 0);
+        const auto *mask_rgb =
+            field<const uint8_t *>(req, offsetof(boom_image_request, mask_rgb), nullptr);
+        const auto mask_w =
+            field<uint32_t>(req, offsetof(boom_image_request, mask_width), 0);
+        const auto mask_h =
+            field<uint32_t>(req, offsetof(boom_image_request, mask_height), 0);
+        const auto strength =
+            field<float>(req, offsetof(boom_image_request, strength), 0.75f);
 
         if (prompt == nullptr) {
           set_error(err_out, BOOM_ERRKIND_BINDING, "prompt must not be NULL");
@@ -485,6 +576,30 @@ boom_status boom_image_generate(boom_image_model *model, const boom_image_reques
           set_error(err_out, BOOM_ERRKIND_BINDING,
                     "guidance_scale must be finite");
           return BOOM_ERR_BINDING;
+        }
+        if (init_image == nullptr) {
+          if (mask_rgb != nullptr) {
+            set_error(err_out, BOOM_ERRKIND_BINDING,
+                      "mask requires an init image");
+            return BOOM_ERR_BINDING;
+          }
+        } else {
+          if (init_w == 0 || init_h == 0) {
+            set_error(err_out, BOOM_ERRKIND_BINDING,
+                      "init image dimensions must be positive");
+            return BOOM_ERR_BINDING;
+          }
+          if (!std::isfinite(strength) || !(strength > 0.0f) ||
+              strength > 1.0f) {
+            set_error(err_out, BOOM_ERRKIND_BINDING,
+                      "strength must be in (0, 1]");
+            return BOOM_ERR_BINDING;
+          }
+          if (mask_rgb != nullptr && (mask_w == 0 || mask_h == 0)) {
+            set_error(err_out, BOOM_ERRKIND_BINDING,
+                      "mask dimensions must be positive");
+            return BOOM_ERR_BINDING;
+          }
         }
 
         // Two-call sizing: the byte count is known from the request, before
@@ -537,6 +652,31 @@ boom_status boom_image_generate(boom_image_model *model, const boom_image_reques
         cfg.guidance_scale = guidance;
         const auto &dit_cfg = model->pipeline->transformer()->config();
         const int64_t grid_h = height / 16, grid_w = width / 16;
+        if (init_image != nullptr) {
+          moss::MossImage source;
+          source.channels = 3;
+          source.height = height;
+          source.width = width;
+          source.values = resize_rgb_to_chw(init_image, init_w, init_h, width,
+                                            height);
+          auto x0 = model->pipeline->encode_image(source);
+          if (!x0) {
+            set_error(err_out, BOOM_ERRKIND_RUNTIME, x0.error().c_str());
+            return BOOM_ERR_RUNTIME;
+          }
+          if (x0->channels != dit_cfg.latent_channels ||
+              x0->height != grid_h || x0->width != grid_w ||
+              static_cast<int64_t>(x0->values.size()) != x0->count()) {
+            set_error(err_out, BOOM_ERRKIND_INTERNAL,
+                      "encoded image latent does not match the DiT grid");
+            return BOOM_ERR_INTERNAL;
+          }
+          cfg.init_latent = std::move(x0->values);
+          cfg.strength = strength;
+          if (mask_rgb != nullptr)
+            cfg.mask = mask_to_latent(mask_rgb, mask_w, mask_h, width, height,
+                                      grid_h, grid_w);
+        }
         std::vector<moss::MossLatent> latents;
         latents.reserve(batch);
         for (uint32_t i = 0; i < batch; ++i) {

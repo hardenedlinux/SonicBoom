@@ -46,6 +46,22 @@ bool aten_vae_conv2d(VaeDevBuf out, VaeDevBuf x, VaeDevBuf w, VaeDevBuf bias,
                      std::int64_t PH, std::int64_t PW, std::int64_t OH,
                      std::int64_t OW);
 
+// Same convolution with an explicit im2col band budget (floats). The encoder
+// uses a smaller budget than the decoder to bound its transient memory.
+bool aten_vae_conv2d_limited(VaeDevBuf out, VaeDevBuf x, VaeDevBuf w,
+                             VaeDevBuf bias, std::int64_t N, std::int64_t C,
+                             std::int64_t H, std::int64_t W, std::int64_t O,
+                             std::int64_t KH, std::int64_t KW,
+                             std::int64_t SH, std::int64_t SW,
+                             std::int64_t PH, std::int64_t PW,
+                             std::int64_t OH, std::int64_t OW,
+                             std::int64_t max_im2col);
+
+// out[N,C,H+1,W+1] = zero-pad x[N,C,H,W] by one column on the right and one
+// row at the bottom (the diffusers Downsample2D padding).
+bool aten_vae_pad_br(VaeDevBuf out, VaeDevBuf x, std::int64_t N,
+                     std::int64_t C, std::int64_t H, std::int64_t W);
+
 // out[N,C,HxW] = group_norm(x[N,C,HxW], groups, eps, gamma[C], beta[C]).
 // mean/rstd are scratch buffers of N*groups entries, float32.
 bool aten_vae_group_norm(VaeDevBuf out, VaeDevBuf mean, VaeDevBuf rstd,

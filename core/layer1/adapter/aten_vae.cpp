@@ -110,12 +110,14 @@ class DirectOut final : public Base {
 
 } // namespace
 
-bool aten_vae_conv2d(VaeDevBuf out, VaeDevBuf x, VaeDevBuf w, VaeDevBuf bias,
-                     std::int64_t N, std::int64_t C, std::int64_t H,
-                     std::int64_t W, std::int64_t O, std::int64_t KH,
-                     std::int64_t KW, std::int64_t SH, std::int64_t SW,
-                     std::int64_t PH, std::int64_t PW, std::int64_t OH,
-                     std::int64_t OW) {
+bool aten_vae_conv2d_limited(VaeDevBuf out, VaeDevBuf x, VaeDevBuf w,
+                             VaeDevBuf bias, std::int64_t N, std::int64_t C,
+                             std::int64_t H, std::int64_t W, std::int64_t O,
+                             std::int64_t KH, std::int64_t KW,
+                             std::int64_t SH, std::int64_t SW,
+                             std::int64_t PH, std::int64_t PW,
+                             std::int64_t OH, std::int64_t OW,
+                             std::int64_t kMaxIm2col) {
   if (N <= 0 || C <= 0 || H <= 0 || W <= 0 || O <= 0 || KH <= 0 || KW <= 0)
     return false;
   try {
@@ -129,7 +131,6 @@ bool aten_vae_conv2d(VaeDevBuf out, VaeDevBuf x, VaeDevBuf w, VaeDevBuf bias,
     // exceed the budget. A band carries exactly the input rows the whole-image
     // convolution would read (padded only where the band meets the image
     // border), so the result is the same convolution.
-    constexpr std::int64_t kMaxIm2col = std::int64_t(256) << 20;  // floats
     const std::int64_t im2col = C * KH * KW * OH * OW;
     if (im2col <= kMaxIm2col || SH != 1 || SW != 1) {
       at::native::slow_conv2d_forward_out_cuda(tx, tw, {KH, KW}, tb, {SH, SW},
@@ -158,6 +159,39 @@ bool aten_vae_conv2d(VaeDevBuf out, VaeDevBuf x, VaeDevBuf w, VaeDevBuf bias,
   } catch (const std::exception& e) {
     if (std::getenv("SONICBOOM_VAE_ATEN_DEBUG"))
       std::fprintf(stderr, "[aten-vae] conv2d: %s\n", e.what());
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool aten_vae_conv2d(VaeDevBuf out, VaeDevBuf x, VaeDevBuf w, VaeDevBuf bias,
+                     std::int64_t N, std::int64_t C, std::int64_t H,
+                     std::int64_t W, std::int64_t O, std::int64_t KH,
+                     std::int64_t KW, std::int64_t SH, std::int64_t SW,
+                     std::int64_t PH, std::int64_t PW, std::int64_t OH,
+                     std::int64_t OW) {
+  return aten_vae_conv2d_limited(out, x, w, bias, N, C, H, W, O, KH, KW, SH,
+                                 SW, PH, PW, OH, OW,
+                                 std::int64_t(256) << 20);
+}
+
+bool aten_vae_pad_br(VaeDevBuf out, VaeDevBuf x, std::int64_t N,
+                     std::int64_t C, std::int64_t H, std::int64_t W) {
+  if (N <= 0 || C <= 0 || H <= 0 || W <= 0) return false;
+  try {
+    const at::Tensor tx = wrap_f32(x, {N, C, H, W});
+    at::Tensor to = wrap_f32(out, {N, C, H + 1, W + 1});
+    const at::Tensor padded = at::constant_pad_nd(tx, {0, 1, 0, 1}, 0.0);
+    auto iter = at::TensorIteratorConfig()
+                    .add_output(to)
+                    .add_input(padded)
+                    .build();
+    at::native::direct_copy_kernel_cuda(iter);
+    return true;
+  } catch (const std::exception& e) {
+    if (std::getenv("SONICBOOM_VAE_ATEN_DEBUG"))
+      std::fprintf(stderr, "[aten-vae] pad_br: %s\n", e.what());
     return false;
   } catch (...) {
     return false;
@@ -401,6 +435,18 @@ bool aten_vae_conv2d(VaeDevBuf, VaeDevBuf, VaeDevBuf, VaeDevBuf, std::int64_t,
                      std::int64_t, std::int64_t, std::int64_t, std::int64_t,
                      std::int64_t, std::int64_t, std::int64_t, std::int64_t,
                      std::int64_t, std::int64_t, std::int64_t, std::int64_t) {
+  return false;
+}
+bool aten_vae_conv2d_limited(VaeDevBuf, VaeDevBuf, VaeDevBuf, VaeDevBuf,
+                             std::int64_t, std::int64_t, std::int64_t,
+                             std::int64_t, std::int64_t, std::int64_t,
+                             std::int64_t, std::int64_t, std::int64_t,
+                             std::int64_t, std::int64_t, std::int64_t,
+                             std::int64_t, std::int64_t) {
+  return false;
+}
+bool aten_vae_pad_br(VaeDevBuf, VaeDevBuf, std::int64_t, std::int64_t,
+                     std::int64_t, std::int64_t) {
   return false;
 }
 bool aten_vae_group_norm(VaeDevBuf, VaeDevBuf, VaeDevBuf, VaeDevBuf, VaeDevBuf,

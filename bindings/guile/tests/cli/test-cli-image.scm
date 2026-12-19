@@ -99,7 +99,48 @@
          (string-contains text "--quant")
          (string-contains text "--cache")
          (string-contains text "--no-cfg-batch")
+         (string-contains text "--image")
+         (string-contains text "--strength")
+         (string-contains text "--mask")
          (string-contains text "--out"))))
+
+(test-assert "--mask requires --image"
+  (equal? '(quit 1)
+          (catch 'quit
+            (lambda ()
+              (run '("--model" "/nonexistent" "--prompt" "x"
+                     "--mask" "/tmp/m.png" "--out" "/tmp/x.png"))
+              'returned)
+            (lambda args args))))
+
+(test-assert "--strength requires --image"
+  (equal? '(quit 1)
+          (catch 'quit
+            (lambda ()
+              (run '("--model" "/nonexistent" "--prompt" "x"
+                     "--strength" "0.6" "--out" "/tmp/x.png"))
+              'returned)
+            (lambda args args))))
+
+(test-assert "a --strength outside (0, 1] is refused"
+  (equal? '(quit 1)
+          (catch 'quit
+            (lambda ()
+              (run '("--model" "/nonexistent" "--prompt" "x"
+                     "--image" "/nonexistent.png" "--strength" "0"
+                     "--out" "/tmp/x.png"))
+              'returned)
+            (lambda args args))))
+
+(test-assert "a non-numeric --strength is refused"
+  (equal? '(quit 1)
+          (catch 'quit
+            (lambda ()
+              (run '("--model" "/nonexistent" "--prompt" "x"
+                     "--image" "/nonexistent.png" "--strength" "nan"
+                     "--out" "/tmp/x.png"))
+              'returned)
+            (lambda args args))))
 
 (rm-rf tmp)
 

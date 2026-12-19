@@ -41,6 +41,8 @@ struct VaeConfig {
   int64_t out_channels = 3;
   // Decoder channel widths, from the deepest block to the output.
   std::vector<int64_t> channels{384, 384, 192, 96};
+  // Encoder channel widths, from the input block to the deepest block.
+  std::vector<int64_t> encoder_channels{128, 256, 512, 512};
   int64_t layers_per_block = 2;  // + 1 resnet per up block
   int64_t norm_groups = 32;
   double eps = 1e-6;
@@ -85,6 +87,20 @@ class VaeDecoder {
   std::expected<std::vector<float>, std::string> decode(
       std::span<const float> latent, int64_t height, int64_t width,
       std::vector<VaeStage>* stages = nullptr) const;
+
+  // image: [out_channels][height][width] f32 in [-1, 1], the input of
+  // `AutoencoderKLFlux2.encode`. Returns the deterministic posterior mean
+  // [latent_channels][height/8][width/8] f32 (the encoder's first three
+  // downsamplers; quant_conv then selects the mean half without sampling).
+  // This is the exact inverse of the decoder up to the 2x2 unshuffle that
+  // the pipeline applies between the two.
+  std::expected<std::vector<float>, std::string> encode(
+      std::span<const float> image, int64_t height, int64_t width) const;
+
+  // Host reference implementation of encode() (no device required at call
+  // time; the weights were validated when load() built the decoder).
+  std::expected<std::vector<float>, std::string> encode_cpu(
+      std::span<const float> image, int64_t height, int64_t width) const;
 
   // Returns the ATen caching allocator's unused device blocks to the driver.
   // The decode temporaries are ATen allocations, and the Q8_0 DiT's next

@@ -1340,6 +1340,15 @@ typedef struct boom_image_model boom_image_model;
  * width and height are multiples of 16 (and >= 16); batch >= 1; steps >= 1;
  * guidance_scale is used as given (0 is unconditional-only; the reference
  * pipeline's default is 3.0), so a caller sets the guidance it wants. */
+/* Image-to-image and inpainting fields were appended for R37; a caller built
+ * against the old header (struct_size 56) sees neutral defaults: no init
+ * image, no mask, strength 0.75. init_image_rgb non-NULL selects SDEdit
+ * image-to-image: it holds init_image_width x init_image_height RGB pixels
+ * (HWC, 8 bits each) and is bilinearly resized to width x height. strength
+ * must be in (0, 1] (clamped start step round(steps * (1 - strength))); 1.0
+ * is plain text-to-image. mask_rgb, when non-NULL, requires init_image_rgb:
+ * it holds mask_width x mask_height RGB/gray pixels (white >= 128 regenerates,
+ * black < 128 is kept) and is averaged into the latent grid mask. */
 typedef struct boom_image_request {
   size_t struct_size;
   const char *prompt;
@@ -1350,6 +1359,13 @@ typedef struct boom_image_request {
   float guidance_scale;
   uint64_t seed;
   uint32_t batch;
+  const uint8_t *init_image_rgb;
+  uint32_t init_image_width;
+  uint32_t init_image_height;
+  const uint8_t *mask_rgb;
+  uint32_t mask_width;
+  uint32_t mask_height;
+  float strength;
 } boom_image_request;
 
 /* Called after each denoising step with the image's index in the batch, the

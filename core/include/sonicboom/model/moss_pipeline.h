@@ -85,6 +85,17 @@ struct MossPipelineConfig {
   // Skipping is active where slg_start <= step_index / steps < slg_stop.
   double slg_start = 0.0;
   double slg_stop = 1.0;
+  // Flow-matching SDEdit (image-to-image). Empty init_latent keeps plain
+  // text-to-image: the latent passed to sample() is pure noise at t = 1.
+  // With init_latent = x0 ([latent_channels][height][width], clean), sampling
+  // starts at start_step = clamp(round(steps * (1 - strength)), 0, steps - 1)
+  // from x = (1 - t_start) * x0 + t_start * noise (noise = sample()'s latent).
+  // strength == 1 starts at step 0 and is pure T2I. An optional mask
+  // ([height][width], 0 keep .. 1 regenerate) blends x0 + noise back into the
+  // kept region after every step update, using t_next.
+  std::vector<float> init_latent;
+  float strength = 1.0f;
+  std::vector<float> mask;
 };
 
 // The reference's transformer never pads: each sample is conditioned on its
@@ -149,6 +160,13 @@ class MossPipeline {
 
   // BatchNorm unnormalization, 2x2 pixel-unshuffle, VAE decode, clamp(-1, 1).
   std::expected<MossImage, std::string> decode(const MossLatent& latent) const;
+
+  // VAE encode ([channels][height][width], [-1, 1], height/width multiples of
+  // 16) followed by the inverse pixel-shuffle + BatchNorm normalization of
+  // decode(): produces the clean diffusion latent x0 that sample() accepts in
+  // MossPipelineConfig::init_latent. Deterministic (posterior mean).
+  std::expected<MossLatent, std::string> encode_image(
+      const MossImage& image) const;
 
   // The pipeline's refine stage. The MOSS-Image checkpoint ships no refiner,
   // so this is an identity stub: it validates the latent and returns it.

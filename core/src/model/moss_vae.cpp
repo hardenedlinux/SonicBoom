@@ -39,6 +39,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <thread>
 #include <utility>
 
 #if defined(SONICBOOM_USE_CUDA)
@@ -60,6 +61,85 @@ std::expected<std::string, std::string> read_text(
 }
 
 } // namespace
+
+namespace {
+
+// Host reference arithmetic for encode_cpu(): plain f32 loops, no device.
+void cpu_conv(const float* x, int C, int H, int W, const float* w,
+              const float* b, int O, int KH, int KW, int SH, int SW, int PH,
+              int PW, int OH, int OW, float* out) {
+  const int hw = H * W;
+  int nt = static_cast<int>(std::thread::hardware_concurrency());
+  if (nt < 1) nt = 1;
+  if (nt > O) nt = O;
+  auto run = [&](int t) {
+    for (int o = t; o < O; o += nt) {
+      float* dst = out + static_cast<size_t>(o) * OH * OW;
+      for (int oy = 0; oy < OH; ++oy) {
+        for (int ox = 0; ox < OW; ++ox) {
+          float acc = b != nullptr ? b[o] : 0.0f;
+          for (int c = 0; c < C; ++c) {
+            const float* xc = x + static_cast<size_t>(c) * hw;
+            const float* wc =
+                w + (static_cast<size_t>(o) * C + c) * KH * KW;
+            for (int ky = 0; ky < KH; ++ky) {
+              const int iy = oy * SH - PH + ky;
+              if (iy < 0 || iy >= H) continue;
+              for (int kx = 0; kx < KW; ++kx) {
+                const int ix = ox * SW - PW + kx;
+                if (ix < 0 || ix >= W) continue;
+                acc += xc[static_cast<size_t>(iy) * W + ix] *
+                       wc[static_cast<size_t>(ky) * KW + kx];
+              }
+            }
+          }
+          dst[static_cast<size_t>(oy) * OW + ox] = acc;
+        }
+      }
+    }
+  };
+  std::vector<std::thread> pool;
+  for (int t = 1; t < nt; ++t) pool.emplace_back(run, t);
+  run(0);
+  for (auto& th : pool) th.join();
+}
+
+void cpu_group_norm(const float* x, const float* gamma, const float* beta,
+                    int C, int HW, int groups, double eps, float* out) {
+  const int cg = C / groups;
+  for (int g = 0; g < groups; ++g) {
+    double sum = 0.0;
+    for (int c = g * cg; c < (g + 1) * cg; ++c) {
+      const float* xc = x + static_cast<size_t>(c) * HW;
+      for (int i = 0; i < HW; ++i) sum += xc[i];
+    }
+    const double mean = sum / (static_cast<double>(cg) * HW);
+    double var = 0.0;
+    for (int c = g * cg; c < (g + 1) * cg; ++c) {
+      const float* xc = x + static_cast<size_t>(c) * HW;
+      for (int i = 0; i < HW; ++i) {
+        const double d = xc[i] - mean;
+        var += d * d;
+      }
+    }
+    var /= static_cast<double>(cg) * HW;
+    const double inv = 1.0 / std::sqrt(var + eps);
+    for (int c = g * cg; c < (g + 1) * cg; ++c) {
+      const float* xc = x + static_cast<size_t>(c) * HW;
+      float* oc = out + static_cast<size_t>(c) * HW;
+      const float ga = gamma[c], be = beta[c];
+      for (int i = 0; i < HW; ++i)
+        oc[i] = static_cast<float>((xc[i] - mean) * inv) * ga + be;
+    }
+  }
+}
+
+void cpu_silu(const float* x, int n, float* out) {
+  for (int i = 0; i < n; ++i)
+    out[i] = x[i] / (1.0f + std::exp(-x[i]));
+}
+
+}  // namespace
 
 struct VaeDecoder::Impl {
   VaeConfig cfg;
@@ -92,12 +172,25 @@ struct VaeDecoder::Impl {
     int64_t cin = 0, cout = 0;
   };
 
+  struct DownBlock {
+    std::vector<ResNet> resnets;
+    bool downsample = false;
+    D dw, db;
+    int64_t cout = 0;
+  };
+
   VaeBatchNorm bn;
   D postq_w, postq_b, conv_in_w, conv_in_b;
   ResNet mid0, mid1;
   Attn attn;
   std::vector<UpBlock> up;
   D out_norm_w, out_norm_b, conv_out_w, conv_out_b;
+  // Encoder (the inverse path).
+  D enc_q_w, enc_q_b, enc_in_w, enc_in_b;
+  std::vector<DownBlock> enc_down;
+  ResNet enc_mid0, enc_mid1;
+  Attn enc_attn;
+  D enc_norm_w, enc_norm_b, enc_out_w, enc_out_b;
 
   explicit Impl(safetensors::Reader&& r) : reader(std::move(r)) {}
 
@@ -285,10 +378,273 @@ struct VaeDecoder::Impl {
     if (auto e = get(out_norm_b, "decoder.conv_norm_out.bias", {CL}); !e) return e;
     if (auto e = get(conv_out_w, "decoder.conv_out.weight", {OC, CL, 3, 3}); !e) return e;
     if (auto e = get(conv_out_b, "decoder.conv_out.bias", {OC}); !e) return e;
+
+    // Encoder weights: conv_in -> four down blocks -> mid block (resnet,
+    // attention, resnet) -> conv_norm_out/SiLU/conv_out -> quant_conv.
+    const int64_t EC0 = cfg.encoder_channels.front();
+    const int64_t EC = cfg.encoder_channels.back();
+    const float escale = 1.0f / std::sqrt(static_cast<float>(EC));
+    if (auto e = get(enc_q_w, "quant_conv.weight", {2 * L, 2 * L, 1, 1}); !e)
+      return e;
+    if (auto e = get(enc_q_b, "quant_conv.bias", {2 * L}); !e) return e;
+    if (auto e = get(enc_in_w, "encoder.conv_in.weight", {EC0, OC, 3, 3}); !e)
+      return e;
+    if (auto e = get(enc_in_b, "encoder.conv_in.bias", {EC0}); !e) return e;
+    {
+      auto r0 = load_resnet("encoder.mid_block.resnets.0", EC, EC);
+      if (!r0) return std::unexpected(r0.error());
+      enc_mid0 = *r0;
+      auto r1 = load_resnet("encoder.mid_block.resnets.1", EC, EC);
+      if (!r1) return std::unexpected(r1.error());
+      enc_mid1 = *r1;
+    }
+    {
+      const std::string p = "encoder.mid_block.attentions.0.";
+      enc_attn.c = EC;
+      enc_attn.scale = escale;
+      if (auto e = get(enc_attn.gw, p + "group_norm.weight", {EC}); !e) return e;
+      if (auto e = get(enc_attn.gb, p + "group_norm.bias", {EC}); !e) return e;
+      if (auto e = get(enc_attn.qw, p + "to_q.weight", {EC, EC}, escale); !e)
+        return e;
+      if (auto e = get(enc_attn.qb, p + "to_q.bias", {EC}, escale); !e) return e;
+      if (auto e = get(enc_attn.kw, p + "to_k.weight", {EC, EC}); !e) return e;
+      if (auto e = get(enc_attn.kb, p + "to_k.bias", {EC}); !e) return e;
+      if (auto e = get(enc_attn.vw, p + "to_v.weight", {EC, EC}); !e) return e;
+      if (auto e = get(enc_attn.vb, p + "to_v.bias", {EC}); !e) return e;
+      if (auto e = get(enc_attn.ow, p + "to_out.0.weight", {EC, EC}); !e)
+        return e;
+      if (auto e = get(enc_attn.ob, p + "to_out.0.bias", {EC}); !e) return e;
+    }
+    for (size_t i = 0; i < cfg.encoder_channels.size(); ++i) {
+      DownBlock b;
+      const int64_t cin = i == 0 ? EC0 : cfg.encoder_channels[i - 1];
+      b.cout = cfg.encoder_channels[i];
+      for (int64_t j = 0; j < cfg.layers_per_block; ++j) {
+        const std::string p = "encoder.down_blocks." + std::to_string(i) +
+                              ".resnets." + std::to_string(j);
+        auto rn = load_resnet(p, j == 0 ? cin : b.cout, b.cout);
+        if (!rn) return std::unexpected(rn.error());
+        b.resnets.push_back(*rn);
+      }
+      if (i + 1 < cfg.encoder_channels.size()) {
+        b.downsample = true;
+        const std::string p = "encoder.down_blocks." + std::to_string(i) +
+                              ".downsamplers.0.conv.";
+        if (auto e = get(b.dw, p + "weight", {b.cout, b.cout, 3, 3}); !e)
+          return e;
+        if (auto e = get(b.db, p + "bias", {b.cout}); !e) return e;
+      }
+      enc_down.push_back(std::move(b));
+    }
+    if (auto e = get(enc_norm_w, "encoder.conv_norm_out.weight", {EC}); !e)
+      return e;
+    if (auto e = get(enc_norm_b, "encoder.conv_norm_out.bias", {EC}); !e)
+      return e;
+    if (auto e = get(enc_out_w, "encoder.conv_out.weight", {2 * L, EC, 3, 3});
+        !e)
+      return e;
+    if (auto e = get(enc_out_b, "encoder.conv_out.bias", {2 * L}); !e) return e;
     return {};
   }
 
 #endif // SONICBOOM_USE_CUDA
+
+  // ---- Host reference encoder (works on every build) ---------------------
+  const float* cw(const std::string& name) const {
+    auto sp = reader.tensor_data(name);
+    return sp ? reinterpret_cast<const float*>(sp->data()) : nullptr;
+  }
+
+  std::expected<void, std::string> cpu_resnet(const std::string& p,
+                                              int64_t cin, int64_t cout,
+                                              const float* x, float* out,
+                                              int64_t H, int64_t W) const {
+    const int hw = static_cast<int>(H * W);
+    const int c = static_cast<int>(cin), o = static_cast<int>(cout);
+    std::vector<float> t1(static_cast<size_t>(std::max(c, o)) * hw);
+    std::vector<float> t2(static_cast<size_t>(std::max(c, o)) * hw);
+    std::vector<float> c2(static_cast<size_t>(o) * hw);
+    const int G = static_cast<int>(cfg.norm_groups);
+    cpu_group_norm(x, cw(p + ".norm1.weight"), cw(p + ".norm1.bias"), c,
+                   hw, G, cfg.eps, t1.data());
+    cpu_silu(t1.data(), c * hw, t2.data());
+    cpu_conv(t2.data(), c, static_cast<int>(H), static_cast<int>(W),
+             cw(p + ".conv1.weight"), cw(p + ".conv1.bias"), o, 3, 3, 1, 1,
+             1, 1, static_cast<int>(H), static_cast<int>(W), out);
+    cpu_group_norm(out, cw(p + ".norm2.weight"), cw(p + ".norm2.bias"), o,
+                   hw, G, cfg.eps, t1.data());
+    cpu_silu(t1.data(), o * hw, t2.data());
+    cpu_conv(t2.data(), o, static_cast<int>(H), static_cast<int>(W),
+             cw(p + ".conv2.weight"), cw(p + ".conv2.bias"), o, 3, 3, 1, 1,
+             1, 1, static_cast<int>(H), static_cast<int>(W), c2.data());
+    if (cin != cout)
+      cpu_conv(x, c, static_cast<int>(H), static_cast<int>(W),
+               cw(p + ".conv_shortcut.weight"),
+               cw(p + ".conv_shortcut.bias"), o, 1, 1, 1, 1, 0, 0,
+               static_cast<int>(H), static_cast<int>(W), t1.data());
+    for (int i = 0; i < o * hw; ++i)
+      out[i] = c2[i] + (cin != cout ? t1[i] : x[i]);
+    return {};
+  }
+
+  void cpu_attention(const std::string& p, int64_t C, int64_t H, int64_t W,
+                     const float* x, float* out) const {
+    const int c = static_cast<int>(C), S = static_cast<int>(H * W);
+    const int G = static_cast<int>(cfg.norm_groups);
+    std::vector<float> gn(static_cast<size_t>(c) * S);
+    cpu_group_norm(x, cw(p + "group_norm.weight"), cw(p + "group_norm.bias"),
+                   c, S, G, cfg.eps, gn.data());
+    std::vector<float> u(static_cast<size_t>(S) * c);
+    for (int ch = 0; ch < c; ++ch)
+      for (int s = 0; s < S; ++s)
+        u[static_cast<size_t>(s) * c + ch] = gn[static_cast<size_t>(ch) * S + s];
+    auto project = [&](const std::string& name, std::vector<float>& dst,
+                       bool scale) {
+      const float* w = cw(p + name + ".weight");
+      const float* b = cw(p + name + ".bias");
+      const float sc =
+          scale ? 1.0f / std::sqrt(static_cast<float>(c)) : 1.0f;
+      for (int s = 0; s < S; ++s) {
+        const float* ur = u.data() + static_cast<size_t>(s) * c;
+        float* dr = dst.data() + static_cast<size_t>(s) * c;
+        for (int o = 0; o < c; ++o) {
+          const float* wr = w + static_cast<size_t>(o) * c;
+          float acc = 0.0f;
+          for (int i = 0; i < c; ++i) acc += ur[i] * wr[i];
+          dr[o] = (acc + b[o]) * sc;
+        }
+      }
+    };
+    std::vector<float> q(static_cast<size_t>(S) * c);
+    std::vector<float> k(static_cast<size_t>(S) * c);
+    std::vector<float> v(static_cast<size_t>(S) * c);
+    project("to_q", q, true);
+    project("to_k", k, false);
+    project("to_v", v, false);
+    const float* ow = cw(p + "to_out.0.weight");
+    const float* ob = cw(p + "to_out.0.bias");
+    std::vector<float> scores(S), row(c);
+    for (int s = 0; s < S; ++s) {
+      const float* qr = q.data() + static_cast<size_t>(s) * c;
+      float mx = -1e30f;
+      for (int t = 0; t < S; ++t) {
+        const float* kr = k.data() + static_cast<size_t>(t) * c;
+        float acc = 0.0f;
+        for (int i = 0; i < c; ++i) acc += qr[i] * kr[i];
+        scores[t] = acc;
+        mx = std::max(mx, acc);
+      }
+      float sum = 0.0f;
+      for (int t = 0; t < S; ++t) {
+        scores[t] = std::exp(scores[t] - mx);
+        sum += scores[t];
+      }
+      for (int i = 0; i < c; ++i) row[i] = 0.0f;
+      for (int t = 0; t < S; ++t) {
+        const float pr = scores[t] / sum;
+        const float* vr = v.data() + static_cast<size_t>(t) * c;
+        for (int i = 0; i < c; ++i) row[i] += pr * vr[i];
+      }
+      for (int o = 0; o < c; ++o) {
+        const float* wr = ow + static_cast<size_t>(o) * c;
+        float acc = ob[o];
+        for (int i = 0; i < c; ++i) acc += row[i] * wr[i];
+        out[static_cast<size_t>(o) * S + s] =
+            acc + x[static_cast<size_t>(o) * S + s];
+      }
+    }
+  }
+
+  std::expected<std::vector<float>, std::string> encode_cpu_impl(
+      std::span<const float> image, int64_t height, int64_t width) const {
+    const int64_t OC = cfg.out_channels;
+    if (height <= 0 || width <= 0 || height % 8 || width % 8)
+      return std::unexpected(
+          "VAE encode: height and width must be positive multiples of 8");
+    if (static_cast<int64_t>(image.size()) != OC * height * width)
+      return std::unexpected("VAE encode: image size does not match shape");
+    const int64_t EC0 = cfg.encoder_channels.front();
+    const int64_t L = cfg.latent_channels;
+    int64_t H = height, W = width;
+    std::vector<float> cur(static_cast<size_t>(EC0 * H * W));
+    cpu_conv(image.data(), static_cast<int>(OC), static_cast<int>(H),
+             static_cast<int>(W), cw("encoder.conv_in.weight"),
+             cw("encoder.conv_in.bias"), static_cast<int>(EC0), 3, 3, 1, 1, 1,
+             1, static_cast<int>(H), static_cast<int>(W), cur.data());
+    int64_t C = EC0;
+    for (size_t i = 0; i < cfg.encoder_channels.size(); ++i) {
+      const int64_t cout = cfg.encoder_channels[i];
+      for (int64_t j = 0; j < cfg.layers_per_block; ++j) {
+        const std::string p = "encoder.down_blocks." + std::to_string(i) +
+                              ".resnets." + std::to_string(j);
+        std::vector<float> out(static_cast<size_t>(cout * H * W));
+        if (auto e = cpu_resnet(p, C, cout, cur.data(), out.data(), H, W); !e)
+          return std::unexpected(e.error());
+        cur.swap(out);
+        C = cout;
+      }
+      if (i + 1 < cfg.encoder_channels.size()) {
+        // Downsample2D: zero-pad right/bottom by one, then 3x3 stride 2.
+        std::vector<float> pad(static_cast<size_t>(C * (H + 1) * (W + 1)), 0.0f);
+        for (int64_t ch = 0; ch < C; ++ch)
+          for (int64_t y = 0; y < H; ++y)
+            std::memcpy(pad.data() + (ch * (H + 1) + y) * (W + 1),
+                        cur.data() + (ch * H + y) * W,
+                        static_cast<size_t>(W) * sizeof(float));
+        const std::string p = "encoder.down_blocks." + std::to_string(i) +
+                              ".downsamplers.0.conv.";
+        std::vector<float> down(static_cast<size_t>(C * (H / 2) * (W / 2)));
+        cpu_conv(pad.data(), static_cast<int>(C), static_cast<int>(H + 1),
+                 static_cast<int>(W + 1), cw(p + "weight"), cw(p + "bias"),
+                 static_cast<int>(C), 3, 3, 2, 2, 0, 0,
+                 static_cast<int>(H / 2), static_cast<int>(W / 2),
+                 down.data());
+        cur.swap(down);
+        H /= 2;
+        W /= 2;
+      }
+    }
+    {
+      std::vector<float> out(static_cast<size_t>(C * H * W));
+      if (auto e = cpu_resnet("encoder.mid_block.resnets.0", C, C, cur.data(),
+                              out.data(), H, W); !e)
+        return std::unexpected(e.error());
+      cur.swap(out);
+    }
+    {
+      std::vector<float> out(static_cast<size_t>(C * H * W));
+      cpu_attention("encoder.mid_block.attentions.0.", C, H, W, cur.data(),
+                    out.data());
+      cur.swap(out);
+    }
+    {
+      std::vector<float> out(static_cast<size_t>(C * H * W));
+      if (auto e = cpu_resnet("encoder.mid_block.resnets.1", C, C, cur.data(),
+                              out.data(), H, W); !e)
+        return std::unexpected(e.error());
+      cur.swap(out);
+    }
+    const int HW = static_cast<int>(H * W);
+    std::vector<float> t1(static_cast<size_t>(C * H * W));
+    std::vector<float> t2(static_cast<size_t>(C * H * W));
+    cpu_group_norm(cur.data(), cw("encoder.conv_norm_out.weight"),
+                   cw("encoder.conv_norm_out.bias"), static_cast<int>(C), HW,
+                   static_cast<int>(cfg.norm_groups), cfg.eps, t1.data());
+    cpu_silu(t1.data(), static_cast<int>(C * H * W), t2.data());
+    std::vector<float> z(static_cast<size_t>(2 * L * H * W));
+    cpu_conv(t2.data(), static_cast<int>(C), static_cast<int>(H),
+             static_cast<int>(W), cw("encoder.conv_out.weight"),
+             cw("encoder.conv_out.bias"), static_cast<int>(2 * L), 3, 3, 1, 1,
+             1, 1, static_cast<int>(H), static_cast<int>(W), z.data());
+    std::vector<float> q(static_cast<size_t>(2 * L * H * W));
+    cpu_conv(z.data(), static_cast<int>(2 * L), static_cast<int>(H),
+             static_cast<int>(W), cw("quant_conv.weight"),
+             cw("quant_conv.bias"), static_cast<int>(2 * L), 1, 1, 1, 1, 0, 0,
+             static_cast<int>(H), static_cast<int>(W), q.data());
+    // Deterministic posterior: the mode() of DiagonalGaussianDistribution is
+    // the first half of quant_conv's output; no std * eps.
+    return std::vector<float>(q.begin(), q.begin() + L * H * W);
+  }
 };
 
 namespace {
@@ -301,6 +657,8 @@ using sonicboom::vae::detail::aten_vae_add_row;
 using sonicboom::vae::detail::aten_vae_bmm;
 using sonicboom::vae::detail::aten_vae_bmm_nt;
 using sonicboom::vae::detail::aten_vae_conv2d;
+using sonicboom::vae::detail::aten_vae_conv2d_limited;
+using sonicboom::vae::detail::aten_vae_pad_br;
 using sonicboom::vae::detail::aten_vae_group_norm;
 using sonicboom::vae::detail::aten_vae_silu;
 using sonicboom::vae::detail::aten_vae_softmax;
@@ -353,26 +711,35 @@ std::expected<void, std::string> resnet(const ResNet& rn,
                                         float* x, float* out, float* t1,
                                         float* t2, int64_t H, int64_t W,
                                         int64_t groups, double eps,
-                                        float* gn_mean, float* gn_rstd) {
+                                        float* gn_mean, float* gn_rstd,
+                                        int64_t max_im2col = 0) {
   const int64_t cin = rn.cin, cout = rn.cout, hw = H * W;
+  auto conv = [&](float* dst, float* src, float* w, float* b, int64_t ci,
+                  int64_t co, int64_t kh, int64_t kw, int64_t ph, int64_t pw) {
+    if (max_im2col > 0)
+      return check(aten_vae_conv2d_limited(dst, src, w, b, 1, ci, H, W, co,
+                                           kh, kw, 1, 1, ph, pw, H, W,
+                                           max_im2col),
+                   "conv");
+    return check(aten_vae_conv2d(dst, src, w, b, 1, ci, H, W, co, kh, kw, 1,
+                                 1, ph, pw, H, W),
+                 "conv");
+  };
   if (auto e = check(aten_vae_group_norm(t1, gn_mean, gn_rstd, x, rn.n1w.p,
                                          rn.n1b.p, 1, cin, hw, groups, eps),
                      "norm1"); !e) return e;
   if (auto e = check(aten_vae_silu(t2, t1, cin * hw), "silu1"); !e) return e;
-  if (auto e = check(aten_vae_conv2d(out, t2, rn.c1w.p, rn.c1b.p, 1, cin, H, W,
-                                     cout, 3, 3, 1, 1, 1, 1, H, W),
-                     "conv1"); !e) return e;
+  if (auto e = conv(out, t2, rn.c1w.p, rn.c1b.p, cin, cout, 3, 3, 1, 1); !e)
+    return e;
   if (auto e = check(aten_vae_group_norm(t1, gn_mean, gn_rstd, out, rn.n2w.p,
                                          rn.n2b.p, 1, cout, hw, groups, eps),
                      "norm2"); !e) return e;
   if (auto e = check(aten_vae_silu(t2, t1, cout * hw), "silu2"); !e) return e;
-  if (auto e = check(aten_vae_conv2d(t1, t2, rn.c2w.p, rn.c2b.p, 1, cout, H, W,
-                                     cout, 3, 3, 1, 1, 1, 1, H, W),
-                     "conv2"); !e) return e;
+  if (auto e = conv(t1, t2, rn.c2w.p, rn.c2b.p, cout, cout, 3, 3, 1, 1); !e)
+    return e;
   if (rn.shortcut) {
-    if (auto e = check(aten_vae_conv2d(t2, x, rn.sw.p, rn.sb.p, 1, cin, H, W,
-                                       cout, 1, 1, 1, 1, 0, 0, H, W),
-                       "conv_shortcut"); !e) return e;
+    if (auto e = conv(t2, x, rn.sw.p, rn.sb.p, cin, cout, 1, 1, 0, 0); !e)
+      return e;
     return check(aten_vae_add(out, t1, t2, cout * hw), "residual");
   }
   return check(aten_vae_add(out, t1, x, cout * hw), "residual");
@@ -475,6 +842,19 @@ std::expected<std::unique_ptr<VaeDecoder>, std::string> VaeDecoder::load(
           safetensors::detail::JsonValue::Type::Null) {
     cfg.bn_eps = eps->number;
   }
+  if (const auto* enc = root->find("block_out_channels");
+      enc != nullptr &&
+      enc->type == safetensors::detail::JsonValue::Type::Array) {
+    cfg.encoder_channels.clear();
+    for (const auto& v : enc->array) {
+      if (!v.is_integer)
+        return std::unexpected("config.json: block_out_channels not integers");
+      cfg.encoder_channels.push_back(v.integer);
+    }
+    if (cfg.encoder_channels.size() != 4)
+      return std::unexpected(
+          "config.json: expected four encoder block widths");
+  }
   for (auto [key, dest] : {std::pair{"latent_channels", &cfg.latent_channels},
                            std::pair{"out_channels", &cfg.out_channels},
                            std::pair{"layers_per_block", &cfg.layers_per_block},
@@ -511,10 +891,13 @@ std::expected<std::unique_ptr<VaeDecoder>, std::string> VaeDecoder::load(
 #if defined(SONICBOOM_USE_CUDA)
   if (auto ok = impl->load_weights(); !ok)
     return std::unexpected(ok.error());
-#else
-  return std::unexpected("MOSS-Image VAE decode requires CUDA");
 #endif
   return std::unique_ptr<VaeDecoder>(new VaeDecoder(std::move(impl)));
+}
+
+std::expected<std::vector<float>, std::string> VaeDecoder::encode_cpu(
+    std::span<const float> image, int64_t height, int64_t width) const {
+  return impl_->encode_cpu_impl(image, height, width);
 }
 
 #if !defined(SONICBOOM_USE_CUDA)
@@ -524,7 +907,126 @@ std::expected<std::vector<float>, std::string> VaeDecoder::decode(
   return std::unexpected("MOSS-Image VAE decode requires CUDA");
 }
 
+std::expected<std::vector<float>, std::string> VaeDecoder::encode(
+    std::span<const float>, int64_t, int64_t) const {
+  return std::unexpected("MOSS-Image VAE encode requires CUDA");
+}
+
 #else
+
+std::expected<std::vector<float>, std::string> VaeDecoder::encode(
+    std::span<const float> image, int64_t height, int64_t width) const {
+  const VaeConfig& cfg = impl_->cfg;
+  const int64_t L = cfg.latent_channels;
+  const int64_t OC = cfg.out_channels;
+  if (height <= 0 || width <= 0 || height % 8 || width % 8)
+    return std::unexpected(
+        "VAE encode: height and width must be positive multiples of 8");
+  if (static_cast<int64_t>(image.size()) != OC * height * width)
+    return std::unexpected("VAE encode: image size does not match shape");
+  const int64_t s = (height / 8) * (width / 8);
+  const int64_t kLevel = 12288 * s;
+  const int64_t G = cfg.norm_groups;
+  const double eps = cfg.eps;
+  Arena arena;
+  float* buf[4];
+  for (float*& b : buf) {
+    b = arena.alloc(kLevel);
+    if (b == nullptr) return std::unexpected("VAE encode: cudaMalloc failed");
+  }
+  const int64_t attn_c = std::max(cfg.channels[0], cfg.encoder_channels.back());
+  const int64_t attn_scratch =
+      5 * attn_c * s +
+      attn_band(s) * (std::max<int64_t>(s, attn_c) + s);
+  float* scratch = arena.alloc(attn_scratch);
+  float* gn_mean = arena.alloc(G);
+  float* gn_rstd = arena.alloc(G);
+  if (scratch == nullptr || gn_mean == nullptr || gn_rstd == nullptr)
+    return std::unexpected("VAE encode: cudaMalloc failed");
+  // The encoder input is H*W; the largest intermediate is 128 channels at
+  // H*W, which is bounded by kLevel (12288 * H*W/64 = 192 * H*W).
+  if (cudaMemcpy(buf[0], image.data(), image.size() * sizeof(float),
+                 cudaMemcpyHostToDevice) != cudaSuccess)
+    return std::unexpected("VAE encode: input upload failed");
+
+  constexpr int64_t kEncIm2col = int64_t(16) << 20;  // floats, 64 MiB
+  int64_t H = height, W = width;
+  int64_t Cin = cfg.encoder_channels.front();
+  auto conv_limited = [&](float* dst, float* src, float* w, float* b,
+                          int64_t ci, int64_t ch, int64_t cw, int64_t co,
+                          int64_t kh, int64_t kw, int64_t sh, int64_t sw,
+                          int64_t ph, int64_t pw, int64_t oh, int64_t ow) {
+    return check(aten_vae_conv2d_limited(dst, src, w, b, 1, ci, ch, cw, co,
+                                         kh, kw, sh, sw, ph, pw, oh, ow,
+                                         kEncIm2col),
+                 "encode conv");
+  };
+  if (auto e = conv_limited(buf[1], buf[0], impl_->enc_in_w.p,
+                            impl_->enc_in_b.p, OC, H, W, Cin, 3, 3, 1, 1, 1,
+                            1, H, W); !e) return std::unexpected(e.error());
+  std::swap(buf[0], buf[1]);
+  for (size_t i = 0; i < impl_->enc_down.size(); ++i) {
+    const auto& blk = impl_->enc_down[i];
+    for (size_t j = 0; j < blk.resnets.size(); ++j) {
+      const auto& rn = blk.resnets[j];
+      if (auto e = resnet(rn, buf[0], buf[1], buf[2], buf[3], H, W, G, eps,
+                          gn_mean, gn_rstd, kEncIm2col); !e)
+        return std::unexpected(e.error());
+      std::swap(buf[0], buf[1]);
+      Cin = rn.cout;
+    }
+    if (blk.downsample) {
+      if (auto e = check(aten_vae_pad_br(buf[1], buf[0], 1, Cin, H, W),
+                         "encode pad"); !e)
+        return std::unexpected(e.error());
+      if (auto e = conv_limited(buf[2], buf[1], blk.dw.p, blk.db.p, Cin, H + 1,
+                                W + 1, blk.cout, 3, 3, 2, 2, 0, 0, H / 2,
+                                W / 2); !e)
+        return std::unexpected(e.error());
+      std::swap(buf[0], buf[2]);
+      H /= 2;
+      W /= 2;
+      Cin = blk.cout;
+    }
+  }
+  if (auto e = resnet(impl_->enc_mid0, buf[0], buf[1], buf[2], buf[3], H, W,
+                      G, eps, gn_mean, gn_rstd, kEncIm2col); !e)
+    return std::unexpected(e.error());
+  std::swap(buf[0], buf[1]);
+  if (auto e = attention(impl_->enc_attn, buf[0], buf[1], H, W, G, eps,
+                         scratch, gn_mean, gn_rstd); !e)
+    return std::unexpected(e.error());
+  std::swap(buf[0], buf[1]);
+  if (auto e = resnet(impl_->enc_mid1, buf[0], buf[1], buf[2], buf[3], H, W,
+                      G, eps, gn_mean, gn_rstd, kEncIm2col); !e)
+    return std::unexpected(e.error());
+  std::swap(buf[0], buf[1]);
+  if (auto e = check(aten_vae_group_norm(buf[1], gn_mean, gn_rstd, buf[0],
+                                         impl_->enc_norm_w.p,
+                                         impl_->enc_norm_b.p, 1, Cin, H * W, G,
+                                         eps),
+                     "encode norm_out"); !e)
+    return std::unexpected(e.error());
+  if (auto e = check(aten_vae_silu(buf[2], buf[1], Cin * H * W),
+                     "encode act"); !e)
+    return std::unexpected(e.error());
+  if (auto e = conv_limited(buf[3], buf[2], impl_->enc_out_w.p,
+                            impl_->enc_out_b.p, Cin, H, W, 2 * L, 3, 3, 1, 1,
+                            1, 1, H, W); !e)
+    return std::unexpected(e.error());
+  if (auto e = conv_limited(buf[0], buf[3], impl_->enc_q_w.p,
+                            impl_->enc_q_b.p, 2 * L, H, W, 2 * L, 1, 1, 1, 1,
+                            0, 0, H, W); !e)
+    return std::unexpected(e.error());
+  if (cudaDeviceSynchronize() != cudaSuccess)
+    return std::unexpected("VAE encode: device execution failed");
+  std::vector<float> out(static_cast<size_t>(L * H * W));
+  if (cudaMemcpy(out.data(), buf[0], out.size() * sizeof(float),
+                 cudaMemcpyDeviceToHost) != cudaSuccess)
+    return std::unexpected("VAE encode: output download failed");
+  vae::detail::aten_vae_release_cached_memory();
+  return out;
+}
 
 std::expected<std::vector<float>, std::string> VaeDecoder::decode(
     std::span<const float> latent, int64_t height, int64_t width,

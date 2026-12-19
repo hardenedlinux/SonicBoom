@@ -16,6 +16,7 @@
   #:use-module (ice-9 binary-ports)
   #:use-module (sonicboom cli common)
   #:use-module (sonicboom cli model)
+  #:use-module (sonicboom cli image-io)
   #:use-module (sonicboom image)
   #:use-module (sonicboom error)
   #:export (run help))
@@ -42,6 +43,12 @@ Options:
   --quant F         body weight format: q8_0 (default), q4_k or q4_0
   --cache T         cross-step residual cache: off (default), balanced or fast
   --no-cfg-batch    run the unconditional pass as a second forward
+  --image PATH      image-to-image input (.png, .ppm P6 or .pgm P5); omit for
+                    text-to-image
+  --strength F      SDEdit strength in (0, 1], default 0.75 with --image;
+                    1.0 is plain text-to-image
+  --mask PATH       inpainting mask (.png gray/RGB or .pgm/.ppm; white >= 128
+                    regenerates, black < 128 is kept); requires --image
   --out PATH        output image: .png or .ppm (required)
   -h, --help        show this help
 ")
@@ -50,7 +57,7 @@ Options:
 (define %spec
   '(("model" #t) ("prompt" #t) ("negative" #t) ("size" #t) ("steps" #t)
     ("cfg" #t) ("seed" #t) ("quant" #t) ("cache" #t) ("no-cfg-batch" #f)
-    ("out" #t)))
+    ("image" #t) ("strength" #t) ("mask" #t) ("out" #t)))
 
 (define (parse-size text)
   (let* ((sep (or (string-index text #\x) (string-index text #\X)))
@@ -107,6 +114,9 @@ PyTorch: none"
              (seed (opt-integer opts "seed" 0))
              (quant (opt-string opts "quant" "q8_0"))
              (cache (opt-string opts "cache" "off"))
+             (image-path (opt-value opts "image"))
+             (mask-path (opt-value opts "mask"))
+             (strength-opt (opt-value opts "strength"))
              (out (require-option opts "out" "output image (.png or .ppm)")))
         (unless (>= steps 1)
           (die "--steps must be at least 1"))
@@ -116,8 +126,21 @@ PyTorch: none"
           (die "--quant must be q8_0, q4_k or q4_0"))
         (unless (member cache '("off" "balanced" "fast"))
           (die "--cache must be off, balanced or fast"))
-        (call-with-values (lambda () (parse-size size))
-          (lambda (width height)
+        (when (and mask-path (not image-path))
+          (die "--mask requires --image"))
+        (when (and strength-opt (not image-path))
+          (die "--strength requires --image"))
+        (let ((strength (if strength-opt
+                            (or (string->number strength-opt) #f)
+                            0.75)))
+          (unless (and (real? strength) (finite? strength)
+                       (> strength 0) (<= strength 1))
+            (die "--strength must be in (0, 1], got: ~a"
+                 (or strength-opt strength)))
+          (let ((image (and image-path (read-image-file image-path)))
+                (mask (and mask-path (read-image-file mask-path))))
+            (call-with-values (lambda () (parse-size size))
+              (lambda (width height)
             ;; The format, cache and CFG-batch policy are read by the library
             ;; from the environment when the model loads and when it runs.
             (setenv "SONICBOOM_MOSS_QUANT" quant)
@@ -139,6 +162,9 @@ PyTorch: none"
                                 #:guidance cfg
                                 #:seed seed
                                 #:batch 1
+                                #:image image
+                                #:mask mask
+                                #:strength strength
                                 #:progress (lambda (image step total)
                                             (format (current-error-port)
                                                     "image: step ~a/~a~%"
@@ -149,4 +175,4 @@ PyTorch: none"
                 (die "expected one image, got ~a" (length images)))
               (let ((img (car images)))
                 (write-image out (caddr img) (car img) (cadr img))
-                (format #t "wrote ~a (~ax~a)~%" out (car img) (cadr img))))))))))
+                (format #t "wrote ~a (~ax~a)~%" out (car img) (cadr img))))))))))))

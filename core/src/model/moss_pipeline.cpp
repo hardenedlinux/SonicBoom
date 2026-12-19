@@ -431,7 +431,40 @@ std::expected<MossLatent, std::string> MossPipeline::sample(
     return std::unexpected("sample: empty schedule");
   const int64_t steps = static_cast<int64_t>(schedule.timesteps.size());
 
+  const bool has_init = !cfg.init_latent.empty();
+  int64_t start_step = 0;
+  float t_start = 0.0f;
+  if (has_init) {
+    if (static_cast<int64_t>(cfg.init_latent.size()) != latent.count())
+      return std::unexpected("sample: init latent size mismatch");
+    if (!std::isfinite(cfg.strength) || !(cfg.strength > 0.0f) ||
+        cfg.strength > 1.0f)
+      return std::unexpected("sample: strength must be in (0, 1]");
+    start_step = static_cast<int64_t>(
+        std::llround(static_cast<double>(steps) *
+                     (1.0 - static_cast<double>(cfg.strength))));
+    start_step = std::max<int64_t>(0, std::min<int64_t>(start_step, steps - 1));
+    t_start = schedule.sigmas[static_cast<size_t>(start_step)];
+    if (!cfg.mask.empty()) {
+      const int64_t mask_count = latent.height * latent.width;
+      if (static_cast<int64_t>(cfg.mask.size()) != mask_count)
+        return std::unexpected("sample: mask size does not match latent grid");
+      for (float m : cfg.mask)
+        if (!std::isfinite(m) || m < 0.0f || m > 1.0f)
+          return std::unexpected("sample: mask values must be in [0, 1]");
+    }
+  }
+
+  std::vector<float> x0 = cfg.init_latent;
   MossLatent current = latent;
+  // strength == 1 at step 0 is pure text-to-image: keep the input latent
+  // untouched so it is bit-identical to the T2I path.
+  const bool pure_t2i = !has_init || (start_step == 0 && cfg.strength >= 1.0f);
+  if (!pure_t2i) {
+    for (size_t i = 0; i < current.values.size(); ++i)
+      current.values[i] =
+          (1.0f - t_start) * x0[i] + t_start * latent.values[i];
+  }
   std::vector<float> pred;
   std::vector<float> conditional;
   static const std::vector<int64_t> kNoSkip;
@@ -448,7 +481,7 @@ std::expected<MossLatent, std::string> MossPipeline::sample(
 #endif
   };
 
-  for (int64_t step = 0; step < steps; ++step) {
+  for (int64_t step = start_step; step < steps; ++step) {
     NvtxRange step_range("moss.step");
     const float timestep = schedule.timesteps[static_cast<size_t>(step)];
     const double fraction = static_cast<double>(step) / static_cast<double>(steps);
@@ -513,6 +546,21 @@ std::expected<MossLatent, std::string> MossPipeline::sample(
     for (size_t i = 0; i < current.values.size(); ++i)
       current.values[i] += dt * pred[i];
 
+    if (has_init && !cfg.mask.empty()) {
+      // Keep region follows the fixed noised original at t_next; at the
+      // terminal t_next = 0 it equals x0 exactly.
+      const float t_next = schedule.sigmas[static_cast<size_t>(step) + 1];
+      const int64_t spatial = current.height * current.width;
+      for (int64_t i = 0; i < static_cast<int64_t>(current.values.size()); ++i) {
+        const float orig_t =
+            (1.0f - t_next) * x0[static_cast<size_t>(i)] +
+            t_next * latent.values[static_cast<size_t>(i)];
+        const float m = cfg.mask[static_cast<size_t>(i % spatial)];
+        current.values[static_cast<size_t>(i)] =
+            m * current.values[static_cast<size_t>(i)] + (1.0f - m) * orig_t;
+      }
+    }
+
     if (trace != nullptr) trace->push_back(current);
     if (progress && !progress(image_index, step + 1, steps))
       return std::unexpected("cancelled");
@@ -551,6 +599,97 @@ std::expected<std::vector<MossLatent>, std::string> MossPipeline::sample_batch(
   if (stats != nullptr) {
     stats->forwards = forwards;
     stats->seconds = seconds;
+  }
+  return out;
+}
+
+std::expected<MossLatent, std::string> MossPipeline::encode_image(
+    const MossImage& image) const {
+  const VaeConfig& vae_cfg = impl_->vae->config();
+  const VaeBatchNorm& bn = impl_->vae->batch_norm();
+  if (image.channels != vae_cfg.out_channels || image.height <= 0 ||
+      image.width <= 0 || image.height % 16 != 0 || image.width % 16 != 0)
+    return std::unexpected(
+        "encode_image: expected 3-channel image with dimensions multiple of 16");
+  if (static_cast<int64_t>(image.values.size()) !=
+      image.channels * image.height * image.width)
+    return std::unexpected("encode_image: image buffer size mismatch");
+  const int64_t L = vae_cfg.latent_channels;
+  const int64_t channels = L * 4;
+  if (static_cast<int64_t>(bn.running_mean.size()) != channels ||
+      static_cast<int64_t>(bn.running_var.size()) != channels)
+    return std::unexpected("encode_image: VAE BatchNorm statistics unavailable");
+
+  const int64_t h = image.height / 16, w = image.width / 16;
+#if defined(SONICBOOM_USE_CUDA)
+  if (impl_->dit_cuda) impl_->dit_cuda->release_workspace();
+#endif
+  uint64_t free_now = 0;
+  const bool have_free = planner::device::free_bytes(&free_now);
+  const uint64_t latent_pixels = uint64_t(h) * uint64_t(w);
+  const uint64_t vae_workspace_bytes =
+      (uint64_t{1} << 29) + uint64_t{3} * (uint64_t{1} << 19) * latent_pixels;
+  const planner::StageAcquirePlan plan = impl_->stages.plan_acquire(
+      planner::StageId::Vae, vae_workspace_bytes, have_free ? free_now : 0,
+      planner::kMemorySafetyMargin);
+  std::printf("[moss.stage] acquire=moss.vae_encode workspace_bytes=%llu "
+              "free_bytes=%llu margin_bytes=%llu evict=%zu "
+              "reclaimed_bytes=%llu fits=%s\n",
+              static_cast<unsigned long long>(plan.need_bytes),
+              static_cast<unsigned long long>(plan.free_bytes),
+              static_cast<unsigned long long>(plan.margin_bytes),
+              plan.evict.size(),
+              static_cast<unsigned long long>(plan.reclaimed_bytes),
+              plan.fits ? "yes" : "no");
+  for (planner::StageId id : plan.evict) {
+    const char* stage_name = impl_->stages.name(id);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool hooked = impl_->stages.release(id);
+    const double ms = Impl::ms_since(t0);
+    std::printf("[moss.stage] %s release_ms=%.3f state=released "
+                "device_resident_bytes=0 hooked=%s\n",
+                stage_name, ms, hooked ? "yes" : "no");
+  }
+  NvtxRange vae_range("moss.vae_encode");
+  const auto encode_t0 = std::chrono::steady_clock::now();
+  auto encoded = impl_->vae->encode(image.values, image.height, image.width);
+  const double encode_ms = Impl::ms_since(encode_t0);
+  const bool workspace_released =
+      impl_->stages.release_workspace(planner::StageId::Vae);
+  const uint64_t vae_bytes = static_cast<uint64_t>(impl_->vae->weight_bytes());
+  impl_->stages.mark_resident(planner::StageId::Vae, vae_bytes);
+  std::printf("[moss.stage] moss.vae encode_ms=%.3f "
+              "state=resident device_resident_bytes=%llu workspace_released=%s\n",
+              encode_ms, static_cast<unsigned long long>(vae_bytes),
+              workspace_released ? "yes" : "no");
+  if (!encoded) return std::unexpected(encoded.error());
+
+  const int64_t H2 = 2 * h, W2 = 2 * w;
+  if (static_cast<int64_t>(encoded->size()) != L * H2 * W2)
+    return std::unexpected("encode_image: VAE encoder shape mismatch");
+  MossLatent out;
+  out.channels = channels;
+  out.height = h;
+  out.width = w;
+  out.values.resize(static_cast<size_t>(channels * h * w));
+  const double eps = bn.eps;
+  for (int64_t c = 0; c < L; ++c) {
+    for (int64_t a = 0; a < 2; ++a) {
+      for (int64_t b = 0; b < 2; ++b) {
+        const int64_t dst_ch = c * 4 + a * 2 + b;
+        const float scale = static_cast<float>(
+            std::sqrt(static_cast<double>(
+                          bn.running_var[static_cast<size_t>(dst_ch)]) +
+                      eps));
+        const float shift = bn.running_mean[static_cast<size_t>(dst_ch)];
+        const float* src = encoded->data() + c * H2 * W2;
+        for (int64_t y = 0; y < h; ++y)
+          for (int64_t x = 0; x < w; ++x)
+            out.values[static_cast<size_t>(
+                (dst_ch * h + y) * w + x)] =
+                (src[(2 * y + a) * W2 + 2 * x + b] - shift) / scale;
+      }
+    }
   }
   return out;
 }

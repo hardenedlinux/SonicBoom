@@ -213,12 +213,24 @@ recognized from its metadata (see below), never from its name.
 | `--quant F` | DiT body weight format: `q8_0` (default), `q4_k` or `q4_0` |
 | `--cache T` | cross-step residual cache: `off` (default), `balanced` or `fast` |
 | `--no-cfg-batch` | run the unconditional pass as its own forward |
+| `--image PATH` | image-to-image input (`.png`, `.ppm` P6 or `.pgm` P5), bilinearly resized to `--size`; omit for text-to-image |
+| `--strength F` | flow-matching SDEdit strength in `(0, 1]`, default 0.75 with `--image`; 1.0 is plain text-to-image |
+| `--mask PATH` | inpainting mask (`.png` gray/RGB or `.pgm`/`.ppm`; white `>= 128` regenerates, black `< 128` is kept); requires `--image` |
 | `--out PATH` | output image, `.png` or `.ppm` (required) |
 
 ```
 boom image --model models/MOSS-Image-SFT --prompt "a red apple" \
            --size 512x512 --steps 20 --out apple.png
 ```
+
+Image-to-image starts the sampler at
+`start_step = clamp(round(steps * (1 - strength)), 0, steps - 1)` from
+`(1 - t_start) * x0 + t_start * noise`, where `x0` is the deterministic VAE
+encoding of the resized input and `noise` is the seeded latent. With
+`--mask`, after every step update the kept region (`m = 0`) is reset toward
+`(1 - t_next) * x0 + t_next * noise`, so at `t = 0` it equals `x0` exactly.
+The output remains deterministic: the same request produces byte-identical
+files.
 
 `sb-moss` remains available as a low-level driver for development and
 benchmarks; `boom image` is the user-facing entry.
