@@ -853,9 +853,11 @@ void* fattn_tune::aot_kernel(int candidate, int head_dim, int gqa) {
 
 // Non-causal full attention for DiT blocks: head_dim 128, GQA 1, layout
 // q/k/v/out as [batch, rows, heads, head_dim] f32 (the Wan/MOSS DiT activation
-// layout). Q/K/V are cast once into the persistent f16 workspace, then the
-// tensor-core kernel streams all key tiles with fp32 online softmax and fp32
-// output accumulation. Deterministic: fixed reduction order, no atomics.
+// layout). Q/K/V are staged once into the persistent workspace as a hi/lo pair
+// of f16 planes (x_hi = half(x), x_lo = half(x - x_hi)), then the tensor-core
+// kernel streams all key tiles with fp32 online softmax and fp32 output
+// accumulation, evaluating each f16 product with its two refinement terms.
+// Deterministic: fixed reduction order, no atomics.
 bool boom_fattn_full_f32_dev(const float* q, const float* k, const float* v,
                              long q_rows_long, long kv_rows_long, int heads,
                              int head_dim, float scale, float* out, int batch) {
@@ -870,13 +872,13 @@ bool boom_fattn_full_f32_dev(const float* q, const float* k, const float* v,
   const size_t kv_elems =
       (size_t)batch * (size_t)heads * (size_t)kv_rows * (size_t)head_dim;
   __half* q16 = static_cast<__half*>(
-      grow(g_full_q16, g_full_q16_bytes, q_elems * sizeof(__half)));
+      grow(g_full_q16, g_full_q16_bytes, 2 * q_elems * sizeof(__half)));
   if (!q16) return false;
   __half* k16 = static_cast<__half*>(
-      grow(g_full_k16, g_full_k16_bytes, kv_elems * sizeof(__half)));
+      grow(g_full_k16, g_full_k16_bytes, 2 * kv_elems * sizeof(__half)));
   if (!k16) return false;
   __half* v16 = static_cast<__half*>(
-      grow(g_full_v16, g_full_v16_bytes, kv_elems * sizeof(__half)));
+      grow(g_full_v16, g_full_v16_bytes, 2 * kv_elems * sizeof(__half)));
   if (!v16) return false;
 
   cudaStream_t stream = sonicboom::cuda::boom_current_stream();
@@ -891,14 +893,14 @@ bool boom_fattn_full_f32_dev(const float* q, const float* k, const float* v,
       q, k, v, q16, k16, v16, q_rows, kv_rows, heads, head_dim, batch);
 
   constexpr int kBR = 64;
-  constexpr int kBC = 32;
+  constexpr int kBC = 16;
   constexpr int kMinB = 2;
   constexpr int kWarps = kBR / 16;
   constexpr int kKS = 128 + 8;
-  const size_t smem = (size_t)(2 * 2 * kBC * kKS) * sizeof(__half);
+  const size_t smem = (size_t)(4 * 2 * kBC * kKS) * sizeof(__half);
   const dim3 grid((unsigned)((q_rows + kBR - 1) / kBR), (unsigned)heads,
                   (unsigned)batch);
-  BOOM_NOTE_LAUNCH_TP("boom_fattn_full_attn_kernel", "hd=128,br=64,bc=32",
+  BOOM_NOTE_LAUNCH_TP("boom_fattn_full_attn_kernel", "hd=128,br=64,bc=16",
                       grid.x * grid.y * grid.z, kWarps * 32, smem, stream);
   boom_fattn_full_attn_kernel<128, kBR, kBC, kMinB>
       <<<grid, kWarps * 32, smem, stream>>>(q16, k16, v16, q_rows, kv_rows,

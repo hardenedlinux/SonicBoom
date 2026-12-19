@@ -21,6 +21,8 @@
 
 #include "wan_dit_kernels.h"
 
+#include "../nn/cuda_resident.h"
+
 #include <cuda_runtime.h>
 
 #include <cstdlib>
@@ -469,12 +471,24 @@ bool ln_affine(const float* x, const float* w, const float* b, float eps,
   return cudaGetLastError() == cudaSuccess;
 }
 
+// SONICBOOM_WAN_ATTN selects the non-causal attention kernel: "fattn"
+// (default) routes head_dim 128 through the tensor-core boom_fattn_full
+// kernel; "own" keeps the scalar reference kernel.
+bool attn_use_fattn() {
+  const char* env = std::getenv("SONICBOOM_WAN_ATTN");
+  return env == nullptr || std::strcmp(env, "own") != 0;
+}
+
 bool sdpa(const float* q, const float* k, const float* v, long q_rows,
           long kv_rows, int heads, int head_dim, float scale, float* out,
           int batch) {
   if (q_rows <= 0) return true;
   if (head_dim % 32 != 0 || head_dim > 32 * 8 || kv_rows <= 0) return false;
   if (heads <= 0 || batch <= 0) return false;
+  if (head_dim == 128 && attn_use_fattn()) {
+    return sonicboom::nn::cuda::boom_fattn_full_f32_dev(
+        q, k, v, q_rows, kv_rows, heads, head_dim, scale, out, batch);
+  }
   const int acc = head_dim / 32;
   const unsigned smem = unsigned(head_dim * (WAN_BK + 1) + WAN_BK * head_dim +
                                  WAN_WQ * WAN_BK) * 4u;
