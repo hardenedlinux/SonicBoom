@@ -1619,5 +1619,307 @@ boom_fattn_fa2_kernel(
 }
 
 
+// Non-causal full attention (head_dim 128, GQA 1) on the mma.m16n8k16 tensor
+// core. The f32 [batch, rows, heads, dim] inputs are first converted to f16
+// [batch, heads, rows, dim] in one flat cast pass, then each query block owns
+// BR rows of one (batch, head) and streams all kv_rows key tiles through the
+// double-buffered smem pipeline. Online softmax and the O accumulator stay in
+// f32; exp2 is base-2 scaled, the reduction order is fixed (no atomics), so
+// repeated runs are bit-identical.
+__global__ void __launch_bounds__(256) boom_fattn_full_cast_kernel(
+    const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ v, __half* __restrict__ q16,
+    __half* __restrict__ k16, __half* __restrict__ v16, long long q_rows,
+    long long kv_rows, int n_heads, int head_dim, int batch) {
+  const int vec = head_dim / 8;
+  const long long q_chunks = (long long)batch * n_heads * q_rows * vec;
+  const long long kv_chunks = (long long)batch * n_heads * kv_rows * vec;
+  const long long total = q_chunks + 2 * kv_chunks;
+  for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+       idx < total; idx += (long long)gridDim.x * blockDim.x) {
+    const float* src;
+    __half* dst;
+    long long rows;
+    long long c;
+    if (idx < q_chunks) {
+      src = q;
+      dst = q16;
+      rows = q_rows;
+      c = idx;
+    } else if (idx < q_chunks + kv_chunks) {
+      src = k;
+      dst = k16;
+      rows = kv_rows;
+      c = idx - q_chunks;
+    } else {
+      src = v;
+      dst = v16;
+      rows = kv_rows;
+      c = idx - q_chunks - kv_chunks;
+    }
+    const int d = (int)(c % vec) * 8;
+    const long long i = c / vec;  // ((b * n_heads + h) * rows + row)
+    const long long row = i % rows;
+    const long long bh = i / rows;
+    const int h = (int)(bh % n_heads);
+    const int b = (int)(bh / n_heads);
+    const size_t soff =
+        (((size_t)b * (size_t)rows + (size_t)row) * (size_t)n_heads +
+         (size_t)h) *
+            (size_t)head_dim +
+        (size_t)d;
+    const size_t doff =
+        ((size_t)bh * (size_t)rows + (size_t)row) * (size_t)head_dim +
+        (size_t)d;
+    const float4* sp = reinterpret_cast<const float4*>(src + soff);
+    const float4 a = sp[0];
+    const float4 bb = sp[1];
+    const __half2 h0 = __floats2half2_rn(a.x, a.y);
+    const __half2 h1 = __floats2half2_rn(a.z, a.w);
+    const __half2 h2 = __floats2half2_rn(bb.x, bb.y);
+    const __half2 h3 = __floats2half2_rn(bb.z, bb.w);
+    uint4 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&h0);
+    out.y = *reinterpret_cast<const uint32_t*>(&h1);
+    out.z = *reinterpret_cast<const uint32_t*>(&h2);
+    out.w = *reinterpret_cast<const uint32_t*>(&h3);
+    *reinterpret_cast<uint4*>(dst + doff) = out;
+  }
+}
+
+template <int HEAD_DIM, int BR, int BC, int MINB>
+__global__ void __launch_bounds__((BR / 16) * 32, MINB)
+boom_fattn_full_attn_kernel(const __half* __restrict__ q16,
+                            const __half* __restrict__ k16,
+                            const __half* __restrict__ v16, long long q_rows,
+                            long long kv_rows, int n_heads, float scale,
+                            float* __restrict__ out) {
+  constexpr int WARPS = BR / 16;
+  constexpr int KS = HEAD_DIM + 8;
+  constexpr int NT = HEAD_DIM / 8;
+  constexpr int KSTEPS = HEAD_DIM / 16;
+  constexpr int SN = BC / 8;
+  static_assert(HEAD_DIM % 16 == 0, "head dim is a whole number of k16 steps");
+  static_assert(BC % 16 == 0, "key tile is a whole number of k16 steps");
+  static_assert(BR % 16 == 0, "query tile is a whole number of 16-row units");
+
+  extern __shared__ __half smem[];
+  __half* kbuf = smem;                // 2 * BC * KS
+  __half* vbuf = kbuf + 2 * BC * KS;  // 2 * BC * KS, same [key][dim] layout
+
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int h = blockIdx.y;
+  const int b = blockIdx.z;
+  const long long qr = (long long)blockIdx.x * BR + warp * 16;
+  const long long iq0 = qr + g;
+  const long long iq1 = qr + g + 8;
+  const bool v0 = iq0 < q_rows;
+  const bool v1 = iq1 < q_rows;
+
+  const __half* qh =
+      q16 + (((size_t)b * (size_t)n_heads + (size_t)h) * (size_t)q_rows) *
+                (size_t)HEAD_DIM;
+  const __half* kh =
+      k16 + (((size_t)b * (size_t)n_heads + (size_t)h) * (size_t)kv_rows) *
+                (size_t)HEAD_DIM;
+  const __half* vh =
+      v16 + (((size_t)b * (size_t)n_heads + (size_t)h) * (size_t)kv_rows) *
+                (size_t)HEAD_DIM;
+
+  uint32_t qreg[KSTEPS][4];
+#pragma unroll
+  for (int j = 0; j < KSTEPS; ++j) {
+    const int k0 = j * 16;
+    const __half* p0 =
+        v0 ? qh + (size_t)iq0 * (size_t)HEAD_DIM + (size_t)k0 : qh;
+    const __half* p1 =
+        v1 ? qh + (size_t)iq1 * (size_t)HEAD_DIM + (size_t)k0 : qh;
+    qreg[j][0] = v0 ? *reinterpret_cast<const uint32_t*>(p0 + t * 2) : 0u;
+    qreg[j][1] = v1 ? *reinterpret_cast<const uint32_t*>(p1 + t * 2) : 0u;
+    qreg[j][2] =
+        v0 ? *reinterpret_cast<const uint32_t*>(p0 + t * 2 + 8) : 0u;
+    qreg[j][3] =
+        v1 ? *reinterpret_cast<const uint32_t*>(p1 + t * 2 + 8) : 0u;
+  }
+
+  auto stage = [&](int buf, long long j0) {
+    __half* kd = kbuf + buf * (BC * KS);
+    __half* vd = vbuf + buf * (BC * KS);
+    for (int i = threadIdx.x; i < BC * HEAD_DIM / 8; i += WARPS * 32) {
+      const int e = i * 8;
+      const int key = e / HEAD_DIM;
+      const int dd = e - key * HEAD_DIM;
+      const long long abs = j0 + (long long)key;
+      const int dst = key * KS + dd;
+      if (abs < kv_rows) {
+        const size_t off = (size_t)abs * (size_t)HEAD_DIM + (size_t)dd;
+        boom_cp_async_16(kd + dst, kh + off);
+        boom_cp_async_16(vd + dst, vh + off);
+      } else {
+        *reinterpret_cast<uint4*>(kd + dst) = make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(vd + dst) = make_uint4(0, 0, 0, 0);
+      }
+    }
+  };
+
+  float o[NT][4] = {};
+  float m[2] = {-1e30f, -1e30f};
+  float l[2] = {0.0f, 0.0f};
+  const float c = scale * 1.4426950408889634f;  // scale * log2(e)
+
+  auto compute = [&](const __half* kt, const __half* vt, long long j0) {
+    float s[SN][4];
+#pragma unroll
+    for (int sn = 0; sn < SN; ++sn) {
+      s[sn][0] = 0.f;
+      s[sn][1] = 0.f;
+      s[sn][2] = 0.f;
+      s[sn][3] = 0.f;
+    }
+#pragma unroll
+    for (int sp = 0; sp < SN; sp += 2) {
+#pragma unroll
+      for (int j = 0; j < KSTEPS; ++j) {
+        uint32_t r[4];
+        boom_fa2_ldsm_x4(r, kt + (sp * 8 + (lane / 16) * 8 + lane % 8) * KS +
+                                j * 16 + ((lane / 8) % 2) * 8);
+        const uint32_t b0[2] = {r[0], r[1]};
+        const uint32_t b1[2] = {r[2], r[3]};
+        boom_mma_f32(s[sp], qreg[j], b0);
+        boom_mma_f32(s[sp + 1], qreg[j], b1);
+      }
+    }
+    if (j0 + (long long)BC <= kv_rows) {
+#pragma unroll
+      for (int sn = 0; sn < SN; ++sn) {
+        s[sn][0] *= c;
+        s[sn][1] *= c;
+        s[sn][2] *= c;
+        s[sn][3] *= c;
+      }
+    } else {
+#pragma unroll
+      for (int sn = 0; sn < SN; ++sn) {
+        const long long k0 = j0 + (long long)(sn * 8 + t * 2);
+        const long long k1 = k0 + 1;
+        s[sn][0] = (k0 < kv_rows) ? s[sn][0] * c : -1e30f;
+        s[sn][1] = (k1 < kv_rows) ? s[sn][1] * c : -1e30f;
+        s[sn][2] = (k0 < kv_rows) ? s[sn][2] * c : -1e30f;
+        s[sn][3] = (k1 < kv_rows) ? s[sn][3] * c : -1e30f;
+      }
+    }
+
+    float mx0 = s[0][0], mx1 = s[0][2];
+#pragma unroll
+    for (int sn = 0; sn < SN; ++sn) {
+      mx0 = fmaxf(mx0, fmaxf(s[sn][0], s[sn][1]));
+      mx1 = fmaxf(mx1, fmaxf(s[sn][2], s[sn][3]));
+    }
+    mx0 = boom_rmax4(mx0);
+    mx1 = boom_rmax4(mx1);
+    const float m_new0 = fmaxf(m[0], mx0);
+    const float m_new1 = fmaxf(m[1], mx1);
+    const float rs0 = exp2f(m[0] - m_new0);
+    const float rs1 = exp2f(m[1] - m_new1);
+    float sum0 = 0.f, sum1 = 0.f;
+#pragma unroll
+    for (int sn = 0; sn < SN; ++sn) {
+      const float a0 = (s[sn][0] > -1e29f) ? exp2f(s[sn][0] - m_new0) : 0.0f;
+      const float a1 = (s[sn][1] > -1e29f) ? exp2f(s[sn][1] - m_new0) : 0.0f;
+      const float b0 = (s[sn][2] > -1e29f) ? exp2f(s[sn][2] - m_new1) : 0.0f;
+      const float b1 = (s[sn][3] > -1e29f) ? exp2f(s[sn][3] - m_new1) : 0.0f;
+      s[sn][0] = a0;
+      s[sn][1] = a1;
+      s[sn][2] = b0;
+      s[sn][3] = b1;
+      sum0 += a0;
+      sum0 += a1;
+      sum1 += b0;
+      sum1 += b1;
+    }
+    l[0] = l[0] * rs0 + boom_rsum4(sum0);
+    l[1] = l[1] * rs1 + boom_rsum4(sum1);
+    m[0] = m_new0;
+    m[1] = m_new1;
+
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+      o[i][0] *= rs0;
+      o[i][1] *= rs0;
+      o[i][2] *= rs1;
+      o[i][3] *= rs1;
+    }
+
+#pragma unroll
+    for (int kk = 0; kk < BC / 16; ++kk) {
+      uint32_t a[4];
+      a[0] = boom_fa2_pack2(s[2 * kk][0], s[2 * kk][1]);
+      a[1] = boom_fa2_pack2(s[2 * kk][2], s[2 * kk][3]);
+      a[2] = boom_fa2_pack2(s[2 * kk + 1][0], s[2 * kk + 1][1]);
+      a[3] = boom_fa2_pack2(s[2 * kk + 1][2], s[2 * kk + 1][3]);
+#pragma unroll
+      for (int i = 0; i < NT; i += 2) {
+        uint32_t r[4];
+        boom_fa2_ldsm_x4_trans(
+            r, vt + (kk * 16 + ((lane / 8) % 2) * 8 + lane % 8) * KS +
+                   i * 8 + (lane / 16) * 8);
+        const uint32_t b0[2] = {r[0], r[1]};
+        const uint32_t b1[2] = {r[2], r[3]};
+        boom_mma_f32(o[i], a, b0);
+        boom_mma_f32(o[i + 1], a, b1);
+      }
+    }
+  };
+
+  const long long n_tiles = (kv_rows + BC - 1) / BC;
+  long long j0 = 0;
+  int buf = 0;
+  stage(0, 0);
+  boom_cp_commit();
+  for (long long tile = 0; tile < n_tiles; ++tile) {
+    if (tile + 1 < n_tiles) {
+      stage(buf ^ 1, j0 + BC);
+      boom_cp_commit();
+      boom_cp_wait<1>();
+    } else {
+      boom_cp_wait<0>();
+    }
+    __syncthreads();
+    compute(kbuf + buf * (BC * KS), vbuf + buf * (BC * KS), j0);
+    __syncthreads();
+    buf ^= 1;
+    j0 += BC;
+  }
+
+  const float inv0 = 1.0f / l[0];
+  const float inv1 = 1.0f / l[1];
+  const size_t row_stride = (size_t)n_heads * HEAD_DIM;
+  const int dd0 = t * 2;
+  if (v0) {
+    float* out0 = out +
+                  (((size_t)b * (size_t)q_rows + (size_t)iq0) * row_stride) +
+                  (size_t)h * HEAD_DIM + dd0;
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+      out0[i * 8] = o[i][0] * inv0;
+      out0[i * 8 + 1] = o[i][1] * inv0;
+    }
+  }
+  if (v1) {
+    float* out1 = out +
+                  (((size_t)b * (size_t)q_rows + (size_t)iq1) * row_stride) +
+                  (size_t)h * HEAD_DIM + dd0;
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+      out1[i * 8] = o[i][2] * inv1;
+      out1[i * 8 + 1] = o[i][3] * inv1;
+    }
+  }
+}
+
+
 }  // namespace
 }  // namespace sonicboom::nn::cuda

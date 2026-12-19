@@ -126,6 +126,14 @@ void* g_kv_k = nullptr;
 size_t g_kv_k_bytes = 0;
 void* g_kv_v = nullptr;
 size_t g_kv_v_bytes = 0;
+// Non-causal full-attention staging: f16 [batch][head][row][128] copies of Q,
+// K and V, grown on demand and reused across layers and calls.
+void* g_full_q16 = nullptr;
+size_t g_full_q16_bytes = 0;
+void* g_full_k16 = nullptr;
+size_t g_full_k16_bytes = 0;
+void* g_full_v16 = nullptr;
+size_t g_full_v16_bytes = 0;
 
 void* grow(void*& buf, size_t& have, size_t need) {
   if (have >= need) return buf;
@@ -843,6 +851,62 @@ void* fattn_tune::aot_kernel(int candidate, int head_dim, int gqa) {
   return nullptr;
 }
 
+// Non-causal full attention for DiT blocks: head_dim 128, GQA 1, layout
+// q/k/v/out as [batch, rows, heads, head_dim] f32 (the Wan/MOSS DiT activation
+// layout). Q/K/V are cast once into the persistent f16 workspace, then the
+// tensor-core kernel streams all key tiles with fp32 online softmax and fp32
+// output accumulation. Deterministic: fixed reduction order, no atomics.
+bool boom_fattn_full_f32_dev(const float* q, const float* k, const float* v,
+                             long q_rows_long, long kv_rows_long, int heads,
+                             int head_dim, float scale, float* out, int batch) {
+  if (!q || !k || !v || !out) return false;
+  if (q_rows_long <= 0) return true;
+  if (kv_rows_long <= 0 || heads <= 0 || batch <= 0) return false;
+  if (head_dim != 128) return false;
+  const long long q_rows = (long long)q_rows_long;
+  const long long kv_rows = (long long)kv_rows_long;
+  const size_t q_elems =
+      (size_t)batch * (size_t)heads * (size_t)q_rows * (size_t)head_dim;
+  const size_t kv_elems =
+      (size_t)batch * (size_t)heads * (size_t)kv_rows * (size_t)head_dim;
+  __half* q16 = static_cast<__half*>(
+      grow(g_full_q16, g_full_q16_bytes, q_elems * sizeof(__half)));
+  if (!q16) return false;
+  __half* k16 = static_cast<__half*>(
+      grow(g_full_k16, g_full_k16_bytes, kv_elems * sizeof(__half)));
+  if (!k16) return false;
+  __half* v16 = static_cast<__half*>(
+      grow(g_full_v16, g_full_v16_bytes, kv_elems * sizeof(__half)));
+  if (!v16) return false;
+
+  cudaStream_t stream = sonicboom::cuda::boom_current_stream();
+  const long long vec = head_dim / 8;
+  const long long q_chunks = (long long)batch * heads * q_rows * vec;
+  const long long kv_chunks = (long long)batch * heads * kv_rows * vec;
+  const long long total_chunks = q_chunks + 2 * kv_chunks;
+  const unsigned cast_blocks =
+      (unsigned)((total_chunks + 255) / 256);  // at least 1 (q_rows > 0)
+  BOOM_NOTE_LAUNCH(boom_fattn_full_cast_kernel, cast_blocks, 256, 0, stream);
+  boom_fattn_full_cast_kernel<<<cast_blocks, 256, 0, stream>>>(
+      q, k, v, q16, k16, v16, q_rows, kv_rows, heads, head_dim, batch);
+
+  constexpr int kBR = 64;
+  constexpr int kBC = 32;
+  constexpr int kMinB = 2;
+  constexpr int kWarps = kBR / 16;
+  constexpr int kKS = 128 + 8;
+  const size_t smem = (size_t)(2 * 2 * kBC * kKS) * sizeof(__half);
+  const dim3 grid((unsigned)((q_rows + kBR - 1) / kBR), (unsigned)heads,
+                  (unsigned)batch);
+  BOOM_NOTE_LAUNCH_TP("boom_fattn_full_attn_kernel", "hd=128,br=64,bc=32",
+                      grid.x * grid.y * grid.z, kWarps * 32, smem, stream);
+  boom_fattn_full_attn_kernel<128, kBR, kBC, kMinB>
+      <<<grid, kWarps * 32, smem, stream>>>(q16, k16, v16, q_rows, kv_rows,
+                                            heads, scale, out);
+  debug_check("full_attention", stream);
+  return cudaGetLastError() == cudaSuccess;
+}
+
 // Free the KV/Q gather workspace. It is sized for the largest shape the last
 // model ran, so it must go with that model rather than stay for the process. A
 // no-op while a capture is live: its graph may have the pointers baked in.
@@ -856,6 +920,9 @@ void boom_fattn_release_workspace() {
   drop(g_q16, g_q16_bytes);
   drop(g_kv_k, g_kv_k_bytes);
   drop(g_kv_v, g_kv_v_bytes);
+  drop(g_full_q16, g_full_q16_bytes);
+  drop(g_full_k16, g_full_k16_bytes);
+  drop(g_full_v16, g_full_v16_bytes);
 }
 
 }  // namespace sonicboom::nn::cuda

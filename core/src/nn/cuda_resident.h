@@ -283,6 +283,17 @@ bool flash_attention_full_dev(const float* q, const float* k, const float* v,
 // allocation of the full-attention class). Safe to call at any time.
 void flash_attention_full_release_scratch();
 
+// Non-causal full attention for DiT blocks (head_dim 128, GQA 1). q/k/v are
+// [batch, rows, heads, head_dim] f32; out has q's layout. FP16 tensor-core
+// QK^T/PV staged through a persistent workspace, fp32 online softmax and fp32
+// output accumulation, fixed reduction order (bitwise deterministic across
+// runs). q_rows and kv_rows may differ and need not be tile multiples. Returns
+// false when head_dim != 128 or the workspace cannot be staged.
+bool boom_fattn_full_f32_dev(const float* q, const float* k, const float* v,
+                             long q_rows, long kv_rows, int heads,
+                             int head_dim, float scale, float* out,
+                             int batch = 1);
+
 // Chunked-prefill flash attention: n queries at absolute positions
 // [start, start+n) each attend over [start_key, p] where start_key = max(0,
 // p - window + 1). Keys in [start_key, start) are prior context read from the

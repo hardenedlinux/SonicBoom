@@ -407,6 +407,15 @@ if(SONICBOOM_USE_CUDA)
     SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model
     ENVIRONMENT "SONICBOOM_TUNE=canonical")
 
+  # Non-causal tensor-core full attention (head_dim 128): correctness vs the
+  # scalar reference over square/cross shapes and tails, bitwise determinism,
+  # and a microbenchmark table against the scalar kernel and full-attn class.
+  add_executable(test_boom_fattn_full test_boom_fattn_full.cpp)
+  target_link_libraries(test_boom_fattn_full PRIVATE sonicboom CUDA::cudart)
+  boom_add_cpp_test(test_boom_fattn_full)
+  set_tests_properties(test_boom_fattn_full PROPERTIES
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
   # Wan2.2 DiT CUDA parity: synthetic F32 checkpoint; CPU reference vs CLO and
   # hand-written routes, Q8_0 and Q4_K, weight cache, device release.
   add_executable(test_wan_dit_cuda test_wan_dit_cuda.cpp)
@@ -577,4 +586,4 @@ boom_mark_gpu(
   test_capi_sampling test_capi_token_batch test_capi_image
   test_capi_expert_unpin test_capi_unload_lifecycle test_guarantees
   test_prefill_large_ctx test_plan_record_smoke test_wan_dit_cuda
-  test_moss_vae_encode)
+  test_moss_vae_encode test_boom_fattn_full)
