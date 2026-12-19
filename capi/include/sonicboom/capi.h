@@ -1655,6 +1655,43 @@ boom_status boom_tts_synthesize_wav(boom_tts_model *model, const char *text,
                                     int64_t seed, const char *wav_path,
                                     size_t *samples_out, boom_error **err_out);
 
+/* Extended synthesis options. Fields beyond `struct_size` take their defaults,
+ * so a caller built against an older header keeps working. NULL or an empty
+ * string keeps the builtin behaviour below.
+ *
+ * instruct   CosyVoice3 instruction-style control. When non-NULL and not
+ *            empty, the text is wrapped in the official instruct2 form
+ *            ("You are a helpful assistant. " + body + "<|endofprompt|>",
+ *            with an existing prefix/suffix stripped first) and tokenized
+ *            with special-token parsing as the LM prompt text. As in the
+ *            reference instruct2 frontend, the LM prompt speech tokens are
+ *            omitted (the Flow stage still uses the speaker's prompt tokens,
+ *            prompt mel and speaker embedding).
+ * prompt_dir Speaker reference asset directory: prompt_speech_tokens.i32 (or
+ *            prompt_tokens.i32), prompt_speech_feat.f32 (or prompt_feat.f32,
+ *            174x80 float32) and spk_embedding.f32 (192 float32). An optional
+ *            prompt_text.i32 (int32 token ids) or prompt_text.txt (UTF-8,
+ *            tokenized with special tokens) supplies the LM prompt text when
+ *            instruct is not given; without either, synthesis with this
+ *            directory requires instruct. Missing files or dimension
+ *            mismatches fail with BOOM_ERR_BINDING. NULL or empty uses the
+ *            builtin voice. */
+typedef struct boom_tts_options {
+  size_t struct_size;
+  const char *instruct;
+  const char *prompt_dir;
+} boom_tts_options;
+
+/* Extended synthesis: like boom_tts_synthesize_wav with optional voice and
+ * instruction controls. `options` may be NULL for the builtin defaults. A
+ * non-NULL options struct must have struct_size >= sizeof(size_t). The output
+ * remains deterministic for the same text, seed and options. */
+boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
+                                       int64_t seed, const char *wav_path,
+                                       const boom_tts_options *options,
+                                       size_t *samples_out,
+                                       boom_error **err_out);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

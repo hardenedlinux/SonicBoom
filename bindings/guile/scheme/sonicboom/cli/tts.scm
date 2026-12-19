@@ -34,12 +34,15 @@ Options:
   --text TEXT       text to speak (required)
   --out PATH        output WAV file, 24 kHz mono PCM16 (required)
   --seed N          sampling seed (default 0)
+  --instruct TEXT   CosyVoice3 instruction (tone, style, speed, language)
+  --prompt-dir DIR  speaker reference directory (default: builtin voice)
   -h, --help        show this help
 ")
   (newline))
 
 (define %spec
-  '(("model" #t) ("text" #t) ("out" #t) ("seed" #t)))
+  '(("model" #t) ("text" #t) ("out" #t) ("seed" #t)
+    ("instruct" #t) ("prompt-dir" #t)))
 
 (define (run argv)
   "Run the tts subcommand with ARGV.
@@ -57,7 +60,9 @@ PyTorch: none"
       (let* ((model-path (require-option opts "model" "TTS model directory"))
              (text (require-option opts "text" "text to speak"))
              (out (require-option opts "out" "output WAV file (.wav)"))
-             (seed (opt-integer opts "seed" 0)))
+             (seed (opt-integer opts "seed" 0))
+             (instruct (opt-value opts "instruct"))
+             (prompt-dir (opt-value opts "prompt-dir")))
         (when (string-null? text)
           (die "--text must not be empty"))
         (unless (ends-with? out ".wav")
@@ -69,7 +74,9 @@ PyTorch: none"
                (samples (dynamic-wind
                          (lambda () #t)
                          (lambda ()
-                           (synthesize-wav model text out #:seed seed))
+                           (synthesize-wav model text out #:seed seed
+                                           #:instruct instruct
+                                           #:prompt-dir prompt-dir))
                          (lambda () (free-tts-model! model)))))
           (format #t "wrote ~a (~a samples, ~,2f s)~%"
                   out samples (/ samples 24000.0)))))))

@@ -539,7 +539,9 @@ PyTorch: none"
                (boom_tts_model_free . ,(foreign-proc "boom_tts_model_free" void
                                                   (list '*)))
                (boom_tts_synthesize_wav . ,(foreign-proc "boom_tts_synthesize_wav" int
-                                                      (list '* '* int64 '* '* '*))))))
+                                                      (list '* '* int64 '* '* '*)))
+               (boom_tts_synthesize_wav_ex . ,(foreign-proc "boom_tts_synthesize_wav_ex" int
+                                                         (list '* '* int64 '* '* '* '*))))))
         (%procs table)
         table)))
 

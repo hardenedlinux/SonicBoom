@@ -69,7 +69,10 @@
     (and (string-contains text "--model")
          (string-contains text "--text")
          (string-contains text "--out")
-         (string-contains text "--seed"))))
+         (string-contains text "--seed")))
+  (test-assert "the help text lists the voice and instruct options"
+    (and (string-contains text "--instruct")
+         (string-contains text "--prompt-dir"))))
 
 (rm-rf tmp)
 

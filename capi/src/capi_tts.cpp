@@ -41,8 +41,10 @@
 #include "tts_embedded.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -239,6 +241,15 @@ int64_t round_up(int64_t v, int64_t to) { return ((v + to - 1) / to) * to; }
 
 }  // namespace
 
+// One speaker reference: the LM prompt text plus the Flow prompt speech
+// tokens, prompt mel [174, 80] and speaker embedding [192].
+struct TtsVoice {
+  std::vector<int32_t> prompt_text;
+  std::vector<int32_t> prompt_speech_tokens;
+  std::vector<float> prompt_speech_feat;
+  std::vector<float> spk_embedding;
+};
+
 struct boom_tts_model {
   fs::path dir;
   sonicboom::vocab::Vocab vocab;
@@ -248,10 +259,7 @@ struct boom_tts_model {
   const float *embed_tokens = nullptr;  // llm.model.model.embed_tokens.weight
   int64_t embed_rows = 0;
   const float *speech_emb = nullptr;    // speech_embedding.weight [6761, 896]
-  std::vector<int32_t> prompt_text;
-  std::vector<int32_t> prompt_speech_tokens;
-  std::vector<float> prompt_speech_feat;  // [174, 80]
-  std::vector<float> spk_embedding;       // [192]
+  TtsVoice voice;                       // builtin voice builtin-zh-01
 
   // Caches of compiled device graphs, keyed by the bucket they were expanded
   // for. Guarded by mu: syntheses on the same handle are serialized.
@@ -444,6 +452,139 @@ std::vector<int32_t> read_i32_asset(const unsigned char *data, size_t bytes) {
   return v;
 }
 
+std::string trim_ascii(const std::string &s) {
+  size_t b = 0, e = s.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+  return s.substr(b, e - b);
+}
+
+fs::path pick_prompt_file(const fs::path &dir,
+                          std::initializer_list<const char *> names) {
+  std::error_code ec;
+  for (const char *name : names) {
+    const fs::path p = dir / name;
+    if (fs::is_regular_file(p, ec)) return p;
+  }
+  return {};
+}
+
+// Load a speaker reference directory. Accepts the builtin voice file names
+// and the shorter velum prompt directory names (prompt_tokens.i32,
+// prompt_feat.f32). prompt_text is optional (instruct replaces it); the
+// remaining assets are required and dimension-checked.
+boom_status load_prompt_dir(const fs::path &dir,
+                            const sonicboom::vocab::Vocab &vocab,
+                            TtsVoice *out, bool *has_prompt_text,
+                            boom_error **err_out) {
+  std::error_code ec;
+  *has_prompt_text = false;
+  if (!fs::is_directory(dir, ec))
+    return fail_binding(err_out,
+                        "prompt_dir " + dir.string() + " is not a directory");
+
+  const fs::path tok_path =
+      pick_prompt_file(dir, {"prompt_speech_tokens.i32", "prompt_tokens.i32"});
+  if (tok_path.empty())
+    return fail_binding(err_out,
+                        "prompt_dir " + dir.string() +
+                            " is missing prompt_speech_tokens.i32 (or "
+                            "prompt_tokens.i32)");
+  bool ok = false;
+  std::string bytes = read_text_file(tok_path, &ok);
+  if (!ok)
+    return fail_binding(err_out, "cannot read " + tok_path.string());
+  if (bytes.empty() || bytes.size() % sizeof(int32_t) != 0)
+    return fail_binding(err_out,
+                        tok_path.string() + " is " + std::to_string(bytes.size()) +
+                            " bytes, expected a non-empty multiple of 4 "
+                            "(int32 prompt speech tokens)");
+  out->prompt_speech_tokens.resize(bytes.size() / sizeof(int32_t));
+  std::memcpy(out->prompt_speech_tokens.data(), bytes.data(), bytes.size());
+  for (size_t i = 0; i < out->prompt_speech_tokens.size(); ++i) {
+    const int32_t t = out->prompt_speech_tokens[i];
+    if (t < 0 || t >= kSpeechTokenSize)
+      return fail_binding(err_out,
+                          tok_path.string() + " token " + std::to_string(i) +
+                              " = " + std::to_string(t) +
+                              " is outside the speech vocabulary [0, " +
+                              std::to_string(kSpeechTokenSize) + ")");
+  }
+
+  const fs::path feat_path =
+      pick_prompt_file(dir, {"prompt_speech_feat.f32", "prompt_feat.f32"});
+  if (feat_path.empty())
+    return fail_binding(err_out,
+                        "prompt_dir " + dir.string() +
+                            " is missing prompt_speech_feat.f32 (or "
+                            "prompt_feat.f32)");
+  bytes = read_text_file(feat_path, &ok);
+  if (!ok)
+    return fail_binding(err_out, "cannot read " + feat_path.string());
+  const size_t expect_feat =
+      static_cast<size_t>(kPromptFrames * kChannels) * sizeof(float);
+  if (bytes.size() != expect_feat)
+    return fail_binding(
+        err_out, feat_path.string() + " is " + std::to_string(bytes.size()) +
+                     " bytes, expected " + std::to_string(expect_feat) +
+                     " (" + std::to_string(kPromptFrames) + " x " +
+                     std::to_string(kChannels) + " float32 prompt mel)");
+  out->prompt_speech_feat.resize(
+      static_cast<size_t>(kPromptFrames * kChannels));
+  std::memcpy(out->prompt_speech_feat.data(), bytes.data(), bytes.size());
+
+  const fs::path spk_path = dir / "spk_embedding.f32";
+  if (!fs::is_regular_file(spk_path, ec))
+    return fail_binding(err_out,
+                        "prompt_dir " + dir.string() +
+                            " is missing spk_embedding.f32");
+  bytes = read_text_file(spk_path, &ok);
+  if (!ok)
+    return fail_binding(err_out, "cannot read " + spk_path.string());
+  const size_t expect_spk =
+      static_cast<size_t>(kSpkDim) * sizeof(float);
+  if (bytes.size() != expect_spk)
+    return fail_binding(err_out,
+                        spk_path.string() + " is " +
+                            std::to_string(bytes.size()) + " bytes, expected " +
+                            std::to_string(expect_spk) + " (" +
+                            std::to_string(kSpkDim) + " float32)");
+  out->spk_embedding.resize(static_cast<size_t>(kSpkDim));
+  std::memcpy(out->spk_embedding.data(), bytes.data(), bytes.size());
+
+  const fs::path text_i32 = dir / "prompt_text.i32";
+  const fs::path text_txt = dir / "prompt_text.txt";
+  if (fs::is_regular_file(text_i32, ec)) {
+    bytes = read_text_file(text_i32, &ok);
+    if (!ok)
+      return fail_binding(err_out, "cannot read " + text_i32.string());
+    if (bytes.empty() || bytes.size() % sizeof(int32_t) != 0)
+      return fail_binding(err_out,
+                          text_i32.string() + " is " +
+                              std::to_string(bytes.size()) +
+                              " bytes, expected a non-empty multiple of 4 "
+                              "(int32 token ids)");
+    out->prompt_text.resize(bytes.size() / sizeof(int32_t));
+    std::memcpy(out->prompt_text.data(), bytes.data(), bytes.size());
+    *has_prompt_text = true;
+  } else if (fs::is_regular_file(text_txt, ec)) {
+    bytes = read_text_file(text_txt, &ok);
+    if (!ok)
+      return fail_binding(err_out, "cannot read " + text_txt.string());
+    const std::string text = trim_ascii(bytes);
+    if (text.empty())
+      return fail_binding(err_out,
+                          text_txt.string() + " is empty");
+    out->prompt_text = sonicboom::vocab::tokenize(
+        vocab, text, /*parse_special=*/true, /*add_special=*/false);
+    if (out->prompt_text.empty())
+      return fail_binding(err_out,
+                          text_txt.string() + " produced no tokens");
+    *has_prompt_text = true;
+  }
+  return BOOM_OK;
+}
+
 // Write a 24 kHz mono 16-bit PCM WAV (same header/rounding as the HiFT test).
 bool write_wav(const std::string &path, const std::vector<float> &x) {
   std::ofstream f(path, std::ios::binary);
@@ -556,21 +697,28 @@ boom_status get_hift_exec(boom_tts_model *m, int64_t T, int64_t L,
 
 // Stage 1: LM speech-token generation. Returns the silent-filtered flow
 // tokens. The loop bound is the official max_len = 20 * text tokens.
-boom_status run_lm(boom_tts_model *m, const std::vector<int32_t> &text_tokens,
-                   Prng &rng, std::vector<int32_t> *flow_tokens_out,
+// omit_prompt_speech selects the reference instruct2 LM layout: prompt text
+// is the instruct tokens and the prompt speech-token embeddings are omitted.
+boom_status run_lm(boom_tts_model *m, const TtsVoice &voice,
+                   bool omit_prompt_speech,
+                   const std::vector<int32_t> &text_tokens, Prng &rng,
+                   std::vector<int32_t> *flow_tokens_out,
                    boom_error **err_out) {
-  const int64_t prompt_len = static_cast<int64_t>(m->prompt_text.size());
+  const std::vector<int32_t> no_speech;
+  const std::vector<int32_t> &prompt_speech =
+      omit_prompt_speech ? no_speech : voice.prompt_speech_tokens;
+  const std::vector<int32_t> &prompt_text = voice.prompt_text;
+  const int64_t prompt_len = static_cast<int64_t>(prompt_text.size());
   const int64_t text_len = static_cast<int64_t>(text_tokens.size());
   const int64_t min_len = 2 * text_len;
   const int64_t max_len = 20 * text_len;
-  const int64_t speech_len =
-      static_cast<int64_t>(m->prompt_speech_tokens.size());
+  const int64_t speech_len = static_cast<int64_t>(prompt_speech.size());
   const int64_t L0 = 1 + prompt_len + text_len + 1 + speech_len;
 
   auto embed_row = [&](int32_t id) -> const float * {
     return m->embed_tokens + static_cast<size_t>(id) * kHidden;
   };
-  for (int32_t id : m->prompt_text)
+  for (int32_t id : prompt_text)
     if (id < 0 || id >= m->embed_rows)
       return fail_binding(err_out, "prompt token " + std::to_string(id) +
                                        " is outside the embedding table");
@@ -578,7 +726,7 @@ boom_status run_lm(boom_tts_model *m, const std::vector<int32_t> &text_tokens,
     if (id < 0 || id >= m->embed_rows)
       return fail_binding(err_out, "text token " + std::to_string(id) +
                                        " is outside the embedding table");
-  for (int32_t id : m->prompt_speech_tokens)
+  for (int32_t id : prompt_speech)
     if (id < 0 || id >= kSpeechTokenSize)
       return fail_binding(err_out, "prompt speech token " +
                                        std::to_string(id) +
@@ -591,7 +739,7 @@ boom_status run_lm(boom_tts_model *m, const std::vector<int32_t> &text_tokens,
               kHidden * sizeof(float));
   for (int64_t i = 0; i < prompt_len; ++i)
     std::memcpy(hidden.data() + (1 + i) * kHidden,
-                embed_row(m->prompt_text[static_cast<size_t>(i)]),
+                embed_row(prompt_text[static_cast<size_t>(i)]),
                 kHidden * sizeof(float));
   for (int64_t i = 0; i < text_len; ++i)
     std::memcpy(hidden.data() + (1 + prompt_len + i) * kHidden,
@@ -605,7 +753,7 @@ boom_status run_lm(boom_tts_model *m, const std::vector<int32_t> &text_tokens,
     std::memcpy(hidden.data() + (1 + prompt_len + text_len + 1 + i) * kHidden,
                 m->speech_emb +
                     static_cast<size_t>(
-                        m->prompt_speech_tokens[static_cast<size_t>(i)]) *
+                        prompt_speech[static_cast<size_t>(i)]) *
                         kHidden,
                 kHidden * sizeof(float));
 
@@ -689,12 +837,12 @@ boom_status run_lm(boom_tts_model *m, const std::vector<int32_t> &text_tokens,
 
 // Stage 2: Flow DiT, the 10-step Euler solver with CFG. Returns the final mel
 // [80, T_mel] channel-major, T_mel = 2 * generated token count.
-boom_status run_flow(boom_tts_model *m,
+boom_status run_flow(boom_tts_model *m, const TtsVoice &voice,
                      const std::vector<int32_t> &flow_tokens, Prng &rng,
                      std::vector<float> *mel_out, boom_error **err_out) {
   const int64_t n_gen = static_cast<int64_t>(flow_tokens.size());
   const int64_t prompt_tokens =
-      static_cast<int64_t>(m->prompt_speech_tokens.size());
+      static_cast<int64_t>(voice.prompt_speech_tokens.size());
   const int64_t NT = prompt_tokens + n_gen;
   const int64_t T_true = 2 * NT;
   const int64_t T_mel = T_true - kPromptFrames;  // == 2 * n_gen
@@ -708,7 +856,7 @@ boom_status run_flow(boom_tts_model *m,
   std::vector<int32_t> tokens(static_cast<size_t>(kBatch * NT));
   for (int64_t r = 0; r < kBatch; ++r) {
     int32_t *row = tokens.data() + r * NT;
-    std::memcpy(row, m->prompt_speech_tokens.data(),
+    std::memcpy(row, voice.prompt_speech_tokens.data(),
                 static_cast<size_t>(prompt_tokens) * sizeof(int32_t));
     std::memcpy(row + prompt_tokens, flow_tokens.data(),
                 static_cast<size_t>(n_gen) * sizeof(int32_t));
@@ -724,11 +872,11 @@ boom_status run_flow(boom_tts_model *m,
       static_cast<size_t>(kBatch * kPromptFrames * kChannels));
   for (int64_t r = 0; r < kBatch; ++r)
     std::memcpy(prompt_feat.data() + r * kPromptFrames * kChannels,
-                m->prompt_speech_feat.data(),
-                m->prompt_speech_feat.size() * sizeof(float));
+                voice.prompt_speech_feat.data(),
+                voice.prompt_speech_feat.size() * sizeof(float));
   std::vector<float> spk(static_cast<size_t>(kBatch * kSpkDim));
   for (int64_t r = 0; r < kBatch; ++r)
-    std::memcpy(spk.data() + r * kSpkDim, m->spk_embedding.data(),
+    std::memcpy(spk.data() + r * kSpkDim, voice.spk_embedding.data(),
                 static_cast<size_t>(kSpkDim) * sizeof(float));
   std::vector<float> cfg = {1.0f, 0.0f};
   std::vector<float> mask(static_cast<size_t>(Bkt), 0.0f);
@@ -952,15 +1100,15 @@ boom_status boom_tts_model_load(const char *model_dir,
           return fail_binding(err_out,
                               "builtin voice assets in the library are "
                               "inconsistent");
-        model->prompt_text =
+        model->voice.prompt_text =
             read_i32_asset(emb::kVoicePromptText, emb::kVoicePromptTextSize);
-        model->prompt_speech_tokens = read_i32_asset(
+        model->voice.prompt_speech_tokens = read_i32_asset(
             emb::kVoicePromptSpeechTokens, emb::kVoicePromptSpeechTokensSize);
-        model->prompt_speech_feat =
+        model->voice.prompt_speech_feat =
             read_f32_asset(emb::kVoicePromptSpeechFeat,
                            emb::kVoicePromptSpeechFeatSize);
-        model->spk_embedding =
-            read_f32_asset(emb::kVoiceSpkEmbedding, emb::kVoiceSpkEmbeddingSize);
+        model->voice.spk_embedding = read_f32_asset(emb::kVoiceSpkEmbedding,
+                                                    emb::kVoiceSpkEmbeddingSize);
 
         {
           std::lock_guard<std::mutex> lk(g_tts_models_mu);
@@ -988,10 +1136,32 @@ boom_status boom_tts_synthesize_wav(boom_tts_model *model, const char *text,
                                     int64_t seed, const char *wav_path,
                                     size_t *samples_out,
                                     boom_error **err_out) {
+  return boom_tts_synthesize_wav_ex(model, text, seed, wav_path, nullptr,
+                                    samples_out, err_out);
+}
+
+boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
+                                       int64_t seed, const char *wav_path,
+                                       const boom_tts_options *options,
+                                       size_t *samples_out,
+                                       boom_error **err_out) {
   return guard(
       [&]() -> boom_status {
         if (!model || !text || !wav_path) return fail_arg(err_out);
         if (!BOOM_BUILD_CUDA_ENABLED) return fail_unsupported(err_out);
+        const char *instruct = nullptr;
+        const char *prompt_dir = nullptr;
+        if (options != nullptr) {
+          if (options->struct_size < sizeof(size_t))
+            return fail_binding(err_out,
+                                "boom_tts_options.struct_size is too small");
+          if (options->struct_size >=
+              offsetof(boom_tts_options, instruct) + sizeof(const char *))
+            instruct = options->instruct;
+          if (options->struct_size >=
+              offsetof(boom_tts_options, prompt_dir) + sizeof(const char *))
+            prompt_dir = options->prompt_dir;
+        }
         TtsModelRef ref(model);
         if (!ref) return fail_freed(err_out);
         std::lock_guard<std::mutex> lk(model->mu);
@@ -1005,14 +1175,71 @@ boom_status boom_tts_synthesize_wav(boom_tts_model *model, const char *text,
         if (text_tokens.empty())
           return fail_runtime(err_out, "text produced no tokens");
 
+        // CosyVoice3 instruct2 instruction text: strip a caller-supplied
+        // prefix/suffix, then rebuild the official wrapped form.
+        bool has_instruct = false;
+        std::vector<int32_t> instruct_tokens;
+        if (instruct != nullptr) {
+          static constexpr char kPrefix[] = "You are a helpful assistant.";
+          static constexpr char kSuffix[] = "<|endofprompt|>";
+          std::string body = trim_ascii(instruct);
+          if (!body.empty()) {
+            if (body.rfind(kPrefix, 0) == 0)
+              body = trim_ascii(body.substr(std::strlen(kPrefix)));
+            const size_t suffix_len = std::strlen(kSuffix);
+            if (body.size() >= suffix_len &&
+                body.compare(body.size() - suffix_len, suffix_len, kSuffix) ==
+                    0)
+              body = trim_ascii(body.substr(0, body.size() - suffix_len));
+            if (body.empty())
+              return fail_runtime(
+                  err_out,
+                  "instruct is empty after removing the CosyVoice3 prefix "
+                  "and <|endofprompt|>");
+            const std::string wrapped =
+                std::string(kPrefix) + " " + body + kSuffix;
+            instruct_tokens = sonicboom::vocab::tokenize(
+                model->vocab, wrapped, /*parse_special=*/true,
+                /*add_special=*/false);
+            if (instruct_tokens.empty())
+              return fail_runtime(err_out, "instruct produced no tokens");
+            has_instruct = true;
+          }
+        }
+
+        TtsVoice prompt_voice;
+        const TtsVoice *voice = &model->voice;
+        if (prompt_dir != nullptr && prompt_dir[0] != '\0') {
+          bool has_prompt_text = false;
+          const boom_status pst =
+              load_prompt_dir(fs::path(prompt_dir), model->vocab,
+                              &prompt_voice, &has_prompt_text, err_out);
+          if (pst != BOOM_OK) return pst;
+          if (!has_prompt_text && !has_instruct)
+            return fail_binding(
+                err_out,
+                "prompt_dir " + std::string(prompt_dir) +
+                    " has no prompt_text.i32 or prompt_text.txt; add one or "
+                    "pass instruct");
+          voice = &prompt_voice;
+        }
+        if (has_instruct) {
+          if (voice == &model->voice) {
+            prompt_voice = model->voice;
+            voice = &prompt_voice;
+          }
+          prompt_voice.prompt_text = std::move(instruct_tokens);
+        }
+
         Prng rng(static_cast<uint64_t>(seed));
 
         std::vector<int32_t> flow_tokens;
-        boom_status st = run_lm(model, text_tokens, rng, &flow_tokens, err_out);
+        boom_status st = run_lm(model, *voice, has_instruct, text_tokens, rng,
+                                &flow_tokens, err_out);
         if (st != BOOM_OK) return st;
 
         std::vector<float> mel;
-        st = run_flow(model, flow_tokens, rng, &mel, err_out);
+        st = run_flow(model, *voice, flow_tokens, rng, &mel, err_out);
         if (st != BOOM_OK) return st;
 
         std::vector<float> wav;

@@ -266,15 +266,22 @@ builtin voice and the pipeline orchestration are embedded in the library.
 | `--text TEXT` | text to speak (required) |
 | `--out PATH` | output WAV file, 24 kHz mono PCM16 (required) |
 | `--seed N` | sampling seed (default 0) |
+| `--instruct TEXT` | CosyVoice3 instruction (tone, style, speed, language); wrapped in the official instruct2 form and tokenized as the LM prompt text |
+| `--prompt-dir DIR` | speaker reference directory (default: builtin voice): `prompt_speech_tokens.i32` (or `prompt_tokens.i32`), `prompt_speech_feat.f32` (or `prompt_feat.f32`, 174x80 float32) and `spk_embedding.f32` (192 float32); optional `prompt_text.i32` or `prompt_text.txt` supplies the LM prompt text when `--instruct` is not given |
 
 ```
 boom tts --model models/Fun-CosyVoice3-0.5B --text "你好，世界。" \
          --seed 0 --out hello.wav
+
+boom tts --model models/Fun-CosyVoice3-0.5B \
+         --text "时间，只为懂得停驻的人停留。" \
+         --instruct "请用沉稳、低沉、从容、优雅的奢华广告女声，语速放慢，轻声娓娓道来。" \
+         --out luxury.wav
 ```
 
-The output is deterministic: the same text and seed produce byte-identical
-WAV files. Synthesis runs on a CUDA device; a CPU-only library reports the
-unsupported status.
+The output is deterministic: the same text, seed and options produce
+byte-identical WAV files. Synthesis runs on a CUDA device; a CPU-only library
+reports the unsupported status.
 
 ## `boom video`
 
