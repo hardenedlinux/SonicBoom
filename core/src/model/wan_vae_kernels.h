@@ -71,8 +71,9 @@ bool conv_im2col_band(const void* x, const void* cache, int64_t cache_n,
                       void* patch, int64_t cin, int64_t T, int64_t H,
                       int64_t W, int64_t kt, int64_t kh, int64_t kw, int64_t st,
                       int64_t sh, int64_t sw, int64_t pad_top,
-                      int64_t pad_left, int64_t prefix, int64_t out_frame,
-                      int64_t out_w, int64_t band_oh0, int64_t band_rows);
+                      int64_t pad_left, int64_t prefix, int64_t out_h,
+                      int64_t out_w, int64_t band_m0, int64_t M,
+                      void* stream);
 
 // im2col of a 2D 3x3 conv reading the nearest-exact 2x upsample of `src`
 // (one frame [cin][src_h][src_w] half, a local crop whose origin is
@@ -80,16 +81,31 @@ bool conv_im2col_band(const void* x, const void* cache, int64_t cache_n,
 // src_global_w)). Output pixels are in the doubled grid, local output rect
 // origin (out_orow, out_ocol).
 bool up2x_im2col_band(const void* src_frame, void* patch, int64_t cin,
-                      int64_t src_h, int64_t src_w, int64_t src_orow,
-                      int64_t src_ocol, int64_t out_orow, int64_t out_ocol,
-                      int64_t out_w, int64_t src_global_h, int64_t src_global_w,
-                      int64_t band_oh0, int64_t band_rows);
+                      int64_t src_h, int64_t src_w, int64_t src_fe,
+                      int64_t src_orow, int64_t src_ocol, int64_t out_h,
+                      int64_t out_w, int64_t out_orow, int64_t out_ocol,
+                      int64_t src_global_h, int64_t src_global_w,
+                      int64_t band_m0, int64_t M, void* stream);
+
+// gemm [M][K] (patch, row-major) * [N][K]^T (weight, row-major)
+// -> gemm [M][N] half (row-major) on `stream` (nullptr = default stream).
+bool gemm_nt_f16_raw(const void* patch, const void* weight, void* gemm,
+                     int64_t M, int64_t K, int64_t N, void* stream);
 
 // gemm [M][co] half + bias[co] (half or null) -> out_frame [co][out_hw] half
 // at pixel offset out_base (row-major pixels in the frame).
 bool scatter_transpose_bias(const void* gemm, const void* bias, void* out_frame,
                             int64_t out_hw, int64_t out_base, int64_t M,
-                            int64_t co);
+                            int64_t co, void* stream);
+
+// Opaque CUDA stream/event handles for the conv im2col/GEMM/scatter pipeline.
+void* stream_create();
+void stream_destroy(void* stream);
+void* event_create();
+void event_destroy(void* event);
+bool event_record(void* event, void* stream);
+bool stream_wait_event(void* stream, void* event);
+bool stream_sync(void* stream);
 
 // tc [T][2C][HW] half -> out [2T][C][HW] half: out[2t+s][c] = tc[t][s*C+c].
 bool interleave_time(const void* tc, void* out, int64_t T, int64_t C,

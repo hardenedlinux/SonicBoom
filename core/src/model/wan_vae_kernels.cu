@@ -18,13 +18,17 @@
 
 #include "wan_vae_kernels.h"
 
+#include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace sonicboom::wan::cuda_vae {
@@ -215,50 +219,222 @@ __device__ inline __half stream_get(const __half* x, const __half* cache,
   return x[((g * C + c) * H + ih) * W + iw];
 }
 
-// One block per output pixel; threads stride over K.
-__global__ void k_conv_im2col(const __half* x, const __half* cache,
-                              int64_t cache_n, __half* patch, int64_t cin,
-                              int64_t T, int64_t H, int64_t W, int64_t kt,
-                              int64_t kh, int64_t kw, int64_t st, int64_t sh,
-                              int64_t sw, int64_t pad_top, int64_t pad_left,
-                              int64_t prefix, int64_t out_frame, int64_t M,
-                              int64_t out_w, int64_t band_oh0) {
-  int64_t m = blockIdx.x;
+// One block per output pixel; threads stride over K. Compile-time tap
+// geometry turns the per-element divisions into multiply-shifts and folds
+// the bounds checks out of the hot loop. Output pixels are indexed linearly
+// across frames: p = frame * out_hw + oh * out_w + col.
+template <int KT, int KH, int KW>
+__global__ void k_conv_im2col_t(const __half* __restrict__ x,
+                                const __half* __restrict__ cache,
+                                int cache_n, __half* __restrict__ patch,
+                                int cin, int T, int H, int W, int st, int sh,
+                                int sw, int pad_top, int pad_left, int prefix,
+                                int out_h, int out_w, int M, int band_m0) {
+  const int m = static_cast<int>(blockIdx.x);
   if (m >= M) return;
-  int64_t row = m / out_w;
-  int64_t col = m - row * out_w;
-  int64_t oh = band_oh0 + row;
-  int64_t ow = col;
-  int64_t K = cin * kt * kh * kw;
-  __half* dst = patch + m * K;
-  for (int64_t k = threadIdx.x; k < K; k += blockDim.x) {
-    int64_t r = k;
-    int64_t wi = r % kw;
-    r /= kw;
-    int64_t hi = r % kh;
-    r /= kh;
-    int64_t ti = r % kt;
-    int64_t c = r / kt;
-    int64_t f = out_frame * st + ti;
-    int64_t ih = oh * sh - pad_top + hi;
-    int64_t iw = ow * sw - pad_left + wi;
-    dst[k] = stream_get(x, cache, cache_n, prefix, T, cin, H, W, f, c, ih, iw);
+  const int out_hw = out_h * out_w;
+  const int p = band_m0 + m;
+  const int out_frame = p / out_hw;
+  const int rem = p - out_frame * out_hw;
+  const int row = rem / out_w;
+  const int col = rem - row * out_w;
+  const int ih0 = row * sh - pad_top;
+  const int iw0 = col * sw - pad_left;
+  constexpr int TAPS = KT * KH * KW;
+  const int K = cin * TAPS;
+  __half* dst = patch + static_cast<size_t>(m) * K;
+  const size_t plane = static_cast<size_t>(H) * W;
+  const size_t frame_stride = static_cast<size_t>(cin) * plane;
+  const __half zero = h_from_float(0.f);
+  for (int k = static_cast<int>(threadIdx.x); k < K;
+       k += static_cast<int>(blockDim.x)) {
+    int r = k;
+    int c, ti, hi, wi;
+    if constexpr (KW == 1) {
+      wi = 0;
+    } else {
+      wi = r % KW;
+      r /= KW;
+    }
+    if constexpr (KH == 1) {
+      hi = 0;
+    } else {
+      hi = r % KH;
+      r /= KH;
+    }
+    if constexpr (KT == 1) {
+      ti = 0;
+    } else {
+      ti = r % KT;
+      r /= KT;
+    }
+    c = r;
+    const int ih = ih0 + hi;
+    const int iw = iw0 + wi;
+    __half val = zero;
+    if (static_cast<unsigned>(ih) < static_cast<unsigned>(H) &&
+        static_cast<unsigned>(iw) < static_cast<unsigned>(W)) {
+      const int f = out_frame * st + ti;
+      int g = f - prefix;
+      if (g >= 0) {
+        const size_t off = static_cast<size_t>(c) * plane +
+                           static_cast<size_t>(ih) * W + iw;
+        if (g < cache_n) {
+          val = cache[static_cast<size_t>(g) * frame_stride + off];
+        } else {
+          g -= cache_n;
+          if (g < T) val = x[static_cast<size_t>(g) * frame_stride + off];
+        }
+      }
+    }
+    dst[k] = val;
   }
 }
 
-// im2col from a nearest-exact 2x upsample source.
+// Spatial-tiled 3x3x3 im2col (stride 1). Each block stages the input window
+// for a THxTW output tile and a CCH-channel chunk in shared memory, reusing
+// each loaded input across the 3x3 taps and neighboring pixels, then writes
+// patch rows coalesced along K.
+template <int TH, int TW, int CCH>
+__global__ void k_conv_im2col_333_space(
+    const __half* __restrict__ x, const __half* __restrict__ cache,
+    int cache_n, __half* __restrict__ patch, int cin, int T, int H, int W,
+    int pad_top, int pad_left, int prefix, int out_frame, int band_oh0,
+    int out_w, int br, int M) {
+  constexpr int IH_EXT = TH + 2;
+  constexpr int IW_EXT = TW + 2;
+  __shared__ __half sh_tile[CCH * 3 * IH_EXT * IW_EXT];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int orig_row = band_oh0 + static_cast<int>(blockIdx.y) * TH;
+  const int orig_col = static_cast<int>(blockIdx.x) * TW;
+  const int ih_min = orig_row - pad_top;
+  const int iw_min = orig_col - pad_left;
+  const int total_chunks = (cin + CCH - 1) / CCH;
+  const int chunks_per_split =
+      (total_chunks + static_cast<int>(gridDim.z) - 1) /
+      static_cast<int>(gridDim.z);
+  const int chunk_begin = static_cast<int>(blockIdx.z) * chunks_per_split;
+  const int chunk_end = min(total_chunks, chunk_begin + chunks_per_split);
+  const int K = cin * 27;
+  const size_t plane = static_cast<size_t>(H) * W;
+  const size_t frame_stride = static_cast<size_t>(cin) * plane;
+  const __half zero = h_from_float(0.f);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  for (int chunk = chunk_begin; chunk < chunk_end; ++chunk) {
+    const int kb = chunk * CCH;
+    const int ccount = min(CCH, cin - kb);
+    const int total_load = ccount * 3 * IH_EXT * IW_EXT;
+    for (int idx = tid; idx < total_load; idx += 256) {
+      int r = idx;
+      const int col = r % IW_EXT;
+      r /= IW_EXT;
+      const int lrow = r % IH_EXT;
+      r /= IH_EXT;
+      const int ti = r % 3;
+      const int cl = r / 3;
+      const int ih = ih_min + lrow;
+      const int iw = iw_min + col;
+      __half val = zero;
+      if (static_cast<unsigned>(ih) < static_cast<unsigned>(H) &&
+          static_cast<unsigned>(iw) < static_cast<unsigned>(W)) {
+        const int f = out_frame + ti;
+        int g = f - prefix;
+        if (g >= 0) {
+          const int c = kb + cl;
+          const size_t off = static_cast<size_t>(c) * plane +
+                             static_cast<size_t>(ih) * W + iw;
+          if (g < cache_n) {
+            val = cache[static_cast<size_t>(g) * frame_stride + off];
+          } else {
+            g -= cache_n;
+            if (g < T) val = x[static_cast<size_t>(g) * frame_stride + off];
+          }
+        }
+      }
+      sh_tile[idx] = val;
+    }
+    __syncthreads();
+    for (int p = warp; p < TH * TW; p += 8) {
+      const int iy = p / TW;
+      const int ix = p - iy * TW;
+      const int row_local = static_cast<int>(blockIdx.y) * TH + iy;
+      const int col = orig_col + ix;
+      if (row_local < br && col < out_w) {
+        const int m = row_local * out_w + col;
+        __half* dst = patch + static_cast<size_t>(m) * K + kb * 27;
+        const int kchunk = ccount * 27;
+        for (int kk = lane; kk < kchunk; kk += 32) {
+          const int cl = kk / 27;
+          const int tap = kk - cl * 27;
+          const int ti = tap / 9;
+          const int r2 = tap - ti * 9;
+          const int hi = r2 / 3;
+          const int wi = r2 - hi * 3;
+          const int sidx =
+              (((cl * 3 + ti) * IH_EXT + (iy + hi)) * IW_EXT + (ix + wi));
+          dst[kk] = sh_tile[sidx];
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// Generic fallback for uncommon tap geometries.
+__global__ void k_conv_im2col_generic(
+    const __half* __restrict__ x, const __half* __restrict__ cache,
+    int cache_n, __half* __restrict__ patch, int cin, int T, int H, int W,
+    int kt, int kh, int kw, int st, int sh, int sw, int pad_top, int pad_left,
+    int prefix, int out_h, int out_w, int M, int band_m0) {
+  const int m = static_cast<int>(blockIdx.x);
+  if (m >= M) return;
+  const int out_hw = out_h * out_w;
+  const int p = band_m0 + m;
+  const int out_frame = p / out_hw;
+  const int rem = p - out_frame * out_hw;
+  const int row = rem / out_w;
+  const int col = rem - row * out_w;
+  const int oh = row;
+  const int K = cin * kt * kh * kw;
+  __half* dst = patch + static_cast<size_t>(m) * K;
+  for (int k = static_cast<int>(threadIdx.x); k < K;
+       k += static_cast<int>(blockDim.x)) {
+    int r = k;
+    const int wi = r % kw;
+    r /= kw;
+    const int hi = r % kh;
+    r /= kh;
+    const int ti = r % kt;
+    const int c = r / kt;
+    const int f = out_frame * st + ti;
+    const int ih = oh * sh - pad_top + hi;
+    const int iw = col * sw - pad_left + wi;
+    dst[k] = stream_get(x, cache, cache_n, prefix, T, cin, H, W, f, c, ih,
+                        iw);
+  }
+}
+
+// im2col from a nearest-exact 2x upsample source, indexed linearly across
+// frames (p = frame * out_hw + oh * out_w + col).
 __global__ void k_up2x_im2col(const __half* src, __half* patch, int64_t cin,
-                              int64_t src_h, int64_t src_w, int64_t src_orow,
-                              int64_t src_ocol, int64_t out_orow,
-                              int64_t out_ocol, int64_t M, int64_t out_w,
-                              int64_t src_global_h, int64_t src_global_w,
-                              int64_t band_oh0) {
+                              int64_t src_h, int64_t src_w, int64_t src_fe,
+                              int64_t src_orow, int64_t src_ocol,
+                              int64_t out_h, int64_t out_w, int64_t out_orow,
+                              int64_t out_ocol, int64_t src_global_h,
+                              int64_t src_global_w, int64_t M,
+                              int64_t band_m0) {
   int64_t m = blockIdx.x;
   if (m >= M) return;
-  int64_t row = m / out_w;
-  int64_t col = m - row * out_w;
-  int64_t oh_g = out_orow + band_oh0 + row;
+  int64_t out_hw = out_h * out_w;
+  int64_t p = band_m0 + m;
+  int64_t out_frame = p / out_hw;
+  int64_t rem = p - out_frame * out_hw;
+  int64_t row = rem / out_w;
+  int64_t col = rem - row * out_w;
+  int64_t oh_g = out_orow + row;
   int64_t ow_g = out_ocol + col;
+  const __half* src_frame = src + out_frame * src_fe;
   int64_t K = cin * 9;
   __half zero = h_from_float(0.f);
   int64_t ups_h = 2 * src_global_h;
@@ -277,7 +453,7 @@ __global__ void k_up2x_im2col(const __half* src, __half* patch, int64_t cin,
       int64_t sh = (u >> 1) - src_orow;
       int64_t sw = (v >> 1) - src_ocol;
       if (sh >= 0 && sh < src_h && sw >= 0 && sw < src_w) {
-        val = src[(c * src_h + sh) * src_w + sw];
+        val = src_frame[(c * src_h + sh) * src_w + sw];
       }
     }
     dst[k] = val;
@@ -305,7 +481,7 @@ __global__ void k_scatter_transpose_bias(const __half* gemm,
   }
   tile[ty][tx] = v;
   __syncthreads();
-  // store out[c0+ty][out_base + m0+tx] coalesced along m (tx)
+  // store out[cc][out_base + mm] coalesced along m (tx)
   int64_t cc = c0 + ty;
   int64_t mm = m0 + tx;
   if (cc < co && mm < M) {
@@ -528,6 +704,198 @@ bool transpose_f32_to_half(const float* src_f32, void* dst_half, int64_t HW,
   return check(cudaGetLastError(), "k_transpose_f2h");
 }
 
+struct LtAlgoEntry {
+  cublasLtMatmulAlgo_t algo;
+  size_t ws = 0;
+};
+
+struct LtState {
+  cublasLtHandle_t handle = nullptr;
+  cublasLtMatmulDesc_t desc = nullptr;
+  bool disabled = false;
+  void* workspace = nullptr;
+  size_t workspace_bytes = 0;
+  std::map<std::tuple<int, int, int>, LtAlgoEntry> cache;
+};
+
+bool gemm_nt_f16_raw(const void* patch, const void* weight, void* gemm,
+                     int64_t M, int64_t K, int64_t N, void* stream) {
+  if (M <= 0 || K <= 0 || N <= 0) return true;
+  const int mi = static_cast<int>(M);
+  const int ki = static_cast<int>(K);
+  const int ni = static_cast<int>(N);
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  const bool fast16 = (ki >= 2048);
+  const __half alpha = __float2half(1.f), beta = __float2half(0.f);
+  const float alpha32 = 1.f, beta32 = 0.f;
+  thread_local LtState ls;
+  if (fast16 && !ls.disabled) {
+    if (!ls.handle) {
+      if (cublasLtCreate(&ls.handle) != CUBLAS_STATUS_SUCCESS) {
+        ls.handle = nullptr;
+        ls.disabled = true;
+      }
+    }
+    if (ls.handle && !ls.desc) {
+      if (cublasLtMatmulDescCreate(&ls.desc, CUBLAS_COMPUTE_16F,
+                                   CUDA_R_16F) != CUBLAS_STATUS_SUCCESS) {
+        ls.desc = nullptr;
+        ls.disabled = true;
+      } else {
+        cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(ls.desc, CUBLASLT_MATMUL_DESC_TRANSA,
+                                       &ta, sizeof(ta));
+        cublasLtMatmulDescSetAttribute(ls.desc, CUBLASLT_MATMUL_DESC_TRANSB,
+                                       &tb, sizeof(tb));
+      }
+    }
+    if (ls.handle && ls.desc) {
+      const auto key = std::make_tuple(mi, ki, ni);
+      auto it = ls.cache.find(key);
+      if (it == ls.cache.end()) {
+        LtAlgoEntry entry;
+        bool found = false;
+        cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
+        cublasLtMatmulPreference_t pref = nullptr;
+        if (cublasLtMatrixLayoutCreate(&lA, CUDA_R_16F, ki, ni, ki) ==
+                CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&lB, CUDA_R_16F, ki, mi, ki) ==
+                CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&lC, CUDA_R_16F, ni, mi, ni) ==
+                CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+          size_t max_ws = 1u << 20;
+          cublasLtMatmulPreferenceSetAttribute(
+              pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws,
+              sizeof(max_ws));
+          cublasLtMatmulHeuristicResult_t res[8];
+          int nres = 0;
+          if (cublasLtMatmulAlgoGetHeuristic(ls.handle, ls.desc, lA, lB, lC,
+                                             lC, pref, 8, res,
+                                             &nres) == CUBLAS_STATUS_SUCCESS &&
+              nres > 0) {
+            entry.algo = res[0].algo;
+            entry.ws = res[0].workspaceSize;
+            found = true;
+          }
+        }
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (lA) cublasLtMatrixLayoutDestroy(lA);
+        if (lB) cublasLtMatrixLayoutDestroy(lB);
+        if (lC) cublasLtMatrixLayoutDestroy(lC);
+        if (!found) {
+          ls.disabled = true;
+        } else {
+          it = ls.cache.emplace(key, entry).first;
+        }
+      }
+      if (!ls.disabled) {
+        if (it->second.ws > ls.workspace_bytes) {
+          if (ls.workspace) cudaFree(ls.workspace);
+          ls.workspace = nullptr;
+          ls.workspace_bytes = 0;
+          void* p = nullptr;
+          if (cudaMalloc(&p, it->second.ws) == cudaSuccess) {
+            ls.workspace = p;
+            ls.workspace_bytes = it->second.ws;
+          } else {
+            ls.disabled = true;
+          }
+        }
+        if (!ls.disabled) {
+          cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
+          bool ok = false;
+          if (cublasLtMatrixLayoutCreate(&lA, CUDA_R_16F, ki, ni, ki) ==
+                  CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatrixLayoutCreate(&lB, CUDA_R_16F, ki, mi, ki) ==
+                  CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatrixLayoutCreate(&lC, CUDA_R_16F, ni, mi, ni) ==
+                  CUBLAS_STATUS_SUCCESS) {
+            cublasStatus_t mst = cublasLtMatmul(
+                ls.handle, ls.desc, &alpha, weight, lA, patch, lB, &beta, gemm,
+                lC, gemm, lC, &it->second.algo,
+                it->second.ws ? ls.workspace : nullptr,
+                it->second.ws ? ls.workspace_bytes : 0, s);
+            ok = (mst == CUBLAS_STATUS_SUCCESS);
+            if (!ok) ls.disabled = true;
+          }
+          if (lA) cublasLtMatrixLayoutDestroy(lA);
+          if (lB) cublasLtMatrixLayoutDestroy(lB);
+          if (lC) cublasLtMatrixLayoutDestroy(lC);
+          if (ok) return true;
+        }
+      }
+    }
+  }
+  thread_local cublasHandle_t handle = nullptr;
+  if (!handle) {
+    cublasStatus_t st = cublasCreate(&handle);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+      g_last_error = "cublasCreate failed";
+      handle = nullptr;
+      return false;
+    }
+  }
+  if (cublasSetStream(handle, s) != CUBLAS_STATUS_SUCCESS) {
+    g_last_error = "cublasSetStream failed";
+    return false;
+  }
+  // C_row[M,N] = patch[M,K] * weight[N,K]^T as col-major C'[N,M].
+  cublasStatus_t st = cublasGemmEx(
+      handle, CUBLAS_OP_T, CUBLAS_OP_N, ni, mi, ki,
+      fast16 ? static_cast<const void*>(&alpha) : &alpha32, weight, CUDA_R_16F,
+      ki, patch, CUDA_R_16F, ki,
+      fast16 ? static_cast<const void*>(&beta) : &beta32, gemm, CUDA_R_16F, ni,
+      fast16 ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F,
+      CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+  if (st != CUBLAS_STATUS_SUCCESS) {
+    g_last_error = "cublasGemmEx failed: " + std::to_string(static_cast<int>(st));
+    return false;
+  }
+  return true;
+}
+
+void* stream_create() {
+  cudaStream_t s = nullptr;
+  if (!check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking),
+             "stream_create"))
+    return nullptr;
+  return static_cast<void*>(s);
+}
+
+void stream_destroy(void* stream) {
+  if (stream) cudaStreamDestroy(static_cast<cudaStream_t>(stream));
+}
+
+void* event_create() {
+  cudaEvent_t e = nullptr;
+  if (!check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming),
+             "event_create"))
+    return nullptr;
+  return static_cast<void*>(e);
+}
+
+void event_destroy(void* event) {
+  if (event) cudaEventDestroy(static_cast<cudaEvent_t>(event));
+}
+
+bool event_record(void* event, void* stream) {
+  return check(cudaEventRecord(static_cast<cudaEvent_t>(event),
+                               static_cast<cudaStream_t>(stream)),
+               "event_record");
+}
+
+bool stream_wait_event(void* stream, void* event) {
+  return check(cudaStreamWaitEvent(static_cast<cudaStream_t>(stream),
+                                   static_cast<cudaEvent_t>(event), 0),
+               "stream_wait_event");
+}
+
+bool stream_sync(void* stream) {
+  return check(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)),
+               "stream_sync");
+}
+
 bool scale_f32(float* x, size_t n, float scale) {
   if (n == 0) return true;
   k_scale_f32<<<static_cast<unsigned>((n + 255) / 256), 256>>>(x, n, scale);
@@ -538,38 +906,78 @@ bool conv_im2col_band(const void* x, const void* cache, int64_t cache_n,
                       void* patch, int64_t cin, int64_t T, int64_t H, int64_t W,
                       int64_t kt, int64_t kh, int64_t kw, int64_t st, int64_t sh,
                       int64_t sw, int64_t pad_top, int64_t pad_left,
-                      int64_t prefix, int64_t out_frame, int64_t out_w,
-                      int64_t band_oh0, int64_t band_rows) {
-  int64_t M = band_rows * out_w;
+                      int64_t prefix, int64_t out_h, int64_t out_w,
+                      int64_t band_m0, int64_t M, void* stream) {
   if (M <= 0) return true;
-  k_conv_im2col<<<static_cast<unsigned>(M), 256>>>(
-      static_cast<const __half*>(x), static_cast<const __half*>(cache), cache_n,
-      static_cast<__half*>(patch), cin, T, H, W, kt, kh, kw, st, sh, sw, pad_top,
-      pad_left, prefix, out_frame, M, out_w, band_oh0);
+  const __half* xh = static_cast<const __half*>(x);
+  const __half* ch = static_cast<const __half*>(cache);
+  __half* ph = static_cast<__half*>(patch);
+  const int icin = static_cast<int>(cin), iT = static_cast<int>(T);
+  const int iH = static_cast<int>(H), iW = static_cast<int>(W);
+  const int ist = static_cast<int>(st), ish = static_cast<int>(sh);
+  const int isw = static_cast<int>(sw), ipt = static_cast<int>(pad_top);
+  const int ipl = static_cast<int>(pad_left), ipre = static_cast<int>(prefix);
+  const int iM = static_cast<int>(M), iow = static_cast<int>(out_w);
+  const int ioh = static_cast<int>(out_h), iband = static_cast<int>(band_m0);
+  const int icn = static_cast<int>(cache_n);
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  const unsigned grid = static_cast<unsigned>(M);
+  if (kt == 3 && kh == 3 && kw == 3 && sh == 1 && sw == 1 && st == 1) {
+    const int64_t out_hw = out_h * out_w;
+    const int64_t out_frame64 = band_m0 / out_hw;
+    const int64_t rem_frame = band_m0 - out_frame64 * out_hw;
+    const int64_t band_oh0_64 = rem_frame / out_w;
+    const int64_t br64 = M / out_w;
+    const unsigned tiles_x = static_cast<unsigned>((out_w + 3) / 4);
+    const unsigned tiles_y = static_cast<unsigned>((br64 + 3) / 4);
+    const int total_chunks = (icin + 31) / 32;
+    const unsigned tiles = tiles_x * tiles_y;
+    unsigned splits = tiles > 0 ? static_cast<unsigned>((60 + tiles - 1) / tiles)
+                                : 1u;
+    if (splits < 1) splits = 1;
+    if (splits > static_cast<unsigned>(total_chunks))
+      splits = static_cast<unsigned>(total_chunks > 0 ? total_chunks : 1);
+    dim3 grid3(tiles_x, tiles_y, splits);
+    k_conv_im2col_333_space<4, 4, 32><<<grid3, 256, 0, s>>>(
+        xh, ch, icn, ph, icin, iT, iH, iW, ipt, ipl, ipre,
+        static_cast<int>(out_frame64), static_cast<int>(band_oh0_64), iow,
+        static_cast<int>(br64), iM);
+  } else if (kt == 1 && kh == 1 && kw == 1) {
+    k_conv_im2col_t<1, 1, 1><<<grid, 256, 0, s>>>(
+        xh, ch, icn, ph, icin, iT, iH, iW, ist, ish, isw, ipt, ipl, ipre, ioh,
+        iow, iM, iband);
+  } else {
+    k_conv_im2col_generic<<<grid, 256, 0, s>>>(
+        xh, ch, icn, ph, icin, iT, iH, iW, static_cast<int>(kt),
+        static_cast<int>(kh), static_cast<int>(kw), ist, ish, isw, ipt, ipl,
+        ipre, ioh, iow, iM, iband);
+  }
   return check(cudaGetLastError(), "k_conv_im2col");
 }
 
 bool up2x_im2col_band(const void* src_frame, void* patch, int64_t cin,
-                      int64_t src_h, int64_t src_w, int64_t src_orow,
-                      int64_t src_ocol, int64_t out_orow, int64_t out_ocol,
-                      int64_t out_w, int64_t src_global_h, int64_t src_global_w,
-                      int64_t band_oh0, int64_t band_rows) {
-  int64_t M = band_rows * out_w;
+                      int64_t src_h, int64_t src_w, int64_t src_fe,
+                      int64_t src_orow, int64_t src_ocol, int64_t out_h,
+                      int64_t out_w, int64_t out_orow, int64_t out_ocol,
+                      int64_t src_global_h, int64_t src_global_w,
+                      int64_t band_m0, int64_t M, void* stream) {
   if (M <= 0) return true;
-  k_up2x_im2col<<<static_cast<unsigned>(M), 256>>>(
+  k_up2x_im2col<<<static_cast<unsigned>(M), 256, 0,
+                  static_cast<cudaStream_t>(stream)>>>(
       static_cast<const __half*>(src_frame), static_cast<__half*>(patch), cin,
-      src_h, src_w, src_orow, src_ocol, out_orow, out_ocol, M, out_w,
-      src_global_h, src_global_w, band_oh0);
+      src_h, src_w, src_fe, src_orow, src_ocol, out_h, out_w, out_orow,
+      out_ocol, src_global_h, src_global_w, M, band_m0);
   return check(cudaGetLastError(), "k_up2x_im2col");
 }
 
 bool scatter_transpose_bias(const void* gemm, const void* bias, void* out_frame,
                             int64_t out_hw, int64_t out_base, int64_t M,
-                            int64_t co) {
+                            int64_t co, void* stream) {
   if (M <= 0 || co <= 0) return true;
   dim3 grid(static_cast<unsigned>((M + 31) / 32),
             static_cast<unsigned>((co + 31) / 32));
-  k_scatter_transpose_bias<<<grid, dim3(32, 32)>>>(
+  k_scatter_transpose_bias<<<grid, dim3(32, 32), 0,
+                             static_cast<cudaStream_t>(stream)>>>(
       static_cast<const __half*>(gemm), static_cast<const __half*>(bias),
       static_cast<__half*>(out_frame), out_hw, out_base, M, co);
   return check(cudaGetLastError(), "k_scatter_transpose_bias");
