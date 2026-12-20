@@ -211,7 +211,8 @@ recognized from its metadata (see below), never from its name.
 | `--cfg X` | classifier-free guidance scale (default 3.0) |
 | `--seed N` | noise seed (default 0) |
 | `--quant F` | DiT body weight format: `q8_0` (default), `q4_k` or `q4_0` |
-| `--cache T` | cross-step residual cache: `off` (default), `balanced` or `fast` |
+| `--step-cache T` | cross-step residual cache: `off` (default), `balanced` or `fast` |
+| `--cache T` | alias for `--step-cache` |
 | `--no-cfg-batch` | run the unconditional pass as its own forward |
 | `--image PATH` | image-to-image input (`.png`, `.ppm` P6 or `.pgm` P5), bilinearly resized to `--size`; omit for text-to-image |
 | `--strength F` | flow-matching SDEdit strength in `(0, 1]`, default 0.75 with `--image`; 1.0 is plain text-to-image |

@@ -46,7 +46,8 @@ Options:
   --cfg X           classifier-free guidance scale (default 3.0)
   --seed N          noise seed (default 0)
   --quant F         body weight format: q8_0 (default), q4_k or q4_0
-  --cache T         cross-step residual cache: off (default), balanced or fast
+  --step-cache T    cross-step residual cache: off (default), balanced or fast
+  --cache T         alias for --step-cache
   --no-cfg-batch    run the unconditional pass as a second forward
   --image PATH      image-to-image input (.png, .ppm P6 or .pgm P5); omit for
                     text-to-image
@@ -62,7 +63,8 @@ Options:
 (define %spec
   '(("model" #t) ("prompt" #t) ("prompts-file" #t) ("negative" #t)
     ("size" #t) ("steps" #t)
-    ("cfg" #t) ("seed" #t) ("quant" #t) ("cache" #t) ("no-cfg-batch" #f)
+    ("cfg" #t) ("seed" #t) ("quant" #t) ("step-cache" #t) ("cache" #t)
+    ("no-cfg-batch" #f)
     ("image" #t) ("strength" #t) ("mask" #t) ("out" #t)))
 
 (define (parse-size text)
@@ -199,7 +201,9 @@ PyTorch: none"
              (cfg (opt-number opts "cfg" 3.0))
              (seed (opt-integer opts "seed" 0))
              (quant (opt-string opts "quant" "q8_0"))
-             (cache (opt-string opts "cache" "off"))
+             (step-cache (opt-value opts "step-cache"))
+             (cache-opt (opt-value opts "cache"))
+             (cache (or (or step-cache cache-opt) "off"))
              (image-path (opt-value opts "image"))
              (mask-path (opt-value opts "mask"))
              (strength-opt (opt-value opts "strength"))
@@ -210,8 +214,11 @@ PyTorch: none"
           (die "--cfg must be a finite number"))
         (unless (member quant '("q8_0" "q4_k" "q4_0"))
           (die "--quant must be q8_0, q4_k or q4_0"))
+        (when (and step-cache cache-opt
+                   (not (string=? step-cache cache-opt)))
+          (die "--step-cache and --cache disagree"))
         (unless (member cache '("off" "balanced" "fast"))
-          (die "--cache must be off, balanced or fast"))
+          (die "--step-cache must be off, balanced or fast"))
         (when (and mask-path (not image-path))
           (die "--mask requires --image"))
         (when (and strength-opt (not image-path))

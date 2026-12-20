@@ -98,12 +98,32 @@
          (string-contains text "--prompt")
          (string-contains text "--prompts-file")
          (string-contains text "--quant")
+         (string-contains text "--step-cache")
          (string-contains text "--cache")
          (string-contains text "--no-cfg-batch")
          (string-contains text "--image")
          (string-contains text "--strength")
          (string-contains text "--mask")
          (string-contains text "--out"))))
+
+(test-assert "an invalid --step-cache is refused"
+  (equal? '(quit 1)
+          (catch 'quit
+            (lambda ()
+              (run '("--model" "/nonexistent" "--prompt" "x"
+                     "--step-cache" "bogus" "--out" "/tmp/x.png"))
+              'returned)
+            (lambda args args))))
+
+(test-assert "disagreeing --step-cache and --cache are refused"
+  (equal? '(quit 1)
+          (catch 'quit
+            (lambda ()
+              (run '("--model" "/nonexistent" "--prompt" "x"
+                     "--step-cache" "balanced" "--cache" "fast"
+                     "--out" "/tmp/x.png"))
+              'returned)
+            (lambda args args))))
 
 (test-assert "--mask requires --image"
   (equal? '(quit 1)
