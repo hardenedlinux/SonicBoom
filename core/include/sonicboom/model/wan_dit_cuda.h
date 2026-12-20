@@ -68,6 +68,26 @@ struct WanCfgForwardResult {
   bool batched = false;
 };
 
+// VRAM-adaptive residency plan for the A14B GGUF streaming path. Pure
+// function: the caller supplies the measured free VRAM and model-derived
+// sizes, so the same policy applies to every device without device-name
+// special cases. `budget_override_mb` > 0 replaces the measured budget
+// (used to simulate 8/12/16/24/32 GB budgets in unit tests). `reserve_mb`
+// is the workspace + VAE/text safety margin that must stay free.
+struct WanResidencyPlan {
+  int64_t free_vram_mb = 0;
+  int64_t budget_mb = 0;
+  int64_t reserve_mb = 0;
+  int64_t block_mb = 0;
+  int64_t n_resident = 0;
+  int64_t num_layers = 0;
+  const char* mode = "stream";  // "full" | "hybrid" | "stream"
+};
+WanResidencyPlan plan_wan_residency(int64_t free_vram_mb,
+                                    int64_t budget_override_mb,
+                                    int64_t block_bytes, int64_t reserve_mb,
+                                    int64_t num_layers);
+
 class CudaWanDiffusionTransformer {
  public:
   static std::expected<std::unique_ptr<CudaWanDiffusionTransformer>, std::string>
@@ -87,6 +107,11 @@ class CudaWanDiffusionTransformer {
   bool streaming() const noexcept;
   // Activation workspace bytes the streaming path allocates for `tokens`.
   int64_t streaming_workspace_bytes(int64_t tokens) const noexcept;
+  // Discard the cross-step residual delta cache (called at the A14B
+  // HighNoise -> LowNoise expert switch so residuals never cross experts).
+  void clear_step_cache();
+  // True when at least one step-cache slot holds state (diagnostics/tests).
+  bool step_cache_populated() const noexcept;
 
   CudaWanDiffusionTransformer(const CudaWanDiffusionTransformer&) = delete;
   CudaWanDiffusionTransformer& operator=(const CudaWanDiffusionTransformer&) =

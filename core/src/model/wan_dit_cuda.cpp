@@ -56,6 +56,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -366,6 +367,7 @@ struct CudaWanDiffusionTransformer::Impl {
     quant::QuantizedTensor tensor;
     size_t bytes = 0;
     size_t stage_offset = 0;
+    void* d_resident = nullptr;
   };
   struct StreamBlock {
     std::array<StreamW, kStreamW> w;
@@ -383,6 +385,19 @@ struct CudaWanDiffusionTransformer::Impl {
   StreamSlot stream_slots[2];
   void* stream_copy = nullptr;
   bool stream_slots_ready = false;
+  // VRAM-adaptive residency plan (see plan_wan_residency).
+  int64_t resid_free_mb = 0;
+  int64_t resid_budget_mb = 0;
+  int64_t resid_reserve_mb = 0;
+  int64_t resid_block_mb = 0;
+  int64_t resid_n = 0;
+  const char* resid_mode = "stream";
+  // Zero-repeat host cache: every streaming block copied once into a single
+  // contiguous pageable buffer, so per-forward H2D uses no mapped file pages.
+  std::string gguf_path_str;
+  std::unique_ptr<std::byte[]> host_stream_cache;
+  size_t host_stream_bytes = 0;
+  bool host_cache_active = false;
 
   struct QMat {
     std::vector<std::byte> bytes;  // permanent quantized storage (pageable)
@@ -2214,7 +2229,8 @@ struct CudaWanDiffusionTransformer::Impl {
 
     if (streaming)
       return stream_forward_impl(hidden, f_lat, h_lat, w_lat, text, tokens,
-                                 groups, split, ts_group, out);
+                                 groups, split, ts_group, out, step_index,
+                                 step_total, branch);
 
     if (auto r = ensure_resident(); !r) return std::unexpected(r.error());
     if (!ensure_buffers(tokens, cfg.text_len, f_lat, h_lat, w_lat))
@@ -2910,6 +2926,150 @@ struct CudaWanDiffusionTransformer::Impl {
     return {};
   }
 
+  static int64_t proc_meminfo_available_kb() {
+    std::ifstream in("/proc/meminfo");
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.rfind("MemAvailable:", 0) == 0) {
+        long long kb = -1;
+        if (std::sscanf(line.c_str(), "MemAvailable: %lld kB", &kb) == 1)
+          return int64_t(kb);
+      }
+    }
+    return -1;
+  }
+
+  static int64_t proc_self_rss_kb() {
+    std::ifstream in("/proc/self/status");
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.rfind("VmRSS:", 0) == 0) {
+        long long kb = -1;
+        if (std::sscanf(line.c_str(), "VmRSS: %lld kB", &kb) == 1)
+          return int64_t(kb);
+      }
+    }
+    return -1;
+  }
+
+  void build_host_stream_cache(const std::filesystem::path& gguf_path) {
+    const int64_t layers = cfg.num_layers;
+    if (resid_n >= layers) {
+      std::fprintf(stderr, "[wan.stream] host_cache=off reason=all_resident\n");
+      return;
+    }
+    const uint64_t total = uint64_t(stream_block_bytes) * uint64_t(layers);
+    const int64_t rss_kb = proc_self_rss_kb();
+    const int64_t avail_kb = proc_meminfo_available_kb();
+    constexpr uint64_t kRssCap = 20ull * 1024 * 1024 * 1024;
+    constexpr uint64_t kRssMargin = 256ull * 1024 * 1024;
+    constexpr uint64_t kAvailMargin = 1024ull * 1024 * 1024;
+    const uint64_t rss = rss_kb > 0 ? uint64_t(rss_kb) * 1024 : 0;
+    const uint64_t avail = avail_kb > 0 ? uint64_t(avail_kb) * 1024 : 0;
+    const auto off_log = [&](const char* why) {
+      std::fprintf(stderr,
+                   "[wan.stream] host_cache=off reason=%s total_mb=%.0f "
+                   "vmrss_mb=%.0f memavail_mb=%.0f\n",
+                   why, double(total) / (1024.0 * 1024.0),
+                   double(rss) / (1024.0 * 1024.0),
+                   double(avail) / (1024.0 * 1024.0));
+    };
+    if (rss_kb <= 0 || avail_kb <= 0) return off_log("proc_unavailable");
+    if (rss + total + kRssMargin > kRssCap) return off_log("rss_cap");
+    if (avail < total + kAvailMargin) return off_log("mem_available");
+
+    // Gather (file offset, destination offset, bytes) for every streaming
+    // tensor. Offsets are taken from the mmap span; no page is touched.
+    struct Seg {
+      uint64_t src;
+      size_t dst;
+      size_t bytes;
+    };
+    const auto specs = stream_specs();
+    std::vector<Seg> segs;
+    segs.reserve(size_t(layers) * size_t(kStreamW));
+    const auto file_storage = gguf_reader->storage();
+    if (!gguf_reader->is_mapped() || file_storage.data() == nullptr) {
+      return off_log("not_mapped");
+    }
+    for (int64_t l = 0; l < layers; ++l) {
+      const std::string prefix = "blocks." + std::to_string(l) + ".";
+      const StreamBlock& blk = stream_blocks[size_t(l)];
+      for (int j = 0; j < kStreamW; ++j) {
+        const std::string name = prefix + specs[size_t(j)].suffix;
+        const gguf::TensorInfo* ti = gguf_reader->tensor(name);
+        if (ti == nullptr || ti->shard != 0) return off_log("split_gguf");
+        auto data = gguf_reader->tensor_data(*ti);
+        if (!data || data->size() != blk.w[size_t(j)].bytes)
+          return off_log("tensor_span");
+        const auto* p = reinterpret_cast<const std::byte*>(data->data());
+        const uint64_t src =
+            uint64_t(p - file_storage.data());
+        segs.push_back({src,
+                        size_t(l) * stream_block_bytes +
+                            blk.w[size_t(j)].stage_offset,
+                        data->size()});
+      }
+    }
+    std::sort(segs.begin(), segs.end(),
+              [](const Seg& a, const Seg& b) { return a.src < b.src; });
+    const int fd = ::open(gguf_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return off_log("open_failed");
+    std::unique_ptr<std::byte[]> buf(
+        new (std::nothrow) std::byte[total]);
+    if (!buf) {
+      ::close(fd);
+      return off_log("alloc_failed");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok = true;
+    for (const Seg& seg : segs) {
+      size_t done = 0;
+      while (done < seg.bytes) {
+        const ssize_t n =
+            ::pread(fd, buf.get() + seg.dst + done, seg.bytes - done,
+                    off_t(seg.src) + off_t(done));
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          ok = false;
+          break;
+        }
+        if (n == 0) {
+          ok = false;
+          break;
+        }
+        done += size_t(n);
+      }
+      if (!ok) break;
+    }
+    ::close(fd);
+    if (!ok) {
+      buf.reset();
+      return off_log("pread_failed");
+    }
+    const double ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+    host_stream_cache = std::move(buf);
+    host_stream_bytes = total;
+    host_cache_active = true;
+    const int64_t rss_after_kb = proc_self_rss_kb();
+    std::fprintf(stderr,
+                 "[wan.stream] host_cache=on total_mb=%.0f rss_mb=%.0f "
+                 "read_ms=%.1f chunks=%zu\n",
+                 double(total) / (1024.0 * 1024.0),
+                 double(rss_after_kb > 0 ? rss_after_kb * 1024 : 0) /
+                     (1024.0 * 1024.0),
+                 ms, segs.size());
+  }
+
+  const void* stream_weight_src(int64_t l, const StreamW& w) const {
+    if (host_cache_active)
+      return host_stream_cache.get() +
+             size_t(l) * stream_block_bytes + w.stage_offset;
+    return w.tensor.data().data();
+  }
+
   std::expected<void, std::string> load_gguf_impl(
       const std::filesystem::path& config_path,
       const std::filesystem::path& gguf_path) {
@@ -2946,19 +3106,54 @@ struct CudaWanDiffusionTransformer::Impl {
       bytes += 2 * int64_t(stream_blocks[0].w[size_t(j)].bytes + 256);
     weight_bytes = bytes;
     weights_resident = true;
+    gguf_path_str = gguf_path.string();
+    int64_t free_mb = 0;
+    uint64_t free_now = 0;
+    if (planner::device::free_bytes(&free_now))
+      free_mb = int64_t(free_now / (1024ull * 1024ull));
+    int64_t budget_override_mb = 0;
+    if (const char* env = std::getenv("SONICBOOM_WAN_VRAM_BUDGET_MB")) {
+      char* end = nullptr;
+      const long long v = std::strtoll(env, &end, 10);
+      if (end != env && *end == '\0' && v > 0) budget_override_mb = v;
+    }
+    static constexpr int64_t kResidencyReserveMb = 8192;
+    const WanResidencyPlan plan = plan_wan_residency(
+        free_mb, budget_override_mb, int64_t(stream_block_bytes),
+        kResidencyReserveMb, cfg.num_layers);
+    resid_free_mb = plan.free_vram_mb;
+    resid_budget_mb = plan.budget_mb;
+    resid_reserve_mb = plan.reserve_mb;
+    resid_block_mb = plan.block_mb;
+    resid_n = plan.n_resident;
+    resid_mode = plan.mode;
+    std::fprintf(stderr,
+                 "[wan.residency] free_vram_mb=%lld budget_mb=%lld "
+                 "reserve_mb=%lld block_mb=%lld n_resident=%lld/%lld mode=%s\n",
+                 (long long)resid_free_mb, (long long)resid_budget_mb,
+                 (long long)resid_reserve_mb, (long long)resid_block_mb,
+                 (long long)resid_n, (long long)cfg.num_layers, resid_mode);
     std::fprintf(stderr,
                  "sonicboom: wan.dit gguf streaming: %lld layers, "
-                 "block=%.2f MiB, slots=2, small=%.2f MiB\n",
+                 "block=%.2f MiB, slots=%s, small=%.2f MiB\n",
                  (long long)cfg.num_layers,
                  double(stream_block_bytes) / (1024.0 * 1024.0),
+                 resid_n >= cfg.num_layers ? "resident" : "2",
                  double(bytes - int64_t(2 * stream_block_bytes) -
                         int64_t(2 * kStreamW * 256)) /
                      (1024.0 * 1024.0));
+    build_host_stream_cache(gguf_path);
     return {};
   }
 
   void release_stream_slots() {
     if (stream_copy != nullptr || stream_slots_ready) (void)cdit::device_sync();
+    for (StreamBlock& blk : stream_blocks) {
+      for (StreamW& w : blk.w) {
+        cdit::device_free(w.d_resident);
+        w.d_resident = nullptr;
+      }
+    }
     for (StreamSlot& sl : stream_slots) {
       for (void* d : sl.d) cdit::device_free(d);
       cdit::pinned_free(sl.staging);
@@ -2975,29 +3170,55 @@ struct CudaWanDiffusionTransformer::Impl {
     if (stream_slots_ready) return {};
     if (stream_block_bytes == 0)
       return std::unexpected("wan stream: empty block weight set");
-    stream_copy = cdit::stream_create();
-    if (stream_copy == nullptr) return fail("wan stream copy stream");
     static const std::vector<std::byte> zeros(256, std::byte{0});
-    for (StreamSlot& sl : stream_slots) {
-      sl.staging = cdit::pinned_alloc(stream_block_bytes);
-      if (sl.staging == nullptr) {
-        release_stream_slots();
-        return fail("wan stream pinned staging allocation");
-      }
-      sl.ev_loaded = cdit::event_create();
-      sl.ev_done = cdit::event_create();
-      if (sl.ev_loaded == nullptr || sl.ev_done == nullptr) {
-        release_stream_slots();
-        return fail("wan stream event creation");
-      }
+    // Resident prefix: uploaded once, never touched by the copy stream.
+    for (int64_t l = 0; l < resid_n; ++l) {
+      StreamBlock& blk = stream_blocks[size_t(l)];
       for (int j = 0; j < kStreamW; ++j) {
-        const size_t bytes = stream_blocks[0].w[size_t(j)].bytes;
-        sl.d[size_t(j)] = cdit::device_alloc(bytes + 256);
-        if (sl.d[size_t(j)] == nullptr ||
-            !cdit::upload(static_cast<std::byte*>(sl.d[size_t(j)]) + bytes,
+        StreamW& w = blk.w[size_t(j)];
+        w.d_resident = cdit::device_alloc(w.bytes + 256);
+        if (w.d_resident == nullptr ||
+            !cdit::upload(static_cast<std::byte*>(w.d_resident) + w.bytes,
                           zeros.data(), zeros.size())) {
           release_stream_slots();
-          return fail("wan stream slot allocation");
+          return fail("wan resident block allocation");
+        }
+        if (!host_cache_active && w.tensor.data().size() != w.bytes) {
+          release_stream_slots();
+          return std::unexpected("wan resident: tensor byte mismatch");
+        }
+        const void* src = stream_weight_src(l, w);
+        if (!cdit::upload(w.d_resident, src, w.bytes)) {
+          release_stream_slots();
+          return fail("wan resident block upload");
+        }
+        if (!host_cache_active) (void)gguf_reader->release(w.tensor.data());
+      }
+    }
+    if (resid_n < cfg.num_layers) {
+      stream_copy = cdit::stream_create();
+      if (stream_copy == nullptr) return fail("wan stream copy stream");
+      for (StreamSlot& sl : stream_slots) {
+        sl.staging = cdit::pinned_alloc(stream_block_bytes);
+        if (sl.staging == nullptr) {
+          release_stream_slots();
+          return fail("wan stream pinned staging allocation");
+        }
+        sl.ev_loaded = cdit::event_create();
+        sl.ev_done = cdit::event_create();
+        if (sl.ev_loaded == nullptr || sl.ev_done == nullptr) {
+          release_stream_slots();
+          return fail("wan stream event creation");
+        }
+        for (int j = 0; j < kStreamW; ++j) {
+          const size_t bytes = stream_blocks[0].w[size_t(j)].bytes;
+          sl.d[size_t(j)] = cdit::device_alloc(bytes + 256);
+          if (sl.d[size_t(j)] == nullptr ||
+              !cdit::upload(static_cast<std::byte*>(sl.d[size_t(j)]) + bytes,
+                            zeros.data(), zeros.size())) {
+            release_stream_slots();
+            return fail("wan stream slot allocation");
+          }
         }
       }
     }
@@ -3012,7 +3233,8 @@ struct CudaWanDiffusionTransformer::Impl {
   std::expected<void, std::string> prefetch_block(int64_t l) {
     if (!stream_slots_ready)
       return std::unexpected("wan stream: slots not initialized");
-    StreamSlot& sl = stream_slots[size_t(l & 1)];
+    if (l < resid_n) return {};
+    StreamSlot& sl = stream_slots[size_t((l - resid_n) & 1)];
     const StreamBlock& blk = stream_blocks[size_t(l)];
     if (sl.loaded_recorded) {
       if (!cdit::event_sync(sl.ev_loaded))
@@ -3025,10 +3247,10 @@ struct CudaWanDiffusionTransformer::Impl {
     auto* st = static_cast<std::byte*>(sl.staging);
     for (int j = 0; j < kStreamW; ++j) {
       const StreamW& w = blk.w[size_t(j)];
-      if (w.tensor.data().size() != w.bytes)
+      if (!host_cache_active && w.tensor.data().size() != w.bytes)
         return std::unexpected("wan stream: tensor byte mismatch");
-      std::memcpy(st + w.stage_offset, w.tensor.data().data(), w.bytes);
-      (void)gguf_reader->release(w.tensor.data());
+      std::memcpy(st + w.stage_offset, stream_weight_src(l, w), w.bytes);
+      if (!host_cache_active) (void)gguf_reader->release(w.tensor.data());
     }
     for (int j = 0; j < kStreamW; ++j) {
       const StreamW& w = blk.w[size_t(j)];
@@ -3088,7 +3310,8 @@ struct CudaWanDiffusionTransformer::Impl {
       std::span<const float> hidden, int64_t f_lat, int64_t h_lat,
       int64_t w_lat, std::span<const float> text, int64_t tokens,
       int64_t groups, int64_t split, const float* ts_group,
-      std::vector<float>& out) {
+      std::vector<float>& out, int64_t step_index, int64_t step_total,
+      int64_t branch) {
     const int dim = int(cfg.dim), ffn = int(cfg.ffn_dim);
     const int heads = int(cfg.num_heads), hd = int(cfg.head_dim());
     const int pt = int(cfg.patch_t), ph = int(cfg.patch_h),
@@ -3133,7 +3356,58 @@ struct CudaWanDiffusionTransformer::Impl {
       return fail("wan stream patch_embedding bias");
     ++dispatch_count;
 
-    if (auto r = prefetch_block(0); !r) return std::unexpected(r.error());
+    const StepCacheTier tier = step_cache_tier();
+    const size_t residual_elements = size_t(tokens) * size_t(dim);
+    bool step_skip = false;
+    StepSlot* slotp = nullptr;
+    if (tier != StepCacheTier::Off && step_index >= 0 && step_total >= 1) {
+      slotp = find_step_slot(false, branch, f_lat, h_lat, w_lat, cfg.text_len,
+                             1, step_total, step_index == 0);
+      step_xin.resize(residual_elements);
+      if (!cdit::download(step_xin.data(), d_x.p, residual_elements * 4))
+        return fail("wan stream step cache input download");
+      const bool middle = step_index >= 2 && step_index < step_total - 2;
+      const double thr = step_cache_threshold(tier);
+      const int64_t max_age = step_cache_max_age(tier);
+      if (middle && slotp->have_delta &&
+          slotp->delta.size() == residual_elements && slotp->have_rate &&
+          slotp->last_rate <= thr && slotp->skip_age < max_age) {
+        step_skip = true;
+        ++slotp->skip_age;
+      } else {
+        slotp->skip_age = 0;
+      }
+      if (branch == 0) {
+        seq_dec_step = step_index;
+        seq_dec_total = step_total;
+        seq_dec_f = f_lat;
+        seq_dec_h = h_lat;
+        seq_dec_w = w_lat;
+        seq_dec_text = cfg.text_len;
+        seq_dec_skip = step_skip;
+      } else if (seq_dec_step == step_index &&
+                 seq_dec_total == step_total && seq_dec_f == f_lat &&
+                 seq_dec_h == h_lat && seq_dec_w == w_lat &&
+                 seq_dec_text == cfg.text_len) {
+        if (!seq_dec_skip) {
+          step_skip = false;
+          slotp->skip_age = 0;
+        } else if (slotp->have_delta &&
+                   slotp->delta.size() == residual_elements && !step_skip) {
+          step_skip = true;
+          ++slotp->skip_age;
+        }
+      }
+      std::fprintf(stderr,
+                   "[wan.step_cache] step=%lld/%lld branch=%lld "
+                   "rate=%.6f age=%lld threshold=%.4f action=%s\n",
+                   (long long)step_index, (long long)step_total,
+                   (long long)branch, slotp->last_rate,
+                   (long long)slotp->skip_age, thr,
+                   step_skip ? "skip" : "full");
+      slotp->xin_prev.swap(step_xin);
+      slotp->have_prev = true;
+    }
 
     const float* mod = static_cast<const float*>(d_mod.p);
     const float* rcos = static_cast<const float*>(active_rcos);
@@ -3156,17 +3430,34 @@ struct CudaWanDiffusionTransformer::Impl {
       if (ok) ++dispatch_count;
       return ok;
     };
+    if (step_skip) {
+      step_xafter.resize(residual_elements);
+      for (size_t i = 0; i < residual_elements; ++i)
+        step_xafter[i] = slotp->xin_prev[i] + slotp->delta[i];
+      if (!cdit::upload(d_x.p, step_xafter.data(), residual_elements * 4))
+        return fail("wan stream step cache residual upload");
+    } else {
+    if (resid_n < cfg.num_layers) {
+      if (auto r = prefetch_block(resid_n); !r)
+        return std::unexpected(r.error());
+    }
     for (int64_t l = 0; l < cfg.num_layers; ++l) {
       WanLayer& v = layers[size_t(l)];
-      StreamSlot& sl = stream_slots[size_t(l & 1)];
-      if (!sl.loaded_recorded)
-        return std::unexpected("wan stream: block not prefetched");
-      if (!cdit::stream_wait_event(nullptr, sl.ev_loaded))
-        return fail("wan stream wait loaded");
+      const bool streamed = l >= resid_n;
+      StreamSlot* slp = streamed
+                            ? &stream_slots[size_t((l - resid_n) & 1)]
+                            : nullptr;
+      if (streamed) {
+        if (!slp->loaded_recorded)
+          return std::unexpected("wan stream: block not prefetched");
+        if (!cdit::stream_wait_event(nullptr, slp->ev_loaded))
+          return fail("wan stream wait loaded");
+      }
       auto smm = [&](int j, const float* X, float* Y, int rows) {
         const StreamW& w = stream_blocks[size_t(l)].w[size_t(j)];
-        return quant::cuda::matmul_f32_dev_device_weight(
-            w.tensor, sl.d[size_t(j)], X, Y, rows);
+        const void* dptr = streamed ? slp->d[size_t(j)] : w.d_resident;
+        return quant::cuda::matmul_f32_dev_device_weight(w.tensor, dptr, X, Y,
+                                                         rows);
       };
       // self-attention
       if (!bump(cdit::ln_modulate(x, mod_at(l, 0), mod_at(l, 1), eps, y, dim,
@@ -3242,13 +3533,35 @@ struct CudaWanDiffusionTransformer::Impl {
           return fail("wan stream ffn gate");
         off = end;
       }
-      if (!cdit::event_record(sl.ev_done, nullptr))
-        return fail("wan stream record done");
-      sl.done_recorded = true;
-      if (l + 1 < cfg.num_layers) {
-        if (auto r = prefetch_block(l + 1); !r)
-          return std::unexpected(r.error());
+      if (streamed) {
+        if (!cdit::event_record(slp->ev_done, nullptr))
+          return fail("wan stream record done");
+        slp->done_recorded = true;
+        if (l + 1 < cfg.num_layers) {
+          if (auto r = prefetch_block(l + 1); !r)
+            return std::unexpected(r.error());
+        }
       }
+    }
+    if (slotp != nullptr) {
+      step_xafter.resize(residual_elements);
+      if (!cdit::download(step_xafter.data(), d_x.p, residual_elements * 4))
+        return fail("wan stream step cache residual download");
+      std::vector<float> new_delta(residual_elements);
+      for (size_t i = 0; i < residual_elements; ++i)
+        new_delta[i] = step_xafter[i] - slotp->xin_prev[i];
+      if (slotp->have_delta && slotp->delta.size() == residual_elements &&
+          slotp->delta_step < step_index) {
+        slotp->last_rate =
+            rel_l1(new_delta.data(), slotp->delta.data(), residual_elements) /
+            double(step_index - slotp->delta_step);
+        slotp->have_rate = true;
+      }
+      slotp->delta.swap(new_delta);
+      slotp->delta_step = step_index;
+      slotp->have_delta = true;
+      slotp->skip_age = 0;
+    }
     }
     // head
     const float* head_modp = static_cast<const float*>(d_head_mod.p);
@@ -3266,6 +3579,27 @@ struct CudaWanDiffusionTransformer::Impl {
     if (!cdit::download(out.data(), d_hidden.p, out.size() * 4))
       return fail("wan stream output download");
     return {};
+  }
+
+  void clear_step_cache() {
+    for (StepSlot& s : step_slots) s = StepSlot{};
+    step_next = 0;
+    seq_dec_step = -1;
+    seq_dec_total = 0;
+    seq_dec_f = seq_dec_h = seq_dec_w = seq_dec_text = 0;
+    seq_dec_skip = false;
+    step_xin.clear();
+    step_xafter.clear();
+  }
+
+  bool step_cache_populated() const noexcept {
+    if (seq_dec_step >= 0 || seq_dec_total != 0 || seq_dec_skip) return true;
+    for (const StepSlot& s : step_slots) {
+      if (s.valid || s.have_prev || s.have_delta || s.have_rate ||
+          !s.xin_prev.empty() || !s.delta.empty())
+        return true;
+    }
+    return false;
   }
 
   int64_t streaming_workspace_bytes(int64_t tokens) const noexcept {
@@ -3412,6 +3746,14 @@ bool CudaWanDiffusionTransformer::streaming() const noexcept {
   return impl_->streaming;
 }
 
+void CudaWanDiffusionTransformer::clear_step_cache() {
+  impl_->clear_step_cache();
+}
+
+bool CudaWanDiffusionTransformer::step_cache_populated() const noexcept {
+  return impl_->step_cache_populated();
+}
+
 int64_t CudaWanDiffusionTransformer::streaming_workspace_bytes(
     int64_t tokens) const noexcept {
   if (!impl_->streaming) return 0;
@@ -3481,6 +3823,30 @@ WanForwardStats CudaWanDiffusionTransformer::last_stats() const noexcept {
   s.node_dispatches = impl_->dispatch_count;
   s.clo = impl_->streaming ? false : clo_enabled();
   return s;
+}
+
+WanResidencyPlan plan_wan_residency(int64_t free_vram_mb,
+                                    int64_t budget_override_mb,
+                                    int64_t block_bytes, int64_t reserve_mb,
+                                    int64_t num_layers) {
+  WanResidencyPlan p;
+  p.free_vram_mb = std::max<int64_t>(0, free_vram_mb);
+  p.reserve_mb = std::max<int64_t>(0, reserve_mb);
+  p.num_layers = std::max<int64_t>(0, num_layers);
+  constexpr int64_t kMiB = 1024 * 1024;
+  p.block_mb = block_bytes > 0 ? (block_bytes + kMiB - 1) / kMiB : 0;
+  p.budget_mb = budget_override_mb > 0 ? budget_override_mb : p.free_vram_mb;
+  if (p.block_mb > 0 && p.num_layers > 0) {
+    const int64_t avail_mb = std::max<int64_t>(0, p.budget_mb - p.reserve_mb);
+    p.n_resident = std::min<int64_t>(p.num_layers, avail_mb / p.block_mb);
+  }
+  if (p.num_layers > 0 && p.n_resident >= p.num_layers)
+    p.mode = "full";
+  else if (p.n_resident > 0)
+    p.mode = "hybrid";
+  else
+    p.mode = "stream";
+  return p;
 }
 
 }  // namespace sonicboom::wan

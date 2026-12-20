@@ -906,6 +906,11 @@ struct WanPipeline::Impl {
     std::printf("[wan.a14b] switch expert=%s action=release_old\n",
                 to_low ? "low-noise" : "high-noise");
     std::fflush(stdout);
+    if (dit_cuda && dit_cuda->step_cache_populated()) {
+      dit_cuda->clear_step_cache();
+      std::printf("[wan.step_cache] flush reason=expert_switch\n");
+      std::fflush(stdout);
+    }
     dit_cuda.reset();
     stages.mark_released(planner::StageId::Dit);
     if (to_low && text) text->drop_cache();

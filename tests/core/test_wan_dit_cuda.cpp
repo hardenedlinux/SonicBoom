@@ -226,6 +226,38 @@ bool compare(const char* what, const std::vector<float>& got,
 }  // namespace
 
 int main() {
+  // Pure VRAM-adaptive residency planner: simulated 8/12/16/24/32 GB budgets.
+  {
+    const int64_t block = 219LL * 1024 * 1024;
+    struct Case {
+      int64_t budget_mb;
+      int64_t want_n;
+      const char* want_mode;
+    } cases[] = {
+        {8192, 0, "stream"},  {12288, 18, "hybrid"},
+        {16384, 37, "hybrid"}, {24576, 40, "full"},
+        {32768, 40, "full"},
+    };
+    for (const auto& tc : cases) {
+      const auto p = wan::plan_wan_residency(8192, tc.budget_mb, block, 8192,
+                                             40);
+      check(p.n_resident == tc.want_n,
+            "residency n_resident matches simulated budget");
+      check(std::strcmp(p.mode, tc.want_mode) == 0,
+            "residency mode matches simulated budget");
+      check(p.budget_mb == tc.budget_mb,
+            "residency budget override recorded");
+      std::fprintf(stderr,
+                   "  info: residency budget=%lldMB n_resident=%lld/40 mode=%s\n",
+                   (long long)tc.budget_mb, (long long)p.n_resident,
+                   p.mode);
+    }
+    const auto measured =
+        wan::plan_wan_residency(7008, 0, block, 8192, 40);
+    check(measured.n_resident == 0 &&
+              std::strcmp(measured.mode, "stream") == 0,
+          "measured 8GB free VRAM plans stream mode");
+  }
   if (!wan::dit_cuda_available()) {
     std::printf("SKIP: no CUDA device\n");
     return 77;
@@ -385,6 +417,19 @@ int main() {
   check((*dut)->device_resident(), "ensure_device_resident restores residency");
   auto reup = (*dut)->forward(hidden, f, h, w, ts_one, text);
   check(reup && *reup == *clo_one, "re-uploaded forward bit-identical");
+
+  // Step-cache lifecycle and expert-switch flush.
+  ::setenv("SONICBOOM_WAN_STEP_CACHE", "balanced", 1);
+  auto sc0 = (*dut)->forward(hidden, f, h, w, ts_one, text, 0, 8, 0);
+  check(sc0.has_value(), "step-cache forward step 0 succeeds");
+  check((*dut)->step_cache_populated(), "step-cache populated after step 0");
+  (*dut)->clear_step_cache();
+  check(!(*dut)->step_cache_populated(),
+        "clear_step_cache empties step-cache state");
+  auto sc_after = (*dut)->forward(hidden, f, h, w, ts_one, text, 0, 8, 0);
+  check(sc_after && sc0 && *sc_after == *sc0,
+        "forward after clear_step_cache is bit-identical");
+  ::unsetenv("SONICBOOM_WAN_STEP_CACHE");
 
   // Q4_K body weights.
   ::setenv("SONICBOOM_WAN_QUANT", "q4_k", 1);
