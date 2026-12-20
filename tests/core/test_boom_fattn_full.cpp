@@ -25,13 +25,16 @@
 
 #include "../../core/src/model/wan_dit_kernels.h"
 #include "../../core/src/nn/cuda_resident.h"
+#include "../../core/src/nn/cuda_stream.h"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -250,6 +253,97 @@ void bench_shape(long q_rows, long kv_rows) {
   cudaFree(dref);
 }
 
+void check_candidates_forced() {
+  using namespace sonicboom::nn::cuda;
+  const int n = boom_fattn_full_candidate_count();
+  check(n >= 2, "candidate list has alternates");
+  int legal = 0;
+  unsetenv("SONICBOOM_FATTN_FULL_AUTOTUNE");
+  for (int i = 0; i < n; ++i) {
+    const char* name = boom_fattn_full_candidate_name(i);
+    check(name != nullptr && name[0] != '\0', "candidate name non-empty");
+    int br = 0, bc = 0, minb = 0;
+    boom_fattn_full_candidate_geometry(i, &br, &bc, &minb);
+    check(br > 0 && br % 16 == 0 && bc > 0 && bc % 16 == 0 && minb >= 1,
+          std::string("candidate geometry valid: ") + (name ? name : "?"));
+    if (!boom_fattn_full_candidate_legal(i)) continue;
+    ++legal;
+    setenv("SONICBOOM_FATTN_FULL_CAND", name, 1);
+    boom_fattn_full_reset_for_test();
+    const bool ok = run_correctness(100, 70, 1, 200 + (uint64_t)i, false);
+    check(ok, std::string("candidate run: ") + name);
+    check(std::strcmp(boom_fattn_full_selected_name(), name) == 0,
+          std::string("forced selection name: ") + name + " got " +
+              boom_fattn_full_selected_name());
+    check(boom_fattn_full_selected_source() == 4,
+          std::string("forced selection source=4: ") + name);
+    run_correctness(128, 96, 2, 300 + (uint64_t)i, false);
+    check(std::strcmp(boom_fattn_full_selected_name(), name) == 0,
+          std::string("forced batch2 selection name: ") + name);
+  }
+  check(legal >= 1, "at least one legal candidate");
+  unsetenv("SONICBOOM_FATTN_FULL_CAND");
+  std::printf("candidates: total=%d legal=%d\n", n, legal);
+}
+
+void check_autotune_cache() {
+  using namespace sonicboom::nn::cuda;
+  unsetenv("SONICBOOM_FATTN_FULL_CAND");
+  unsetenv("SONICBOOM_FATTN_FULL_AUTOTUNE");
+
+  boom_fattn_full_reset_for_test();
+  run_correctness(160, 96, 1, 401, false);
+  const std::string picked = boom_fattn_full_selected_name();
+  check(!picked.empty(), "autotune selected a candidate");
+  check(boom_fattn_full_selected_source() == 3,
+        "fresh shape measured (source=3)");
+
+  boom_fattn_full_reset_for_test();
+  run_correctness(160, 96, 1, 402, false);
+  check(boom_fattn_full_selected_name() == picked,
+        "cache hit reuses selected candidate");
+  check(boom_fattn_full_selected_source() == 2,
+        "second run is a cache hit (source=2)");
+
+  // A different workload shape misses the cache and measures again.
+  boom_fattn_full_reset_for_test();
+  run_correctness(192, 96, 1, 403, false);
+  check(boom_fattn_full_selected_source() == 3,
+        "new workload shape measured (source=3)");
+
+  // Capture path: cached workload reuses the disk selection without timing.
+  boom_fattn_full_reset_for_test();
+  {
+    sonicboom::cuda::CaptureScope cap;
+    run_correctness(160, 96, 1, 404, false);
+  }
+  check(boom_fattn_full_selected_name() == picked,
+        "capture hit reuses cached candidate");
+  check(boom_fattn_full_selected_source() == 2,
+        "capture cache hit (source=2)");
+
+  // Capture path: uncached workload must not time or allocate; default.
+  boom_fattn_full_reset_for_test();
+  {
+    sonicboom::cuda::CaptureScope cap;
+    run_correctness(224, 96, 1, 405, false);
+  }
+  check(std::strcmp(boom_fattn_full_selected_name(), "br64_bc16_mb2") == 0,
+        "capture miss falls back to reference geometry");
+  check(boom_fattn_full_selected_source() == 1,
+        "capture miss uses default (source=1)");
+
+  // Disabled autotune: fresh workload uses the reference geometry.
+  boom_fattn_full_reset_for_test();
+  setenv("SONICBOOM_FATTN_FULL_AUTOTUNE", "0", 1);
+  run_correctness(256, 96, 1, 406, false);
+  check(std::strcmp(boom_fattn_full_selected_name(), "br64_bc16_mb2") == 0,
+        "autotune disabled uses reference geometry");
+  check(boom_fattn_full_selected_source() == 1,
+        "autotune disabled uses source=1");
+  unsetenv("SONICBOOM_FATTN_FULL_AUTOTUNE");
+}
+
 }  // namespace
 
 int main() {
@@ -258,19 +352,37 @@ int main() {
     std::printf("test_boom_fattn_full: SKIP (no CUDA device)\n");
     return 77;
   }
+  // Isolate the per-device autotune cache for this test process.
+  std::filesystem::path cache_root;
+  char cache_tmpl[] = "/tmp/boom-fattn-full-test-XXXXXX";
+  if (mkdtemp(cache_tmpl) != nullptr) {
+    cache_root = cache_tmpl;
+    setenv("XDG_CACHE_HOME", cache_tmpl, 1);
+  }
   // The scalar reference path stays scalar after the DiT integration switch.
   setenv("SONICBOOM_WAN_ATTN", "own", 1);
 
   if (std::getenv("SONICBOOM_FATTN_FULL_MEMCHECK") != nullptr) {
     // Reduced shapes for the memcheck run: tile multiples, non-multiple tails
-    // in both dimensions, cross-attention and batch=2.
-    run_correctness(64, 64, 1, 91, false);
-    run_correctness(100, 70, 1, 92, false);
+    // in both dimensions, cross-attention and batch=2. Every legal candidate
+    // instantiation is forced on a small shape so all kernels are checked.
+    unsetenv("SONICBOOM_FATTN_FULL_AUTOTUNE");
+    const int n = sonicboom::nn::cuda::boom_fattn_full_candidate_count();
+    for (int i = 0; i < n; ++i) {
+      if (!sonicboom::nn::cuda::boom_fattn_full_candidate_legal(i)) continue;
+      const char* name = sonicboom::nn::cuda::boom_fattn_full_candidate_name(i);
+      setenv("SONICBOOM_FATTN_FULL_CAND", name, 1);
+      sonicboom::nn::cuda::boom_fattn_full_reset_for_test();
+      run_correctness(64, 64, 1, 81 + (uint64_t)i, false);
+      run_correctness(100, 70, 1, 71 + (uint64_t)i, false);
+    }
+    unsetenv("SONICBOOM_FATTN_FULL_CAND");
     run_correctness(512, 512, 2, 93, false);
     run_correctness(1280, 512, 2, 94, false);
     run_correctness(64, 64, 1, 91, true);
     run_correctness(100, 70, 1, 92, true);
     sonicboom::nn::cuda::boom_fattn_release_workspace();
+    if (!cache_root.empty()) std::filesystem::remove_all(cache_root);
     if (g_failures) {
       std::fprintf(stderr, "test_boom_fattn_full: %d failure(s)\n",
                    g_failures);
@@ -280,16 +392,23 @@ int main() {
     return 0;
   }
 
+  check_candidates_forced();
+  check_autotune_cache();
+
   const long kShapes[][3] = {{64, 64, 1},    {512, 512, 1},  {1280, 512, 1},
                              {3510, 3510, 1}, {4113, 4113, 1}, {8190, 8190, 1},
                              {1280, 512, 2}, {64, 64, 2}};
   const uint64_t kSeeds[] = {11, 22, 33, 44, 55, 66, 77, 88};
+  // Keep the wide correctness matrix on the reference geometry; tuning is
+  // exercised explicitly above and by the microbenchmark below.
+  setenv("SONICBOOM_FATTN_FULL_AUTOTUNE", "0", 1);
   for (size_t i = 0; i < sizeof(kSeeds) / sizeof(kSeeds[0]); ++i) {
     run_correctness(kShapes[i][0], kShapes[i][1], (int)kShapes[i][2],
                     kSeeds[i], false);
     run_correctness(kShapes[i][0], kShapes[i][1], (int)kShapes[i][2],
                     kSeeds[i], true);
   }
+  unsetenv("SONICBOOM_FATTN_FULL_AUTOTUNE");
 
   std::printf("microbench (head_dim=128 heads=24):\n");
   bench_shape(3510, 3510);
@@ -298,6 +417,7 @@ int main() {
   bench_shape(8190, 512);
 
   sonicboom::nn::cuda::boom_fattn_release_workspace();
+  if (!cache_root.empty()) std::filesystem::remove_all(cache_root);
   if (g_failures) {
     std::fprintf(stderr, "test_boom_fattn_full: %d failure(s)\n", g_failures);
     return 1;

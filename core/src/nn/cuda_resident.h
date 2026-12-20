@@ -294,6 +294,18 @@ bool boom_fattn_full_f32_dev(const float* q, const float* k, const float* v,
                              int head_dim, float scale, float* out,
                              int batch = 1);
 
+// Introspection for the full-attention geometry tuner (tests and diagnostics).
+// Candidate names are stable strings; source is 0 unresolved, 1 default/off/
+// capture, 2 persisted-cache hit, 3 measured, 4 env-forced.
+int boom_fattn_full_candidate_count();
+const char* boom_fattn_full_candidate_name(int index);
+void boom_fattn_full_candidate_geometry(int index, int* br, int* bc,
+                                        int* minb);
+bool boom_fattn_full_candidate_legal(int index);
+const char* boom_fattn_full_selected_name();
+int boom_fattn_full_selected_source();
+void boom_fattn_full_reset_for_test();
+
 // Chunked-prefill flash attention: n queries at absolute positions
 // [start, start+n) each attend over [start_key, p] where start_key = max(0,
 // p - window + 1). Keys in [start_key, start) are prior context read from the

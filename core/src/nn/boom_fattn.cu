@@ -94,17 +94,27 @@
 #include "cuda_stream.h"
 #include "fattn_tune.h"
 
+#include "../planner/mlir_autotune.h"  // per-device selection cache
 #include "../planner/plan_hook.h"  // BOOM_NOTE_LAUNCH (plan record; no-op when off)
+
+#include <sonicboom/runtime_features.h>
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <limits>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "boom_fattn_device.cuh"
 
@@ -851,6 +861,620 @@ void* fattn_tune::aot_kernel(int candidate, int head_dim, int gqa) {
   return nullptr;
 }
 
+// ---------------------------------------------------------------------------
+// Non-causal full attention (single-f16) per-device geometry tuning.
+//
+// The candidate axis is the launch geometry (query tile BR, key tile BC, min
+// blocks per SM MINB). Every candidate is a compile-time instantiation of the
+// same kernel template; a candidate is legal only when the current device's
+// shared-memory and register-file limits can hold its block(s). The selection
+// is keyed purely by hardware capability (cc/SM/shared-memory/register/thread
+// limits), software (driver/runtime CUDA + registry revision) and workload
+// (head_dim, q rows, kv rows, dtype) -- never by a product name -- and stored
+// in the existing per-device AutotuneCache, whose records also carry the
+// binary's build fingerprint.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct FullCand {
+  const char* name;
+  int br;
+  int bc;
+  int minb;
+};
+
+constexpr FullCand kFullCands[] = {
+    {"br64_bc16_mb2", 64, 16, 2},  // reference / incumbent (previous fixed)
+    {"br16_bc32_mb1", 16, 32, 1},
+    {"br32_bc32_mb1", 32, 32, 1},
+    {"br32_bc64_mb1", 32, 64, 1},
+    {"br64_bc32_mb1", 64, 32, 1},
+    {"br64_bc64_mb1", 64, 64, 1},
+    {"br16_bc32_mb2", 16, 32, 2},
+    {"br32_bc32_mb2", 32, 32, 2},
+    {"br64_bc32_mb2", 64, 32, 2},
+};
+constexpr int kFullNumCands =
+    int(sizeof(kFullCands) / sizeof(kFullCands[0]));
+constexpr int kFullRefCand = 0;
+constexpr int kFullRegistryVersion = 1;
+constexpr double kFullMarginPct = 2.0;
+constexpr double kFullMaxRelL2 = 1e-3;
+constexpr int kFullRounds = 3;
+constexpr double kFullTargetSampleMs = 0.5;
+
+using FullAttnFn = void (*)(const __half*, const __half*, const __half*,
+                            long long, long long, int, float, float*, int);
+
+template <int BR, int BC, int MINB>
+FullAttnFn full_attn_fn() {
+  return &boom_fattn_full_attn_kernel<128, BR, BC, MINB, false>;
+}
+
+FullAttnFn full_kernel_fn(int cand) {
+  switch (cand) {
+    case 0: return full_attn_fn<64, 16, 2>();
+    case 1: return full_attn_fn<16, 32, 1>();
+    case 2: return full_attn_fn<32, 32, 1>();
+    case 3: return full_attn_fn<32, 64, 1>();
+    case 4: return full_attn_fn<64, 32, 1>();
+    case 5: return full_attn_fn<64, 64, 1>();
+    case 6: return full_attn_fn<16, 32, 2>();
+    case 7: return full_attn_fn<32, 32, 2>();
+    case 8: return full_attn_fn<64, 32, 2>();
+    default: return nullptr;
+  }
+}
+
+constexpr size_t full_smem_bytes(int bc) {
+  return (size_t)(4 * bc * (128 + 8)) * sizeof(__half);
+}
+
+// Opt in to >48 KiB dynamic shared memory for the candidates that need it.
+// The attribute is per function per device, so remember which device it was
+// set on. Returns false when the driver rejects the size.
+template <int BR, int BC, int MINB>
+bool full_cand_attr() {
+  constexpr size_t smem = full_smem_bytes(BC);
+  if (smem <= 48u * 1024u) return true;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  static std::atomic<int> attr_dev{-1};
+  if (attr_dev.load(std::memory_order_relaxed) == dev) return true;
+  if (cudaFuncSetAttribute(
+          reinterpret_cast<const void*>(full_attn_fn<BR, BC, MINB>()),
+          cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)) !=
+      cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  attr_dev.store(dev, std::memory_order_relaxed);
+  return true;
+}
+
+template <int BR, int BC, int MINB>
+bool launch_full_one(const __half* q16, const __half* k16,
+                     const __half* v16, long long q_rows, long long kv_rows,
+                     int ch, float scale, float* out, int out_heads,
+                     int batch, cudaStream_t stream) {
+  if (!full_cand_attr<BR, BC, MINB>()) return false;
+  constexpr int warps = BR / 16;
+  constexpr size_t smem = full_smem_bytes(BC);
+  const dim3 grid((unsigned)((q_rows + BR - 1) / BR), (unsigned)ch,
+                  (unsigned)batch);
+  full_attn_fn<BR, BC, MINB>()<<<grid, warps * 32, smem, stream>>>(
+      q16, k16, v16, q_rows, kv_rows, ch, scale, out, out_heads);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool launch_full_cand(int cand, const __half* q16, const __half* k16,
+                      const __half* v16, long long q_rows, long long kv_rows,
+                      int ch, float scale, float* out, int out_heads,
+                      int batch, cudaStream_t stream) {
+  switch (cand) {
+    case 0:
+      return launch_full_one<64, 16, 2>(q16, k16, v16, q_rows, kv_rows, ch,
+                                        scale, out, out_heads, batch, stream);
+    case 1:
+      return launch_full_one<16, 32, 1>(q16, k16, v16, q_rows, kv_rows, ch,
+                                        scale, out, out_heads, batch, stream);
+    case 2:
+      return launch_full_one<32, 32, 1>(q16, k16, v16, q_rows, kv_rows, ch,
+                                        scale, out, out_heads, batch, stream);
+    case 3:
+      return launch_full_one<32, 64, 1>(q16, k16, v16, q_rows, kv_rows, ch,
+                                        scale, out, out_heads, batch, stream);
+    case 4:
+      return launch_full_one<64, 32, 1>(q16, k16, v16, q_rows, kv_rows, ch,
+                                        scale, out, out_heads, batch, stream);
+    case 5:
+      return launch_full_one<64, 64, 1>(q16, k16, v16, q_rows, kv_rows, ch,
+                                        scale, out, out_heads, batch, stream);
+    case 6:
+      return launch_full_one<16, 32, 2>(q16, k16, v16, q_rows, kv_rows, ch,
+                                        scale, out, out_heads, batch, stream);
+    case 7:
+      return launch_full_one<32, 32, 2>(q16, k16, v16, q_rows, kv_rows, ch,
+                                        scale, out, out_heads, batch, stream);
+    case 8:
+      return launch_full_one<64, 32, 2>(q16, k16, v16, q_rows, kv_rows, ch,
+                                        scale, out, out_heads, batch, stream);
+    default:
+      return false;
+  }
+}
+
+struct FullDevInfo {
+  bool ok = false;
+  cudaDeviceProp prop{};
+  int cc = 0;
+  int drv = -1;
+  int rt = -1;
+};
+
+// Device facts are queried once per device index and cached for the process.
+FullDevInfo probe_full_dev() {
+  static std::mutex mu;
+  static std::map<int, FullDevInfo> cache;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    cudaGetLastError();
+    return {};
+  }
+  std::lock_guard<std::mutex> lock(mu);
+  const auto it = cache.find(dev);
+  if (it != cache.end()) return it->second;
+  FullDevInfo d;
+  if (cudaGetDeviceProperties(&d.prop, dev) == cudaSuccess) {
+    d.ok = true;
+    d.cc = d.prop.major * 10 + d.prop.minor;
+    int v = 0;
+    if (cudaDriverGetVersion(&v) == cudaSuccess) d.drv = v;
+    else cudaGetLastError();
+    v = 0;
+    if (cudaRuntimeGetVersion(&v) == cudaSuccess) d.rt = v;
+    else cudaGetLastError();
+  } else {
+    cudaGetLastError();
+  }
+  cache.emplace(dev, d);
+  return d;
+}
+
+// Candidate legality: per-block and per-SM shared-memory/thread limits from the
+// device properties, plus the compiled kernel's register count (MINB resident
+// blocks must fit the SM register file).
+bool full_cand_legal(int idx, const FullDevInfo& d) {
+  if (!d.ok || idx < 0 || idx >= kFullNumCands) return false;
+  const FullCand& c = kFullCands[idx];
+  if (c.br <= 0 || c.br % 16 || c.bc <= 0 || c.bc % 16 || c.minb < 1)
+    return false;
+  const int threads = (c.br / 16) * 32;
+  const size_t smem = full_smem_bytes(c.bc);
+  const cudaDeviceProp& p = d.prop;
+  if ((size_t)threads > (size_t)p.maxThreadsPerBlock) return false;
+  if ((size_t)c.minb * (size_t)threads >
+      (size_t)p.maxThreadsPerMultiProcessor)
+    return false;
+  if (smem > (size_t)p.sharedMemPerBlockOptin) return false;
+  if ((size_t)c.minb * smem > (size_t)p.sharedMemPerMultiprocessor)
+    return false;
+  const void* fn = reinterpret_cast<const void*>(full_kernel_fn(idx));
+  if (fn == nullptr) return false;
+  cudaFuncAttributes attr{};
+  if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  if (attr.sharedSizeBytes + smem > (size_t)p.sharedMemPerBlockOptin)
+    return false;
+  if (attr.numRegs > 0 &&
+      (size_t)attr.numRegs * (size_t)threads * (size_t)c.minb >
+          (size_t)p.regsPerMultiprocessor)
+    return false;
+  return true;
+}
+
+std::string full_selection_key(const FullDevInfo& d, long long q_rows,
+                               long long kv_rows) {
+  char cap[192];
+  std::snprintf(cap, sizeof(cap), "cc%d-sm%d-shm%zu:%zu-reg%d-thr%d:%d", d.cc,
+                d.prop.multiProcessorCount, d.prop.sharedMemPerBlockOptin,
+                d.prop.sharedMemPerMultiprocessor, d.prop.regsPerMultiprocessor,
+                d.prop.maxThreadsPerBlock, d.prop.maxThreadsPerMultiProcessor);
+  char sw[96];
+  std::snprintf(sw, sizeof(sw), "drv%d-rt%d-full%d", d.drv, d.rt,
+                kFullRegistryVersion);
+  char wl[96];
+  std::snprintf(wl, sizeof(wl), "hd128-q%lld-kv%lld-f16", q_rows, kv_rows);
+  return std::string("f1/") + cap + "/" + sw + "/" + wl;
+}
+
+int find_full_cand(std::string_view name) {
+  for (int i = 0; i < kFullNumCands; ++i)
+    if (name == kFullCands[i].name) return i;
+  return -1;
+}
+
+struct FullMemoEntry {
+  int cand = kFullRefCand;
+  int source = 0;
+};
+
+struct FullTuneState {
+  std::mutex mu;
+  std::map<std::string, FullMemoEntry> memo;
+  std::string last_name;
+  int last_source = 0;
+  bool have_dev = false;
+  FullDevInfo dev;
+};
+
+FullTuneState& full_state() {
+  static FullTuneState s;
+  return s;
+}
+
+void record_full_selection(int cand, int source) {
+  FullTuneState& st = full_state();
+  std::lock_guard<std::mutex> lock(st.mu);
+  if (cand >= 0 && cand < kFullNumCands) st.last_name = kFullCands[cand].name;
+  st.last_source = source;
+}
+
+double full_rel_l2(const std::vector<float>& got,
+                   const std::vector<float>& ref) {
+  double d2 = 0.0, r2 = 0.0;
+  bool finite = true;
+  for (size_t i = 0; i < got.size(); ++i) {
+    const double g = got[i], r = ref[i];
+    if (!std::isfinite(g)) finite = false;
+    const double d = g - r;
+    d2 += d * d;
+    r2 += r * r;
+  }
+  if (!finite) return std::numeric_limits<double>::infinity();
+  if (r2 > 0.0) return std::sqrt(d2 / r2);
+  return std::sqrt(d2);
+}
+
+double median_of_three(double a, double b, double c) {
+  if (a > b) std::swap(a, b);
+  if (b > c) std::swap(b, c);
+  if (a > b) std::swap(a, b);
+  return b;
+}
+
+// Warm up once, then take the median of kFullRounds CUDA-event timed samples.
+// Each sample batches enough launches to last about kFullTargetSampleMs (one
+// launch for large shapes). Returns -1 on failure.
+double time_full_cand(int cand, const __half* q16, const __half* k16,
+                      const __half* v16, long long q_rows, long long kv_rows,
+                      int ch, float scale, float* dtmp, int batch,
+                      cudaStream_t stream) {
+  if (!launch_full_cand(cand, q16, k16, v16, q_rows, kv_rows, ch, scale, dtmp,
+                        ch, batch, stream))
+    return -1.0;
+  if (cudaStreamSynchronize(stream) != cudaSuccess) {
+    cudaGetLastError();
+    return -1.0;
+  }
+  cudaEvent_t e0 = nullptr, e1 = nullptr;
+  if (cudaEventCreate(&e0) != cudaSuccess) {
+    cudaGetLastError();
+    return -1.0;
+  }
+  if (cudaEventCreate(&e1) != cudaSuccess) {
+    cudaGetLastError();
+    cudaEventDestroy(e0);
+    return -1.0;
+  }
+  auto cleanup = [&]() {
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+  };
+  // Estimate one launch to pick the batch size.
+  if (cudaEventRecord(e0, stream) != cudaSuccess) {
+    cudaGetLastError();
+    cleanup();
+    return -1.0;
+  }
+  if (!launch_full_cand(cand, q16, k16, v16, q_rows, kv_rows, ch, scale, dtmp,
+                        ch, batch, stream) ||
+      cudaEventRecord(e1, stream) != cudaSuccess ||
+      cudaEventSynchronize(e1) != cudaSuccess) {
+    cudaGetLastError();
+    cleanup();
+    return -1.0;
+  }
+  float est_ms = 0.0f;
+  if (cudaEventElapsedTime(&est_ms, e0, e1) != cudaSuccess) {
+    cudaGetLastError();
+    cleanup();
+    return -1.0;
+  }
+  int iters = 1;
+  if (est_ms > 1e-4f) {
+    const double want = kFullTargetSampleMs / double(est_ms);
+    iters = int(std::min(64.0, std::max(1.0, std::ceil(want))));
+  } else {
+    iters = 8;
+  }
+  double samples[kFullRounds];
+  for (int r = 0; r < kFullRounds; ++r) {
+    if (cudaEventRecord(e0, stream) != cudaSuccess) {
+      cudaGetLastError();
+      cleanup();
+      return -1.0;
+    }
+    for (int i = 0; i < iters; ++i) {
+      if (!launch_full_cand(cand, q16, k16, v16, q_rows, kv_rows, ch, scale,
+                            dtmp, ch, batch, stream)) {
+        cleanup();
+        return -1.0;
+      }
+    }
+    if (cudaEventRecord(e1, stream) != cudaSuccess ||
+        cudaEventSynchronize(e1) != cudaSuccess) {
+      cudaGetLastError();
+      cleanup();
+      return -1.0;
+    }
+    float ms = 0.0f;
+    if (cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) {
+      cudaGetLastError();
+      cleanup();
+      return -1.0;
+    }
+    samples[r] = double(ms) / double(iters);
+  }
+  cleanup();
+  return median_of_three(samples[0], samples[1], samples[2]);
+}
+
+// Measure every legal candidate, validate each against the reference kernel's
+// output (rel-L2 gate), and keep the fastest challenger that beats the
+// reference incumbent by more than kFullMarginPct. Writes the selection to the
+// per-device cache.
+int tune_full_candidate(const FullDevInfo& d, const __half* q16,
+                        const __half* k16, const __half* v16,
+                        long long q_rows, long long kv_rows, int ch,
+                        float scale, int batch, cudaStream_t stream,
+                        const std::string& key, bool legal[]) {
+  for (int i = 0; i < kFullNumCands; ++i)
+    legal[i] = full_cand_legal(i, d);
+  if (!legal[kFullRefCand]) return kFullRefCand;
+  const size_t out_elems =
+      (size_t)batch * (size_t)q_rows * (size_t)ch * (size_t)128;
+  if (out_elems == 0 || out_elems > (size_t)-1 / sizeof(float) / 2)
+    return kFullRefCand;
+  float* dtmp = nullptr;
+  if (cudaMalloc(&dtmp, out_elems * sizeof(float)) != cudaSuccess) {
+    cudaGetLastError();
+    return kFullRefCand;
+  }
+  bool ok = launch_full_cand(kFullRefCand, q16, k16, v16, q_rows, kv_rows, ch,
+                             scale, dtmp, ch, batch, stream);
+  if (!ok || cudaStreamSynchronize(stream) != cudaSuccess) {
+    cudaGetLastError();
+    cudaFree(dtmp);
+    return kFullRefCand;
+  }
+  std::vector<float> href(out_elems), hcand(out_elems);
+  if (cudaMemcpy(href.data(), dtmp, out_elems * sizeof(float),
+                 cudaMemcpyDeviceToHost) != cudaSuccess) {
+    cudaGetLastError();
+    cudaFree(dtmp);
+    return kFullRefCand;
+  }
+  double med[kFullNumCands];
+  bool passed[kFullNumCands];
+  for (int i = 0; i < kFullNumCands; ++i) {
+    med[i] = -1.0;
+    passed[i] = false;
+  }
+  passed[kFullRefCand] = true;
+  for (int i = 0; i < kFullNumCands; ++i) {
+    if (i == kFullRefCand || !legal[i]) continue;
+    if (!launch_full_cand(i, q16, k16, v16, q_rows, kv_rows, ch, scale, dtmp,
+                          ch, batch, stream) ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      cudaGetLastError();
+      continue;
+    }
+    if (cudaMemcpy(hcand.data(), dtmp, out_elems * sizeof(float),
+                   cudaMemcpyDeviceToHost) != cudaSuccess) {
+      cudaGetLastError();
+      continue;
+    }
+    const double rel = full_rel_l2(hcand, href);
+    if (!(rel <= kFullMaxRelL2)) {
+      std::fprintf(stderr,
+                   "[boom_fattn_full] candidate %s rejected: rel_l2=%.3g\n",
+                   kFullCands[i].name, rel);
+      continue;
+    }
+    passed[i] = true;
+  }
+  // Time the reference and every candidate that passed validation.
+  for (int i = 0; i < kFullNumCands; ++i) {
+    if (!passed[i]) continue;
+    med[i] = time_full_cand(i, q16, k16, v16, q_rows, kv_rows, ch, scale,
+                            dtmp, batch, stream);
+  }
+  cudaFree(dtmp);
+
+  int best = kFullRefCand;
+  const double ref_ms = med[kFullRefCand];
+  if (ref_ms > 0.0) {
+    const double gate = ref_ms * (1.0 - kFullMarginPct / 100.0);
+    double best_ms = ref_ms;
+    for (int i = 0; i < kFullNumCands; ++i) {
+      if (i == kFullRefCand || !passed[i] || med[i] < 0.0) continue;
+      if (med[i] < gate && med[i] < best_ms) {
+        best = i;
+        best_ms = med[i];
+      }
+    }
+  }
+  int legal_count = 0;
+  for (int i = 0; i < kFullNumCands; ++i)
+    if (legal[i]) ++legal_count;
+  std::fprintf(stderr,
+               "[boom_fattn_full] autotune key=%s legal=%d selected=%s "
+               "ref_ms=%.4f best_ms=%.4f timings:",
+               key.c_str(), legal_count, kFullCands[best].name,
+               ref_ms > 0.0 ? ref_ms : -1.0,
+               med[best] > 0.0 ? med[best] : -1.0);
+  for (int i = 0; i < kFullNumCands; ++i) {
+    if (!legal[i]) continue;
+    if (med[i] >= 0.0)
+      std::fprintf(stderr, " %s=%.4f", kFullCands[i].name, med[i]);
+    else if (passed[i])
+      std::fprintf(stderr, " %s=timefail", kFullCands[i].name);
+    else
+      std::fprintf(stderr, " %s=rejected", kFullCands[i].name);
+  }
+  std::fprintf(stderr, "\n");
+  const mlir_tune::TileConfig cfg{kFullCands[best].br, kFullCands[best].bc,
+                                  kFullCands[best].minb, 1, 1};
+  mlir_tune::AutotuneCache::instance().store("boom_fattn_full", key, cfg,
+                                             kFullCands[best].name);
+  return best;
+}
+
+// True when the full-attention tuner is disabled by the local or global gate.
+bool full_tune_disabled() {
+  if (const char* e = std::getenv("SONICBOOM_FATTN_FULL_AUTOTUNE");
+      e != nullptr && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0))
+    return true;
+  if (const char* g = std::getenv("SONICBOOM_AUTOTUNE");
+      g != nullptr && std::strcmp(g, "0") == 0)
+    return true;
+  return ::sonicboom::runtime::feature_disabled(
+      ::sonicboom::runtime::Feature::Autotune);
+}
+
+// Resolve the geometry for one call. Side effects: memoizes the choice in the
+// process, and on a measured miss stores the winner in the per-device cache.
+// source_out: 1 default/off/capture, 2 persisted-cache hit, 3 measured,
+// 4 env-forced, 0 unresolved/fallback.
+int select_full_candidate(const __half* q16, const __half* k16,
+                          const __half* v16, long long q_rows,
+                          long long kv_rows, int ch, float scale, int batch,
+                          cudaStream_t stream, int* source_out) {
+  *source_out = 0;
+  const FullDevInfo d = probe_full_dev();
+
+  // 1. Deterministic explicit lock: SONICBOOM_FATTN_FULL_CAND=<name>.
+  if (const char* force = std::getenv("SONICBOOM_FATTN_FULL_CAND");
+      force != nullptr && force[0] != '\0') {
+    const int idx = find_full_cand(force);
+    if (idx >= 0 && full_cand_legal(idx, d)) {
+      *source_out = 4;
+      record_full_selection(idx, *source_out);
+      return idx;
+    }
+    static std::string warned;
+    if (warned != force) {
+      std::fprintf(stderr,
+                   "[boom_fattn_full] ignoring SONICBOOM_FATTN_FULL_CAND=%s "
+                   "(unknown or illegal on this device)\n",
+                   force);
+      warned = force;
+    }
+    *source_out = 1;
+    record_full_selection(kFullRefCand, *source_out);
+    return kFullRefCand;
+  }
+
+  // 2. Local/global autotune off: the reference geometry.
+  if (full_tune_disabled()) {
+    *source_out = 1;
+    record_full_selection(kFullRefCand, *source_out);
+    return kFullRefCand;
+  }
+
+  if (!d.ok) {
+    *source_out = 1;
+    record_full_selection(kFullRefCand, *source_out);
+    return kFullRefCand;
+  }
+  const std::string key = full_selection_key(d, q_rows, kv_rows);
+  FullTuneState& st = full_state();
+  {
+    std::lock_guard<std::mutex> lock(st.mu);
+    const auto it = st.memo.find(key);
+    if (it != st.memo.end()) {
+      *source_out = it->second.source;
+      const int cand = it->second.cand;
+      if (cand >= 0 && cand < kFullNumCands) st.last_name = kFullCands[cand].name;
+      st.last_source = *source_out;
+      return cand;
+    }
+  }
+
+  // 3. Under CUDA-graph capture: never time or allocate. Use the process memo
+  // (already checked) or a host-side cache hit; otherwise the reference.
+  const bool capturing = sonicboom::cuda::boom_capturing();
+  if (capturing) {
+    // Reading the host cache is legal during capture (file I/O only). A
+    // hit is deterministic and avoids retuning inside the graph.
+    const auto found =
+        mlir_tune::AutotuneCache::instance().lookup_ex("boom_fattn_full", key);
+    if (found.status == mlir_tune::CacheStatus::Hit) {
+      const int idx = find_full_cand(found.name);
+      if (idx >= 0 && full_cand_legal(idx, d)) {
+        {
+          std::lock_guard<std::mutex> lock(st.mu);
+          st.memo[key] = FullMemoEntry{idx, 2};
+        }
+        *source_out = 2;
+        record_full_selection(idx, *source_out);
+        return idx;
+      }
+    }
+    *source_out = 1;
+    record_full_selection(kFullRefCand, *source_out);
+    return kFullRefCand;
+  }
+
+  // 4. Persistent per-device cache.
+  {
+    const auto found =
+        mlir_tune::AutotuneCache::instance().lookup_ex("boom_fattn_full", key);
+    if (found.status == mlir_tune::CacheStatus::Hit) {
+      const int idx = find_full_cand(found.name);
+      if (idx >= 0 && full_cand_legal(idx, d)) {
+        {
+          std::lock_guard<std::mutex> lock(st.mu);
+          st.memo[key] = FullMemoEntry{idx, 2};
+        }
+        *source_out = 2;
+        record_full_selection(idx, *source_out);
+        return idx;
+      }
+    }
+  }
+
+  // 5. Cache miss: measure, validate, select, store.
+  bool legal[kFullNumCands] = {};
+  const int best = tune_full_candidate(d, q16, k16, v16, q_rows, kv_rows, ch,
+                                       scale, batch, stream, key, legal);
+  {
+    std::lock_guard<std::mutex> lock(st.mu);
+    st.memo[key] = FullMemoEntry{best, 3};
+  }
+  *source_out = 3;
+  record_full_selection(best, *source_out);
+  return best;
+}
+
+}  // namespace
+
 // Non-causal full attention for DiT blocks: head_dim 128, GQA 1, layout
 // q/k/v/out as [batch, rows, heads, head_dim] f32 (the Wan/MOSS DiT activation
 // layout). Q/K/V are staged once into the persistent workspace as f16 planes,
@@ -893,8 +1517,9 @@ bool boom_fattn_full_f32_dev(const float* q, const float* k, const float* v,
   constexpr int kMinB = 2;
   constexpr int kWarps = kBR / 16;
   constexpr int kKS = 128 + 8;
-  const size_t smem =
-      (size_t)((split ? 8 : 4) * kBC * kKS) * sizeof(__half);
+  const size_t split_smem =
+      (size_t)(8 * kBC * kKS) * sizeof(__half);
+  int sel_cand = -1;
   for (int head_begin = 0; head_begin < heads; head_begin += chunk_heads) {
     const int ch = std::min(chunk_heads, heads - head_begin);
     const size_t q_elems =
@@ -930,23 +1555,37 @@ bool boom_fattn_full_f32_dev(const float* q, const float* k, const float* v,
           head_dim, batch);
     }
 
-    const dim3 grid((unsigned)((q_rows + kBR - 1) / kBR), (unsigned)ch,
-                    (unsigned)batch);
     float* out_chunk = out + (size_t)head_begin * (size_t)head_dim;
     if (split) {
+      const dim3 grid((unsigned)((q_rows + kBR - 1) / kBR), (unsigned)ch,
+                      (unsigned)batch);
       BOOM_NOTE_LAUNCH_TP("boom_fattn_full_attn_kernel",
                           "hd=128,br=64,bc=16,split", grid.x * grid.y * grid.z,
-                          kWarps * 32, smem, stream);
+                          kWarps * 32, split_smem, stream);
       boom_fattn_full_attn_kernel<128, kBR, kBC, kMinB, true>
-          <<<grid, kWarps * 32, smem, stream>>>(q16, k16, v16, q_rows, kv_rows,
-                                                ch, scale, out_chunk, heads);
+          <<<grid, kWarps * 32, split_smem, stream>>>(
+              q16, k16, v16, q_rows, kv_rows, ch, scale, out_chunk, heads);
     } else {
-      BOOM_NOTE_LAUNCH_TP("boom_fattn_full_attn_kernel",
-                          "hd=128,br=64,bc=16,f16", grid.x * grid.y * grid.z,
-                          kWarps * 32, smem, stream);
-      boom_fattn_full_attn_kernel<128, kBR, kBC, kMinB, false>
-          <<<grid, kWarps * 32, smem, stream>>>(q16, k16, v16, q_rows, kv_rows,
-                                                ch, scale, out_chunk, heads);
+      if (sel_cand < 0) {
+        int source = 0;
+        sel_cand = select_full_candidate(q16, k16, v16, q_rows, kv_rows, ch,
+                                         scale, batch, stream, &source);
+        if (sel_cand < 0 || sel_cand >= kFullNumCands)
+          sel_cand = kFullRefCand;
+      }
+      const FullCand& fc = kFullCands[sel_cand];
+      const int threads = (fc.br / 16) * 32;
+      const size_t csmem = full_smem_bytes(fc.bc);
+      const dim3 grid((unsigned)((q_rows + fc.br - 1) / fc.br), (unsigned)ch,
+                      (unsigned)batch);
+      char geom[64];
+      std::snprintf(geom, sizeof(geom), "hd=128,br=%d,bc=%d,f16", fc.br,
+                    fc.bc);
+      BOOM_NOTE_LAUNCH_TP("boom_fattn_full_attn_kernel", geom,
+                          grid.x * grid.y * grid.z, threads, csmem, stream);
+      if (!launch_full_cand(sel_cand, q16, k16, v16, q_rows, kv_rows, ch,
+                            scale, out_chunk, heads, batch, stream))
+        return false;
     }
   }
   debug_check("full_attention", stream);
@@ -969,6 +1608,49 @@ void boom_fattn_release_workspace() {
   drop(g_full_q16, g_full_q16_bytes);
   drop(g_full_k16, g_full_k16_bytes);
   drop(g_full_v16, g_full_v16_bytes);
+}
+
+// Introspection for the full-attention geometry tuner (tests and diagnostics).
+int boom_fattn_full_candidate_count() { return kFullNumCands; }
+
+const char* boom_fattn_full_candidate_name(int index) {
+  if (index < 0 || index >= kFullNumCands) return nullptr;
+  return kFullCands[index].name;
+}
+
+void boom_fattn_full_candidate_geometry(int index, int* br, int* bc,
+                                        int* minb) {
+  if (index < 0 || index >= kFullNumCands) return;
+  if (br) *br = kFullCands[index].br;
+  if (bc) *bc = kFullCands[index].bc;
+  if (minb) *minb = kFullCands[index].minb;
+}
+
+bool boom_fattn_full_candidate_legal(int index) {
+  const FullDevInfo d = probe_full_dev();
+  return full_cand_legal(index, d);
+}
+
+const char* boom_fattn_full_selected_name() {
+  FullTuneState& st = full_state();
+  std::lock_guard<std::mutex> lock(st.mu);
+  const int idx = find_full_cand(st.last_name);
+  if (idx >= 0) return kFullCands[idx].name;
+  return "";
+}
+
+int boom_fattn_full_selected_source() {
+  FullTuneState& st = full_state();
+  std::lock_guard<std::mutex> lock(st.mu);
+  return st.last_source;
+}
+
+void boom_fattn_full_reset_for_test() {
+  FullTuneState& st = full_state();
+  std::lock_guard<std::mutex> lock(st.mu);
+  st.memo.clear();
+  st.last_name.clear();
+  st.last_source = 0;
 }
 
 }  // namespace sonicboom::nn::cuda
