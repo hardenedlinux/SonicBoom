@@ -1024,10 +1024,9 @@ std::expected<std::unique_ptr<WanVae>, std::string> WanVae::from_tensors(
                              "' data size does not match shape");
     }
     const auto shape = tensor.shape;
-    const std::string key = name;
     impl->owned.push_back(WanVaeTensor{shape, std::move(tensor.data)});
     const WanVaeTensor& stored = impl->owned.back();
-    impl->map.emplace(key, detail::TensorView{stored.data.data(), shape});
+    impl->map.emplace(name, detail::TensorView{stored.data.data(), shape});
   }
   if (auto r = impl->finish_init(); !r) return std::unexpected(r.error());
   return std::unique_ptr<WanVae>(new WanVae(std::move(impl)));

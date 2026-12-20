@@ -39,7 +39,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <limits>
+#include <sstream>
 #include <utility>
 
 namespace sonicboom::wan {
@@ -516,15 +518,13 @@ struct A14BPaths {
 };
 
 bool read_text_file(const std::filesystem::path& path, std::string* out) {
-  FILE* f = std::fopen(path.c_str(), "rb");
-  if (f == nullptr) return false;
-  out->clear();
-  char buf[8192];
-  size_t n = 0;
-  while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out->append(buf, n);
-  const bool ok = std::ferror(f) == 0;
-  std::fclose(f);
-  return ok;
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  if (!in.good() && !in.eof()) return false;
+  *out = ss.str();
+  return true;
 }
 
 bool is_t2v_wanmodel_config(const std::filesystem::path& path) {
