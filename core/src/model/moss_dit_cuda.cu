@@ -646,11 +646,13 @@ void sdpa_release_scratch() {
 // this function hands the op to the core dispatch and keeps the fused fp32
 // kernel only as the fallback for a shape the core has no class for.
 // SONICBOOM_MOSS_ATTN selects the full-attention kernel for the DiT blocks:
-// "fattn" routes head_dim 128 through the tensor-core boom_fattn_full kernel,
-// "own" (default) keeps flash_attention_full_dev with the fused fallback.
+// "fattn" (default) routes head_dim 128 through the tensor-core
+// boom_fattn_full kernel with its per-device geometry autotune;
+// "legacy" (or "own") keeps flash_attention_full_dev with the fused fallback.
 bool moss_attn_use_fattn() {
   const char* env = std::getenv("SONICBOOM_MOSS_ATTN");
-  return env != nullptr && std::strcmp(env, "fattn") == 0;
+  if (env == nullptr) return true;
+  return std::strcmp(env, "legacy") != 0 && std::strcmp(env, "own") != 0;
 }
 
 bool sdpa_full(const float* q, const float* k, const float* v, int tokens,
