@@ -1002,6 +1002,53 @@ void test_matvec_bf16() {
   check(!sbnn::matvec_bf16(W, cols, short_x, y), "matvec_bf16 rejects short x");
 }
 
+void test_matmul_bf16() {
+  for (const uint64_t cols : {uint64_t{17}, uint64_t{64}}) {
+    const uint64_t rows = 13, n = 5;
+    std::mt19937 rng(0xB16 + static_cast<unsigned>(cols));
+    std::vector<uint16_t> W(cols * rows);
+    std::vector<float> X(cols * n), Y(rows * n), ref(rows * n);
+    for (auto& v : W)
+      v = sonicboom::f32_to_bf16(
+          std::uniform_real_distribution<float>(-1.0f, 1.0f)(rng));
+    for (auto& v : X) v = std::uniform_real_distribution<float>(-1.0f, 1.0f)(rng);
+
+    check(sbnn::matmul_bf16(W, cols, X, n, Y), "matmul_bf16 returns true");
+    for (uint64_t t = 0; t < n; ++t) {
+      for (uint64_t j = 0; j < rows; ++j) {
+        double acc = 0.0;
+        const uint64_t base = j * cols;
+        for (uint64_t i = 0; i < cols; ++i)
+          acc += double(sonicboom::bf16_to_f32(W[base + i]) * X[t * cols + i]);
+        ref[t * rows + j] = float(acc);
+      }
+    }
+    double num = 0.0, den = 0.0;
+    for (uint64_t i = 0; i < rows * n; ++i) {
+      const double d = double(Y[i]) - double(ref[i]);
+      num += d * d;
+      den += double(ref[i]) * double(ref[i]);
+    }
+    const double rel_l2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    const std::string msg = "matmul_bf16 rel_l2 cols=" +
+                            std::to_string(cols) + " " +
+                            std::to_string(rel_l2);
+    check(rel_l2 < 1e-6, msg.c_str());
+
+    // Single-row calls keep the scalar matvec_bf16 identity.
+    std::vector<float> y1(rows);
+    check(sbnn::matmul_bf16(W, cols, std::span<const float>(X).first(cols), 1,
+                            y1),
+          "matmul_bf16 n=1 returns true");
+    std::vector<float> ym(rows);
+    check(sbnn::matvec_bf16(W, cols, std::span<const float>(X).first(cols), ym),
+          "matvec_bf16 returns true");
+    for (uint64_t j = 0; j < rows; ++j)
+      check(y1[j] == ym[j], "matmul_bf16 n=1 == matvec_bf16");
+  }
+  check(!sbnn::matmul_bf16({}, 4, {}, 1, {}), "matmul_bf16 rejects empty");
+}
+
 void test_rms_norm_heads() {
   const uint64_t head_dim = 64, heads = 4;
   const size_t n = head_dim * heads;
@@ -1219,6 +1266,7 @@ int main() {
   test_embedding();
   test_validation();
   test_matvec_bf16();
+  test_matmul_bf16();
   test_rms_norm_heads();
   test_rope_heads();
   test_rope_heads_partial();

@@ -53,7 +53,9 @@ bool matvec_bf16(std::span<const uint16_t> W, uint64_t cols,
 // GGUF [cols, rows] order (rows = W.size() / cols), X is row-major [n, cols]
 // and Y is row-major [n, rows]. This is the multi-token twin of matvec_bf16:
 // the same widening and accumulator policy, so a single-row call is
-// bit-identical to matvec_bf16.
+// bit-identical to matvec_bf16. Multi-token calls may use an AVX2 f64-blocked
+// kernel whose per-product rounding matches the scalar dot; like the scalar
+// path it is worker-count independent.
 //
 // The output-row loop is split across the pool; for each output row every
 // token's dot product is computed before moving to the next row, so the weight
