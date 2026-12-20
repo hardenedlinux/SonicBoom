@@ -94,14 +94,16 @@ class CudaWanDiffusionTransformer {
   load(const std::filesystem::path& dir,
            const WanLoraAdapter* lora = nullptr);
 
-  // Load a quantized GGUF DiT (Wan2.2-T2V-A14B expert) with two-block
-  // ping-pong layer streaming: only two body blocks (Q4_K/Q6_K packed bytes)
-  // are device-resident, prefetched over a copy stream while the previous
-  // block computes. `config_path` is the expert's config.json.
+  // Load a quantized GGUF DiT (Wan2.2-T2V-A14B expert) with VRAM-adaptive
+  // layer residency: full/hybrid/stream modes share the same forward path.
+  // `config_path` is the expert's config.json. Optional `lora` is applied at
+  // runtime as y += scale * ((x @ down^T) @ up^T) with FP16 factors on device;
+  // `expert` labels the log line (high-noise / low-noise).
   static std::expected<std::unique_ptr<CudaWanDiffusionTransformer>, std::string>
   load_gguf(const std::filesystem::path& config_path,
             const std::filesystem::path& gguf_path,
-            const WanLoraAdapter* lora = nullptr);
+            const WanLoraSpec* lora = nullptr,
+            const char* expert = "high-noise");
 
   // True for the GGUF layer-streaming path.
   bool streaming() const noexcept;

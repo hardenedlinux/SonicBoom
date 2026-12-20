@@ -38,29 +38,46 @@
 
 ;;; --- model ------------------------------------------------------------------
 
-(define* (load-video-model dir #:key (lora #f) (lora-scale 1.0))
-  "Load a video-generation model directory, optionally merging a LoRA.
+(define* (load-video-model dir #:key (lora #f) (lora-high #f) (lora-low #f)
+                           (lora-scale 1.0))
+  "Load a video-generation model directory, optionally applying LoRA.
 
-The directory is the Wan2.2-TI2V-5B model root, holding config.json,
-diffusion_pytorch_model.safetensors.index.json,
-models_t5_umt5-xxl-enc-bf16.pth, Wan2.2_VAE.pth and
-google/umt5-xxl/tokenizer.json.
+The directory is a Wan2.2-TI2V-5B or T2V-A14B model root, holding config.json,
+the diffusion weights (safetensors index or GGUF experts), the text encoder,
+Wan2.2_VAE.pth and google/umt5-xxl/tokenizer.json.
 Args:
   dir: the model directory.
-  lora: #f, or a safetensors LoRA file merged into the DiT F32 weights on the
-        host before quantization.
+  lora: #f, or a LoRA path. For TI2V-5B a .safetensors file is merged into the
+        DiT F32 weights on the host before quantization. For T2V-A14B it is
+        applied at runtime low-rank to the quantized experts; a directory
+        with one high-noise and one low-noise .safetensors is auto-paired,
+        and a single file is used for both experts.
+  lora-high, lora-low: #f, or explicit high-noise and low-noise A14B LoRA
+        .safetensors paths (must be given together, and not with lora).
   lora-scale: multiplier for the LoRA delta (default 1.0).
 Returns: an opaque video-model handle.
 PyTorch: none
 Note: Video diffusion inference is not part of PyTorch's core library."
   (let* ((model-slot (make-slot))
          (err-slot (make-slot))
-         (st (if lora
-                 ((proc 'boom_video_model_load_lora) (string->pointer dir)
-                  (string->pointer lora) (exact->inexact lora-scale)
-                  (slot-ptr model-slot) (slot-ptr err-slot))
-                 ((proc 'boom_video_model_load) (string->pointer dir)
-                  (slot-ptr model-slot) (slot-ptr err-slot)))))
+         (both (and lora-high lora-low))
+         (st (cond
+              ((and (or lora-high lora-low) (not both))
+               (raise-sonicboom-error
+                BOOM_ERR_BINDING 'binding
+                "load-video-model: lora-high and lora-low must be given together"))
+              (both
+               ((proc 'boom_video_model_load_loras) (string->pointer dir)
+                (string->pointer lora-high) (string->pointer lora-low)
+                (exact->inexact lora-scale)
+                (slot-ptr model-slot) (slot-ptr err-slot)))
+              (lora
+               ((proc 'boom_video_model_load_lora) (string->pointer dir)
+                (string->pointer lora) (exact->inexact lora-scale)
+                (slot-ptr model-slot) (slot-ptr err-slot)))
+              (else
+               ((proc 'boom_video_model_load) (string->pointer dir)
+                (slot-ptr model-slot) (slot-ptr err-slot))))))
     (sb-check! st err-slot "load-video-model")
     (slot-ref model-slot)))
 

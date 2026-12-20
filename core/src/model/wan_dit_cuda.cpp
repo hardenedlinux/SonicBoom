@@ -369,10 +369,27 @@ struct CudaWanDiffusionTransformer::Impl {
     size_t stage_offset = 0;
     void* d_resident = nullptr;
   };
+  struct LoraFactor {
+    void* d_down = nullptr;
+    void* d_up = nullptr;
+    uint32_t rank = 0;
+    double scale = 1.0;
+    bool present() const noexcept {
+      return d_down != nullptr && d_up != nullptr;
+    }
+  };
   struct StreamBlock {
     std::array<StreamW, kStreamW> w;
+    std::array<LoraFactor, kStreamW> lora;
   };
   std::vector<StreamBlock> stream_blocks;
+  // Runtime low-rank LoRA for the active GGUF expert: factors are FP16 on
+  // device; `lora_spec` is kept so a stage release can re-upload them.
+  std::optional<WanLoraSpec> lora_spec;
+  std::string lora_expert;
+  bool lora_loaded = false;
+  int64_t lora_max_rank = 0;
+  int64_t lora_device_bytes = 0;
   size_t stream_block_bytes = 0;
   struct StreamSlot {
     std::array<void*, kStreamW> d{};
@@ -445,7 +462,8 @@ struct CudaWanDiffusionTransformer::Impl {
   DevBuf d_x, d_hidden, d_patch, d_text_in, d_tx, d_ctx, d_mod, d_head_mod,
       d_rcos, d_rsin;
   // Hand-written route scratch (allocated only when CLO is disabled).
-  DevBuf d_y, d_q, d_k, d_v, d_attn, d_proj, d_ffn, d_ctx_k, d_ctx_v, d_head;
+  DevBuf d_y, d_q, d_k, d_v, d_attn, d_proj, d_ffn, d_ctx_k, d_ctx_v, d_head,
+      d_lora_t;
   const void* active_rcos = nullptr;
   const void* active_rsin = nullptr;
   const void* active_context = nullptr;
@@ -3070,11 +3088,136 @@ struct CudaWanDiffusionTransformer::Impl {
     return w.tensor.data().data();
   }
 
+  std::expected<std::pair<int64_t, int>, std::string>
+  match_stream_lora_target(std::string_view name) const {
+    if (name.size() <= 7 || name.substr(0, 7) != "blocks.")
+      return std::unexpected("wan lora: target weight not found: " +
+                             std::string(name));
+    size_t pos = 7;
+    const size_t start = pos;
+    int64_t layer = 0;
+    while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+      layer = layer * 10 + int64_t(name[pos] - '0');
+      if (layer > 1000000)
+        return std::unexpected("wan lora: invalid layer in " +
+                               std::string(name));
+      ++pos;
+    }
+    if (pos == start || pos >= name.size() || name[pos] != '.')
+      return std::unexpected("wan lora: target weight not found: " +
+                             std::string(name));
+    if (layer < 0 || layer >= cfg.num_layers)
+      return std::unexpected("wan lora: layer out of range in " +
+                             std::string(name));
+    const std::string_view suffix = name.substr(pos + 1);
+    const auto specs = stream_specs();
+    for (int j = 0; j < kStreamW; ++j)
+      if (suffix == specs[size_t(j)].suffix)
+        return std::make_pair(layer, j);
+    return std::unexpected("wan lora: target weight not found: " +
+                           std::string(name));
+  }
+
+  void free_stream_lora_factors() {
+    for (StreamBlock& blk : stream_blocks) {
+      for (LoraFactor& lf : blk.lora) {
+        cdit::device_free(lf.d_down);
+        cdit::device_free(lf.d_up);
+        lf = LoraFactor{};
+      }
+    }
+    lora_loaded = false;
+  }
+
+  std::expected<void, std::string> upload_stream_lora(
+      const WanLoraSpec& spec, const std::string& expert, bool log) {
+    free_stream_lora_factors();
+    const auto specs = stream_specs();
+    size_t matched = 0;
+    int64_t rank_max = 0;
+    int64_t device_bytes = 0;
+    double first_scale = 1.0;
+    bool have_scale = false;
+    auto visited = visit_wan_lora_half(
+        spec.path, spec.scale,
+        [&](std::string_view name, uint64_t rows, uint64_t cols,
+            uint32_t rank, double scale, std::span<const uint16_t> down,
+            std::span<const uint16_t> up)
+            -> std::expected<void, std::string> {
+          auto target = match_stream_lora_target(name);
+          if (!target) return std::unexpected(target.error());
+          const int64_t l = target->first;
+          const int j = target->second;
+          const StreamSpec& sp = specs[size_t(j)];
+          if (rows != sp.rows || cols != sp.cols)
+            return std::unexpected(
+                "wan lora: shape mismatch for " + std::string(name) +
+                " (got " + std::to_string(rows) + "x" +
+                std::to_string(cols) + ", expected " +
+                std::to_string(sp.rows) + "x" +
+                std::to_string(sp.cols) + ")");
+          if (rank == 0 || down.size() != size_t(rank) * size_t(cols) ||
+              up.size() != size_t(rows) * size_t(rank))
+            return std::unexpected("wan lora: invalid factor size for " +
+                                   std::string(name));
+          StreamBlock& blk = stream_blocks[size_t(l)];
+          LoraFactor& lf = blk.lora[size_t(j)];
+          if (lf.present())
+            return std::unexpected("wan lora: duplicate target " +
+                                   std::string(name));
+          const size_t down_bytes = down.size() * sizeof(uint16_t);
+          const size_t up_bytes = up.size() * sizeof(uint16_t);
+          void* d_down = cdit::device_alloc(down_bytes);
+          void* d_up = cdit::device_alloc(up_bytes);
+          if (d_down == nullptr || d_up == nullptr ||
+              !cdit::upload(d_down, down.data(), down_bytes) ||
+              !cdit::upload(d_up, up.data(), up_bytes)) {
+            cdit::device_free(d_down);
+            cdit::device_free(d_up);
+            return std::unexpected("wan lora: device upload failed for " +
+                                   std::string(name));
+          }
+          lf.d_down = d_down;
+          lf.d_up = d_up;
+          lf.rank = rank;
+          lf.scale = scale;
+          ++matched;
+          rank_max = std::max<int64_t>(rank_max, int64_t(rank));
+          device_bytes += int64_t(down_bytes + up_bytes);
+          if (!have_scale) {
+            first_scale = scale;
+            have_scale = true;
+          }
+          return {};
+        });
+    if (!visited) {
+      free_stream_lora_factors();
+      return std::unexpected(visited.error());
+    }
+    lora_spec = spec;
+    lora_expert = expert;
+    lora_loaded = true;
+    lora_max_rank = rank_max;
+    lora_device_bytes = device_bytes;
+    if (log) {
+      std::fprintf(stderr,
+                   "[wan.lora] expert=%s matched=%zu/%zu rank=%u scale=%.4f\n",
+                   expert.c_str(), matched, *visited,
+                   static_cast<unsigned>(rank_max), first_scale);
+      std::fflush(stderr);
+    }
+    return {};
+  }
+
+  std::expected<void, std::string> ensure_lora_resident() {
+    if (!lora_spec || lora_loaded) return {};
+    return upload_stream_lora(*lora_spec, lora_expert, true);
+  }
+
   std::expected<void, std::string> load_gguf_impl(
       const std::filesystem::path& config_path,
-      const std::filesystem::path& gguf_path) {
-    if (lora != nullptr)
-      return std::unexpected("wan A14B GGUF streaming does not support LoRA");
+      const std::filesystem::path& gguf_path, const WanLoraSpec* stream_lora,
+      const char* expert) {
     if (auto r = load_config_file(config_path); !r)
       return std::unexpected(r.error());
     auto rd = gguf::Reader::map(gguf_path);
@@ -3092,6 +3235,12 @@ struct CudaWanDiffusionTransformer::Impl {
       return std::unexpected(r.error());
     for (Task& t : tasks) {
       if (auto r = load_gguf_small_task(t); !r)
+        return std::unexpected(r.error());
+    }
+    if (stream_lora != nullptr) {
+      if (auto r = upload_stream_lora(
+              *stream_lora, expert != nullptr ? expert : "high-noise", true);
+          !r)
         return std::unexpected(r.error());
     }
     const uint64_t d = uint64_t(cfg.dim);
@@ -3148,6 +3297,7 @@ struct CudaWanDiffusionTransformer::Impl {
 
   void release_stream_slots() {
     if (stream_copy != nullptr || stream_slots_ready) (void)cdit::device_sync();
+    free_stream_lora_factors();
     for (StreamBlock& blk : stream_blocks) {
       for (StreamW& w : blk.w) {
         cdit::device_free(w.d_resident);
@@ -3296,6 +3446,9 @@ struct CudaWanDiffusionTransformer::Impl {
               d_tx.ensure(tl * d * 4) &&
               d_mod.ensure(layers_n * 6 * 2 * d * 4) &&
               d_head_mod.ensure(2 * 2 * d * 4);
+    if (lora_max_rank > 0)
+      ok = ok && d_lora_t.ensure(std::max(tsz, tl) *
+                                 size_t(lora_max_rank) * 4);
     if (!ok) return false;
     if (!licm_enabled()) {
       if (!d_rcos.ensure(tsz * size_t(cfg.head_dim() / 2) * 4) ||
@@ -3323,6 +3476,8 @@ struct CudaWanDiffusionTransformer::Impl {
     const float eps = cfg.eps;
     const float scale = 1.0f / std::sqrt(float(hd));
     if (auto r = ensure_resident(); !r) return std::unexpected(r.error());
+    if (auto r = ensure_lora_resident(); !r)
+      return std::unexpected(r.error());
     if (!ensure_stream_buffers(tokens, text_len, f_lat, h_lat, w_lat))
       return fail("wan stream scratch allocation");
     if (auto r = ensure_stream_slots(); !r)
@@ -3430,6 +3585,7 @@ struct CudaWanDiffusionTransformer::Impl {
       if (ok) ++dispatch_count;
       return ok;
     };
+    const auto stream_specs_now = stream_specs();
     if (step_skip) {
       step_xafter.resize(residual_elements);
       for (size_t i = 0; i < residual_elements; ++i)
@@ -3453,11 +3609,29 @@ struct CudaWanDiffusionTransformer::Impl {
         if (!cdit::stream_wait_event(nullptr, slp->ev_loaded))
           return fail("wan stream wait loaded");
       }
-      auto smm = [&](int j, const float* X, float* Y, int rows) {
-        const StreamW& w = stream_blocks[size_t(l)].w[size_t(j)];
+      auto smm = [&](int j, const float* X, float* Y, int rows) -> bool {
+        const StreamBlock& blk = stream_blocks[size_t(l)];
+        const StreamW& w = blk.w[size_t(j)];
         const void* dptr = streamed ? slp->d[size_t(j)] : w.d_resident;
-        return quant::cuda::matmul_f32_dev_device_weight(w.tensor, dptr, X, Y,
-                                                         rows);
+        if (!quant::cuda::matmul_f32_dev_device_weight(w.tensor, dptr, X, Y,
+                                                        rows))
+          return false;
+        const LoraFactor& lf = blk.lora[size_t(j)];
+        if (lf.present()) {
+          const StreamSpec& sp = stream_specs_now[size_t(j)];
+          float* tmp = static_cast<float*>(d_lora_t.p);
+          const int rank = int(lf.rank);
+          if (tmp == nullptr ||
+              !cdit::lora_down_f16(X,
+                                   static_cast<const uint16_t*>(lf.d_down),
+                                   tmp, long(rows), int(sp.cols), rank) ||
+              !cdit::lora_up_add_f16(tmp,
+                                     static_cast<const uint16_t*>(lf.d_up), Y,
+                                     long(rows), int(sp.rows), rank,
+                                     static_cast<float>(lf.scale)))
+            return false;
+        }
+        return true;
       };
       // self-attention
       if (!bump(cdit::ln_modulate(x, mod_at(l, 0), mod_at(l, 1), eps, y, dim,
@@ -3619,6 +3793,8 @@ struct CudaWanDiffusionTransformer::Impl {
     if (!licm_enabled()) {
       bytes += tokens * int64_t(cfg.head_dim() / 2) * 4 * 2 + tl * d * 4;
     }
+    if (lora_max_rank > 0)
+      bytes += std::max(tokens, tl) * lora_max_rank * 4;
     return bytes;
   }
 
@@ -3635,7 +3811,7 @@ struct CudaWanDiffusionTransformer::Impl {
     for (DevBuf* b :
          {&d_x, &d_hidden, &d_patch, &d_text_in, &d_tx, &d_ctx, &d_mod,
           &d_head_mod, &d_rcos, &d_rsin, &d_y, &d_q, &d_k, &d_v, &d_attn,
-          &d_proj, &d_ffn, &d_ctx_k, &d_ctx_v, &d_head})
+          &d_proj, &d_ffn, &d_ctx_k, &d_ctx_v, &d_head, &d_lora_t})
       b->release();
     clear_ctx_cache();
     clear_rope_cache();
@@ -3732,11 +3908,11 @@ CudaWanDiffusionTransformer::load(const std::filesystem::path& dir,
 std::expected<std::unique_ptr<CudaWanDiffusionTransformer>, std::string>
 CudaWanDiffusionTransformer::load_gguf(
     const std::filesystem::path& config_path,
-    const std::filesystem::path& gguf_path, const WanLoraAdapter* lora) {
+    const std::filesystem::path& gguf_path, const WanLoraSpec* lora,
+    const char* expert) {
   if (!dit_cuda_available()) return std::unexpected("CUDA is not available");
   auto impl = std::unique_ptr<Impl>(new Impl());
-  impl->lora = lora;
-  if (auto r = impl->load_gguf_impl(config_path, gguf_path); !r)
+  if (auto r = impl->load_gguf_impl(config_path, gguf_path, lora, expert); !r)
     return std::unexpected(r.error());
   return std::unique_ptr<CudaWanDiffusionTransformer>(
       new CudaWanDiffusionTransformer(std::move(impl)));

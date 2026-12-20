@@ -20,11 +20,13 @@
 #include <sonicboom/thread_pool.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <map>
 #include <span>
 #include <string_view>
+#include <system_error>
 
 namespace sonicboom::wan {
 namespace {
@@ -65,6 +67,37 @@ float half_to_float(uint16_t h) {
   float out = 0.0f;
   std::memcpy(&out, &bits, sizeof(out));
   return out;
+}
+
+uint16_t float_to_half(float f) {
+  uint32_t x = 0;
+  std::memcpy(&x, &f, sizeof(x));
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  const uint32_t exp_field = (x >> 23) & 0xffu;
+  uint32_t mant = x & 0x7fffffu;
+  if (exp_field == 0xffu) {
+    if (mant == 0) return static_cast<uint16_t>(sign | 0x7c00u);
+    uint32_t nan_mant = mant >> 13;
+    if (nan_mant == 0) nan_mant = 1;
+    return static_cast<uint16_t>(sign | 0x7c00u | nan_mant);
+  }
+  const int half_exp = int(exp_field) - 127 + 15;
+  if (half_exp >= 31) return static_cast<uint16_t>(sign | 0x7c00u);
+  if (half_exp <= 0) {
+    if (half_exp < -10) return static_cast<uint16_t>(sign);
+    mant |= 0x800000u;
+    const uint32_t shift = static_cast<uint32_t>(14 - half_exp);
+    const uint32_t rem = mant & ((uint32_t{1} << shift) - 1u);
+    const uint32_t mid = uint32_t{1} << (shift - 1);
+    uint32_t out = mant >> shift;
+    if (rem > mid || (rem == mid && (out & 1u))) ++out;
+    return static_cast<uint16_t>(sign | out);
+  }
+  uint32_t half_mant = mant >> 13;
+  const uint32_t rem = mant & 0x1fffu;
+  uint32_t out = sign | (uint32_t(half_exp) << 10) | half_mant;
+  if (rem > 0x1000u || (rem == 0x1000u && (half_mant & 1u))) ++out;
+  return static_cast<uint16_t>(out);
 }
 
 std::expected<float, std::string> read_element(std::span<const std::byte> data,
@@ -114,6 +147,51 @@ std::expected<std::vector<float>, std::string> read_tensor(
   return out;
 }
 
+std::expected<std::vector<uint16_t>, std::string> read_tensor_half(
+    const safetensors::Reader& reader, const TensorInfo& t) {
+  auto data = reader.tensor_data(t);
+  if (!data) return std::unexpected("unreadable tensor " + t.name);
+  const uint64_t elem_size = safetensors::dtype_size(t.dtype).value_or(0);
+  if (elem_size == 0 || data->size() != t.n_elements * elem_size)
+    return std::unexpected("tensor " + t.name + ": size mismatch");
+  const size_t n = static_cast<size_t>(t.n_elements);
+  std::vector<uint16_t> out(n);
+  switch (t.dtype) {
+    case DType::F16:
+      if (n) std::memcpy(out.data(), data->data(), n * sizeof(uint16_t));
+      break;
+    case DType::BF16:
+      for (size_t i = 0; i < n; ++i) {
+        uint16_t v = 0;
+        std::memcpy(&v, data->data() + i * 2, 2);
+        const uint32_t bits = uint32_t(v) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        out[i] = float_to_half(f);
+      }
+      break;
+    case DType::F32:
+      for (size_t i = 0; i < n; ++i) {
+        float f = 0.0f;
+        std::memcpy(&f, data->data() + i * 4, 4);
+        out[i] = float_to_half(f);
+      }
+      break;
+    case DType::F64:
+      for (size_t i = 0; i < n; ++i) {
+        double v = 0.0;
+        std::memcpy(&v, data->data() + i * 8, 8);
+        out[i] = float_to_half(static_cast<float>(v));
+      }
+      break;
+    default:
+      return std::unexpected(
+          "unsupported dtype " +
+          std::string(safetensors::dtype_name(t.dtype)));
+  }
+  return out;
+}
+
 std::string map_module_name(std::string name) {
   for (;;) {
     if (starts_with(name, "base_model.model."))
@@ -157,17 +235,17 @@ struct Part {
   const TensorInfo* alpha = nullptr;
 };
 
-}  // namespace
+struct PartMeta {
+  uint64_t rank = 0;
+  uint64_t cols = 0;
+  uint64_t rows = 0;
+  double alpha = 0.0;
+};
 
-std::expected<WanLoraAdapter, std::string> load_wan_lora(
-    const std::filesystem::path& path, float scale) {
-  if (!std::isfinite(scale))
-    return std::unexpected("wan lora: scale must be finite");
-  auto reader = safetensors::Reader::load(path);
-  if (!reader) return std::unexpected("wan lora: " + reader.error().message);
-
+std::expected<std::map<std::string, Part>, std::string> collect_parts(
+    const safetensors::Reader& reader) {
   std::map<std::string, Part> parts;
-  for (const TensorInfo& t : reader->tensors()) {
+  for (const TensorInfo& t : reader.tensors()) {
     const std::string_view name = t.name;
     enum class Kind { Down, Up, Alpha };
     Kind kind;
@@ -206,44 +284,131 @@ std::expected<WanLoraAdapter, std::string> load_wan_lora(
     *slot = &t;
   }
   if (parts.empty()) return std::unexpected("wan lora: no LoRA tensors found");
+  return parts;
+}
 
+std::expected<PartMeta, std::string> part_meta(
+    const safetensors::Reader& reader, const std::string& weight_name,
+    const Part& p) {
+  if (p.down == nullptr || p.up == nullptr)
+    return std::unexpected("wan lora: incomplete pair for " + weight_name);
+  if (p.down->shape.size() != 2 || p.up->shape.size() != 2)
+    return std::unexpected("wan lora: " + weight_name +
+                           " factors must be 2-D");
+  PartMeta m;
+  m.rank = p.down->shape[0];
+  m.cols = p.down->shape[1];
+  m.rows = p.up->shape[0];
+  if (m.rank == 0 || m.rows == 0 || m.cols == 0 ||
+      p.up->shape[1] != m.rank)
+    return std::unexpected("wan lora: " + weight_name + " rank/shape mismatch");
+  m.alpha = double(m.rank);
+  if (p.alpha != nullptr) {
+    if (p.alpha->n_elements < 1)
+      return std::unexpected("wan lora: empty alpha for " + weight_name);
+    auto data = reader.tensor_data(*p.alpha);
+    if (!data) return std::unexpected("wan lora: unreadable alpha");
+    auto a = read_element(*data, p.alpha->dtype, 0);
+    if (!a) return std::unexpected("wan lora: alpha: " + a.error());
+    m.alpha = double(*a);
+  }
+  return m;
+}
+
+std::string ascii_lower(std::string s) {
+  for (char& c : s)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+}  // namespace
+
+std::expected<WanLoraAdapter, std::string> load_wan_lora(
+    const std::filesystem::path& path, float scale) {
+  if (!std::isfinite(scale))
+    return std::unexpected("wan lora: scale must be finite");
+  auto reader = safetensors::Reader::load(path);
+  if (!reader) return std::unexpected("wan lora: " + reader.error().message);
+  auto parts = collect_parts(*reader);
+  if (!parts) return std::unexpected(parts.error());
   WanLoraAdapter adapter;
-  for (const auto& [weight_name, p] : parts) {
-    if (p.down == nullptr || p.up == nullptr)
-      return std::unexpected("wan lora: incomplete pair for " + weight_name);
-    if (p.down->shape.size() != 2 || p.up->shape.size() != 2)
-      return std::unexpected("wan lora: " + weight_name +
-                             " factors must be 2-D");
-    const uint64_t rank = p.down->shape[0];
-    const uint64_t cols = p.down->shape[1];
-    const uint64_t rows = p.up->shape[0];
-    if (rank == 0 || rows == 0 || cols == 0 || p.up->shape[1] != rank)
-      return std::unexpected("wan lora: " + weight_name +
-                             " rank/shape mismatch");
+  for (const auto& [weight_name, p] : *parts) {
+    auto meta = part_meta(*reader, weight_name, p);
+    if (!meta) return std::unexpected(meta.error());
     auto down = read_tensor(*reader, *p.down);
     if (!down) return std::unexpected("wan lora: " + down.error());
     auto up = read_tensor(*reader, *p.up);
     if (!up) return std::unexpected("wan lora: " + up.error());
-    double alpha = double(rank);
-    if (p.alpha != nullptr) {
-      if (p.alpha->n_elements < 1)
-        return std::unexpected("wan lora: empty alpha for " + weight_name);
-      auto data = reader->tensor_data(*p.alpha);
-      if (!data) return std::unexpected("wan lora: unreadable alpha");
-      auto a = read_element(*data, p.alpha->dtype, 0);
-      if (!a) return std::unexpected("wan lora: alpha: " + a.error());
-      alpha = double(*a);
-    }
     WanLoraTensor l;
-    l.rows = rows;
-    l.cols = cols;
-    l.rank = static_cast<uint32_t>(rank);
+    l.rows = meta->rows;
+    l.cols = meta->cols;
+    l.rank = static_cast<uint32_t>(meta->rank);
     l.up = std::move(*up);
     l.down = std::move(*down);
-    l.scale = double(scale) * alpha / double(rank);
+    l.scale = double(scale) * meta->alpha / double(meta->rank);
     adapter.tensors.emplace(weight_name, std::move(l));
   }
   return adapter;
+}
+
+std::expected<size_t, std::string> visit_wan_lora_half(
+    const std::filesystem::path& path, float scale,
+    const WanLoraHalfVisitor& visitor) {
+  if (!std::isfinite(scale))
+    return std::unexpected("wan lora: scale must be finite");
+  auto reader = safetensors::Reader::load(path);
+  if (!reader) return std::unexpected("wan lora: " + reader.error().message);
+  auto parts = collect_parts(*reader);
+  if (!parts) return std::unexpected(parts.error());
+  size_t count = 0;
+  for (const auto& [weight_name, p] : *parts) {
+    auto meta = part_meta(*reader, weight_name, p);
+    if (!meta) return std::unexpected(meta.error());
+    auto down = read_tensor_half(*reader, *p.down);
+    if (!down) return std::unexpected("wan lora: " + down.error());
+    auto up = read_tensor_half(*reader, *p.up);
+    if (!up) return std::unexpected("wan lora: " + up.error());
+    const double lscale = double(scale) * meta->alpha / double(meta->rank);
+    auto r = visitor(weight_name, meta->rows, meta->cols,
+                     static_cast<uint32_t>(meta->rank), lscale, *down, *up);
+    if (!r) return std::unexpected(r.error());
+    ++count;
+  }
+  return count;
+}
+
+std::expected<WanLoraPair, std::string> find_wan_lora_pair(
+    const std::filesystem::path& dir) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec) || ec)
+    return std::unexpected("wan lora: not a directory: " + dir.string());
+  std::vector<std::filesystem::path> high, low;
+  std::filesystem::directory_iterator it(dir, ec);
+  if (ec)
+    return std::unexpected("wan lora: cannot read directory " + dir.string() +
+                           ": " + ec.message());
+  for (const auto& entry : it) {
+    std::error_code fec;
+    if (!entry.is_regular_file(fec) || fec) continue;
+    if (entry.path().extension() != ".safetensors") continue;
+    const std::string name =
+        ascii_lower(entry.path().filename().string());
+    const bool is_high = name.find("high") != std::string::npos;
+    const bool is_low = name.find("low") != std::string::npos;
+    if (is_high && !is_low)
+      high.push_back(entry.path());
+    else if (is_low && !is_high)
+      low.push_back(entry.path());
+  }
+  std::sort(high.begin(), high.end());
+  std::sort(low.begin(), low.end());
+  if (high.size() != 1 || low.size() != 1)
+    return std::unexpected(
+        "wan lora: expected exactly one high-noise and one low-noise "
+        ".safetensors in " +
+        dir.string() + " (found high=" + std::to_string(high.size()) +
+        " low=" + std::to_string(low.size()) + ")");
+  return WanLoraPair{high.front(), low.front()};
 }
 
 void wan_lora_apply(const WanLoraTensor& lora, float* weight, uint64_t rows,

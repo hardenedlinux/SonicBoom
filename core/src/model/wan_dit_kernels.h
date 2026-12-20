@@ -87,5 +87,13 @@ bool patchify(const float* hidden, float* patches, int channels, long f,
 // column order ((qh*pw + qw)*out_dim + c).
 bool unpatchify(const float* head, float* out, int out_dim, long f, long h,
                 long w, int pt, int ph, int pw);
+// Runtime low-rank LoRA on quantized base weights (factors stored FP16):
+//   t [rows, rank] = x [rows, cols] @ down [rank, cols]^T
+//   y [rows, out_rows] += scale * t [rows, rank] @ up [out_rows, rank]^T
+// Fixed K accumulation order, no atomics: deterministic for a given input.
+bool lora_down_f16(const float* x, const uint16_t* down_f16, float* t,
+                   long rows, int cols, int rank);
+bool lora_up_add_f16(const float* t, const uint16_t* up_f16, float* y,
+                     long rows, int out_rows, int rank, float scale);
 
 }  // namespace sonicboom::wan::cuda_dit

@@ -526,7 +526,9 @@ PyTorch: none"
                                                        (list '* '* '*)))
                (boom_video_model_load_lora . ,(foreign-proc "boom_video_model_load_lora" int
                                                             (list '* '* float '* '*)))
-               (boom_video_model_free . ,(foreign-proc "boom_video_model_free" void
+                              (boom_video_model_load_loras . ,(foreign-proc "boom_video_model_load_loras" int
+                                                             (list '* '* '* float '* '*)))
+(boom_video_model_free . ,(foreign-proc "boom_video_model_free" void
                                                        (list '*)))
                (boom_video_model_arch . ,(foreign-proc "boom_video_model_arch" int
                                                        (list '* '* size_t '* '*)))

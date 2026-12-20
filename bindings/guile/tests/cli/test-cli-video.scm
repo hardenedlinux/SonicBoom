@@ -130,6 +130,8 @@
          (string-contains text "--seed")
          (string-contains text "--quant")
          (string-contains text "--lora")
+         (string-contains text "--lora-high")
+         (string-contains text "--lora-low")
          (string-contains text "--lora-scale")
          (string-contains text "--step-cache")
          (string-contains text "--fast")
@@ -160,6 +162,28 @@
               (run '("--model" "/nonexistent" "--prompt" "x"
                      "--lora" "/nonexistent.safetensors"
                      "--lora-scale" "nan" "--out" "/tmp/x"))
+              'returned)
+            (lambda args args))))
+
+(test-assert "--lora-high and --lora-low must be paired"
+  (equal? '(quit 1)
+          (catch 'quit
+            (lambda ()
+              (run '("--model" "/nonexistent" "--prompt" "x"
+                     "--lora-high" "/nonexistent-high.safetensors"
+                     "--out" "/tmp/x"))
+              'returned)
+            (lambda args args))))
+
+(test-assert "--lora conflicts with --lora-high/--lora-low"
+  (equal? '(quit 1)
+          (catch 'quit
+            (lambda ()
+              (run '("--model" "/nonexistent" "--prompt" "x"
+                     "--lora" "/nonexistent-dir"
+                     "--lora-high" "/nonexistent-high.safetensors"
+                     "--lora-low" "/nonexistent-low.safetensors"
+                     "--out" "/tmp/x"))
               'returned)
             (lambda args args))))
 

@@ -27,7 +27,10 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -54,6 +57,28 @@ struct WanLoraAdapter {
 
 std::expected<WanLoraAdapter, std::string> load_wan_lora(
     const std::filesystem::path& path, float scale);
+
+// Streaming FP16 visitor for runtime low-rank LoRA on quantized weights:
+// calls `visitor` once per mapped weight with lora_down [rank, cols] and
+// lora_up [rows, rank] as IEEE binary16 bit patterns (uint16_t), row-major.
+// Only one weight pair is converted at a time so the full adapter never has
+// to stay resident in host memory.
+using WanLoraHalfVisitor = std::function<std::expected<void, std::string>(
+    std::string_view weight_name, uint64_t rows, uint64_t cols, uint32_t rank,
+    double scale, std::span<const uint16_t> down,
+    std::span<const uint16_t> up)>;
+std::expected<size_t, std::string> visit_wan_lora_half(
+    const std::filesystem::path& path, float scale,
+    const WanLoraHalfVisitor& visitor);
+
+// Auto-pair a Wan2.2-T2V-A14B LightX2V-style LoRA directory: exactly one
+// high-noise and one low-noise .safetensors file.
+struct WanLoraPair {
+  std::filesystem::path high;
+  std::filesystem::path low;
+};
+std::expected<WanLoraPair, std::string> find_wan_lora_pair(
+    const std::filesystem::path& dir);
 
 // weight += lora.scale * (up @ down), in place, row-major [rows, cols].
 void wan_lora_apply(const WanLoraTensor& lora, float* weight, uint64_t rows,

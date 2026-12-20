@@ -1508,16 +1508,31 @@ typedef struct boom_video_stats {
 boom_status boom_video_model_load(const char *dir, boom_video_model **out,
                                   boom_error **err_out);
 
-/* Load the pipeline and merge a safetensors LoRA adapter into the DiT F32
- * weights on the host before quantization: W += lora_scale * (alpha/rank) *
- * (up @ down). lora_path must name a single .safetensors file with
- * lora_down/lora_up (or lora_A/lora_B) and optional alpha tensors;
- * lora_scale must be finite. The merge runs once at load, so generation has
- * no LoRA overhead. */
+/* Load the pipeline with a safetensors LoRA adapter. For Wan2.2-TI2V-5B the
+ * adapter is merged into the DiT F32 weights on the host before quantization:
+ * W += lora_scale * (alpha/rank) * (up @ down), so generation has no LoRA
+ * overhead. For Wan2.2-T2V-A14B (quantized GGUF) the adapter is applied at
+ * runtime with low-rank factor GEMMs (y += scale * ((x @ down^T) @ up^T),
+ * FP16 factors on device): a single lora_path is used for both experts, or
+ * lora_path may name a directory containing one high-noise and one low-noise
+ * .safetensors file (auto-paired). lora_path must not be empty;
+ * lora_scale must be finite. */
 boom_status boom_video_model_load_lora(const char *dir, const char *lora_path,
                                        float lora_scale,
                                        boom_video_model **out,
                                        boom_error **err_out);
+
+/* Load the pipeline with separate high-noise and low-noise LoRA adapters
+ * (Wan2.2-T2V-A14B). Both paths must be non-empty .safetensors files and
+ * lora_scale must be finite. The active expert's factors are applied at
+ * runtime to the quantized weights; the inactive expert's factors are
+ * released on expert switch and reloaded from its path when needed. */
+boom_status boom_video_model_load_loras(const char *dir,
+                                        const char *lora_high_path,
+                                        const char *lora_low_path,
+                                        float lora_scale,
+                                        boom_video_model **out,
+                                        boom_error **err_out);
 
 /* Release a video-model handle. Idempotent: NULL and an already-released
  * handle are no-ops. A generation in flight holds the model, so the pipeline

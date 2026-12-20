@@ -149,7 +149,7 @@ struct WanPipelineConfig {
 };
 
 struct WanSampleStats {
-  int64_t forwards = 0;            // DiT evaluations (2 per step with CFG)
+  int64_t forwards = 0;            // DiT evaluations (2/step CFG; 1/step at cfg=1)
   int64_t node_dispatches = 0;     // dispatch count of the last DiT forward
   bool clo = false;                // last forward ran the Boom IR CLO route
   double text_seconds = 0.0;
@@ -189,13 +189,18 @@ class WanPipeline {
   // A Wan2.2-T2V-A14B root is detected from its metadata
   // (high_noise_model/low_noise_model configs with _class_name=WanModel and
   // model_type=t2v plus the HighNoise/LowNoise Q4_K GGUF experts): it loads
-  // the high-noise GGUF expert with two-block layer streaming and switches to
+  // the high-noise GGUF expert with VRAM-adaptive residency and switches to
   // the low-noise expert when the normalized sigma drops below the threshold
   // (SONICBOOM_WAN_A14B_SWITCH, default 0.875). A14B requires CUDA.
+  // LoRA: for A14B, `lora` (and optional `lora_low`) are applied at runtime
+  // to the quantized experts; if `lora->path` is a directory with one
+  // high-noise and one low-noise .safetensors, it is auto-paired. For the
+  // TI2V-5B path, `lora` is merged offline into the F32 weights on the host.
   static std::expected<std::unique_ptr<WanPipeline>, std::string> load(
       const std::filesystem::path& root, bool with_text = true,
       bool use_cuda = true, WanVaeConfig vae_config = {},
-      const WanLoraSpec* lora = nullptr);
+      const WanLoraSpec* lora = nullptr,
+      const WanLoraSpec* lora_low = nullptr);
 
   // Component injection for tests and custom loaders (CPU DiT; an optional
   // CUDA DiT is not created here). Text/tokenizer may be null.

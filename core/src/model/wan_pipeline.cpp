@@ -41,6 +41,7 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -611,6 +612,8 @@ struct WanPipeline::Impl {
   A14BPaths a14b_paths;
   int active_expert = -1;  // 0 = high noise, 1 = low noise
   int a14b_switches = 0;
+  std::optional<WanLoraSpec> lora_high;
+  std::optional<WanLoraSpec> lora_low;
 
   const WanDitConfig& dit_config() const noexcept {
 #if defined(SONICBOOM_USE_CUDA)
@@ -914,8 +917,12 @@ struct WanPipeline::Impl {
     dit_cuda.reset();
     stages.mark_released(planner::StageId::Dit);
     if (to_low && text) text->drop_cache();
-    auto dc = CudaWanDiffusionTransformer::load_gguf(cfg_path, gguf_path,
-                                                     nullptr);
+    const WanLoraSpec* lora_spec =
+        to_low ? (lora_low ? &*lora_low : nullptr)
+               : (lora_high ? &*lora_high : nullptr);
+    auto dc = CudaWanDiffusionTransformer::load_gguf(
+        cfg_path, gguf_path, lora_spec,
+        to_low ? "low-noise" : "high-noise");
     if (!dc)
       return std::unexpected("wan a14b expert load (" +
                              gguf_path.filename().string() + "): " +
@@ -1096,32 +1103,42 @@ std::string WanPipeline::stage_summary() const {
 
 std::expected<std::unique_ptr<WanPipeline>, std::string> WanPipeline::load(
     const std::filesystem::path& root, bool with_text, bool use_cuda,
-    WanVaeConfig vae_config, const WanLoraSpec* lora) {
+    WanVaeConfig vae_config, const WanLoraSpec* lora,
+    const WanLoraSpec* lora_low) {
   auto impl = std::make_unique<Impl>();
-  std::expected<WanLoraAdapter, std::string> lora_adapter;
-  if (lora != nullptr) {
-    auto loaded = load_wan_lora(lora->path, lora->scale);
-    if (!loaded) return std::unexpected(loaded.error());
-    lora_adapter = std::move(*loaded);
-    std::fprintf(stderr, "[wan.lora] path=%s scale=%.4f targets=%zu\n",
-                 lora->path.string().c_str(), double(lora->scale),
-                 lora_adapter->tensors.size());
-  }
-  const WanLoraAdapter* adapter =
-      lora != nullptr ? &*lora_adapter : nullptr;
   auto a14b = detect_a14b(root);
   if (!a14b) return std::unexpected(a14b.error());
   if (*a14b) {
     if (!use_cuda)
       return std::unexpected(
           "Wan2.2-T2V-A14B requires CUDA (use_cuda=false is unsupported)");
-    if (adapter != nullptr)
-      return std::unexpected("Wan2.2-T2V-A14B GGUF does not support LoRA");
+    if (lora_low != nullptr && lora == nullptr)
+      return std::unexpected(
+          "wan lora: low-noise LoRA requires a high-noise LoRA");
+    std::optional<WanLoraSpec> high_spec, low_spec;
+    if (lora != nullptr) {
+      if (std::filesystem::is_directory(lora->path)) {
+        if (lora_low != nullptr)
+          return std::unexpected(
+              "wan lora: a LoRA directory cannot be combined with an explicit "
+              "low-noise LoRA");
+        auto pair = find_wan_lora_pair(lora->path);
+        if (!pair) return std::unexpected(pair.error());
+        high_spec = WanLoraSpec{pair->high, lora->scale};
+        low_spec = WanLoraSpec{pair->low, lora->scale};
+      } else {
+        high_spec = *lora;
+        low_spec = lora_low != nullptr ? *lora_low : *lora;
+      }
+    }
+    impl->lora_high = high_spec;
+    impl->lora_low = low_spec;
 #if defined(SONICBOOM_USE_CUDA)
     if (!dit_cuda_available())
       return std::unexpected("Wan2.2-T2V-A14B requires CUDA");
     auto dc = CudaWanDiffusionTransformer::load_gguf(
-        (*a14b)->high_config, (*a14b)->high_gguf, nullptr);
+        (*a14b)->high_config, (*a14b)->high_gguf,
+        high_spec ? &*high_spec : nullptr, "high-noise");
     if (!dc) return std::unexpected("wan dit a14b: " + dc.error());
     impl->dit_cuda = std::move(*dc);
     impl->a14b = true;
@@ -1135,6 +1152,20 @@ std::expected<std::unique_ptr<WanPipeline>, std::string> WanPipeline::load(
     return std::unexpected("Wan2.2-T2V-A14B requires a CUDA build");
 #endif
   } else {
+    if (lora_low != nullptr)
+      return std::unexpected(
+          "wan lora: low-noise LoRA is only supported for Wan2.2-T2V-A14B");
+    std::expected<WanLoraAdapter, std::string> lora_adapter;
+    if (lora != nullptr) {
+      auto loaded = load_wan_lora(lora->path, lora->scale);
+      if (!loaded) return std::unexpected(loaded.error());
+      lora_adapter = std::move(*loaded);
+      std::fprintf(stderr, "[wan.lora] path=%s scale=%.4f targets=%zu\n",
+                   lora->path.string().c_str(), double(lora->scale),
+                   lora_adapter->tensors.size());
+    }
+    const WanLoraAdapter* adapter =
+        lora != nullptr ? &*lora_adapter : nullptr;
     auto dit = WanDiffusionTransformer::load(root, adapter);
     if (!dit) return std::unexpected("wan dit: " + dit.error());
     impl->dit = std::move(*dit);
@@ -1321,19 +1352,31 @@ std::expected<WanLatent, std::string> WanPipeline::sample(
       std::fill(token_ts.begin() + f_i * per_frame,
                 token_ts.begin() + (f_i + 1) * per_frame, v);
     }
-    auto cfg_out = impl_->forward_cfg(x.values, initial.frames,
-                                      initial.height, initial.width, token_ts,
-                                      cond, uncond, st, step, cfg.steps);
-    if (!cfg_out) return std::unexpected(cfg_out.error());
     const size_t n = x.values.size();
-    if (cfg_out->cond.size() != n || cfg_out->uncond.size() != n)
-      return std::unexpected("wan sample: DiT output size mismatch");
-    std::vector<float> pred(n);
+    std::vector<float> pred;
     const float g = cfg.guide_scale;
-    for (size_t i = 0; i < n; ++i) {
-      const float uc = cfg_out->uncond[i];
-      const float c = cfg_out->cond[i];
-      pred[i] = uc + g * (c - uc);
+    if (g == 1.0f) {
+      auto one = impl_->forward(x.values, initial.frames, initial.height,
+                                initial.width, token_ts, cond, st, step,
+                                cfg.steps, 0);
+      if (!one) return std::unexpected(one.error());
+      if (one->size() != n)
+        return std::unexpected("wan sample: DiT output size mismatch");
+      pred = std::move(*one);
+    } else {
+      auto cfg_out = impl_->forward_cfg(x.values, initial.frames,
+                                        initial.height, initial.width,
+                                        token_ts, cond, uncond, st, step,
+                                        cfg.steps);
+      if (!cfg_out) return std::unexpected(cfg_out.error());
+      if (cfg_out->cond.size() != n || cfg_out->uncond.size() != n)
+        return std::unexpected("wan sample: DiT output size mismatch");
+      pred.resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        const float uc = cfg_out->uncond[i];
+        const float c = cfg_out->cond[i];
+        pred[i] = uc + g * (c - uc);
+      }
     }
     std::vector<float> next = sched.step(pred, x.values);
     if (!frame_mask.empty()) {
@@ -1425,8 +1468,12 @@ std::expected<WanVideo, std::string> WanPipeline::t2v(
   const auto text_t0 = std::chrono::steady_clock::now();
   auto cond = encode_text(prompt);
   if (!cond) return std::unexpected("wan t2v text: " + cond.error());
-  auto uncond = encode_text(neg);
-  if (!uncond) return std::unexpected("wan t2v text: " + uncond.error());
+  WanTextStates uncond;
+  if (cfg.guide_scale != 1.0f) {
+    auto u = encode_text(neg);
+    if (!u) return std::unexpected("wan t2v text: " + u.error());
+    uncond = std::move(*u);
+  }
   st->text_seconds = std::chrono::duration<double>(
                          std::chrono::steady_clock::now() - text_t0)
                          .count();
@@ -1437,7 +1484,7 @@ std::expected<WanVideo, std::string> WanPipeline::t2v(
   init.height = h_lat;
   init.width = w_lat;
   init.values = seeded_noise(init.count(), cfg.seed);
-  auto latent = sample(init, *cond, *uncond, cfg, {}, st, progress, trace);
+  auto latent = sample(init, *cond, uncond, cfg, {}, st, progress, trace);
   if (!latent) return std::unexpected(latent.error());
   return decode(*latent, st);
 }
@@ -1477,8 +1524,12 @@ std::expected<WanVideo, std::string> WanPipeline::i2v(
   const auto text_t0 = std::chrono::steady_clock::now();
   auto cond = encode_text(prompt);
   if (!cond) return std::unexpected("wan i2v text: " + cond.error());
-  auto uncond = encode_text(neg);
-  if (!uncond) return std::unexpected("wan i2v text: " + uncond.error());
+  WanTextStates uncond;
+  if (cfg.guide_scale != 1.0f) {
+    auto u = encode_text(neg);
+    if (!u) return std::unexpected("wan i2v text: " + u.error());
+    uncond = std::move(*u);
+  }
   st->text_seconds = std::chrono::duration<double>(
                          std::chrono::steady_clock::now() - text_t0)
                          .count();
@@ -1508,7 +1559,7 @@ std::expected<WanVideo, std::string> WanPipeline::i2v(
   eff.height = oh;
   eff.width = ow;
   eff.max_area = cfg.max_area;
-  auto latent = sample(init, *cond, *uncond, eff, mask, st, progress, trace);
+  auto latent = sample(init, *cond, uncond, eff, mask, st, progress, trace);
   if (!latent) return std::unexpected(latent.error());
   return decode(*latent, st);
 }

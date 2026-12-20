@@ -23,8 +23,10 @@
 
 #include "../nn/cuda_resident.h"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 
@@ -378,6 +380,69 @@ __global__ void unpatchify_kernel(const float* __restrict__ head,
   out[i] = head[tok * head_out + col];
 }
 
+// Generic tiled C[M,N] = alpha * (A[M,K] @ B[N,K]^T) with A f32, B fp16.
+// B is row-major [N,K] (LoRA down or up in its stored layout); C is row-major
+// [M,N]. Block 64x64, 256 threads (16x16), each thread holds a 4x4 tile.
+__global__ void lora_gemm_f32_f16_kernel(const float* __restrict__ A,
+                                         const __half* __restrict__ B,
+                                         float* __restrict__ C, int M, int N,
+                                         int K, float alpha, int accumulate) {
+  constexpr int BM = 64, BN = 64, BK = 16;
+  __shared__ float sA[BM][BK + 1];
+  __shared__ float sB[BN][BK + 1];
+  const int tid = int(threadIdx.x);
+  const int tx = tid & 15;
+  const int ty = tid >> 4;
+  const int row0 = int(blockIdx.y) * BM;
+  const int col0 = int(blockIdx.x) * BN;
+  float acc[4][4] = {};
+  for (int k0 = 0; k0 < K; k0 += BK) {
+    for (int idx = tid; idx < BM * BK; idx += 256) {
+      const int m = idx / BK;
+      const int k = idx % BK;
+      const int gm = row0 + m;
+      const int gk = k0 + k;
+      sA[m][k] = (gm < M && gk < K)
+                     ? A[(size_t(gm) * size_t(K)) + size_t(gk)]
+                     : 0.0f;
+    }
+    for (int idx = tid; idx < BN * BK; idx += 256) {
+      const int n = idx / BK;
+      const int k = idx % BK;
+      const int gn = col0 + n;
+      const int gk = k0 + k;
+      sB[n][k] = (gn < N && gk < K)
+                     ? __half2float(B[(size_t(gn) * size_t(K)) + size_t(gk)])
+                     : 0.0f;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int kk = 0; kk < BK; ++kk) {
+      #pragma unroll
+      for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+          acc[i][j] = fmaf(sA[ty + i * 16][kk], sB[tx + j * 16][kk], acc[i][j]);
+    }
+    __syncthreads();
+  }
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int gm = row0 + ty + i * 16;
+    if (gm >= M) continue;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int gn = col0 + tx + j * 16;
+      if (gn >= N) continue;
+      float* dst = C + size_t(gm) * size_t(N) + size_t(gn);
+      if (accumulate)
+        *dst = fmaf(alpha, acc[i][j], *dst);
+      else
+        *dst = alpha * acc[i][j];
+    }
+  }
+}
+
 inline unsigned grid_for(long total, int threads = kThreads) {
   return (unsigned)((total + threads - 1) / threads);
 }
@@ -579,6 +644,31 @@ bool unpatchify(const float* head, float* out, int out_dim, long f, long h,
   const long total = (long)out_dim * f * h * w;
   unpatchify_kernel<<<grid_for(total), kThreads>>>(head, out, out_dim, f, h,
                                                    w, pt, ph, pw);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool lora_down_f16(const float* x, const uint16_t* down_f16, float* t,
+                   long rows, int cols, int rank) {
+  if (rows < 0 || cols <= 0 || rank <= 0) return false;
+  if (rows == 0) return true;
+  if (rows > long(INT_MAX) || !x || !down_f16 || !t) return false;
+  const dim3 grid(unsigned((rank + 63) / 64), unsigned((rows + 63) / 64));
+  lora_gemm_f32_f16_kernel<<<grid, 256>>>(
+      x, reinterpret_cast<const __half*>(down_f16), t, int(rows), rank, cols,
+      1.0f, 0);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool lora_up_add_f16(const float* t, const uint16_t* up_f16, float* y,
+                     long rows, int out_rows, int rank, float scale) {
+  if (rows < 0 || out_rows <= 0 || rank <= 0) return false;
+  if (rows == 0) return true;
+  if (rows > long(INT_MAX) || !t || !up_f16 || !y) return false;
+  const dim3 grid(unsigned((out_rows + 63) / 64),
+                  unsigned((rows + 63) / 64));
+  lora_gemm_f32_f16_kernel<<<grid, 256>>>(
+      t, reinterpret_cast<const __half*>(up_f16), y, int(rows), out_rows, rank,
+      scale, 1);
   return cudaGetLastError() == cudaSuccess;
 }
 

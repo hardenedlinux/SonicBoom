@@ -20,6 +20,10 @@
 
 #include <sonicboom/model/wan_lora.h>
 
+#if defined(BOOM_TEST_CUDA)
+#include "../../core/src/model/wan_dit_kernels.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -167,6 +171,105 @@ int main() {
             "default alpha/rank scale is user_scale");
     }
   }
+
+#if defined(BOOM_TEST_CUDA)
+  // Runtime low-rank LoRA on FP16 factors must match the offline-merged
+  // weight forward: y = x @ W^T + scale * (x @ down^T) @ up^T.
+  if (sonicboom::wan::cuda_dit::device_available()) {
+    namespace cdit = sonicboom::wan::cuda_dit;
+    std::vector<uint16_t> down_h, up_h;
+    uint64_t rows_h = 0, cols_h = 0;
+    uint32_t rank_h = 0;
+    double scale_h = 1.0;
+    const std::string qname = "blocks.3.self_attn.q.weight";
+    auto visited = visit_wan_lora_half(
+        path, user_scale,
+        [&](std::string_view name, uint64_t r, uint64_t c, uint32_t k,
+            double sc, std::span<const uint16_t> d,
+            std::span<const uint16_t> u)
+            -> std::expected<void, std::string> {
+          if (name == qname) {
+            down_h.assign(d.begin(), d.end());
+            up_h.assign(u.begin(), u.end());
+            rows_h = r;
+            cols_h = c;
+            rank_h = k;
+            scale_h = sc;
+          }
+          return {};
+        });
+    check(visited.has_value() && *visited == 2,
+          "streaming visitor sees both targets");
+    constexpr long M = 5;
+    const long R = long(rows), C = long(cols), K = long(rank);
+    std::vector<float> xv(size_t(M * C)), wv(size_t(R * C)),
+        base_y(size_t(M * R)), expected(size_t(M * R));
+    for (size_t i = 0; i < xv.size(); ++i)
+      xv[i] = 0.15f * float(int((i * 5) % 17) - 8);
+    for (size_t i = 0; i < wv.size(); ++i)
+      wv[i] = 0.07f * float(int((i * 7) % 19) - 9);
+    for (long m = 0; m < M; ++m)
+      for (long r = 0; r < R; ++r) {
+        double acc = 0.0;
+        for (long c = 0; c < C; ++c)
+          acc += double(xv[size_t(m * C + c)]) * double(wv[size_t(r * C + c)]);
+        base_y[size_t(m * R + r)] = float(acc);
+        double delta = 0.0;
+        for (long k = 0; k < K; ++k) {
+          double t = 0.0;
+          for (long c = 0; c < C; ++c)
+            t += double(xv[size_t(m * C + c)]) *
+                 double(down[size_t(k * C + c)]);
+          delta += t * double(up[size_t(r * K + k)]);
+        }
+        expected[size_t(m * R + r)] =
+            float(acc + scale_h * delta);
+      }
+    const size_t xb = xv.size() * sizeof(float),
+                 yb = base_y.size() * sizeof(float),
+                 tb = size_t(M * K) * sizeof(float),
+                 db = down_h.size() * sizeof(uint16_t),
+                 ub = up_h.size() * sizeof(uint16_t);
+    void* dx = cdit::device_alloc(xb);
+    void* dy = cdit::device_alloc(yb);
+    void* dt = cdit::device_alloc(tb);
+    void* dd = cdit::device_alloc(db);
+    void* du = cdit::device_alloc(ub);
+    bool rt_ok = dx && dy && dt && dd && du &&
+                 cdit::upload(dx, xv.data(), xb) &&
+                 cdit::upload(dy, base_y.data(), yb) &&
+                 cdit::upload(dd, down_h.data(), db) &&
+                 cdit::upload(du, up_h.data(), ub) &&
+                 cdit::lora_down_f16(static_cast<const float*>(dx),
+                                     static_cast<const uint16_t*>(dd),
+                                     static_cast<float*>(dt), M, int(C),
+                                     int(K)) &&
+                 cdit::lora_up_add_f16(static_cast<const float*>(dt),
+                                       static_cast<const uint16_t*>(du),
+                                       static_cast<float*>(dy), M, int(R),
+                                       int(K), float(scale_h));
+    std::vector<float> got(size_t(M * R), 0.0f);
+    rt_ok = rt_ok && cdit::download(got.data(), dy, yb);
+    check(rt_ok, "runtime LoRA kernels run on device");
+    double num = 0.0, den = 0.0;
+    if (rt_ok) {
+      for (size_t i = 0; i < got.size(); ++i) {
+        const double d = double(got[i]) - double(expected[i]);
+        num += d * d;
+        den += double(expected[i]) * double(expected[i]);
+      }
+    }
+    const double rel_l2 = den > 0.0 ? std::sqrt(num / den) : 0.0;
+    check(rt_ok && rel_l2 < 1e-3,
+          "runtime low-rank LoRA matches offline merged forward "
+          "rel_l2=" + std::to_string(rel_l2));
+    cdit::device_free(dx);
+    cdit::device_free(dy);
+    cdit::device_free(dt);
+    cdit::device_free(dd);
+    cdit::device_free(du);
+  }
+#endif
 
   // A lone factor is rejected.
   const auto bad_path = dir / "bad.safetensors";

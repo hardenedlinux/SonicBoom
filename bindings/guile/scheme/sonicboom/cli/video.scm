@@ -49,7 +49,11 @@ Options:
   --cfg X           classifier-free guidance scale (default 5.0)
   --seed N          noise seed (default 0)
   --quant Q         DiT weight format: q8_0 (default) or q4_k
-  --lora PATH       merge a safetensors LoRA into the DiT weights before quant
+  --lora PATH       LoRA for Wan2.2: A14B runtime low-rank (a directory with
+                    high/low .safetensors is auto-paired; a single file is
+                    used for both experts); TI2V-5B offline F32 merge
+  --lora-high PATH  A14B high-noise LoRA .safetensors (with --lora-low)
+  --lora-low PATH   A14B low-noise LoRA .safetensors (with --lora-high)
   --lora-scale F    LoRA multiplier (default 1.0)
   --step-cache T    cross-step residual cache: off (default), balanced or fast
   --fast            shorthand for --step-cache fast
@@ -62,7 +66,7 @@ Options:
 (define %spec
   '(("model" #t) ("prompt" #t) ("negative" #t) ("image" #t) ("size" #t)
     ("frames" #t) ("steps" #t) ("cfg" #t) ("seed" #t) ("quant" #t)
-    ("lora" #t) ("lora-scale" #t)
+    ("lora" #t) ("lora-high" #t) ("lora-low" #t) ("lora-scale" #t)
     ("step-cache" #t) ("fast" #f) ("out" #t)))
 
 (define (parse-size text)
@@ -135,6 +139,8 @@ PyTorch: none"
              (seed (opt-integer opts "seed" 0))
              (quant (opt-string opts "quant" "q8_0"))
              (lora (opt-string opts "lora" #f))
+             (lora-high (opt-string opts "lora-high" #f))
+             (lora-low (opt-string opts "lora-low" #f))
              (lora-scale (opt-number opts "lora-scale" 1.0))
              (step-cache (opt-string opts "step-cache" "off"))
              (fast? (and (opt-value opts "fast") #t))
@@ -149,7 +155,13 @@ PyTorch: none"
           (die "--quant must be q8_0 or q4_k"))
         (unless (and (real? lora-scale) (finite? lora-scale))
           (die "--lora-scale must be a finite number"))
-        (when (and (not lora) (opt-value opts "lora-scale"))
+        (when (or lora-high lora-low)
+          (unless (and lora-high lora-low)
+            (die "--lora-high and --lora-low must be given together"))
+          (when lora
+            (die "--lora conflicts with --lora-high/--lora-low")))
+        (when (and (not (or lora lora-high lora-low))
+                   (opt-value opts "lora-scale"))
           (die "--lora-scale requires --lora"))
         (unless (member step-cache '("off" "balanced" "fast"))
           (die "--step-cache must be off, balanced or fast"))
@@ -164,6 +176,8 @@ PyTorch: none"
               (setenv "SONICBOOM_WAN_QUANT" quant)
               (setenv "SONICBOOM_WAN_STEP_CACHE" step-cache)
               (let ((model (load-video-model model-path #:lora lora
+                                             #:lora-high lora-high
+                                             #:lora-low lora-low
                                              #:lora-scale lora-scale)))
                 (dynamic-wind
                   (lambda () #t)
