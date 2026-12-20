@@ -96,6 +96,7 @@
   (test-assert "the help text lists the generation options"
     (and (string-contains text "--model")
          (string-contains text "--prompt")
+         (string-contains text "--prompts-file")
          (string-contains text "--quant")
          (string-contains text "--cache")
          (string-contains text "--no-cfg-batch")
@@ -141,6 +142,67 @@
                      "--out" "/tmp/x.png"))
               'returned)
             (lambda args args))))
+
+(test-equal "--prompts-file reads one trimmed prompt per non-empty line"
+  '("first prompt" "second prompt")
+  (let ((pf (string-append tmp "/prompts.txt")))
+    (call-with-output-file pf
+      (lambda (port)
+        (display "\n  first prompt  \n\nsecond prompt\n\n" port)))
+    (read-prompts-file pf)))
+
+(test-equal "batch output paths insert the 1-based index before the extension"
+  '("dir/out-0001.png" "dir/out-0002.png")
+  (list (batch-output-path "dir/out.png" 1)
+        (batch-output-path "dir/out.png" 2)))
+
+(test-assert "--prompts-file cannot be combined with --prompt"
+  (let ((pf (string-append tmp "/one-prompt.txt")))
+    (call-with-output-file pf
+      (lambda (port) (display "hello\n" port)))
+    (equal? '(quit 1)
+            (catch 'quit
+              (lambda ()
+                (run (list "--model" "/nonexistent" "--prompt" "x"
+                           "--prompts-file" pf "--out" "/tmp/x.png"))
+                'returned)
+              (lambda args args)))))
+
+(test-assert "a missing --prompts-file is refused"
+  (equal? '(quit 1)
+          (catch 'quit
+            (lambda ()
+              (run '("--model" "/nonexistent"
+                     "--prompts-file" "/nonexistent-prompts.txt"
+                     "--out" "/tmp/x.png"))
+              'returned)
+            (lambda args args))))
+
+(test-assert "an empty --prompts-file is refused"
+  (let ((pf (string-append tmp "/empty-prompts.txt")))
+    (call-with-output-file pf
+      (lambda (port) (display "\n \n" port)))
+    (equal? '(quit 1)
+            (catch 'quit
+              (lambda ()
+                (run (list "--model" "/nonexistent"
+                           "--prompts-file" pf
+                           "--out" "/tmp/x.png"))
+                'returned)
+              (lambda args args)))))
+
+(test-assert "--prompts-file requires a .png or .ppm --out"
+  (let ((pf (string-append tmp "/one-prompt.txt")))
+    (call-with-output-file pf
+      (lambda (port) (display "hello\n" port)))
+    (equal? '(quit 1)
+            (catch 'quit
+              (lambda ()
+                (run (list "--model" "/nonexistent"
+                           "--prompts-file" pf
+                           "--out" "/tmp/x.jpg"))
+                'returned)
+              (lambda args args)))))
 
 (rm-rf tmp)
 

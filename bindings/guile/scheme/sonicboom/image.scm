@@ -44,7 +44,9 @@
   "Load an image-generation model directory.
 
 The directory is the model root, holding text_encoder/, transformer/, vae/
-and tokenizer/.
+and tokenizer/. The returned handle is a resident session: reuse it across
+generate-images calls for consecutive T2I/I2I requests instead of reloading
+the model.
 Args:
   dir: the model directory.
 Returns: an opaque image-model handle.

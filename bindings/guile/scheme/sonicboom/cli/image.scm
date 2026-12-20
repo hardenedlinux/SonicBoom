@@ -12,6 +12,7 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
   #:use-module (ice-9 format)
+  #:use-module (ice-9 rdelim)
   #:use-module (rnrs bytevectors)
   #:use-module (ice-9 binary-ports)
   #:use-module (sonicboom cli common)
@@ -35,6 +36,10 @@ directory is recognized from its metadata, not its name.
 Options:
   --model DIR       image model directory (required)
   --prompt TEXT     text prompt (default: empty)
+  --prompts-file P  batch mode: read one prompt per non-empty line and
+                    generate one image per prompt on the same resident model;
+                    --out must end in .png or .ppm and gets -NNNN inserted
+                    before the extension; prompt i uses seed + i
   --negative TEXT   negative prompt for classifier-free guidance (default: empty)
   --size WxH        image size, multiples of 16 (default 512x512)
   --steps N         denoising steps (default 20)
@@ -55,7 +60,8 @@ Options:
   (newline))
 
 (define %spec
-  '(("model" #t) ("prompt" #t) ("negative" #t) ("size" #t) ("steps" #t)
+  '(("model" #t) ("prompt" #t) ("prompts-file" #t) ("negative" #t)
+    ("size" #t) ("steps" #t)
     ("cfg" #t) ("seed" #t) ("quant" #t) ("cache" #t) ("no-cfg-batch" #f)
     ("image" #t) ("strength" #t) ("mask" #t) ("out" #t)))
 
@@ -92,6 +98,85 @@ PyTorch: none"
    ((ends-with? out ".png") (write-png out rgb width height))
    (else (die "--out must end in .png or .ppm: ~a" out))))
 
+(define (read-prompts-file path)
+  "Read prompts from PATH, one prompt per non-empty line.
+
+Args:
+  path: the prompts file, UTF-8 text.
+Returns: a list of prompt strings.
+PyTorch: none"
+  (call-with-input-file path
+    (lambda (port)
+      (let loop ((prompts '()))
+        (let ((line (read-line port)))
+          (if (eof-object? line)
+              (reverse prompts)
+              (let ((trimmed (string-trim-both line)))
+                (loop (if (string-null? trimmed)
+                          prompts
+                          (cons trimmed prompts))))))))))
+
+(define (batch-output-path out index)
+  "Derive the output path of batch image INDEX from OUT.
+
+OUT ends in .png or .ppm and gets -NNNN inserted before the extension.
+Args:
+  out: the base output path.
+  index: the 1-based image index.
+Returns: the per-image output path.
+PyTorch: none"
+  (let ((ext (cond ((ends-with? out ".png") ".png")
+                   ((ends-with? out ".ppm") ".ppm")
+                   (else #f))))
+    (unless ext
+      (die "--prompts-file requires --out ending in .png or .ppm: ~a" out))
+    (format #f "~a-~4,'0d~a"
+            (substring out 0 (- (string-length out) (string-length ext)))
+            index ext)))
+
+(define (run-prompts model prompts image mask strength negative
+                     width height steps cfg seed batch?)
+  "Generate one image per prompt on MODEL, reusing the resident session.
+
+Args:
+  model: a loaded image-model handle.
+  prompts: list of prompt strings.
+  image, mask, strength, negative, width, height, steps, cfg, seed: request
+    settings shared by every prompt; prompt i uses seed + i.
+  batch?: #t prints the batch-indexed progress prefix.
+Returns: list of generated (width height rgb-bytevector) images.
+PyTorch: none"
+  (let ((total (length prompts)))
+    (let loop ((rest prompts) (idx 1) (acc '()))
+      (if (null? rest)
+          (reverse acc)
+          (let* ((progress
+                  (if batch?
+                      (lambda (image step total-steps)
+                        (format (current-error-port)
+                                "image ~a/~a: step ~a/~a~%"
+                                idx total step total-steps)
+                        #t)
+                      (lambda (image step total-steps)
+                        (format (current-error-port)
+                                "image: step ~a/~a~%"
+                                step total-steps)
+                        #t)))
+                 (one (generate-images
+                       model
+                       #:prompt (car rest)
+                       #:negative negative
+                       #:width width #:height height
+                       #:steps steps
+                       #:guidance cfg
+                       #:seed (+ seed (- idx 1))
+                       #:batch 1
+                       #:image image
+                       #:mask mask
+                       #:strength strength
+                       #:progress progress)))
+            (loop (cdr rest) (+ idx 1) (cons (car one) acc)))))))
+
 (define (run argv)
   "Run the image subcommand with ARGV.
 
@@ -107,6 +192,7 @@ PyTorch: none"
         (die "unexpected argument: ~a" (car pos)))
       (let* ((model-path (require-option opts "model" "image model directory"))
              (prompt (opt-string opts "prompt" ""))
+             (prompts-file (opt-value opts "prompts-file"))
              (negative (opt-string opts "negative" ""))
              (size (opt-string opts "size" "512x512"))
              (steps (opt-integer opts "steps" 20))
@@ -130,49 +216,58 @@ PyTorch: none"
           (die "--mask requires --image"))
         (when (and strength-opt (not image-path))
           (die "--strength requires --image"))
-        (let ((strength (if strength-opt
-                            (or (string->number strength-opt) #f)
-                            0.75)))
-          (unless (and (real? strength) (finite? strength)
-                       (> strength 0) (<= strength 1))
-            (die "--strength must be in (0, 1], got: ~a"
-                 (or strength-opt strength)))
-          (let ((image (and image-path (read-image-file image-path)))
-                (mask (and mask-path (read-image-file mask-path))))
-            (call-with-values (lambda () (parse-size size))
-              (lambda (width height)
-            ;; The format, cache and CFG-batch policy are read by the library
-            ;; from the environment when the model loads and when it runs.
-            (setenv "SONICBOOM_MOSS_QUANT" quant)
-            (setenv "SONICBOOM_MOSS_STEP_CACHE" cache)
-            (setenv "SONICBOOM_MOSS_CFG_BATCH"
-                    (if (opt-value opts "no-cfg-batch") "0" "1"))
-            (unless (eq? 'image (detect-model-kind model-path))
-              (die "~a is not an image model" model-path))
-            (let* ((model (load-image-model model-path))
-                   (images (dynamic-wind
-                             (lambda () #t)
-                             (lambda ()
-                               (generate-images
-                                model
-                                #:prompt prompt
-                                #:negative negative
-                                #:width width #:height height
-                                #:steps steps
-                                #:guidance cfg
-                                #:seed seed
-                                #:batch 1
-                                #:image image
-                                #:mask mask
-                                #:strength strength
-                                #:progress (lambda (image step total)
-                                            (format (current-error-port)
-                                                    "image: step ~a/~a~%"
-                                                    step total)
-                                            #t)))
-                             (lambda () (free-image-model! model)))))
-              (unless (= (length images) 1)
-                (die "expected one image, got ~a" (length images)))
-              (let ((img (car images)))
-                (write-image out (caddr img) (car img) (cadr img))
-                (format #t "wrote ~a (~ax~a)~%" out (car img) (cadr img))))))))))))
+        (when (and prompts-file (not (string-null? prompt)))
+          (die "--prompts-file cannot be combined with --prompt"))
+        (when (and prompts-file (not (file-exists? prompts-file)))
+          (die "--prompts-file not found: ~a" prompts-file))
+        (let* ((batch? (and prompts-file #t))
+               (prompts (if batch?
+                            (read-prompts-file prompts-file)
+                            (list prompt))))
+          (when (and batch? (null? prompts))
+            (die "--prompts-file contains no prompts: ~a" prompts-file))
+          (let* ((out-paths
+                  (if batch?
+                      (begin
+                        ;; Validate the output extension before any model work.
+                        (batch-output-path out 1)
+                        (map (lambda (i) (batch-output-path out (+ i 1)))
+                             (iota (length prompts))))
+                      (list out)))
+                 (strength (if strength-opt
+                               (or (string->number strength-opt) #f)
+                               0.75)))
+            (unless (and (real? strength) (finite? strength)
+                         (> strength 0) (<= strength 1))
+              (die "--strength must be in (0, 1], got: ~a"
+                   (or strength-opt strength)))
+            (let ((image (and image-path (read-image-file image-path)))
+                  (mask (and mask-path (read-image-file mask-path))))
+              (call-with-values (lambda () (parse-size size))
+                (lambda (width height)
+              ;; The format, cache and CFG-batch policy are read by the library
+              ;; from the environment when the model loads and when it runs.
+              (setenv "SONICBOOM_MOSS_QUANT" quant)
+              (setenv "SONICBOOM_MOSS_STEP_CACHE" cache)
+              (setenv "SONICBOOM_MOSS_CFG_BATCH"
+                      (if (opt-value opts "no-cfg-batch") "0" "1"))
+              (unless (eq? 'image (detect-model-kind model-path))
+                (die "~a is not an image model" model-path))
+              (let* ((model (load-image-model model-path))
+                     (images (dynamic-wind
+                               (lambda () #t)
+                               (lambda ()
+                                 (run-prompts model prompts image mask
+                                              strength negative
+                                              width height steps cfg seed
+                                              batch?))
+                               (lambda () (free-image-model! model)))))
+                (unless batch?
+                  (unless (= (length images) 1)
+                    (die "expected one image, got ~a" (length images))))
+                (for-each
+                 (lambda (img path)
+                   (write-image path (caddr img) (car img) (cadr img))
+                   (format #t "wrote ~a (~ax~a)~%" path
+                           (car img) (cadr img)))
+                 images out-paths)))))))))))

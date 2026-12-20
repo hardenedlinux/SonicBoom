@@ -1326,6 +1326,12 @@ boom_status boom_llm_residual_capture(const boom_llm_model *model,
  * (text_encoder/, transformer/, vae/, tokenizer/); a directory the pipeline
  * rejects is BOOM_ERR_UNSUPPORTED.
  *
+ * The model handle is also the resident generation session: it owns the loaded
+ * text encoder, the quantized DiT host mirror and the VAE, so consecutive
+ * boom_image_generate calls (T2I or I2I) on the same handle reuse the loaded
+ * pipeline instead of rereading weights from disk or rebuilding its device
+ * state.
+ *
  * Determinism: image i starts from the same seeded noise sb-moss's `sample
  * --seed` draws (seed + i), and images in a batch are denoised one at a time,
  * so image i of a batch is bit-identical to generating it alone.
