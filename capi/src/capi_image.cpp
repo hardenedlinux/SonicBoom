@@ -32,10 +32,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <expected>
 #include <filesystem>
 #include <fstream>
@@ -70,6 +72,16 @@ struct boom_image_model {
   std::filesystem::path root;
   std::unique_ptr<moss::MossPipeline> pipeline;
   sonicboom::vocab::Vocab vocab;
+  // Resident-session text-embedding cache: repeated prompts and the fixed
+  // unconditional prompt skip re-running the 16 GiB text encoder. Bounded to
+  // a few recently used entries (each embedding is a few hundred KiB).
+  struct TextCacheEntry {
+    std::vector<float> values;
+    int64_t tokens = 0;
+  };
+  std::mutex text_cache_mu;
+  std::unordered_map<std::string, TextCacheEntry> text_cache;
+  std::deque<std::string> text_cache_order;
   // Handle lifetime guard, the image counterpart of boom_llm_model's. A
   // generation takes a reference; free removes the handle from the live set
   // and waits for the references before destroying the pipeline.
@@ -296,6 +308,7 @@ boom_status boom_image_model_load(const char *dir, boom_image_model **out,
         if (out == nullptr || dir == nullptr || dir[0] == '\0')
           return BOOM_ERR_INTERNAL;
         *out = nullptr;
+        const auto load_t0 = std::chrono::steady_clock::now();
         const std::filesystem::path root(dir);
         auto model = std::make_unique<boom_image_model>();
         model->root = root;
@@ -316,6 +329,10 @@ boom_status boom_image_model_load(const char *dir, boom_image_model **out,
         }
         model->pipeline = std::move(*pipeline);
         model->vocab = std::move(*vocab);
+        const double load_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - load_t0)
+                                   .count();
+        std::printf("[moss.profile] load_ms=%.3f\n", load_ms);
         boom_image_model *h = model.release();
         {
           std::lock_guard<std::mutex> lk(g_image_models_mu);
@@ -524,6 +541,7 @@ boom_status boom_image_generate(boom_image_model *model, const boom_image_reques
         // A generation may lazily load resident weight tiles; they belong to
         // this image model, so its free returns them.
         sonicboom::model::DeviceOwnerScope owner_scope(model->owner.owner);
+        const auto total_t0 = std::chrono::steady_clock::now();
 
         const char *prompt = field<const char *>(req, offsetof(boom_image_request, prompt), nullptr);
         const char *negative =
@@ -621,35 +639,71 @@ boom_status boom_image_generate(boom_image_model *model, const boom_image_reques
         }
 
         // Conditioning: the pipeline's chat rendering, then one encoder pass
-        // per prompt (the reference does the same, with no padding).
-        auto encode = [&](const std::string &text,
-                          std::vector<float> &dst, int64_t &len) -> boom_status {
+        // per prompt (the reference does the same, with no padding). The
+        // resident session caches the last few embeddings by rendered prompt,
+        // so the fixed negative prompt and repeated prompts skip the encoder.
+        double text_cond_ms = 0.0, text_uncond_ms = 0.0;
+        bool text_cond_hit = false, text_uncond_hit = false;
+        auto encode = [&](const std::string &text, std::vector<float> &dst,
+                          int64_t &len, double &ms,
+                          bool &hit) -> boom_status {
           const std::string rendered = moss::moss_chat_prompt(text);
+          {
+            std::lock_guard<std::mutex> lk(model->text_cache_mu);
+            auto it = model->text_cache.find(rendered);
+            if (it != model->text_cache.end()) {
+              dst = it->second.values;
+              len = it->second.tokens;
+              hit = true;
+              return BOOM_OK;
+            }
+          }
+          hit = false;
+          const auto t0 = std::chrono::steady_clock::now();
           const auto ids =
               sonicboom::vocab::tokenize(model->vocab, rendered, true, false);
           auto hidden = model->pipeline->encode(ids);
+          ms = std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
           if (!hidden) {
             set_error(err_out, BOOM_ERRKIND_RUNTIME, hidden.error().c_str());
             return BOOM_ERR_RUNTIME;
           }
           dst = std::move(hidden->values);
           len = hidden->tokens;
+          std::lock_guard<std::mutex> lk(model->text_cache_mu);
+          if (model->text_cache.find(rendered) == model->text_cache.end()) {
+            constexpr size_t kMaxTextCache = 8;
+            while (model->text_cache.size() >= kMaxTextCache &&
+                   !model->text_cache_order.empty()) {
+              model->text_cache.erase(model->text_cache_order.front());
+              model->text_cache_order.pop_front();
+            }
+            model->text_cache.emplace(rendered,
+                                      boom_image_model::TextCacheEntry{dst, len});
+            model->text_cache_order.push_back(rendered);
+          }
           return BOOM_OK;
         };
         moss::MossConditioning cond;
-        if (const boom_status st = encode(prompt, cond.text, cond.text_len);
+        if (const boom_status st =
+                encode(prompt, cond.text, cond.text_len, text_cond_ms,
+                       text_cond_hit);
             st != BOOM_OK)
           return st;
         const bool do_cfg = guidance != 1.0f;
         if (do_cfg) {
-          const boom_status st = encode(negative ? negative : "", cond.negative,
-                                      cond.negative_len);
+          const boom_status st =
+              encode(negative ? negative : "", cond.negative,
+                     cond.negative_len, text_uncond_ms, text_uncond_hit);
           if (st != BOOM_OK) return st;
         }
 
         moss::MossPipelineConfig cfg;
         cfg.steps = steps;
         cfg.guidance_scale = guidance;
+        double vae_encode_ms = 0.0, vae_decode_ms = 0.0;
         const auto &dit_cfg = model->pipeline->transformer()->config();
         const int64_t grid_h = height / 16, grid_w = width / 16;
         if (init_image != nullptr) {
@@ -659,7 +713,11 @@ boom_status boom_image_generate(boom_image_model *model, const boom_image_reques
           source.width = width;
           source.values = resize_rgb_to_chw(init_image, init_w, init_h, width,
                                             height);
+          const auto vae_enc_t0 = std::chrono::steady_clock::now();
           auto x0 = model->pipeline->encode_image(source);
+          vae_encode_ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - vae_enc_t0)
+                              .count();
           if (!x0) {
             set_error(err_out, BOOM_ERRKIND_RUNTIME, x0.error().c_str());
             return BOOM_ERR_RUNTIME;
@@ -692,24 +750,25 @@ boom_status boom_image_generate(boom_image_model *model, const boom_image_reques
 
         // The C callback returns non-zero to cancel; the pipeline's boolean
         // progress callback returning false stops with "cancelled".
-        moss::MossProgress progress;
+        int64_t executed_steps = 0;
         bool was_cancelled = false;
-        if (cb != nullptr) {
-          progress = [&](int64_t image_index, int64_t step,
-                         int64_t total) -> bool {
-            if (cb(user, static_cast<uint32_t>(image_index),
-                   static_cast<uint32_t>(step),
-                   static_cast<uint32_t>(total)) != 0) {
-              was_cancelled = true;
-              return false;
-            }
-            return true;
-          };
-        }
+        moss::MossProgress progress = [&](int64_t image_index, int64_t step,
+                                          int64_t total) -> bool {
+          (void)total;
+          ++executed_steps;
+          if (cb != nullptr &&
+              cb(user, static_cast<uint32_t>(image_index),
+                 static_cast<uint32_t>(step), static_cast<uint32_t>(total)) !=
+                  0) {
+            was_cancelled = true;
+            return false;
+          }
+          return true;
+        };
 
-        auto sampled =
-            model->pipeline->sample_batch(latents, conds, cfg, nullptr, nullptr,
-                                          progress);
+        moss::MossSampleStats sample_stats;
+        auto sampled = model->pipeline->sample_batch(
+            latents, conds, cfg, nullptr, &sample_stats, progress);
         if (!sampled) {
           if (was_cancelled || sampled.error() == "cancelled")
             return cancelled(err_out);
@@ -719,6 +778,7 @@ boom_status boom_image_generate(boom_image_model *model, const boom_image_reques
 
         std::vector<moss::MossImage> images;
         images.reserve(sampled->size());
+        const auto decode_t0 = std::chrono::steady_clock::now();
         for (const auto &latent : *sampled) {
           auto refined = model->pipeline->refine(latent);
           if (!refined) {
@@ -739,6 +799,9 @@ boom_status boom_image_generate(boom_image_model *model, const boom_image_reques
           }
           images.push_back(std::move(*image));
         }
+        vae_decode_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - decode_t0)
+                            .count();
 
         // [-1, 1] CHW floats -> uint8 RGB HWC: clamp, scale, round.
         for (size_t i = 0; i < images.size(); ++i) {
@@ -759,6 +822,22 @@ boom_status boom_image_generate(boom_image_model *model, const boom_image_reques
           }
         }
         *bytes_out = needed;
+        const double dit_sample_ms = sample_stats.seconds * 1000.0;
+        const double ms_per_step =
+            executed_steps > 0 ? dit_sample_ms / double(executed_steps) : 0.0;
+        const double total_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - total_t0)
+                                    .count();
+        std::printf(
+            "[moss.profile] text_encode_cond_ms=%.3f text_encode_uncond_ms=%.3f "
+            "text_cache_cond=%s text_cache_uncond=%s dit_sample_ms=%.3f "
+            "steps=%lld ms_per_step=%.3f forwards=%lld vae_encode_ms=%.3f "
+            "vae_decode_ms=%.3f total_ms=%.3f\n",
+            text_cond_ms, text_uncond_ms, text_cond_hit ? "hit" : "miss",
+            do_cfg ? (text_uncond_hit ? "hit" : "miss") : "none",
+            dit_sample_ms, static_cast<long long>(executed_steps), ms_per_step,
+            static_cast<long long>(sample_stats.forwards), vae_encode_ms,
+            vae_decode_ms, total_ms);
         return BOOM_OK;
       },
       err_out);
