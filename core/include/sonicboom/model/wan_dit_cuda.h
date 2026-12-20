@@ -88,6 +88,23 @@ WanResidencyPlan plan_wan_residency(int64_t free_vram_mb,
                                     int64_t block_bytes, int64_t reserve_mb,
                                     int64_t num_layers);
 
+// Host-resident block cache policy for the A14B streaming path. Pure
+// function: `env_mode` is the SONICBOOM_WAN_HOST_CACHE value ("auto" | "on" |
+// "off"; null/empty/invalid -> "auto"), `steps` is the total denoising steps
+// of the run (0/negative when unknown), `total_bytes` is the size of all
+// streamable blocks, and `mem_available_bytes` / `rss_bytes` are samples from
+// the host/process (0 when unknown). `auto` enables the pageable cache only
+// for long runs (steps >= 10) when MemAvailable >= total + 2 GiB and the
+// estimated RSS (rss + total) stays below 18 GiB.
+struct WanHostCachePolicy {
+  bool enabled = false;
+  const char* reason = "auto_few_steps";  // static string describing decision
+};
+WanHostCachePolicy plan_wan_host_cache(const char* env_mode, int64_t steps,
+                                       uint64_t total_bytes,
+                                       uint64_t mem_available_bytes,
+                                       uint64_t rss_bytes);
+
 class CudaWanDiffusionTransformer {
  public:
   static std::expected<std::unique_ptr<CudaWanDiffusionTransformer>, std::string>

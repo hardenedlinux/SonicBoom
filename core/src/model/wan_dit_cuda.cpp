@@ -415,6 +415,34 @@ struct CudaWanDiffusionTransformer::Impl {
   std::unique_ptr<std::byte[]> host_stream_cache;
   size_t host_stream_bytes = 0;
   bool host_cache_active = false;
+  bool host_cache_decided = false;
+  bool host_cache_unknown_logged = false;
+  // File offsets of every streaming block tensor within the single GGUF file;
+  // used by the background prefetcher to pread straight into pinned staging
+  // without faulting the read-only mapping or a pageable cache.
+  bool stream_file_index_ok = false;
+  std::vector<uint64_t> stream_file_offsets;
+  int stream_fd = -1;
+  // Background prefetch worker: one dedicated thread reads block i+1 into the
+  // double-buffered pinned staging slot and enqueues its async H2D on
+  // stream_copy while the main thread runs block i on the default stream.
+  bool async_prefetch = true;
+  std::thread stream_worker;
+  std::mutex stream_mu;
+  std::condition_variable stream_cv;
+  bool stream_worker_started = false;
+  bool stream_worker_stop = false;
+  bool stream_round_active = false;
+  bool stream_round_abort = false;
+  uint64_t stream_round_id = 0;
+  int64_t stream_round_begin = 0;
+  int64_t stream_round_end = 0;
+  int64_t stream_prefetch_issued = 0;
+  int64_t stream_main_done = 0;
+  bool stream_worker_failed = false;
+  std::string stream_worker_error;
+  bool slot_h2d_pending[2] = {false, false};
+  void* stream_ev_round = nullptr;
 
   struct QMat {
     std::vector<std::byte> bytes;  // permanent quantized storage (pageable)
@@ -2902,6 +2930,10 @@ struct CudaWanDiffusionTransformer::Impl {
     stream_blocks.clear();
     stream_blocks.resize(size_t(cfg.num_layers));
     stream_block_bytes = 0;
+    stream_file_index_ok = gguf_reader->is_mapped() &&
+                           !gguf_reader->is_split() &&
+                           gguf_reader->storage().data() != nullptr;
+    stream_file_offsets.assign(size_t(cfg.num_layers) * size_t(kStreamW), 0);
     for (int64_t l = 0; l < cfg.num_layers; ++l) {
       const std::string p = "blocks." + std::to_string(l) + ".";
       StreamBlock& blk = stream_blocks[size_t(l)];
@@ -2921,6 +2953,16 @@ struct CudaWanDiffusionTransformer::Impl {
           return std::unexpected("wan gguf: unreadable tensor " + name);
         if (!ti->byte_size || *ti->byte_size != data->size())
           return std::unexpected("wan gguf: " + name + " byte size mismatch");
+        if (stream_file_index_ok) {
+          if (ti->shard != 0) {
+            stream_file_index_ok = false;
+          } else {
+            const auto* base = gguf_reader->storage().data();
+            const auto* p0 = reinterpret_cast<const std::byte*>(data->data());
+            stream_file_offsets[size_t(l) * size_t(kStreamW) + size_t(j)] =
+                uint64_t(p0 - base);
+          }
+        }
         auto qt = quant::quantized_tensor_from_gguf(ti->type, ti->dims,
                                                     *data);
         if (!qt)
@@ -2970,31 +3012,75 @@ struct CudaWanDiffusionTransformer::Impl {
     return -1;
   }
 
-  void build_host_stream_cache(const std::filesystem::path& gguf_path) {
+  // Decide and build the pageable host cache lazily at the first streaming
+  // forward, when the total denoising step count is known.
+  void maybe_build_host_stream_cache(int64_t steps) {
+    if (host_cache_decided) return;
+    host_cache_decided = true;
     const int64_t layers = cfg.num_layers;
     if (resid_n >= layers) {
-      std::fprintf(stderr, "[wan.stream] host_cache=off reason=all_resident\n");
+      std::fprintf(stderr,
+                   "[wan.stream] host_cache=off reason=all_resident steps=%lld\n",
+                   (long long)steps);
       return;
     }
     const uint64_t total = uint64_t(stream_block_bytes) * uint64_t(layers);
     const int64_t rss_kb = proc_self_rss_kb();
     const int64_t avail_kb = proc_meminfo_available_kb();
-    constexpr uint64_t kRssCap = 20ull * 1024 * 1024 * 1024;
-    constexpr uint64_t kRssMargin = 256ull * 1024 * 1024;
-    constexpr uint64_t kAvailMargin = 1024ull * 1024 * 1024;
+    const uint64_t rss = rss_kb > 0 ? uint64_t(rss_kb) * 1024 : 0;
+    const uint64_t avail = avail_kb > 0 ? uint64_t(avail_kb) * 1024 : 0;
+    const char* env = std::getenv("SONICBOOM_WAN_HOST_CACHE");
+    const bool forced =
+        env != nullptr && (std::strcmp(env, "on") == 0 ||
+                           std::strcmp(env, "off") == 0);
+    const WanHostCachePolicy pol =
+        plan_wan_host_cache(env, steps, total, avail, rss);
+    if (!pol.enabled) {
+      if (steps <= 0 && !forced) {
+        // Step count not known yet: keep the decision open for the first
+        // forward that carries an actual step_total.
+        host_cache_decided = false;
+        if (!host_cache_unknown_logged) {
+          host_cache_unknown_logged = true;
+          std::fprintf(stderr,
+                       "[wan.stream] host_cache=off reason=%s steps=unknown "
+                       "total_mb=%.0f vmrss_mb=%.0f memavail_mb=%.0f "
+                       "mode=auto\n",
+                       pol.reason, double(total) / (1024.0 * 1024.0),
+                       double(rss) / (1024.0 * 1024.0),
+                       double(avail) / (1024.0 * 1024.0));
+        }
+        return;
+      }
+      std::fprintf(stderr,
+                   "[wan.stream] host_cache=off reason=%s steps=%lld "
+                   "total_mb=%.0f vmrss_mb=%.0f memavail_mb=%.0f mode=%s\n",
+                   pol.reason, (long long)steps,
+                   double(total) / (1024.0 * 1024.0),
+                   double(rss) / (1024.0 * 1024.0),
+                   double(avail) / (1024.0 * 1024.0),
+                   env != nullptr && *env != '\0' ? env : "auto");
+      return;
+    }
+    build_host_stream_cache(std::filesystem::path(gguf_path_str), pol.reason);
+  }
+
+  void build_host_stream_cache(const std::filesystem::path& gguf_path,
+                               const char* policy_reason) {
+    const int64_t layers = cfg.num_layers;
+    const uint64_t total = uint64_t(stream_block_bytes) * uint64_t(layers);
+    const int64_t rss_kb = proc_self_rss_kb();
+    const int64_t avail_kb = proc_meminfo_available_kb();
     const uint64_t rss = rss_kb > 0 ? uint64_t(rss_kb) * 1024 : 0;
     const uint64_t avail = avail_kb > 0 ? uint64_t(avail_kb) * 1024 : 0;
     const auto off_log = [&](const char* why) {
       std::fprintf(stderr,
-                   "[wan.stream] host_cache=off reason=%s total_mb=%.0f "
+                   "[wan.stream] host_cache=off reason=%s policy=%s total_mb=%.0f "
                    "vmrss_mb=%.0f memavail_mb=%.0f\n",
-                   why, double(total) / (1024.0 * 1024.0),
+                   why, policy_reason, double(total) / (1024.0 * 1024.0),
                    double(rss) / (1024.0 * 1024.0),
                    double(avail) / (1024.0 * 1024.0));
     };
-    if (rss_kb <= 0 || avail_kb <= 0) return off_log("proc_unavailable");
-    if (rss + total + kRssMargin > kRssCap) return off_log("rss_cap");
-    if (avail < total + kAvailMargin) return off_log("mem_available");
 
     // Gather (file offset, destination offset, bytes) for every streaming
     // tensor. Offsets are taken from the mmap span; no page is touched.
@@ -3073,9 +3159,9 @@ struct CudaWanDiffusionTransformer::Impl {
     host_cache_active = true;
     const int64_t rss_after_kb = proc_self_rss_kb();
     std::fprintf(stderr,
-                 "[wan.stream] host_cache=on total_mb=%.0f rss_mb=%.0f "
-                 "read_ms=%.1f chunks=%zu\n",
-                 double(total) / (1024.0 * 1024.0),
+                 "[wan.stream] host_cache=on policy=%s total_mb=%.0f "
+                 "rss_mb=%.0f read_ms=%.1f chunks=%zu\n",
+                 policy_reason, double(total) / (1024.0 * 1024.0),
                  double(rss_after_kb > 0 ? rss_after_kb * 1024 : 0) /
                      (1024.0 * 1024.0),
                  ms, segs.size());
@@ -3291,11 +3377,21 @@ struct CudaWanDiffusionTransformer::Impl {
                  double(bytes - int64_t(2 * stream_block_bytes) -
                         int64_t(2 * kStreamW * 256)) /
                      (1024.0 * 1024.0));
-    build_host_stream_cache(gguf_path);
+    async_prefetch = !(env_is("SONICBOOM_WAN_PREFETCH", "off") ||
+                       env_is("SONICBOOM_WAN_PREFETCH", "0"));
     return {};
   }
 
   void release_stream_slots() {
+    stop_stream_worker();
+    if (stream_ev_round != nullptr) {
+      cdit::event_destroy(stream_ev_round);
+      stream_ev_round = nullptr;
+    }
+    if (stream_fd >= 0) {
+      ::close(stream_fd);
+      stream_fd = -1;
+    }
     if (stream_copy != nullptr || stream_slots_ready) (void)cdit::device_sync();
     free_stream_lora_factors();
     for (StreamBlock& blk : stream_blocks) {
@@ -3371,12 +3467,30 @@ struct CudaWanDiffusionTransformer::Impl {
           }
         }
       }
+      if (async_prefetch) {
+        stream_ev_round = cdit::event_create();
+        if (stream_ev_round == nullptr) {
+          release_stream_slots();
+          return fail("wan stream round event creation");
+        }
+        if (stream_file_index_ok && stream_fd < 0)
+          stream_fd = ::open(gguf_path_str.c_str(), O_RDONLY | O_CLOEXEC);
+      }
     }
     if (!cdit::device_sync()) {
       release_stream_slots();
       return fail("wan stream slot init sync");
     }
     stream_slots_ready = true;
+    if (resid_n < cfg.num_layers) {
+      const char* src =
+          host_cache_active
+              ? "host_cache"
+              : ((stream_fd >= 0 && stream_file_index_ok) ? "pread" : "mmap");
+      std::fprintf(stderr, "[wan.stream] prefetch=%s source=%s slots=2\n",
+                   async_prefetch ? "thread" : "serial", src);
+      if (async_prefetch) start_stream_worker();
+    }
     return {};
   }
 
@@ -3414,6 +3528,253 @@ struct CudaWanDiffusionTransformer::Impl {
     sl.done_recorded = false;
     return {};
   }
+
+  // Fill `sl.staging` with block `l`'s tensors. Prefers pread straight into the
+  // pinned buffer (no pageable intermediate copy); falls back to the host
+  // cache / mapped copy when no single-file index is available.
+  bool fill_stream_staging(int64_t l, StreamSlot& sl, std::string& err) {
+    const StreamBlock& blk = stream_blocks[size_t(l)];
+    auto* st = static_cast<std::byte*>(sl.staging);
+    if (host_cache_active) {
+      for (int j = 0; j < kStreamW; ++j) {
+        const StreamW& w = blk.w[size_t(j)];
+        std::memcpy(st + w.stage_offset, stream_weight_src(l, w), w.bytes);
+      }
+      return true;
+    }
+    if (stream_fd >= 0 && stream_file_index_ok &&
+        stream_file_offsets.size() >= size_t(l + 1) * size_t(kStreamW)) {
+      for (int j = 0; j < kStreamW; ++j) {
+        const StreamW& w = blk.w[size_t(j)];
+        const uint64_t foff =
+            stream_file_offsets[size_t(l) * size_t(kStreamW) + size_t(j)];
+        size_t done = 0;
+        while (done < w.bytes) {
+          const ssize_t n =
+              ::pread(stream_fd, st + w.stage_offset + done, w.bytes - done,
+                      off_t(foff + uint64_t(done)));
+          if (n < 0) {
+            if (errno == EINTR) continue;
+            err = "wan stream pread failed for layer " +
+                  std::to_string(l) + ": " + std::strerror(errno);
+            return false;
+          }
+          if (n == 0) {
+            err = "wan stream pread EOF at layer " + std::to_string(l);
+            return false;
+          }
+          done += size_t(n);
+        }
+      }
+      return true;
+    }
+    for (int j = 0; j < kStreamW; ++j) {
+      const StreamW& w = blk.w[size_t(j)];
+      if (!host_cache_active && w.tensor.data().size() != w.bytes) {
+        err = "wan stream: tensor byte mismatch";
+        return false;
+      }
+      std::memcpy(st + w.stage_offset, stream_weight_src(l, w), w.bytes);
+      if (!host_cache_active) (void)gguf_reader->release(w.tensor.data());
+    }
+    return true;
+  }
+
+  void stream_worker_loop() {
+    std::unique_lock<std::mutex> lk(stream_mu);
+    for (;;) {
+      stream_cv.wait(
+          lk, [&] { return stream_worker_stop || stream_round_active; });
+      if (stream_worker_stop) return;
+      const uint64_t round = stream_round_id;
+      const int64_t begin = stream_round_begin;
+      const int64_t end = stream_round_end;
+      lk.unlock();
+      bool ok = true;
+      std::string err;
+      for (int64_t l = begin; l < end && ok; ++l) {
+        const int64_t k = l - begin;
+        StreamSlot& sl = stream_slots[size_t(k & 1)];
+        {
+          std::unique_lock<std::mutex> wl(stream_mu);
+          if (k >= 2) {
+            stream_cv.wait(wl, [&] {
+              return stream_worker_stop || stream_round_abort ||
+                     stream_round_id != round || stream_main_done >= k - 1;
+            });
+          }
+          if (stream_worker_stop || stream_round_abort ||
+              stream_round_id != round) {
+            ok = false;
+            break;
+          }
+        }
+        // The previous H2D from this slot must finish reading staging before
+        // the slot is refilled.
+        if (slot_h2d_pending[k & 1]) {
+          if (!cdit::event_sync(sl.ev_loaded)) {
+            err = "wan stream worker loaded event sync";
+            ok = false;
+            break;
+          }
+          slot_h2d_pending[k & 1] = false;
+        }
+        if (!fill_stream_staging(l, sl, err)) {
+          ok = false;
+          break;
+        }
+        {
+          std::lock_guard<std::mutex> chk(stream_mu);
+          if (stream_worker_stop || stream_round_abort ||
+              stream_round_id != round) {
+            ok = false;
+            break;
+          }
+        }
+        // Slot device buffers are safe after the default-stream compute of
+        // the previous occupant (k-2) recorded ev_done; first uses of a round
+        // wait on the round-start fence instead.
+        if (!cdit::stream_wait_event(stream_copy,
+                                     k < 2 ? stream_ev_round : sl.ev_done)) {
+          err = "wan stream worker reuse wait";
+          ok = false;
+          break;
+        }
+        auto* st = static_cast<std::byte*>(sl.staging);
+        for (int j = 0; j < kStreamW; ++j) {
+          const StreamW& w = stream_blocks[size_t(l)].w[size_t(j)];
+          if (!cdit::upload_async(sl.d[size_t(j)], st + w.stage_offset,
+                                  w.bytes, stream_copy)) {
+            err = "wan stream worker H2D";
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) break;
+        if (!cdit::event_record(sl.ev_loaded, stream_copy)) {
+          err = "wan stream worker record loaded";
+          ok = false;
+          break;
+        }
+        slot_h2d_pending[k & 1] = true;
+        {
+          std::lock_guard<std::mutex> pub(stream_mu);
+          if (stream_round_id == round && !stream_round_abort) {
+            stream_prefetch_issued = k + 1;
+            stream_cv.notify_all();
+          }
+        }
+      }
+      lk.lock();
+      if (!ok && !stream_worker_stop && !stream_round_abort &&
+          stream_round_id == round && !err.empty()) {
+        stream_worker_failed = true;
+        stream_worker_error = err;
+      }
+      if (stream_round_id == round) stream_round_active = false;
+      stream_cv.notify_all();
+    }
+  }
+
+  void start_stream_worker() {
+    if (!async_prefetch || stream_worker_started) return;
+    stream_worker_stop = false;
+    stream_round_active = false;
+    stream_round_abort = false;
+    stream_worker_failed = false;
+    stream_worker_error.clear();
+    slot_h2d_pending[0] = slot_h2d_pending[1] = false;
+    try {
+      stream_worker = std::thread([this] { stream_worker_loop(); });
+      stream_worker_started = true;
+    } catch (...) {
+      async_prefetch = false;
+      std::fprintf(stderr,
+                   "[wan.stream] prefetch=off reason=thread_create_failed\n");
+    }
+  }
+
+  void stop_stream_worker() {
+    if (stream_worker_started) {
+      {
+        std::lock_guard<std::mutex> lk(stream_mu);
+        stream_worker_stop = true;
+        stream_round_abort = true;
+        ++stream_round_id;
+        stream_cv.notify_all();
+      }
+      if (stream_worker.joinable()) stream_worker.join();
+      stream_worker_started = false;
+    }
+    stream_worker_stop = false;
+    stream_round_active = false;
+    stream_round_abort = false;
+    stream_prefetch_issued = 0;
+    stream_main_done = 0;
+    slot_h2d_pending[0] = slot_h2d_pending[1] = false;
+  }
+
+  std::expected<void, std::string> stream_begin_round(int64_t begin,
+                                                      int64_t end) {
+    if (stream_ev_round == nullptr || !cdit::event_record(stream_ev_round,
+                                                          nullptr))
+      return fail("wan stream round fence");
+    std::unique_lock<std::mutex> lk(stream_mu);
+    stream_cv.wait(lk, [&] { return !stream_round_active; });
+    if (stream_worker_failed) {
+      const std::string e = stream_worker_error;
+      stream_worker_failed = false;
+      stream_worker_error.clear();
+      return std::unexpected("wan prefetch worker: " + e);
+    }
+    ++stream_round_id;
+    stream_round_begin = begin;
+    stream_round_end = end;
+    stream_prefetch_issued = 0;
+    stream_main_done = 0;
+    stream_round_abort = false;
+    stream_round_active = true;
+    stream_cv.notify_all();
+    return {};
+  }
+
+  std::expected<void, std::string> stream_await_block(int64_t k) {
+    std::unique_lock<std::mutex> lk(stream_mu);
+    stream_cv.wait(lk, [&] {
+      return stream_prefetch_issued > k || stream_worker_failed ||
+             !stream_round_active;
+    });
+    if (stream_prefetch_issued > k) return {};
+    if (stream_worker_failed)
+      return std::unexpected("wan prefetch worker: " + stream_worker_error);
+    return std::unexpected("wan prefetch worker stopped before block");
+  }
+
+  void stream_mark_done(int64_t k) {
+    {
+      std::lock_guard<std::mutex> lk(stream_mu);
+      if (stream_main_done < k + 1) stream_main_done = k + 1;
+    }
+    stream_cv.notify_all();
+  }
+
+  void stream_end_round() {
+    std::unique_lock<std::mutex> lk(stream_mu);
+    stream_round_abort = true;
+    stream_cv.notify_all();
+    stream_cv.wait(lk, [&] { return !stream_round_active; });
+    stream_worker_failed = false;
+    stream_worker_error.clear();
+    stream_round_abort = false;
+  }
+
+  struct StreamRoundGuard {
+    Impl* impl = nullptr;
+    bool armed = false;
+    ~StreamRoundGuard() {
+      if (armed) impl->stream_end_round();
+    }
+  };
 
   // FFN rows are processed in bounded chunks so d_ffn never exceeds the
   // self-attention K/V footprint (2*n*dim) at long video lengths.
@@ -3478,6 +3839,7 @@ struct CudaWanDiffusionTransformer::Impl {
     if (auto r = ensure_resident(); !r) return std::unexpected(r.error());
     if (auto r = ensure_lora_resident(); !r)
       return std::unexpected(r.error());
+    maybe_build_host_stream_cache(step_total);
     if (!ensure_stream_buffers(tokens, text_len, f_lat, h_lat, w_lat))
       return fail("wan stream scratch allocation");
     if (auto r = ensure_stream_slots(); !r)
@@ -3593,9 +3955,19 @@ struct CudaWanDiffusionTransformer::Impl {
       if (!cdit::upload(d_x.p, step_xafter.data(), residual_elements * 4))
         return fail("wan stream step cache residual upload");
     } else {
-    if (resid_n < cfg.num_layers) {
+    const bool streamed_layers = resid_n < cfg.num_layers;
+    const bool worker_round = streamed_layers && async_prefetch &&
+                              stream_worker_started;
+    StreamRoundGuard round_guard;
+    if (streamed_layers && !worker_round) {
       if (auto r = prefetch_block(resid_n); !r)
         return std::unexpected(r.error());
+    }
+    if (worker_round) {
+      if (auto r = stream_begin_round(resid_n, cfg.num_layers); !r)
+        return std::unexpected(r.error());
+      round_guard.impl = this;
+      round_guard.armed = true;
     }
     for (int64_t l = 0; l < cfg.num_layers; ++l) {
       WanLayer& v = layers[size_t(l)];
@@ -3604,8 +3976,12 @@ struct CudaWanDiffusionTransformer::Impl {
                             ? &stream_slots[size_t((l - resid_n) & 1)]
                             : nullptr;
       if (streamed) {
-        if (!slp->loaded_recorded)
+        if (worker_round) {
+          if (auto r = stream_await_block(l - resid_n); !r)
+            return std::unexpected(r.error());
+        } else if (!slp->loaded_recorded) {
           return std::unexpected("wan stream: block not prefetched");
+        }
         if (!cdit::stream_wait_event(nullptr, slp->ev_loaded))
           return fail("wan stream wait loaded");
       }
@@ -3710,12 +4086,20 @@ struct CudaWanDiffusionTransformer::Impl {
       if (streamed) {
         if (!cdit::event_record(slp->ev_done, nullptr))
           return fail("wan stream record done");
-        slp->done_recorded = true;
-        if (l + 1 < cfg.num_layers) {
-          if (auto r = prefetch_block(l + 1); !r)
-            return std::unexpected(r.error());
+        if (worker_round) {
+          stream_mark_done(l - resid_n);
+        } else {
+          slp->done_recorded = true;
+          if (l + 1 < cfg.num_layers) {
+            if (auto r = prefetch_block(l + 1); !r)
+              return std::unexpected(r.error());
+          }
         }
       }
+    }
+    if (round_guard.armed) {
+      stream_end_round();
+      round_guard.armed = false;
     }
     if (slotp != nullptr) {
       step_xafter.resize(residual_elements);
@@ -4022,6 +4406,48 @@ WanResidencyPlan plan_wan_residency(int64_t free_vram_mb,
     p.mode = "hybrid";
   else
     p.mode = "stream";
+  return p;
+}
+
+WanHostCachePolicy plan_wan_host_cache(const char* env_mode, int64_t steps,
+                                       uint64_t total_bytes,
+                                       uint64_t mem_available_bytes,
+                                       uint64_t rss_bytes) {
+  constexpr uint64_t kGiB = 1024ull * 1024 * 1024;
+  WanHostCachePolicy p;
+  const bool force_on = env_mode != nullptr &&
+                        std::strcmp(env_mode, "on") == 0;
+  const bool force_off = env_mode != nullptr &&
+                         std::strcmp(env_mode, "off") == 0;
+  if (force_on) {
+    p.enabled = true;
+    p.reason = "forced_on";
+    return p;
+  }
+  if (force_off) {
+    p.enabled = false;
+    p.reason = "forced_off";
+    return p;
+  }
+  if (steps <= 0) {
+    p.reason = "auto_steps_unknown";
+    return p;
+  }
+  if (steps < 10) {
+    p.reason = "auto_few_steps";
+    return p;
+  }
+  if (mem_available_bytes == 0 ||
+      mem_available_bytes < total_bytes + 2 * kGiB) {
+    p.reason = "auto_mem_available";
+    return p;
+  }
+  if (rss_bytes + total_bytes + (256ull * 1024 * 1024) >= 18 * kGiB) {
+    p.reason = "auto_rss_cap";
+    return p;
+  }
+  p.enabled = true;
+  p.reason = "auto";
   return p;
 }
 

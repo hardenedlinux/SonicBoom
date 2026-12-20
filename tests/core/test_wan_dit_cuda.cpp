@@ -21,8 +21,11 @@
 // forwards are bit-identical, and exercises the weight cache, device release
 // and error handling. Skips (exit 77) without a CUDA device.
 
+#include <sonicboom/gguf/writer.h>
 #include <sonicboom/model/wan_dit.h>
 #include <sonicboom/model/wan_dit_cuda.h>
+
+#include "../../core/src/quant/legacy_quants_q5_0_q8_0.h"
 
 #include <cmath>
 #include <cstdint>
@@ -194,6 +197,66 @@ bool write_checkpoint(const fs::path& dir) {
   return static_cast<bool>(cfg);
 }
 
+// Streamable GGUF twin of the synthetic checkpoint: the 10 body weight
+// matrices per layer are Q8_0 (matching the safetensors CUDA load's
+// quantization), every other tensor is F32. Tensor bytes reproduce the exact
+// LCG stream of write_checkpoint().
+bool write_stream_gguf(const fs::path& gguf_path) {
+  using sonicboom::gguf::TensorSpec;
+  const auto tensors = make_tensors();
+  auto is_stream_weight = [](const std::string& n) {
+    if (n.rfind("blocks.", 0) != 0) return false;
+    const size_t dot = n.find('.', 7);
+    if (dot == std::string::npos) return false;
+    const std::string rest = n.substr(dot + 1);
+    return rest == "self_attn.q.weight" || rest == "self_attn.k.weight" ||
+           rest == "self_attn.v.weight" || rest == "self_attn.o.weight" ||
+           rest == "cross_attn.q.weight" || rest == "cross_attn.k.weight" ||
+           rest == "cross_attn.v.weight" || rest == "cross_attn.o.weight" ||
+           rest == "ffn.0.weight" || rest == "ffn.2.weight";
+  };
+  std::vector<TensorSpec> specs;
+  std::vector<std::vector<std::byte>> payloads;
+  specs.reserve(tensors.size());
+  payloads.reserve(tensors.size());
+  for (const auto& t : tensors) {
+    Lcg rng(fnv1a("wan-dit-test:" + t.name));
+    std::vector<float> vals(static_cast<size_t>(t.elements));
+    for (auto& v : vals) v = rng.v(t.amp, t.center);
+    TensorSpec s;
+    s.name = t.name;
+    s.dims.assign(t.shape.rbegin(), t.shape.rend());
+    if (is_stream_weight(t.name)) {
+      s.type = 8;  // Q8_0
+      const uint64_t rows = t.shape[0], cols = t.shape[1];
+      const uint64_t nb = cols / 32;
+      s.byte_size = rows * nb * 34;
+      std::vector<std::byte> bytes(static_cast<size_t>(s.byte_size));
+      auto* out =
+          reinterpret_cast<sonicboom::quant::ggml_derived::block_q8_0*>(
+              bytes.data());
+      for (uint64_t r = 0; r < rows; ++r)
+        sonicboom::quant::ggml_derived::quantize_q8_0(
+            vals.data() + r * cols, cols, out + r * nb);
+      payloads.push_back(std::move(bytes));
+    } else {
+      s.type = 0;  // F32
+      s.byte_size = t.elements * 4;
+      std::vector<std::byte> bytes(static_cast<size_t>(s.byte_size));
+      std::memcpy(bytes.data(), vals.data(), bytes.size());
+      payloads.push_back(std::move(bytes));
+    }
+    specs.push_back(std::move(s));
+  }
+  std::vector<std::pair<std::string, sonicboom::gguf::Value>> metadata;
+  auto produce = [&](size_t i)
+      -> std::expected<std::vector<std::byte>, std::string> {
+    return payloads[i];
+  };
+  return bool(
+      sonicboom::gguf::write_file(gguf_path, 3, 32, metadata, specs, produce));
+}
+
 double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
   double m = 0.0;
   for (size_t i = 0; i < a.size() && i < b.size(); ++i)
@@ -257,6 +320,32 @@ int main() {
     check(measured.n_resident == 0 &&
               std::strcmp(measured.mode, "stream") == 0,
           "measured 8GB free VRAM plans stream mode");
+  }
+  // Pure host-cache policy: auto/on/off, short-run default off, safety caps.
+  {
+    const uint64_t GiB = 1024ull * 1024 * 1024;
+    const uint64_t total = 9ull * GiB;
+    auto p = wan::plan_wan_host_cache("auto", 4, total, 32 * GiB, 4 * GiB);
+    check(!p.enabled && std::strcmp(p.reason, "auto_few_steps") == 0,
+          "host cache auto off for short run");
+    p = wan::plan_wan_host_cache("auto", 12, total, 32 * GiB, 4 * GiB);
+    check(p.enabled && std::strcmp(p.reason, "auto") == 0,
+          "host cache auto on for long run");
+    p = wan::plan_wan_host_cache("auto", 12, total, 32 * GiB, 10 * GiB);
+    check(!p.enabled && std::strcmp(p.reason, "auto_rss_cap") == 0,
+          "host cache auto rss cap");
+    p = wan::plan_wan_host_cache(nullptr, 12, total, total + GiB, 4 * GiB);
+    check(!p.enabled && std::strcmp(p.reason, "auto_mem_available") == 0,
+          "host cache auto needs 2 GiB MemAvailable margin");
+    p = wan::plan_wan_host_cache(nullptr, 0, total, 32 * GiB, 4 * GiB);
+    check(!p.enabled && std::strcmp(p.reason, "auto_steps_unknown") == 0,
+          "host cache auto off when steps unknown");
+    p = wan::plan_wan_host_cache("on", 4, total, 0, 0);
+    check(p.enabled && std::strcmp(p.reason, "forced_on") == 0,
+          "host cache forced on");
+    p = wan::plan_wan_host_cache("off", 20, total, 64 * GiB, 1 * GiB);
+    check(!p.enabled && std::strcmp(p.reason, "forced_off") == 0,
+          "host cache forced off");
   }
   if (!wan::dit_cuda_available()) {
     std::printf("SKIP: no CUDA device\n");
@@ -477,6 +566,83 @@ int main() {
                          ts_one, text)
              .has_value(),
         "hidden size mismatch rejected");
+
+  // GGUF streaming path: background prefetch worker + pinned staging overlap
+  // must be bit-identical to the serial reference and close to the resident
+  // safetensors forward.
+  {
+    const fs::path gguf_path = dir / "model-stream.gguf";
+    check(write_stream_gguf(gguf_path), "synthetic streaming GGUF written");
+    ::setenv("SONICBOOM_WAN_VRAM_BUDGET_MB", "1", 1);
+    ::setenv("SONICBOOM_WAN_HOST_CACHE", "off", 1);
+    ::unsetenv("SONICBOOM_WAN_PREFETCH");
+    ::setenv("SONICBOOM_WAN_CLO", "1", 1);
+
+    auto g_async = wan::CudaWanDiffusionTransformer::load_gguf(
+        dir / "config.json", gguf_path, nullptr, "high-noise");
+    if (!g_async) {
+      std::cerr << "  FAIL: stream gguf load (worker): " << g_async.error()
+                << "\n";
+      ++g_failures;
+    } else {
+      check((*g_async)->streaming(), "gguf streaming path active");
+      auto ga1 = (*g_async)->forward(hidden, f, h, w, ts_one, text, 0, 4, 0);
+      auto ga2 = (*g_async)->forward(hidden, f, h, w, ts_one, text, 1, 4, 0);
+      if (!ga1 || !ga2) {
+        std::cerr << "  FAIL: stream gguf forward (worker): "
+                  << (!ga1 ? ga1.error() : ga2.error()) << "\n";
+        ++g_failures;
+      } else {
+        check(*ga1 == *ga2,
+              "prefetch worker forward repeat bit-identical");
+        compare("stream GGUF worker vs resident hand", *ga1, *hand_one, 5e-2);
+      }
+      ::setenv("SONICBOOM_WAN_PREFETCH", "off", 1);
+      auto g_serial = wan::CudaWanDiffusionTransformer::load_gguf(
+          dir / "config.json", gguf_path, nullptr, "high-noise");
+      if (!g_serial) {
+        std::cerr << "  FAIL: stream gguf load (serial): "
+                  << g_serial.error() << "\n";
+        ++g_failures;
+      } else {
+        auto gs1 =
+            (*g_serial)->forward(hidden, f, h, w, ts_one, text, 0, 4, 0);
+        if (!gs1) {
+          std::cerr << "  FAIL: stream gguf forward (serial): "
+                    << gs1.error() << "\n";
+          ++g_failures;
+        } else if (ga1) {
+          check(*ga1 == *gs1,
+                "prefetch worker matches serial reference bit-identically");
+        }
+      }
+      ::unsetenv("SONICBOOM_WAN_PREFETCH");
+      // Forced host-cache path (pageable cache loaded via pread).
+      ::setenv("SONICBOOM_WAN_HOST_CACHE", "on", 1);
+      auto g_cache = wan::CudaWanDiffusionTransformer::load_gguf(
+          dir / "config.json", gguf_path, nullptr, "high-noise");
+      if (!g_cache) {
+        std::cerr << "  FAIL: stream gguf load (host cache): "
+                  << g_cache.error() << "\n";
+        ++g_failures;
+      } else {
+        auto gc1 =
+            (*g_cache)->forward(hidden, f, h, w, ts_one, text, 0, 4, 0);
+        if (!gc1) {
+          std::cerr << "  FAIL: stream gguf forward (host cache): "
+                    << gc1.error() << "\n";
+          ++g_failures;
+        } else if (ga1) {
+          check(*gc1 == *ga1,
+                "host-cache streaming matches prefetch path bit-identically");
+        }
+      }
+    }
+    ::unsetenv("SONICBOOM_WAN_VRAM_BUDGET_MB");
+    ::unsetenv("SONICBOOM_WAN_HOST_CACHE");
+    ::unsetenv("SONICBOOM_WAN_PREFETCH");
+    ::setenv("SONICBOOM_WAN_CLO", "1", 1);
+  }
 
   fs::remove_all(dir);
   if (g_failures) {
