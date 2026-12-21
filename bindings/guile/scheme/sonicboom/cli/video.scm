@@ -3,11 +3,12 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;; Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
 ;;;
-;;; Generate a video from a Wan2.2 model directory (TI2V-5B or T2V-A14B) through
-;;; the (sonicboom video) binding, which reaches the C ABI (boom_video_*) — no
-;;; external tool is launched for generation. Without --image the request is
-;;; text-to-video; with --image it is image-to-video and the input may be a
-;;; PNG written by `boom image' or a binary PPM (P6). The frames are PNG files
+;;; Generate a video from a Wan2.2 model directory (TI2V-5B, T2V-A14B or
+;;; I2V-A14B) through the (sonicboom video) binding, which reaches the C ABI
+;;; (boom_video_*) — no external tool is launched for generation. Without
+;;; --image the request is text-to-video; with --image it is image-to-video
+;;; (TI2V-5B or I2V-A14B) and the input may be a PNG written by `boom image'
+;;; or a binary PPM (P6). The frames are PNG files
 ;;; in the output directory; an .mp4 output wraps them with ffmpeg when it is
 ;;; installed; Wan2.2 native output is 16 fps.
 
@@ -33,12 +34,14 @@ PyTorch: none"
   (display "\
 Usage: boom video --model DIR --prompt TEXT --out PATH [options]
 
-Generate a video from a Wan2.2 model directory (TI2V-5B or T2V-A14B).  Without
---image the request is text-to-video; with --image it is image-to-video (5B).
-The model directory is recognized from its metadata, not its name.
+Generate a video from a Wan2.2 model directory (TI2V-5B, T2V-A14B or
+I2V-A14B).  Without --image the request is text-to-video; with --image it is
+image-to-video (TI2V-5B or I2V-A14B).  The model directory is recognized from
+its metadata, not its name.
 
 Options:
-  --model DIR       Wan2.2-TI2V-5B or T2V-A14B model directory (required)
+  --model DIR       Wan2.2-TI2V-5B, T2V-A14B or I2V-A14B model directory
+                    (required)
   --prompt TEXT     text prompt (default: empty)
   --negative TEXT   negative prompt (default: the pipeline's reference negative)
   --image PATH      I2V input image (.png from `boom image' or .ppm P6);

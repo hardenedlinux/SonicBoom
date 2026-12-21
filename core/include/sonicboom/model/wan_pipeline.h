@@ -221,9 +221,11 @@ class WanPipeline {
   int64_t spatial_scale() const noexcept;
   bool has_text() const noexcept;
   bool uses_cuda_dit() const noexcept;
-  // "wan2.2-ti2v-5b" or "wan2.2-t2v-a14b".
+  // "wan2.2-ti2v-5b", "wan2.2-t2v-a14b" or "wan2.2-i2v-a14b".
   const char* arch() const noexcept;
   bool uses_a14b() const noexcept;
+  // True for the 36-channel first-frame-conditioned Wan2.2-I2V-A14B experts.
+  bool uses_i2v_a14b() const noexcept;
   // The StageLifecycle accounting as text lines ("[stage-budget] ...").
   std::string stage_summary() const;
 
@@ -241,12 +243,18 @@ class WanPipeline {
   // uncond + guide_scale * (cond - uncond). `frame_mask` is empty (all
   // frames 1) or one 0/1 value per latent frame: masked-0 frames keep their
   // `initial` values after every step and their tokens get timestep 0.
+  // `conditioning` supplies the constant DiT conditioning channels when the
+  // DiT has in_dim > out_dim (Wan2.2-I2V-A14B: 20 channels = 4 mask + 16
+  // encoded first frame, layout [in_dim - out_dim, F, H, W]); empty when
+  // in_dim == out_dim. It is appended after the noisy `initial` channels for
+  // every forward; the scheduler still advances only the `initial` channels.
   std::expected<WanLatent, std::string> sample(
       const WanLatent& initial, const WanTextStates& cond,
       const WanTextStates& uncond, const WanPipelineConfig& cfg,
       std::span<const float> frame_mask = {}, WanSampleStats* stats = nullptr,
       const WanProgress& progress = {},
-      std::vector<WanLatent>* trace = nullptr) const;
+      std::vector<WanLatent>* trace = nullptr,
+      std::span<const float> conditioning = {}) const;
 
   // Decode a final latent to [3, 4*f_lat - 3, 16*h_lat, 16*w_lat] in [-1,1].
   std::expected<WanVideo, std::string> decode(

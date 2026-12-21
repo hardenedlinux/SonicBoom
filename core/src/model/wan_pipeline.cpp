@@ -34,6 +34,7 @@
 #include "../planner/device_pool.h"
 #include "../planner/memory_budget.h"
 #include "../safetensors/json.h"
+#include <sonicboom/gguf/reader.h>
 
 #include <algorithm>
 #include <chrono>
@@ -516,6 +517,7 @@ struct A14BPaths {
   std::filesystem::path low_config;
   std::filesystem::path high_gguf;
   std::filesystem::path low_gguf;
+  bool i2v = false;
 };
 
 bool read_text_file(const std::filesystem::path& path, std::string* out) {
@@ -528,7 +530,10 @@ bool read_text_file(const std::filesystem::path& path, std::string* out) {
   return true;
 }
 
-bool is_t2v_wanmodel_config(const std::filesystem::path& path) {
+// Reads one A14B expert config.json: _class_name must be WanModel and
+// model_type must be t2v or i2v. Fills *model_type and *in_dim when present.
+bool read_wanmodel_config(const std::filesystem::path& path,
+                          std::string* model_type, int64_t* in_dim) {
   std::string text;
   if (!read_text_file(path, &text)) return false;
   std::string err;
@@ -536,11 +541,31 @@ bool is_t2v_wanmodel_config(const std::filesystem::path& path) {
   if (!root) return false;
   const auto* cls = root->find("_class_name");
   const auto* mt = root->find("model_type");
-  return cls != nullptr &&
-         cls->type == safetensors::detail::JsonValue::Type::String &&
-         cls->string == "WanModel" && mt != nullptr &&
-         mt->type == safetensors::detail::JsonValue::Type::String &&
-         mt->string == "t2v";
+  if (cls == nullptr ||
+      cls->type != safetensors::detail::JsonValue::Type::String ||
+      cls->string != "WanModel" || mt == nullptr ||
+      mt->type != safetensors::detail::JsonValue::Type::String ||
+      (mt->string != "t2v" && mt->string != "i2v"))
+    return false;
+  *model_type = mt->string;
+  const auto* idim = root->find("in_dim");
+  if (idim != nullptr &&
+      idim->type == safetensors::detail::JsonValue::Type::Number &&
+      idim->is_integer)
+    *in_dim = idim->integer;
+  return true;
+}
+
+// True when the GGUF patch_embedding.weight declares 5 tensor dimensions with
+// an input-channel axis of 36 (Wan2.2-I2V-A14B). GGUF dims are fastest-moving
+// first, so a PyTorch [dim, in_dim, pt, ph, pw] weight appears as
+// [pw, ph, pt, in_dim, dim].
+bool gguf_patch_in_channels_36(const std::filesystem::path& path) {
+  auto rd = gguf::Reader::map(path);
+  if (!rd) return false;
+  const gguf::TensorInfo* ti = rd->tensor("patch_embedding.weight");
+  if (ti == nullptr || ti->dims.size() != 5) return false;
+  return ti->dims[3] == 36;
 }
 
 std::expected<std::optional<A14BPaths>, std::string> detect_a14b(
@@ -551,8 +576,12 @@ std::expected<std::optional<A14BPaths>, std::string> detect_a14b(
   if (!std::filesystem::exists(high_cfg, ec) ||
       !std::filesystem::exists(low_cfg, ec))
     return std::optional<A14BPaths>{};
-  if (!is_t2v_wanmodel_config(high_cfg) ||
-      !is_t2v_wanmodel_config(low_cfg))
+  std::string high_type, low_type;
+  int64_t high_in_dim = 0, low_in_dim = 0;
+  if (!read_wanmodel_config(high_cfg, &high_type, &high_in_dim) ||
+      !read_wanmodel_config(low_cfg, &low_type, &low_in_dim))
+    return std::optional<A14BPaths>{};
+  if (high_type != low_type)
     return std::optional<A14BPaths>{};
   auto find_gguf = [&](const char* dir_name, const char* tag)
       -> std::expected<std::filesystem::path, std::string> {
@@ -591,6 +620,11 @@ std::expected<std::optional<A14BPaths>, std::string> detect_a14b(
   paths.low_config = low_cfg;
   paths.high_gguf = *hg;
   paths.low_gguf = *lg;
+  // I2V-A14B is identified from metadata and the patch_embedding.weight
+  // input-channel axis: in_dim 36 means [noisy 16 + mask 4 + cond image 16].
+  paths.i2v = high_type == "i2v" || high_in_dim == 36 ||
+              low_in_dim == 36 ||
+              gguf_patch_in_channels_36(paths.high_gguf);
   return std::optional<A14BPaths>{std::move(paths)};
 }
 
@@ -609,6 +643,7 @@ struct WanPipeline::Impl {
   mutable int64_t vae_peak_seen = 0;
   int64_t vae_measured_latent_pixels = 0;
   bool a14b = false;
+  bool a14b_i2v = false;
   A14BPaths a14b_paths;
   int active_expert = -1;  // 0 = high noise, 1 = low noise
   int a14b_switches = 0;
@@ -1090,11 +1125,17 @@ bool WanPipeline::uses_cuda_dit() const noexcept {
 }
 
 const char* WanPipeline::arch() const noexcept {
-  return impl_->a14b ? "wan2.2-t2v-a14b" : "wan2.2-ti2v-5b";
+  return impl_->a14b ? (impl_->a14b_i2v ? "wan2.2-i2v-a14b"
+                                        : "wan2.2-t2v-a14b")
+                     : "wan2.2-ti2v-5b";
 }
 
 bool WanPipeline::uses_a14b() const noexcept {
   return impl_->a14b;
+}
+
+bool WanPipeline::uses_i2v_a14b() const noexcept {
+  return impl_->a14b_i2v;
 }
 
 std::string WanPipeline::stage_summary() const {
@@ -1142,9 +1183,11 @@ std::expected<std::unique_ptr<WanPipeline>, std::string> WanPipeline::load(
     if (!dc) return std::unexpected("wan dit a14b: " + dc.error());
     impl->dit_cuda = std::move(*dc);
     impl->a14b = true;
+    impl->a14b_i2v = (*a14b)->i2v;
     impl->a14b_paths = **a14b;
     impl->active_expert = 0;
-    std::printf("[wan.a14b] arch=wan2.2-t2v-a14b high=%s low=%s switch=%.3f\n",
+    std::printf("[wan.a14b] arch=%s high=%s low=%s switch=%.3f\n",
+                impl->a14b_i2v ? "wan2.2-i2v-a14b" : "wan2.2-t2v-a14b",
                 impl->a14b_paths.high_gguf.filename().string().c_str(),
                 impl->a14b_paths.low_gguf.filename().string().c_str(),
                 double(impl->a14b_threshold()));
@@ -1279,7 +1322,8 @@ std::expected<WanLatent, std::string> WanPipeline::sample(
     const WanLatent& initial, const WanTextStates& cond,
     const WanTextStates& uncond, const WanPipelineConfig& cfg,
     std::span<const float> frame_mask, WanSampleStats* stats,
-    const WanProgress& progress, std::vector<WanLatent>* trace) const {
+    const WanProgress& progress, std::vector<WanLatent>* trace,
+    std::span<const float> conditioning) const {
   WanSampleStats local{};
   WanSampleStats* st = stats ? stats : &local;
   const WanDitConfig& dc = impl_->dit_config();
@@ -1287,12 +1331,24 @@ std::expected<WanLatent, std::string> WanPipeline::sample(
     return std::unexpected("wan sample: steps must be >= 1");
   if (!std::isfinite(cfg.shift) || !std::isfinite(cfg.guide_scale))
     return std::unexpected("wan sample: non-finite sampler parameter");
-  if (dc.in_dim != dc.out_dim)
-    return std::unexpected("wan sample: DiT in_dim != out_dim");
-  if (initial.channels != dc.in_dim || initial.frames < 1 ||
+  if (dc.in_dim < dc.out_dim)
+    return std::unexpected("wan sample: DiT in_dim < out_dim");
+  if (initial.channels != dc.out_dim || initial.frames < 1 ||
       initial.height < 1 || initial.width < 1 ||
       static_cast<int64_t>(initial.values.size()) != initial.count())
     return std::unexpected("wan sample: invalid latent geometry");
+  const int64_t cond_channels = dc.in_dim - dc.out_dim;
+  if (cond_channels > 0) {
+    const int64_t latent_voxels =
+        initial.frames * initial.height * initial.width;
+    if (static_cast<int64_t>(conditioning.size()) !=
+        cond_channels * latent_voxels)
+      return std::unexpected(
+          "wan sample: conditioning channels must match DiT in_dim - out_dim");
+  } else if (!conditioning.empty()) {
+    return std::unexpected(
+        "wan sample: conditioning is only valid when DiT in_dim > out_dim");
+  }
   if (initial.height % dc.patch_h != 0 || initial.width % dc.patch_w != 0)
     return std::unexpected(
         "wan sample: latent height/width must be multiples of the patch size");
@@ -1355,8 +1411,19 @@ std::expected<WanLatent, std::string> WanPipeline::sample(
     const size_t n = x.values.size();
     std::vector<float> pred;
     const float g = cfg.guide_scale;
+    // The DiT input concatenates the noisy latent channels with the constant
+    // conditioning channels (Wan2.2-I2V-A14B: [noisy 16, mask 4, cond 16]).
+    std::span<const float> fwd_in(x.values.data(), x.values.size());
+    std::vector<float> dit_in;
+    if (cond_channels > 0) {
+      dit_in.resize(n + conditioning.size());
+      std::copy(x.values.begin(), x.values.end(), dit_in.begin());
+      std::copy(conditioning.begin(), conditioning.end(),
+                dit_in.begin() + static_cast<std::ptrdiff_t>(n));
+      fwd_in = std::span<const float>(dit_in.data(), dit_in.size());
+    }
     if (g == 1.0f) {
-      auto one = impl_->forward(x.values, initial.frames, initial.height,
+      auto one = impl_->forward(fwd_in, initial.frames, initial.height,
                                 initial.width, token_ts, cond, st, step,
                                 cfg.steps, 0);
       if (!one) return std::unexpected(one.error());
@@ -1364,7 +1431,7 @@ std::expected<WanLatent, std::string> WanPipeline::sample(
         return std::unexpected("wan sample: DiT output size mismatch");
       pred = std::move(*one);
     } else {
-      auto cfg_out = impl_->forward_cfg(x.values, initial.frames,
+      auto cfg_out = impl_->forward_cfg(fwd_in, initial.frames,
                                         initial.height, initial.width,
                                         token_ts, cond, uncond, st, step,
                                         cfg.steps);
@@ -1507,8 +1574,20 @@ std::expected<WanVideo, std::string> WanPipeline::i2v(
   const int64_t scale = impl_->spatial_scale();
   const int64_t dh = dc.patch_h * scale;
   const int64_t dw = dc.patch_w * scale;
-  const auto [ow, oh] = wan_best_output_size(image.width, image.height, dw, dh,
-                                             cfg.max_area);
+  int64_t ow = 0, oh = 0;
+  if (impl_->a14b_i2v && cfg.width > 0 && cfg.height > 0 &&
+      cfg.width % dw == 0 && cfg.height % dh == 0) {
+    // Wan2.2-I2V-A14B honors an explicit requested output geometry (--size)
+    // when it is valid for the token stride; otherwise it falls back to the
+    // reference best_output_size(image aspect, max_area).
+    ow = cfg.width;
+    oh = cfg.height;
+  } else {
+    const auto best = wan_best_output_size(image.width, image.height, dw, dh,
+                                           cfg.max_area);
+    ow = best.first;
+    oh = best.second;
+  }
   if (ow <= 0 || oh <= 0 || ow % dw != 0 || oh % dh != 0)
     return std::unexpected("wan i2v: invalid output geometry");
   auto prepared = wan_prepare_i2v_image(image, ow, oh);
@@ -1516,6 +1595,84 @@ std::expected<WanVideo, std::string> WanPipeline::i2v(
   const int64_t f_lat = (cfg.frame_num - 1) / 4 + 1;
   const int64_t h_lat = oh / scale;
   const int64_t w_lat = ow / scale;
+  if (impl_->a14b_i2v) {
+    const int64_t z_dim = impl_->vae_cfg.z_dim;
+    if (dc.out_dim != z_dim || dc.in_dim != 2 * z_dim + 4)
+      return std::unexpected(
+          "wan i2v a14b: expected a 36->16 DiT on the 16-channel VAE");
+    const std::string neg = cfg.negative_prompt.empty()
+                                ? std::string(wan_default_negative_prompt())
+                                : cfg.negative_prompt;
+    const auto text_t0 = std::chrono::steady_clock::now();
+    auto cond = encode_text(prompt);
+    if (!cond) return std::unexpected("wan i2v text: " + cond.error());
+    WanTextStates uncond;
+    if (cfg.guide_scale != 1.0f) {
+      auto u = encode_text(neg);
+      if (!u) return std::unexpected("wan i2v text: " + u.error());
+      uncond = std::move(*u);
+    }
+    st->text_seconds = std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - text_t0)
+                           .count();
+    // Reference Wan2.2 I2V conditioning: a [3, F, H, W] video whose first
+    // frame is the prepared image and whose remaining frames are zero is
+    // encoded by the Wan2.1 VAE to 16 channels. The 4-channel temporal mask
+    // marks latent frame 0 as 1 and the rest as 0; the DiT input is
+    // [noisy 16, mask 4, cond image 16].
+    const size_t frame_pixels = static_cast<size_t>(oh) * ow;
+    std::vector<float> video(static_cast<size_t>(3) *
+                                 static_cast<size_t>(cfg.frame_num) *
+                                 frame_pixels,
+                             0.0f);
+    for (int64_t c = 0; c < 3; ++c) {
+      const size_t src = static_cast<size_t>(c) * frame_pixels;
+      const size_t dst = (static_cast<size_t>(c) * cfg.frame_num) * frame_pixels;
+      std::copy(prepared->values.begin() + src,
+                prepared->values.begin() + src + frame_pixels,
+                video.begin() + dst);
+    }
+    if (auto r = impl_->acquire_vae("encode_video", h_lat, w_lat); !r)
+      return std::unexpected(r.error());
+    NvtxRange enc_range("wan.vae_encode_video");
+    const auto enc_t0 = std::chrono::steady_clock::now();
+    auto mu = impl_->vae->encode_video(video, cfg.frame_num, oh, ow);
+    const double enc_ms = ms_since(enc_t0);
+    auto vst = impl_->vae->last_stats();
+    impl_->finish_vae_op("encode_video", enc_ms, vst, nullptr);
+    if (!mu) return std::unexpected("wan i2v encode_video: " + mu.error());
+    const int64_t latent_plane = h_lat * w_lat;
+    const int64_t cond_channels = dc.in_dim - dc.out_dim;
+    if (static_cast<int64_t>(mu->size()) != z_dim * f_lat * latent_plane)
+      return std::unexpected("wan i2v encode_video: unexpected latent size");
+    std::vector<float> conditioning(
+        static_cast<size_t>(cond_channels * f_lat * latent_plane), 0.0f);
+    const size_t mask_plane = static_cast<size_t>(latent_plane);
+    for (int64_t c = 0; c < 4; ++c)
+      std::fill(conditioning.begin() +
+                    static_cast<std::ptrdiff_t>(c * f_lat * latent_plane),
+                conditioning.begin() +
+                    static_cast<std::ptrdiff_t>(c * f_lat * latent_plane +
+                                                mask_plane),
+                1.0f);
+    std::copy(mu->begin(), mu->end(),
+              conditioning.begin() + static_cast<std::ptrdiff_t>(
+                                         4 * f_lat * latent_plane));
+    WanLatent init;
+    init.channels = dc.out_dim;
+    init.frames = f_lat;
+    init.height = h_lat;
+    init.width = w_lat;
+    init.values = seeded_noise(init.count(), cfg.seed);
+    WanPipelineConfig eff = cfg;
+    eff.height = oh;
+    eff.width = ow;
+    eff.max_area = cfg.max_area;
+    auto latent = sample(init, *cond, uncond, eff, {}, st, progress, trace,
+                         conditioning);
+    if (!latent) return std::unexpected(latent.error());
+    return decode(*latent, st);
+  }
   if (dc.in_dim != impl_->vae_cfg.z_dim)
     return std::unexpected("wan i2v: DiT in_dim != VAE z_dim");
   const std::string neg = cfg.negative_prompt.empty()

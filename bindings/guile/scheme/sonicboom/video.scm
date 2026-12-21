@@ -99,7 +99,7 @@ PyTorch: none"
 
 Args:
   model: a video-model handle.
-Returns: \"wan2.2-ti2v-5b\" or \"wan2.2-t2v-a14b\" for the loaded model.
+Returns: \"wan2.2-ti2v-5b\", \"wan2.2-t2v-a14b\" or \"wan2.2-i2v-a14b\" for the loaded model.
 PyTorch: none"
   (let* ((len-slot (make-bytevector 8 0))       ; size_t
          (err-slot (make-slot)))

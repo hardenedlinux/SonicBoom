@@ -338,7 +338,8 @@ pass --tokenizer FILE or --gguf FILE" model-path))
            (and (string? task) (string=? task "text-to-speech"))))))
 
 ;; True when FILE holds a JSON config naming _class_name "WanModel" with the
-;; expected model_type (ti2v for the 5B Transformer, t2v for each A14B expert).
+;; expected model_type (ti2v for the 5B Transformer, t2v/i2v for each A14B
+;; expert).
 (define (wan-config-matches? file model-type)
   (and (file-exists? file)
        (let* ((obj (json-parse-string (read-text-file file)))
@@ -355,8 +356,9 @@ pass --tokenizer FILE or --gguf FILE" model-path))
 ;; A Wan2.2 video model directory is recognized from its metadata, never its
 ;; name. TI2V-5B: root config.json naming the WanModel transformer with
 ;; model_type ti2v, the DiT shard index, Wan2.2_VAE.pth, the UMT5-XXL text
-;; encoder and tokenizer. T2V-A14B: high_noise_model/ and low_noise_model/
-;; configs naming WanModel/t2v, a GGUF expert under HighNoise/ and LowNoise/,
+;; encoder and tokenizer. T2V-A14B or I2V-A14B: high_noise_model/ and
+;; low_noise_model/ configs naming WanModel/t2v or WanModel/i2v, a GGUF expert
+;; under HighNoise/ and LowNoise/,
 ;; Wan2.1_VAE.pth (or Wan2.2_VAE.pth), the UMT5-XXL encoder and tokenizer.
 (define (video-model-dir? path)
   (and (file-exists?
@@ -369,10 +371,18 @@ pass --tokenizer FILE or --gguf FILE" model-path))
               (string-append
                path "/diffusion_pytorch_model.safetensors.index.json"))
              (file-exists? (string-append path "/Wan2.2_VAE.pth")))
-        (and (wan-config-matches?
-              (string-append path "/high_noise_model/config.json") "t2v")
-             (wan-config-matches?
-              (string-append path "/low_noise_model/config.json") "t2v")
+        (and (or (and (wan-config-matches?
+                       (string-append path "/high_noise_model/config.json")
+                       "t2v")
+                      (wan-config-matches?
+                       (string-append path "/low_noise_model/config.json")
+                       "t2v"))
+                 (and (wan-config-matches?
+                       (string-append path "/high_noise_model/config.json")
+                       "i2v")
+                      (wan-config-matches?
+                       (string-append path "/low_noise_model/config.json")
+                       "i2v")))
              (dir-has-gguf? (string-append path "/HighNoise"))
              (dir-has-gguf? (string-append path "/LowNoise"))
              (or (file-exists? (string-append path "/Wan2.1_VAE.pth"))
@@ -386,8 +396,8 @@ image model; its architecture is recognized through the C API's
 boom_image_model_arch and a directory that fails to load is an error. A
 directory recognized from its metadata as a Wan2.2 video model ('video) is
 either TI2V-5B (config.json naming WanModel/ti2v, DiT shard index,
-Wan2.2_VAE.pth, UMT5 encoder and tokenizer) or T2V-A14B
-(high_noise_model/ and low_noise_model/ configs naming WanModel/t2v,
+Wan2.2_VAE.pth, UMT5 encoder and tokenizer), T2V-A14B, or I2V-A14B
+(high_noise_model/ and low_noise_model/ configs naming WanModel/t2v or i2v,
 HighNoise/ and LowNoise/ GGUF experts, Wan2.1_VAE.pth or Wan2.2_VAE.pth,
 UMT5 encoder and tokenizer). A directory whose configuration.json records the
 text-to-speech task is a TTS model ('tts). A GGUF file is an LLM after its
