@@ -65,10 +65,11 @@ floor; llama.cpp is at 11.93% on Gemma 4 E4B and 10.36% on Qwen2.5-7B.
 
 | Workload | SonicBoom | llama.cpp | Ratio |
 |---|---:|---:|---:|
-| Decode, context 512 | 40.6 tok/s | 43.2 tok/s | 0.94× |
-| Decode, context 4K | 38.3 tok/s | 41.4 tok/s | 0.92× |
-| Prefill, 512-token prompt | 1600 tok/s | 1594 tok/s | 1.00× |
-| Prefill, 8K-token prompt | 1008 tok/s | 1425 tok/s | 0.71× |
+| Decode, context 512 | 40.7 tok/s | 43.4 tok/s | 0.94× |
+| Decode, context 4K | 38.3 tok/s | 41.5 tok/s | 0.92× |
+| Prefill, 512-token prompt | 1575 tok/s | 1626 tok/s | 0.97× |
+| Prefill, 8K-token prompt | 1438 tok/s | 1443 tok/s | 1.00× |
+| Prefill, 32K-token prompt | 1022 tok/s | 1046 tok/s | 0.98× |
 
 Both runtimes run the same GGUF on the same machine: RTX 3050 8 GB (sm_86),
 Ryzen 5 5500, llama.cpp `43fe9c642` with `-ngl 99 -fa on`. Each figure in the

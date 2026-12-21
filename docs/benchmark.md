@@ -174,14 +174,14 @@ both runtimes on the same GGUF in the same session.
 | d8192 | 36.6 tok/s | 39.6 tok/s | 0.93× |
 | d16384 | 33.2 tok/s | 36.4 tok/s | 0.91× |
 | d32768 | 28.5 tok/s | 31.3 tok/s | 0.91× |
-| pp4096 | 1234.2 tok/s | 1517.7 tok/s | 0.81× |
-| pp8192 | 1007.6 tok/s | 1425.0 tok/s | 0.71× |
-| pp16384 | 701.7 tok/s | 1272.5 tok/s | 0.55× |
-| pp32768 | 442.6 tok/s | 1046.9 tok/s | 0.42× |
+| pp4096 | 1536.4 tok/s | 1540.6 tok/s | 1.00× |
+| pp8192 | 1437.6 tok/s | 1443.0 tok/s | 1.00× |
+| pp16384 | 1263.1 tok/s | 1278.5 tok/s | 0.99× |
+| pp32768 | 1022.4 tok/s | 1045.8 tok/s | 0.98× |
 
-Decode stays within 0.91–0.93× of llama.cpp out to 32K. Prefill is level at
-512 tokens and diverges as the prompt grows: the d128 batched path is the
-remaining gap, and it is where the next prefill work lands.
+Decode stays within 0.91–0.93× of llama.cpp out to 32K. With the row-owning
+FA2 prefill kernel enabled by default, long-prompt prefill tracks llama.cpp at
+0.98–1.00× all the way to 32K tokens (from `r21-part7/qwen7b/bench.log`).
 
 ## Code editing
 
