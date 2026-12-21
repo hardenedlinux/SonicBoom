@@ -3825,10 +3825,10 @@ struct CudaWanDiffusionTransformer::Impl {
         size_t(cfg.patch_w);
     const size_t q_cols = std::max(d, head_out);
     const size_t layers_n = size_t(cfg.num_layers);
-    const size_t ffn_elems =
-        std::max<size_t>(2 * tsz * d, ffn_chunk_rows(tsz) * f);
-    bool ok = d_x.ensure(tsz * d * 4) && d_y.ensure(tsz * d * 4) &&
-              d_q.ensure(tsz * q_cols * 4) &&
+    const size_t chunk = ffn_chunk_rows(tsz);
+    const size_t ffn_elems = std::max<size_t>(2 * tsz * d, chunk * f);
+    bool ok = d_x.ensure(tsz * d * 4) && d_y.ensure(chunk * d * 4) &&
+              d_q.ensure(chunk * q_cols * 4) &&
               d_ffn.ensure(ffn_elems * 4) &&
               d_ctx_k.ensure(tl * d * 4) && d_ctx_v.ensure(tl * d * 4) &&
               d_hidden.ensure(hid * 4) &&
@@ -4040,41 +4040,62 @@ struct CudaWanDiffusionTransformer::Impl {
         }
         return true;
       };
-      // self-attention
-      if (!bump(cdit::ln_modulate(x, mod_at(l, 0), mod_at(l, 1), eps, y, dim,
-                                  long(n), int(groups), long(split), 0)))
-        return fail("wan stream self ln1");
-      if (!bump(smm(0, y, q, n)) || !bump(add_bias(v.q, q, n)))
-        return std::unexpected("wan stream self q matmul failed");
-      if (!bump(smm(1, y, kbuf, n)) || !bump(add_bias(v.k, kbuf, n)))
-        return std::unexpected("wan stream self k matmul failed");
-      if (!bump(smm(2, y, vbuf, n)) || !bump(add_bias(v.v, vbuf, n)))
-        return std::unexpected("wan stream self v matmul failed");
-      if (!bump(cdit::rms_norm_rope(q, static_cast<const float*>(v.d_qn), rcos,
-                                    rsin, eps, q, heads, hd, long(n), long(n))))
-        return fail("wan stream self q norm+rope");
+      const int64_t chunk = int64_t(ffn_chunk_rows(size_t(n)));
+      auto split_local = [&](int64_t off, int64_t c) -> long {
+        long sl = long(split - off);
+        if (sl < 0) sl = 0;
+        if (sl > long(c)) sl = long(c);
+        return sl;
+      };
+      // self-attention: K/V are produced in full (attention streams them per
+      // query tile); Q and the attention output are processed in token chunks
+      // so the scratch stays bounded at long video lengths.
+      for (int64_t off = 0; off < n; off += chunk) {
+        const int64_t c = std::min<int64_t>(chunk, n - off);
+        const long sl = split_local(off, c);
+        if (!bump(cdit::ln_modulate(x + off * dim, mod_at(l, 0),
+                                    mod_at(l, 1), eps, y, dim, long(c),
+                                    int(groups), sl, 0)))
+          return fail("wan stream self ln1");
+        if (!bump(smm(1, y, kbuf + off * dim, int(c))) ||
+            !bump(add_bias(v.k, kbuf + off * dim, int(c))))
+          return std::unexpected("wan stream self k matmul failed");
+        if (!bump(smm(2, y, vbuf + off * dim, int(c))) ||
+            !bump(add_bias(v.v, vbuf + off * dim, int(c))))
+          return std::unexpected("wan stream self v matmul failed");
+      }
       if (!bump(cdit::rms_norm_rope(kbuf, static_cast<const float*>(v.d_kn),
                                     rcos, rsin, eps, kbuf, heads, hd, long(n),
                                     long(n))))
         return fail("wan stream self k norm+rope");
-      if (!bump(cdit::sdpa(q, kbuf, vbuf, long(n), long(n), heads, hd, scale,
-                           y, 1)))
-        return fail("wan stream self sdpa");
-      if (!bump(smm(3, y, q, n)) || !bump(add_bias(v.o, q, n)))
-        return std::unexpected("wan stream self o matmul failed");
-      if (!bump(cdit::gated_add(x, q, mod_at(l, 2), x, dim, long(n),
-                                int(groups), long(split), 0)))
-        return fail("wan stream self gate");
-      // cross-attention
-      if (!bump(cdit::ln_affine(x, static_cast<const float*>(v.d_norm3_w),
-                                static_cast<const float*>(v.d_norm3_b), eps, y,
-                                dim, long(n))))
-        return fail("wan stream cross ln");
-      if (!bump(smm(4, y, q, n)) || !bump(add_bias(v.ca_q, q, n)))
-        return std::unexpected("wan stream cross q matmul failed");
-      if (!bump(cdit::rms_norm(q, static_cast<const float*>(v.d_ca_qn), eps, q,
-                               dim, long(n))))
-        return fail("wan stream cross q norm");
+      const int64_t rope_pairs = int64_t(hd / 2);
+      for (int64_t off = 0; off < n; off += chunk) {
+        const int64_t c = std::min<int64_t>(chunk, n - off);
+        const long sl = split_local(off, c);
+        if (!bump(cdit::ln_modulate(x + off * dim, mod_at(l, 0),
+                                    mod_at(l, 1), eps, y, dim, long(c),
+                                    int(groups), sl, 0)))
+          return fail("wan stream self ln1");
+        if (!bump(smm(0, y, q, int(c))) ||
+            !bump(add_bias(v.q, q, int(c))))
+          return std::unexpected("wan stream self q matmul failed");
+        if (!bump(cdit::rms_norm_rope(
+                q, static_cast<const float*>(v.d_qn),
+                rcos + off * rope_pairs, rsin + off * rope_pairs, eps, q,
+                heads, hd, long(c), long(c))))
+          return fail("wan stream self q norm+rope");
+        if (!bump(cdit::sdpa(q, kbuf, vbuf, long(c), long(n), heads, hd,
+                             scale, y, 1)))
+          return fail("wan stream self sdpa");
+        if (!bump(smm(3, y, q, int(c))) ||
+            !bump(add_bias(v.o, q, int(c))))
+          return std::unexpected("wan stream self o matmul failed");
+        if (!bump(cdit::gated_add(x + off * dim, q, mod_at(l, 2),
+                                  x + off * dim, dim, long(c), int(groups), sl,
+                                  0)))
+          return fail("wan stream self gate");
+      }
+      // cross-attention: context K/V once, then chunked queries
       if (!bump(smm(5, ctx, ctx_k, int(text_len))) ||
           !bump(add_bias(v.ca_k, ctx_k, int(text_len))))
         return std::unexpected("wan stream cross k matmul failed");
@@ -4084,33 +4105,51 @@ struct CudaWanDiffusionTransformer::Impl {
       if (!bump(smm(6, ctx, ctx_v, int(text_len))) ||
           !bump(add_bias(v.ca_v, ctx_v, int(text_len))))
         return std::unexpected("wan stream cross v matmul failed");
-      if (!bump(cdit::sdpa(q, ctx_k, ctx_v, long(n), long(text_len), heads, hd,
-                           scale, y, 1)))
-        return fail("wan stream cross sdpa");
-      if (!bump(smm(7, y, q, n)) || !bump(add_bias(v.ca_o, q, n)))
-        return std::unexpected("wan stream cross o matmul failed");
-      if (!bump(cdit::add(x, q, x, total))) return fail("wan stream cross add");
+      for (int64_t off = 0; off < n; off += chunk) {
+        const int64_t c = std::min<int64_t>(chunk, n - off);
+        if (!bump(cdit::ln_affine(x + off * dim,
+                                  static_cast<const float*>(v.d_norm3_w),
+                                  static_cast<const float*>(v.d_norm3_b), eps,
+                                  y, dim, long(c))))
+          return fail("wan stream cross ln");
+        if (!bump(smm(4, y, q, int(c))) ||
+            !bump(add_bias(v.ca_q, q, int(c))))
+          return std::unexpected("wan stream cross q matmul failed");
+        if (!bump(cdit::rms_norm(q, static_cast<const float*>(v.d_ca_qn), eps,
+                                 q, dim, long(c))))
+          return fail("wan stream cross q norm");
+        if (!bump(cdit::sdpa(q, ctx_k, ctx_v, long(c), long(text_len), heads,
+                             hd, scale, y, 1)))
+          return fail("wan stream cross sdpa");
+        if (!bump(smm(7, y, q, int(c))) ||
+            !bump(add_bias(v.ca_o, q, int(c))))
+          return std::unexpected("wan stream cross o matmul failed");
+        if (!bump(cdit::add(x + off * dim, q, x + off * dim,
+                            long(c) * dim)))
+          return fail("wan stream cross add");
+      }
       // ffn (tile tokens so the FFN scratch stays within the K/V buffer)
-      if (!bump(cdit::ln_modulate(x, mod_at(l, 3), mod_at(l, 4), eps, y, dim,
-                                  long(n), int(groups), long(split), 0)))
-        return fail("wan stream ffn ln2");
-      const int64_t chunk = int64_t(ffn_chunk_rows(size_t(n)));
       for (int64_t off = 0; off < n;) {
         int64_t end = std::min<int64_t>(n, off + chunk);
         if (groups > 1 && off < split && end > split) end = split;
         const int64_t c = end - off;
+        const long sl = split_local(off, c);
         const float* gate =
             (groups > 1 && off >= split) ? mod_at(l, 5) + dim : mod_at(l, 5);
-        if (!bump(smm(8, y + off * dim, ffn_buf, int(c))) ||
+        if (!bump(cdit::ln_modulate(x + off * dim, mod_at(l, 3),
+                                    mod_at(l, 4), eps, y, dim, long(c),
+                                    int(groups), sl, 0)))
+          return fail("wan stream ffn ln2");
+        if (!bump(smm(8, y, ffn_buf, int(c))) ||
             !bump(add_bias(v.ffn0, ffn_buf, int(c))))
           return std::unexpected("wan stream ffn0 matmul failed");
         if (!bump(cdit::gelu_tanh(ffn_buf, ffn_buf, long(c) * ffn)))
           return fail("wan stream ffn gelu");
-        if (!bump(smm(9, ffn_buf, q + off * dim, int(c))) ||
-            !bump(add_bias(v.ffn2, q + off * dim, int(c))))
+        if (!bump(smm(9, ffn_buf, q, int(c))) ||
+            !bump(add_bias(v.ffn2, q, int(c))))
           return std::unexpected("wan stream ffn2 matmul failed");
-        if (!bump(cdit::gated_add(x + off * dim, q + off * dim, gate,
-                                  x + off * dim, dim, long(c), 1, 0, 0)))
+        if (!bump(cdit::gated_add(x + off * dim, q, gate, x + off * dim, dim,
+                                  long(c), 1, 0, 0)))
           return fail("wan stream ffn gate");
         off = end;
       }
@@ -4152,18 +4191,29 @@ struct CudaWanDiffusionTransformer::Impl {
       slotp->skip_age = 0;
     }
     }
-    // head
+    // head (chunked to the query scratch)
     const float* head_modp = static_cast<const float*>(d_head_mod.p);
     const float* head_scale = head_modp + groups * dim;
-    if (!bump(cdit::ln_modulate(x, head_modp, head_scale, eps, y, dim, long(n),
-                                int(groups), long(split), 0)))
-      return fail("wan stream head ln");
-    if (!bump(mm(head_w, y, q, n)) || !bump(add_bias(head_w, q, n)))
-      return std::unexpected("wan stream head matmul failed");
-    if (!bump(cdit::unpatchify(q, static_cast<float*>(d_hidden.p),
-                               int(cfg.out_dim), long(f_lat), long(h_lat),
-                               long(w_lat), pt, ph, pw)))
-      return fail("wan stream unpatchify");
+    {
+      const int64_t hchunk = int64_t(ffn_chunk_rows(size_t(n)));
+      for (int64_t off = 0; off < n; off += hchunk) {
+        const int64_t c = std::min<int64_t>(hchunk, n - off);
+        long sl = long(split - off);
+        if (sl < 0) sl = 0;
+        if (sl > long(c)) sl = long(c);
+        if (!bump(cdit::ln_modulate(x + off * dim, head_modp, head_scale, eps,
+                                    y, dim, long(c), int(groups), sl, 0)))
+          return fail("wan stream head ln");
+        if (!bump(mm(head_w, y, q, int(c))) ||
+            !bump(add_bias(head_w, q, int(c))))
+          return std::unexpected("wan stream head matmul failed");
+        if (!bump(cdit::unpatchify_range(q, static_cast<float*>(d_hidden.p),
+                                         int(cfg.out_dim), long(f_lat),
+                                         long(h_lat), long(w_lat), pt, ph, pw,
+                                         off, c)))
+          return fail("wan stream unpatchify");
+      }
+    }
     out.resize(size_t(cfg.out_dim * f_lat * h_lat * w_lat));
     if (!cdit::download(out.data(), d_hidden.p, out.size() * 4))
       return fail("wan stream output download");
@@ -4201,11 +4251,10 @@ struct CudaWanDiffusionTransformer::Impl {
     const int64_t head_out =
         cfg.out_dim * cfg.patch_t * cfg.patch_h * cfg.patch_w;
     const int64_t q_cols = std::max(d, head_out);
-    const int64_t ffn_elems = std::max<int64_t>(
-        2 * tokens * d,
-        int64_t(ffn_chunk_rows(size_t(tokens))) * f);
+    const int64_t chunk = int64_t(ffn_chunk_rows(size_t(tokens)));
+    const int64_t ffn_elems = std::max<int64_t>(2 * tokens * d, chunk * f);
     int64_t bytes =
-        tokens * d * 4 + tokens * d * 4 + tokens * q_cols * 4 +
+        tokens * d * 4 + chunk * d * 4 + chunk * q_cols * 4 +
         ffn_elems * 4 + tl * d * 4 * 2 + tokens * kern * 4 +
         tl * int64_t(cfg.text_dim) * 4 + tl * d * 4 +
         int64_t(cfg.num_layers) * 6 * 2 * d * 4 + 4 * d * 4;

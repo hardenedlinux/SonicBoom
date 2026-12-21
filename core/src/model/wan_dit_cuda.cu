@@ -384,6 +384,33 @@ __global__ void unpatchify_kernel(const float* __restrict__ head,
   out[i] = head[tok * head_out + col];
 }
 
+__global__ void unpatchify_range_kernel(const float* __restrict__ head,
+                                        float* __restrict__ out, int out_dim,
+                                        long f, long h, long w, int pt,
+                                        int ph, int pw, long tok_start,
+                                        long tok_count) {
+  const long hp = h / ph, wp = w / pw;
+  const long head_out = (long)out_dim * pt * ph * pw;
+  const long total = tok_count * head_out;
+  const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const long loc = i / head_out;
+  const long col = i - loc * head_out;
+  const long qhw = col / out_dim;
+  const int c = (int)(col - qhw * out_dim);
+  const long qh = qhw / pw;
+  const int qw = (int)(qhw - qh * pw);
+  const long tok = tok_start + loc;
+  const long pwi = tok % wp;
+  long t = tok / wp;
+  const long phi = t % hp;
+  const long fi = t / hp;
+  const long wi = pwi * pw + qw;
+  const long hi = phi * ph + qh;
+  const long dst = ((long)c * f + fi) * h * w + hi * w + wi;
+  out[dst] = head[loc * head_out + col];
+}
+
 // Generic tiled C[M,N] = alpha * (A[M,K] @ B[N,K]^T) with A f32, B fp16.
 // B is row-major [N,K] (LoRA down or up in its stored layout); C is row-major
 // [M,N]. Block 64x64, 256 threads (16x16), each thread holds a 4x4 tile.
@@ -655,6 +682,22 @@ bool unpatchify(const float* head, float* out, int out_dim, long f, long h,
   const long total = (long)out_dim * f * h * w;
   unpatchify_kernel<<<grid_for(total), kThreads>>>(head, out, out_dim, f, h,
                                                    w, pt, ph, pw);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool unpatchify_range(const float* head, float* out, int out_dim, long f,
+                      long h, long w, int pt, int ph, int pw, long tok_start,
+                      long tok_count) {
+  if (out_dim <= 0 || f <= 0 || h <= 0 || w <= 0 || pt <= 0 || ph <= 0 ||
+      pw <= 0 || tok_start < 0 || tok_count < 0)
+    return false;
+  const long tokens = f * (h / ph) * (w / pw);
+  if (tok_start + tok_count > tokens) return false;
+  if (h % ph != 0 || w % pw != 0) return false;
+  if (tok_count == 0) return true;
+  const long total = tok_count * (long)pt * ph * pw * out_dim;
+  unpatchify_range_kernel<<<grid_for(total), kThreads>>>(
+      head, out, out_dim, f, h, w, pt, ph, pw, tok_start, tok_count);
   return cudaGetLastError() == cudaSuccess;
 }
 
