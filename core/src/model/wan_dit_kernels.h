@@ -83,6 +83,12 @@ bool bias_add(float* y, const float* bias, int width, long rows);
 // Conv3d patch order (((c*pt+qt)*ph+qh)*pw+qw).
 bool patchify(const float* hidden, float* patches, int channels, long f,
               long h, long w, int pt, int ph, int pw);
+// As patchify but writes `out_stride` columns per token (zero-padding columns
+// past channels*pt*ph*pw). Used when the patch embedding projection pads its
+// block-quantized input width.
+bool patchify_strided(const float* hidden, float* patches, int channels,
+                      long f, long h, long w, int pt, int ph, int pw,
+                      long out_stride);
 // head [tokens, out_dim*pt*ph*pw] -> out [out_dim, f, h, w] with the head's
 // column order ((qh*pw + qw)*out_dim + c).
 bool unpatchify(const float* head, float* out, int out_dim, long f, long h,

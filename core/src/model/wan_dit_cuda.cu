@@ -333,14 +333,18 @@ __global__ void bias_add_kernel(float* __restrict__ y,
 __global__ void patchify_kernel(const float* __restrict__ hidden,
                                 float* __restrict__ patches, int channels,
                                 long f, long h, long w, int pt, int ph,
-                                int pw) {
+                                int pw, long out_stride) {
   const long kern = (long)channels * pt * ph * pw;
   const long hp = h / ph, wp = w / pw;
   const long tokens = f * hp * wp;
   const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= tokens * kern) return;
-  const long tok = i / kern;
-  const int col = (int)(i - tok * kern);
+  if (i >= tokens * out_stride) return;
+  const long tok = i / out_stride;
+  const int col = (int)(i - tok * out_stride);
+  if (col >= kern) {
+    patches[i] = 0.0f;
+    return;
+  }
   const int qw = col % pw;
   int t = col / pw;
   const int qh = t % ph;
@@ -622,17 +626,24 @@ bool bias_add(float* y, const float* bias, int width, long rows) {
   return cudaGetLastError() == cudaSuccess;
 }
 
-bool patchify(const float* hidden, float* patches, int channels, long f,
-              long h, long w, int pt, int ph, int pw) {
+bool patchify_strided(const float* hidden, float* patches, int channels,
+                      long f, long h, long w, int pt, int ph, int pw,
+                      long out_stride) {
   if (channels <= 0 || f <= 0 || h <= 0 || w <= 0 || pt <= 0 || ph <= 0 ||
-      pw <= 0)
+      pw <= 0 || out_stride < (long)channels * pt * ph * pw)
     return false;
   if (h % ph != 0 || w % pw != 0) return false;
-  const long kern = (long)channels * pt * ph * pw;
   const long tokens = f * (h / ph) * (w / pw);
-  patchify_kernel<<<grid_for(tokens * kern), kThreads>>>(
-      hidden, patches, channels, f, h, w, pt, ph, pw);
+  patchify_kernel<<<grid_for(tokens * out_stride), kThreads>>>(
+      hidden, patches, channels, f, h, w, pt, ph, pw, out_stride);
   return cudaGetLastError() == cudaSuccess;
+}
+
+bool patchify(const float* hidden, float* patches, int channels, long f,
+              long h, long w, int pt, int ph, int pw) {
+  if (channels <= 0 || pt <= 0 || ph <= 0 || pw <= 0) return false;
+  return patchify_strided(hidden, patches, channels, f, h, w, pt, ph, pw,
+                          (long)channels * pt * ph * pw);
 }
 
 bool unpatchify(const float* head, float* out, int out_dim, long f, long h,
