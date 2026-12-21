@@ -4,6 +4,38 @@ All notable changes to SonicBoom are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] — 2026-12-21
+
+### Added
+
+- **Video (`Wan2.2-T2V-A14B` & `Wan2.2-TI2V-5B`).** Two-expert MoE Q4_K_M
+  streaming (`< 6 GiB` VRAM, `VmLck=0`), generic VRAM-adaptive residency
+  (`8G/12G/16G/24G/32G`), background pinned prefetch, 16-channel tiled
+  `Wan2.1_VAE`, runtime low-rank LightX2V 4-step/8-step LoRA (`cfg=1` fast
+  path: 480p 81f `501 s` `7.99×`, 720p 61f `1,120 s`), native `16 fps` MP4
+  output, and Tensor Core `boom_fattn_full` (`single-f16` plus per-device
+  capability-keyed autotune).
+- **Image (`MOSS-Image`).** Deterministic VAE encoder, SDEdit I2I
+  (`--image --strength`), inpainting (`--mask`, `42.49 dB` keep-region PSNR),
+  default `boom_fattn_full` plus autotune, AVX2 blocked BF16 multi-token
+  matmul (`5.1×` text encode, bit-identical `max_abs=0`), warm resident batch
+  mode (`--prompts-file`, bounded embedding cache, `41.1 s` warm 8-step
+  `1024×1024` T2I), and `--step-cache {off|balanced|fast}`.
+- **TTS (`CosyVoice3`).** Native `--instruct` and `--prompt-dir` voice
+  control (`struct_size`-gated C API).
+- **LLM (`Qwen4-35B-A3B`).** `pp512` `3.25×` speedup (`54.3 → 176.4 tok/s`),
+  `tg128` `21.75 → 27.52 tok/s`, and declarative `blk.40.*` MTP with
+  spill-aware `SONICBOOM_MTP=auto`.
+- **Benchmarking & Docs.** Standalone `tools/community-multimodal-bench.sh`
+  (separate from the LLM `tools/community-bench.sh`), Markdown code-editing
+  summary tables and quiet autotune logs, README multimodal/training
+  showcase, and a physical split of `gemma4_plan.cpp`.
+
+### Quality
+
+- R42 `round-gates.sh --final` 12/12 PASS, Quality CI 13/13 PASS (`109/109`
+  tests/ASan+UBSan, 0 diagnostics), `compute-sanitizer` 0 errors.
+
 ## [0.1.3] — 2026-12-10
 
 ### Added

@@ -187,16 +187,16 @@ Details: [docs/reproducibility.md](docs/reproducibility.md).
 
 Linux x86-64 packages are published with every release; no build step and no
 environment variables are needed. Pick the build for your GPU from
-[v0.1.3](https://github.com/hardenedlinux/SonicBoom/releases/tag/v0.1.3) —
+[v0.1.4](https://github.com/hardenedlinux/SonicBoom/releases/tag/v0.1.4) —
 `sm86` (RTX 30-series), `sm89`, `sm120`, or `all`.
 
 ```sh
 # tarball: bin/, lib/, include/, share/guile/, INSTALL.md
-tar xzf sonicboom-0.1.3-linux-x86_64-cuda13-sm86.tar.gz
-sonicboom-0.1.3-linux-x86_64-cuda13-sm86/bin/boom version
+tar xzf sonicboom-0.1.4-linux-x86_64-cuda13-sm86.tar.gz
+sonicboom-0.1.4-linux-x86_64-cuda13-sm86/bin/boom version
 
 # Debian package: /usr/bin/boom, /usr/lib/x86_64-linux-gnu/libsonicboom.so
-sudo apt install ./sonicboom-sm86_0.1.3-1_amd64.deb
+sudo apt install ./sonicboom-sm86_0.1.4-1_amd64.deb
 ```
 
 The CUDA 13.0 runtime is not bundled. NVIDIA's apt packages under
@@ -414,7 +414,7 @@ also surfaced the CUDA 12.9/13.x build and benchmark-harness fixes.
   state across prefill segments.
 - **Kernels.** SonicBoom's own attention kernels (`boom_fattn` for prefill,
   `boom_fdec` for decode and verification) and ggml-derived quantized
-  matmuls. 8.8% of the engine's code is line-identical to llama.cpp (commit
+  matmuls. 6.6% of the engine's code is line-identical to llama.cpp (commit
   `43fe9c642`), almost all of it these matmuls (measured by
   [tools/provenance](tools/provenance/README.md)). The ggml code is
   MIT-attributed in [NOTICE](NOTICE) and is not linked as a dependency.
