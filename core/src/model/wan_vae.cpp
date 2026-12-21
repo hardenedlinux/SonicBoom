@@ -737,6 +737,150 @@ std::vector<float> cpu_encode_impl(const Network& net,
   return mu;
 }
 
+// Resample(mode="downsample3d") temporal path: the spatial downsample runs
+// first; the first chunk only records the post-spatial frame (the reference
+// stores feat_cache[idx] = x.clone() and skips time_conv), later chunks
+// apply the stride-2 time_conv on cat([cached last frame, x]) and replace
+// the cache with the last frame of x.
+Buf cpu_downsample3d_cached(const CpuCtx& ctx, const Buf& x,
+                            const std::string& base, CpuConvCache& cache) {
+  Buf sp = cpu_downsample_spatial(ctx, x, base);
+  const int64_t C = sp.c, T = sp.t, H = sp.h, W = sp.w;
+  const size_t fsz = static_cast<size_t>(C) * H * W;
+  if (cache.n == 0) {
+    cache.n = 1;
+    cache.c = C;
+    cache.h = H;
+    cache.w = W;
+    cache.frames.assign(sp.frame(0), sp.frame(0) + fsz);
+    return sp;
+  }
+  Buf cat = Buf::make(T + 1, C, H, W);
+  std::copy(cache.frames.data(),
+            cache.frames.data() + static_cast<size_t>(cache.n) * fsz,
+            cat.v.data());
+  std::copy(sp.v.begin(), sp.v.end(), cat.v.begin() + fsz);
+  ConvParams p;
+  p.kt = 3;
+  p.kh = 1;
+  p.kw = 1;
+  p.st = 2;
+  p.pad_top = 0;
+  p.pad_left = 0;
+  p.out_h = H;
+  p.out_w = W;
+  Buf y = cpu_conv3d(cat, ctx.w(base + ".time_conv.weight"),
+                     ctx.w(base + ".time_conv.bias"), C, p, nullptr);
+  // cache_x = x[:, :, -1:] (post-spatial input, before time_conv).
+  const float* last = sp.frame(T - 1);
+  std::copy(last, last + fsz, cache.frames.data());
+  cache.n = 1;
+  return y;
+}
+
+struct EncoderCachesCpu {
+  CpuConvCache conv1;
+  std::vector<std::vector<std::array<CpuConvCache, 2>>> blk;
+  std::vector<CpuConvCache> resample3d;
+  CpuConvCache mid0[2];
+  CpuConvCache mid2[2];
+  CpuConvCache head;
+
+  void init(const Network& net) {
+    blk.assign(net.nb, std::vector<std::array<CpuConvCache, 2>>(
+                           net.num_res_blocks));
+    resample3d.assign(net.nb, {});
+  }
+};
+
+std::vector<float> cpu_encode_video_impl(const Network& net,
+                                         const detail::TensorMap& tm,
+                                         const float* video, int64_t frames,
+                                         int64_t H, int64_t W,
+                                         const std::vector<float>& mean,
+                                         const std::vector<float>& stdv) {
+  CpuCtx ctx{net, tm};
+  const int64_t f_lat = 1 + (frames - 1) / 4;
+  const int64_t hl = H / 8, wl = W / 8;
+  const int64_t hw_out = hl * wl;
+  std::vector<float> mu(
+      static_cast<size_t>(net.z_dim) * f_lat * hw_out);
+  EncoderCachesCpu caches;
+  caches.init(net);
+  const int64_t nb = net.nb;
+  const int64_t plane = H * W;
+  for (int64_t chunk = 0; chunk < f_lat; ++chunk) {
+    const int64_t start = chunk == 0 ? 0 : 1 + 4 * (chunk - 1);
+    const int64_t tlen = chunk == 0 ? 1 : 4;
+    Buf x = Buf::make(tlen, 3, H, W);
+    for (int64_t t = 0; t < tlen; ++t) {
+      float* f = x.frame(t);
+      for (int64_t c = 0; c < 3; ++c) {
+        const float* src = video + (static_cast<size_t>(c) * frames +
+                                    static_cast<size_t>(start + t)) *
+                                       plane;
+        std::copy(src, src + plane, f + static_cast<size_t>(c) * plane);
+      }
+    }
+    x = conv_cached(x, ctx.w("encoder.conv1.weight"),
+                    ctx.w("encoder.conv1.bias"), net.enc_dims[0], 1, 1, H, W,
+                    caches.conv1);
+    int64_t h = H, w = W;
+    for (int64_t i = 0; i < nb; ++i) {
+      const int64_t in = net.enc_dims[i], out = net.enc_dims[i + 1];
+      const bool down_flag = i != nb - 1;
+      for (int64_t j = 0; j < net.num_res_blocks; ++j) {
+        const int64_t rin = (j == 0) ? in : out;
+        const std::string pfx = "encoder.downsamples." + std::to_string(i) +
+                                ".downsamples." + std::to_string(j);
+        x = cpu_residual_block(ctx, x, pfx, rin, out,
+                               &caches.blk[i][j][0], &caches.blk[i][j][1],
+                               true);
+      }
+      if (down_flag) {
+        const std::string base = "encoder.downsamples." + std::to_string(i) +
+                                 ".downsamples." +
+                                 std::to_string(net.num_res_blocks);
+        if (net.t_down[i]) {
+          // Spatial resample followed by the cached temporal time_conv.
+          x = cpu_downsample3d_cached(ctx, x, base, caches.resample3d[i]);
+        } else {
+          x = cpu_downsample_spatial(ctx, x, base);
+        }
+        h /= 2;
+        w /= 2;
+      }
+    }
+    const int64_t C = net.enc_dims[nb];
+    x = cpu_residual_block(ctx, x, "encoder.middle.0", C, C,
+                           &caches.mid0[0], &caches.mid0[1], true);
+    x = cpu_attention(ctx, x, "encoder.middle.1", C);
+    x = cpu_residual_block(ctx, x, "encoder.middle.2", C, C,
+                           &caches.mid2[0], &caches.mid2[1], true);
+    Buf hd = cpu_rmsnorm(x, ctx.w("encoder.head.0.gamma"));
+    cpu_silu_inplace(hd);
+    hd = conv_cached(hd, ctx.w("encoder.head.2.weight"),
+                     ctx.w("encoder.head.2.bias"), net.enc_out_ch, 1, 1, h, w,
+                     caches.head);
+    ConvParams cp;
+    cp.kt = 1;
+    cp.kh = 1;
+    cp.kw = 1;
+    cp.out_h = h;
+    cp.out_w = w;
+    Buf c1 = cpu_conv3d(hd, ctx.w("conv1.weight"), ctx.w("conv1.bias"),
+                        net.enc_out_ch, cp, nullptr);
+    const float* c1f = c1.frame(0);
+    for (int64_t c = 0; c < net.z_dim; ++c) {
+      for (int64_t p = 0; p < hw_out; ++p) {
+        mu[(static_cast<size_t>(c) * f_lat + chunk) * hw_out + p] =
+            (c1f[c * hw_out + p] - mean[c]) / stdv[c];
+      }
+    }
+  }
+  return mu;
+}
+
 struct DecoderCachesCpu {
   CpuConvCache conv1;
   CpuConvCache mid0[2];
@@ -1206,6 +1350,61 @@ std::expected<std::vector<float>, std::string> WanVae::encode(
     mu = cpu_encode_impl(impl_->net, impl_->map, image.data(),
                          height, width, impl_->mean, impl_->stdv);
     impl_->stats.cuda = false;
+    impl_->stats.peak_device_bytes = 0;
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  impl_->stats.encode_seconds =
+      std::chrono::duration<double>(t1 - t0).count();
+  return mu;
+}
+
+std::expected<std::vector<float>, std::string> WanVae::encode_video(
+    std::span<const float> video, int64_t frames, int64_t height,
+    int64_t width) {
+  const int64_t scale = spatial_scale();
+  if (impl_->net.patch != 1) {
+    return std::unexpected("wan_vae: encode_video requires the patch-1 VAE");
+  }
+  if (frames < 1 || (frames - 1) % 4 != 0) {
+    return std::unexpected("wan_vae: video frames must be >= 1 and 1 mod 4");
+  }
+  if (height <= 0 || width <= 0 || height % scale != 0 || width % scale != 0) {
+    return std::unexpected(
+        "wan_vae: encode_video height/width must be positive multiples of " +
+        std::to_string(scale));
+  }
+  if (static_cast<int64_t>(video.size()) != 3 * frames * height * width) {
+    return std::unexpected(
+        "wan_vae: video size does not match [3, frames, height, width]");
+  }
+  const int64_t f_lat = 1 + (frames - 1) / 4;
+  const int64_t hl = height / scale, wl = width / scale;
+  std::vector<float> mu(
+      static_cast<size_t>(impl_->net.z_dim) * f_lat * hl * wl);
+  const auto t0 = std::chrono::steady_clock::now();
+  bool cuda_ok = false;
+#ifdef SONICBOOM_USE_CUDA
+  if (impl_->uses_cuda()) {
+    if (auto r = ensure_device_resident(); !r) {
+      return std::unexpected(r.error());
+    }
+    std::string err;
+    WanVaeStats st = impl_->stats;
+    if (!detail::cuda_vae_encode_video(impl_->cuda, video, frames, height,
+                                       width, mu, st, &err)) {
+      return std::unexpected(err);
+    }
+    impl_->stats = st;
+    impl_->stats.cuda = true;
+    cuda_ok = true;
+  }
+#endif
+  if (!cuda_ok) {
+    mu = cpu_encode_video_impl(impl_->net, impl_->map, video.data(), frames,
+                               height, width, impl_->mean, impl_->stdv);
+    impl_->stats.cuda = false;
+    impl_->stats.tile_count = 1;
+    impl_->stats.tile_frames = frames;
     impl_->stats.peak_device_bytes = 0;
   }
   const auto t1 = std::chrono::steady_clock::now();

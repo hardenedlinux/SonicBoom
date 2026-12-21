@@ -440,6 +440,45 @@ int main() {
         }
         check(!(*p1n)->encode(im16, 15, 16).has_value(),
               "Wan2.1 non-multiple-of-8 encode rejected");
+        // encode_video: reference chunked causal flow (chunks 1, 4, 4, ...).
+        std::vector<float> vid5(static_cast<size_t>(3 * 5 * 16 * 16));
+        uint64_t vs = 11;
+        for (float& x : vid5)
+          x = static_cast<float>((static_cast<double>(lcg(vs)) /
+                                  static_cast<double>(1ull << 53) - 0.5) * 2.0);
+        std::vector<float> vid1(static_cast<size_t>(3 * 16 * 16));
+        vs = 10;
+        for (float& x : vid1)
+          x = static_cast<float>((static_cast<double>(lcg(vs)) /
+                                  static_cast<double>(1ull << 53) - 0.5) * 2.0);
+        auto e1 = (*p1n)->encode(vid1, 16, 16);
+        auto ev1 = (*p1n)->encode_video(vid1, 1, 16, 16);
+        check(ev1.has_value() && e1 && *ev1 == *e1,
+              "Wan2.1 encode_video(1 frame) equals encode");
+        auto ev5 = (*p1n)->encode_video(vid5, 5, 16, 16);
+        check(ev5.has_value() &&
+                  ev5->size() == static_cast<size_t>(4 * 2 * 2 * 2),
+              "Wan2.1 encode_video 5 frames shape, got " +
+                  std::to_string(ev5 ? ev5->size() : 0));
+        if (ev5) check(all_finite(*ev5), "Wan2.1 encode_video 5 finite");
+        auto ev5b = (*p1n)->encode_video(vid5, 5, 16, 16);
+        check(ev5 && ev5b && *ev5 == *ev5b,
+              "Wan2.1 encode_video deterministic");
+        std::vector<float> vid9(static_cast<size_t>(3 * 9 * 16 * 16));
+        vs = 12;
+        for (float& x : vid9)
+          x = static_cast<float>((static_cast<double>(lcg(vs)) /
+                                  static_cast<double>(1ull << 53) - 0.5) * 2.0);
+        auto ev9 = (*p1n)->encode_video(vid9, 9, 16, 16);
+        check(ev9.has_value() &&
+                  ev9->size() == static_cast<size_t>(4 * 3 * 2 * 2),
+              "Wan2.1 encode_video 9 frames shape, got " +
+                  std::to_string(ev9 ? ev9->size() : 0));
+        if (ev9) check(all_finite(*ev9), "Wan2.1 encode_video 9 finite");
+        check(!(*p1n)->encode_video(vid5, 3, 16, 16).has_value(),
+              "Wan2.1 encode_video non-1-mod-4 frames rejected");
+        check(!(*p1n)->encode_video(vid5, 5, 15, 16).has_value(),
+              "Wan2.1 encode_video non-multiple-of-8 rejected");
       }
     }
   }
