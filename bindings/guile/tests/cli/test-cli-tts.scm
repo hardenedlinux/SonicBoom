@@ -62,17 +62,31 @@
                 'returned)
               (lambda args args)))))
 
+(let ((qwen (string-append tmp "/qwen3-voice-model")))
+  (mkdir qwen)
+  (call-with-output-file (string-append qwen "/config.json")
+    (lambda (port)
+      (display "{\"model_type\": \"qwen3_tts\"}" port)))
+  (call-with-output-file (string-append qwen "/model.safetensors")
+    (lambda (port) (display "placeholder" port)))
+  (test-equal "Qwen3-TTS metadata is recognized as tts"
+    'tts (detect-model-kind qwen)))
+
 (let ((text (with-output-to-string (lambda () (help)))))
   (test-assert "the help text names the boom tts command"
     (string-contains text "Usage: boom tts"))
   (test-assert "the help text lists the synthesis options"
     (and (string-contains text "--model")
          (string-contains text "--text")
+         (string-contains text "--segments-file")
          (string-contains text "--out")
          (string-contains text "--seed")))
   (test-assert "the help text lists the voice and instruct options"
     (and (string-contains text "--instruct")
-         (string-contains text "--prompt-dir"))))
+         (string-contains text "--prompt-dir")
+         (string-contains text "--speaker")
+         (string-contains text "--language")
+         (string-contains text "--prompt-wav"))))
 
 (rm-rf tmp)
 

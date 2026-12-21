@@ -121,7 +121,8 @@ list(REMOVE_ITEM SONICBOOM_MODEL_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_block.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/moss_dit_cuda.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_cuda.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_vae_cuda.cpp)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_vae_cuda.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/qwen3_tts_cuda.cpp)
 
 # CPU thread pool (core/src/thread_pool.cpp): a process-wide, SonicBoom-owned
 # data-parallel executor used by the quantized matmul (and later the elementwise
@@ -302,6 +303,11 @@ if(SONICBOOM_USE_CUDA)
     # the device kernels (same split: host .cpp + kernel .cu).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_vae_cuda.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_vae_kernels.cu
+    # Qwen3-TTS-12Hz native backend: BF16 talker/code-predictor LM and the
+    # non-DiT F32 speech-tokenizer decoder (host .cpp excluded from the model
+    # glob + device kernels .cu).
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/qwen3_tts_cuda.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/qwen3_tts_kernels.cu
     # The device-resident recurrent state: host orchestration over the CUDA scan
     # kernel (compiled by g++, C++23; only the kernel itself is a .cu).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/gdn_state_dev.cpp
