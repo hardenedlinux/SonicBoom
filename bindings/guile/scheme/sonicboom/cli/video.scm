@@ -16,6 +16,8 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
   #:use-module (ice-9 format)
+  #:use-module (ice-9 popen)
+  #:use-module (ice-9 rdelim)
   #:use-module (rnrs bytevectors)
   #:use-module (ice-9 binary-ports)
   #:use-module (sonicboom cli common)
@@ -46,6 +48,11 @@ Options:
   --negative TEXT   negative prompt (default: the pipeline's reference negative)
   --image PATH      I2V input image (.png from `boom image' or .ppm P6);
                     omit for T2V
+  --refine-video PATH
+                    pure-video latent refinement input (decoded by ffmpeg):
+                    VAE-encode, upsample latents, re-noise at --strength and
+                    denoise; conflicts with --image
+  --strength X      refinement starting sigma in (0, 1] (default 0.35)
   --size WxH        output size, multiples of 32 (default 832x480; alias 480p)
   --frames N        number of frames, 1 mod 4 (default 33; e.g. 17, 33, 49)
   --steps N         denoising steps (default 20)
@@ -68,6 +75,7 @@ Options:
 
 (define %spec
   '(("model" #t) ("prompt" #t) ("negative" #t) ("image" #t) ("size" #t)
+    ("refine-video" #t) ("strength" #t)
     ("frames" #t) ("steps" #t) ("cfg" #t) ("seed" #t) ("quant" #t)
     ("lora" #t) ("lora-high" #t) ("lora-low" #t) ("lora-scale" #t)
     ("step-cache" #t) ("fast" #f) ("out" #t)))
@@ -118,6 +126,54 @@ Options:
         (die "ffmpeg failed (~a); install ffmpeg or pass a directory to \
 --out to keep the PNG frames" st)))))
 
+;; Single-quote a path for the shell.
+(define (shell-quote path)
+  (string-append "'" (string-join (string-split path #\') "'\\''") "'"))
+
+;; Probe width/height of the first video stream with ffprobe.
+(define (probe-video-size path)
+  (let* ((port (catch #t
+                  (lambda ()
+                    (open-input-pipe
+                     (format #f "ffprobe -v error -select_streams v:0 \
+-show_entries stream=width,height -of csv=p=0:s=x ~a"
+                             (shell-quote path))))
+                  (lambda args #f))))
+    (unless port (die "ffprobe is required to read ~a" path))
+    (let ((line (read-line port)))
+      (close-pipe port)
+      (let* ((parts (and line (string-split (string-trim-both line) #\x)))
+             (w (and parts (string->number (car parts))))
+             (h (and parts (pair? (cdr parts))
+                     (string->number (cadr parts)))))
+        (unless (and w h (> w 0) (> h 0))
+          (die "cannot determine video dimensions of ~a" path))
+        (values w h)))))
+
+;; Decode the first FRAMES frames of PATH into an RGB HWC bytevector via
+;; ffmpeg rawvideo, returning (width height frames bytevector).
+(define (decode-video-frames path frames)
+  (call-with-values (lambda () (probe-video-size path))
+    (lambda (w h)
+      (let* ((tmp (format #f "/tmp/boom-video-refine-~a-~a.rgb"
+                          (getpid) (car (gettimeofday))))
+             (st (catch 'system-error
+                   (lambda ()
+                     (system* "ffmpeg" "-y" "-loglevel" "error"
+                              "-i" path "-frames:v" (number->string frames)
+                              "-f" "rawvideo" "-pix_fmt" "rgb24" tmp))
+                   (lambda args #f))))
+        (unless (and (integer? st) (= st 0))
+          (die "ffmpeg failed to decode ~a" path))
+        (let* ((expected (* w h frames 3))
+               (bytes (call-with-input-file tmp get-bytevector-all)))
+          (catch 'system-error (lambda () (delete-file tmp))
+            (lambda args #f))
+          (unless (and (bytevector? bytes)
+                       (= (bytevector-length bytes) expected))
+            (die "~a has fewer than ~a frames" path frames))
+          (values w h frames bytes))))))
+
 (define (run argv)
   "Run the video subcommand with ARGV.
 
@@ -135,6 +191,8 @@ PyTorch: none"
              (prompt (opt-string opts "prompt" ""))
              (negative (opt-string opts "negative" ""))
              (image-path (opt-string opts "image" #f))
+             (refine-path (opt-string opts "refine-video" #f))
+             (strength (opt-number opts "strength" 0.35))
              (size (opt-string opts "size" "832x480"))
              (frames (opt-integer opts "frames" 33))
              (steps (opt-integer opts "steps" 20))
@@ -158,14 +216,29 @@ PyTorch: none"
           (die "--quant must be q8_0 or q4_k"))
         (unless (and (real? lora-scale) (finite? lora-scale))
           (die "--lora-scale must be a finite number"))
-        (when (or lora-high lora-low)
-          (unless (and lora-high lora-low)
-            (die "--lora-high and --lora-low must be given together"))
-          (when lora
-            (die "--lora conflicts with --lora-high/--lora-low")))
-        (when (and (not (or lora lora-high lora-low))
-                   (opt-value opts "lora-scale"))
-          (die "--lora-scale requires --lora"))
+        (unless (and (real? strength) (finite? strength)
+                     (> strength 0) (<= strength 1))
+          (die "--strength must be in (0, 1]"))
+        (when (and image-path refine-path)
+          (die "--image and --refine-video are mutually exclusive"))
+        (if refine-path
+            (begin
+              (when lora-high
+                (die "--lora-high cannot be used with --refine-video"))
+              (when (and lora lora-low)
+                (die "--lora conflicts with --lora-low"))
+              (when (and (not (or lora lora-low))
+                         (opt-value opts "lora-scale"))
+                (die "--lora-scale requires --lora or --lora-low")))
+            (begin
+              (when (or lora-high lora-low)
+                (unless (and lora-high lora-low)
+                  (die "--lora-high and --lora-low must be given together"))
+                (when lora
+                  (die "--lora conflicts with --lora-high/--lora-low")))
+              (when (and (not (or lora lora-high lora-low))
+                         (opt-value opts "lora-scale"))
+                (die "--lora-scale requires --lora"))))
         (unless (member step-cache '("off" "balanced" "fast"))
           (die "--step-cache must be off, balanced or fast"))
         (when (and fast? (not (string=? step-cache "off")))
@@ -173,15 +246,27 @@ PyTorch: none"
         (let ((step-cache (if fast? "fast" step-cache)))
         (call-with-values (lambda () (parse-size size))
           (lambda (width height)
-            (let ((image (and image-path (read-image-file image-path))))
+            (let* ((image (and image-path (read-image-file image-path)))
+                   (refine (and refine-path
+                                (call-with-values
+                                  (lambda ()
+                                    (decode-video-frames refine-path frames))
+                                  list))))
               (unless (eq? 'video (detect-model-kind model-path))
                 (die "~a is not a Wan2.2 video model" model-path))
               (setenv "SONICBOOM_WAN_QUANT" quant)
               (setenv "SONICBOOM_WAN_STEP_CACHE" step-cache)
-              (let ((model (load-video-model model-path #:lora lora
-                                             #:lora-high lora-high
-                                             #:lora-low lora-low
-                                             #:lora-scale lora-scale)))
+              (let ((model (if refine-path
+                               (load-video-model
+                                model-path
+                                #:lora (or lora lora-low)
+                                #:lora-scale lora-scale
+                                #:low-noise-only #t)
+                               (load-video-model
+                                model-path #:lora lora
+                                #:lora-high lora-high
+                                #:lora-low lora-low
+                                #:lora-scale lora-scale))))
                 (dynamic-wind
                   (lambda () #t)
                   (lambda ()
@@ -193,6 +278,8 @@ PyTorch: none"
                          #:negative (and (not (string-null? negative))
                                          negative)
                          #:image image
+                         #:refine-video refine
+                         #:strength strength
                          #:width width #:height height
                          #:frames frames #:steps steps
                          #:guidance cfg #:seed seed

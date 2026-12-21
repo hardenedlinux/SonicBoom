@@ -66,6 +66,27 @@ struct WanFlowSchedule {
 WanFlowSchedule wan_flow_schedule(int64_t steps, float shift = 5.0f,
                                   int64_t num_train_timesteps = 1000);
 
+// Partial FlowMatch schedule for video latent refinement: `sigmas` starts at
+// `sigma_start` (= strength) and decreases linearly to the terminal 0 over
+// `steps`; `timesteps[i] = int64(sigma * num_train_timesteps)` cast to f32.
+// Unlike the full schedule no shift is applied, so t = strength is the
+// normalized flow time directly (the default 0.35 lies below the A14B 0.875
+// high/low expert threshold).
+WanFlowSchedule wan_flow_refine_schedule(
+    int64_t steps, float sigma_start, int64_t num_train_timesteps = 1000);
+
+// Flow-matching forward noising at normalized time `sigma`:
+//   x_t = (1 - sigma) * clean + sigma * seeded_noise(n, seed).
+// The seeded standard-normal stream is splitmix64 + Box-Muller, the same stream
+// used for T2V/I2V initial latents.
+std::vector<float> wan_flow_noise(std::span<const float> clean, float sigma,
+                                  uint64_t seed);
+
+// True when a refine schedule stays strictly below the A14B expert switch
+// threshold at every denoising step (so the low-noise expert alone suffices).
+bool wan_refine_skips_high_noise(const WanFlowSchedule& schedule,
+                                 float threshold);
+
 // The FlowUniPC multistep scheduler (diffusers defaults as configured by the
 // reference: solver_order 2, predict_x0, flow_prediction, solver_type bh2,
 // lower_order_final, no disabled corrector steps). One step() per timestep in
@@ -74,6 +95,10 @@ class FlowUniPC {
  public:
   void set_timesteps(int64_t steps, float shift = 5.0f,
                      int64_t num_train_timesteps = 1000);
+  // Partial schedule starting at sigma_start (video latent refine); the
+  // solver history is reset exactly as in set_timesteps().
+  void set_timesteps_from(int64_t steps, float sigma_start,
+                          int64_t num_train_timesteps = 1000);
   const std::vector<float>& sigmas() const noexcept { return sigmas_; }
   const std::vector<float>& timesteps() const noexcept { return timesteps_; }
   int64_t steps() const noexcept { return steps_; }
@@ -118,6 +143,12 @@ struct WanLatent {
     return channels * frames * height * width;
   }
 };
+
+// Bilinear spatial upsample of a latent [channels, frames, height, width] to
+// (out_height, out_width), using half-pixel centers and edge clamping. Used by
+// the 480p -> 720p latent refine path before re-noising.
+std::expected<WanLatent, std::string> wan_upsample_latent(
+    const WanLatent& input, int64_t out_height, int64_t out_width);
 
 // A decoded video, [channels][frames][height][width] row-major f32 in [-1,1].
 struct WanVideo {
@@ -196,11 +227,14 @@ class WanPipeline {
   // to the quantized experts; if `lora->path` is a directory with one
   // high-noise and one low-noise .safetensors, it is auto-paired. For the
   // TI2V-5B path, `lora` is merged offline into the F32 weights on the host.
+  // With low_noise_only, an A14B root loads and runs only the LowNoise expert
+  // (used by the video latent-refine path; the HighNoise GGUF is never opened).
   static std::expected<std::unique_ptr<WanPipeline>, std::string> load(
       const std::filesystem::path& root, bool with_text = true,
       bool use_cuda = true, WanVaeConfig vae_config = {},
       const WanLoraSpec* lora = nullptr,
-      const WanLoraSpec* lora_low = nullptr);
+      const WanLoraSpec* lora_low = nullptr,
+      bool low_noise_only = false);
 
   // Component injection for tests and custom loaders (CPU DiT; an optional
   // CUDA DiT is not created here). Text/tokenizer may be null.
@@ -248,13 +282,17 @@ class WanPipeline {
   // encoded first frame, layout [in_dim - out_dim, F, H, W]); empty when
   // in_dim == out_dim. It is appended after the noisy `initial` channels for
   // every forward; the scheduler still advances only the `initial` channels.
+  // `start_sigma` > 0 selects the partial refine schedule from t=start_sigma
+  // (instead of the full shifted schedule); `low_noise_only` forces the A14B
+  // low-noise expert for every step. Both default off for T2V/I2V.
   std::expected<WanLatent, std::string> sample(
       const WanLatent& initial, const WanTextStates& cond,
       const WanTextStates& uncond, const WanPipelineConfig& cfg,
       std::span<const float> frame_mask = {}, WanSampleStats* stats = nullptr,
       const WanProgress& progress = {},
       std::vector<WanLatent>* trace = nullptr,
-      std::span<const float> conditioning = {}) const;
+      std::span<const float> conditioning = {},
+      float start_sigma = 0.0f, bool low_noise_only = false) const;
 
   // Decode a final latent to [3, 4*f_lat - 3, 16*h_lat, 16*w_lat] in [-1,1].
   std::expected<WanVideo, std::string> decode(
@@ -276,6 +314,19 @@ class WanPipeline {
       std::string_view prompt, const WanImage& image,
       const WanPipelineConfig& cfg, WanSampleStats* stats = nullptr,
       const WanProgress& progress = {},
+      std::vector<WanLatent>* trace = nullptr) const;
+
+  // Pure-video latent refinement (e.g. 480p -> 720p): encodes the input
+  // frames [3, frames, height, width] in [-1,1] (channel-major) through the
+  // chunked VAE, bilinearly upsamples the latent spatially to cfg.width x
+  // cfg.height, noises it at FlowMatch t = strength, and denoises cfg.steps
+  // steps with the LowNoise expert only (high_noise skipped entirely when the
+  // pipeline was loaded with low_noise_only). For I2V-A14B roots the 36-channel
+  // DiT conditioning is derived from latent frame 0; T2V-A14B is 16 -> 16.
+  std::expected<WanVideo, std::string> refine(
+      std::string_view prompt, const WanVideo& input,
+      const WanPipelineConfig& cfg, float strength = 0.35f,
+      WanSampleStats* stats = nullptr, const WanProgress& progress = {},
       std::vector<WanLatent>* trace = nullptr) const;
 
  private:

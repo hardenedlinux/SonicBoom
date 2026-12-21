@@ -927,6 +927,100 @@ int main() {
     fs::remove_all(bad_dir);
   }
 
+  // Partial FlowMatch refine schedule, noise mixing, latent upsample and
+  // low-noise-only routing.
+  {
+    auto rs = wan::wan_flow_refine_schedule(2, 0.35f);
+    check(rs.sigmas.size() == 3 && rs.timesteps.size() == 2,
+          "refine schedule shapes");
+    check(near(rs.sigmas[0], 0.35, 1e-7) && near(rs.sigmas[1], 0.175, 1e-7) &&
+              near(rs.sigmas[2], 0.0, 1e-7),
+          "refine sigmas linear from strength to 0");
+    check(rs.timesteps[0] ==
+                  static_cast<float>(static_cast<int64_t>(
+                      static_cast<double>(rs.sigmas[0]) * 1000.0)) &&
+              rs.timesteps[1] ==
+                  static_cast<float>(static_cast<int64_t>(
+                      static_cast<double>(rs.sigmas[1]) * 1000.0)) &&
+              rs.timesteps[0] >= 349.0f && rs.timesteps[0] <= 350.0f,
+          "refine timesteps truncate sigma*1000");
+    check(wan::wan_refine_skips_high_noise(rs, 0.875f),
+          "refine at 0.35 skips HighNoise under 0.875 threshold");
+    auto hi = wan::wan_flow_refine_schedule(2, 0.9f);
+    check(!wan::wan_refine_skips_high_noise(hi, 0.875f),
+          "refine above threshold does not claim HighNoise skip");
+    check(wan::wan_flow_refine_schedule(0, 0.35f).sigmas.empty(),
+          "refine rejects zero steps");
+    check(wan::wan_flow_refine_schedule(2, 0.0f).sigmas.empty(),
+          "refine rejects zero strength");
+    check(wan::wan_flow_refine_schedule(2, 1.5f).sigmas.empty(),
+          "refine rejects strength above 1");
+
+    std::vector<float> clean = {0.5f, -0.25f, 1.0f, -1.0f, 0.125f, 0.75f};
+    auto n1 = wan::wan_flow_noise(clean, 0.35f, 42);
+    auto n2 = wan::wan_flow_noise(clean, 0.35f, 42);
+    check(n1 == n2, "refine noise deterministic");
+    auto n3 = wan::wan_flow_noise(clean, 0.35f, 43);
+    check(n1 != n3, "refine noise depends on seed");
+    bool linear = true;
+    auto a = wan::wan_flow_noise(clean, 0.5f, 7);
+    auto b = wan::wan_flow_noise(clean, 0.25f, 7);
+    for (size_t i = 0; i < clean.size(); ++i) {
+      float eps_a = (a[i] - 0.5f * clean[i]) / 0.5f;
+      float eps_b = (b[i] - 0.75f * clean[i]) / 0.25f;
+      if (std::fabs(eps_a - eps_b) > 1e-5f) linear = false;
+    }
+    check(linear, "refine noise mixes clean and noise linearly");
+    std::vector<float> other = clean;
+    for (float& v : other) v = -v;
+    check(wan::wan_flow_noise(clean, 1.0f, 7) ==
+              wan::wan_flow_noise(other, 1.0f, 7) &&
+              wan::wan_flow_noise(clean, 1.0f, 7).size() == clean.size(),
+          "refine noise at sigma 1 is pure seeded noise");
+
+    wan::WanLatent small;
+    small.channels = 1;
+    small.frames = 1;
+    small.height = 2;
+    small.width = 2;
+    small.values = {1.0f, 2.0f, 3.0f, 4.0f};
+    auto up = wan::wan_upsample_latent(small, 4, 4);
+    check(up.has_value(), "latent upsample 2x2 -> 4x4");
+    if (up) {
+      check(up->channels == 1 && up->frames == 1 && up->height == 4 &&
+                up->width == 4 && up->count() == 16,
+            "latent upsample geometry");
+      check(near(up->values[0], 1.0, 1e-6) &&
+                near(up->values[3], 2.0, 1e-6) &&
+                near(up->values[12], 3.0, 1e-6) &&
+                near(up->values[15], 4.0, 1e-6),
+            "latent upsample edge-clamped corners");
+      check(near(up->values[5], 1.75, 1e-6) &&
+                near(up->values[6], 2.25, 1e-6) &&
+                near(up->values[9], 2.75, 1e-6) &&
+                near(up->values[10], 3.25, 1e-6),
+            "latent upsample bilinear interior");
+    }
+    auto same = wan::wan_upsample_latent(small, 2, 2);
+    check(same.has_value() && same->values == small.values,
+          "latent upsample same size copies");
+    auto geom = wan::wan_upsample_latent(small, 88, 160);
+    check(geom.has_value() && geom->height == 88 && geom->width == 160 &&
+              geom->count() == 88 * 160,
+          "latent upsample 88x160 target");
+    auto bad_up = wan::wan_upsample_latent(small, 0, 4);
+    check(!bad_up.has_value(), "latent upsample rejects non-positive size");
+    wan::WanLatent bad_lat = small;
+    bad_lat.values.pop_back();
+    check(!wan::wan_upsample_latent(bad_lat, 4, 4).has_value(),
+          "latent upsample rejects size mismatch");
+
+    auto sched_flow = wan::FlowUniPC{};
+    sched_flow.set_timesteps_from(2, 0.35f);
+    check(sched_flow.steps() == 2 && sched_flow.step_index() == 0,
+          "FlowUniPC partial schedule");
+  }
+
   // t2v / i2v validation paths without a text encoder.
   {
     wan::WanPipelineConfig cfg;
@@ -972,6 +1066,34 @@ int main() {
     r = pipe->i2v("hello", bad_im, cfg);
     check(!r.has_value() && r.error().find("input image") != std::string::npos,
           "i2v validates input image");
+
+    // refine validation paths without a text encoder.
+    wan::WanVideo rin;
+    rin.channels = 3;
+    rin.frames = 9;
+    rin.height = 32;
+    rin.width = 32;
+    rin.values.assign(static_cast<size_t>(3 * 9 * 32 * 32), 0.0f);
+    auto rr = pipe->refine("hello", rin, cfg, 0.35f);
+    check(!rr.has_value() &&
+              rr.error().find("text encoder is not loaded") !=
+                  std::string::npos,
+          "refine requires text encoder");
+    rr = pipe->refine("hello", rin, cfg, 0.0f);
+    check(!rr.has_value() && rr.error().find("strength") != std::string::npos,
+          "refine validates strength");
+    rr = pipe->refine("hello", rin, cfg, 1.5f);
+    check(!rr.has_value() && rr.error().find("strength") != std::string::npos,
+          "refine rejects strength above 1");
+    wan::WanPipelineConfig badr = cfg;
+    badr.frame_num = 10;
+    rr = pipe->refine("hello", rin, badr, 0.35f);
+    check(!rr.has_value() && rr.error().find("frame_num") != std::string::npos,
+          "refine validates frame_num");
+    rin.frames = 5;
+    rr = pipe->refine("hello", rin, cfg, 0.35f);
+    check(!rr.has_value() && rr.error().find("input video") != std::string::npos,
+          "refine validates input video geometry");
   }
 
   fs::remove_all(dit_dir);

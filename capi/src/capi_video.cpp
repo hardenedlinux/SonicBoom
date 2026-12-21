@@ -129,7 +129,8 @@ namespace {
 boom_status load_video_model_common(const char *dir, const char *lora_high_path,
                                     const char *lora_low_path, float lora_scale,
                                     boom_video_model **out,
-                                    boom_error **err_out) {
+                                    boom_error **err_out,
+                                    bool low_noise_only = false) {
   return guard(
       [&]() -> boom_status {
         if (out == nullptr || dir == nullptr || dir[0] == '\0')
@@ -152,9 +153,9 @@ boom_status load_video_model_common(const char *dir, const char *lora_high_path,
           lora_low.scale = lora_scale;
           low_ptr = &lora_low;
         }
-        auto pipeline = wan::WanPipeline::load(root, /*with_text=*/true,
-                                               /*use_cuda=*/true, {},
-                                               high_ptr, low_ptr);
+        auto pipeline = wan::WanPipeline::load(
+            root, /*with_text=*/true, /*use_cuda=*/true, {}, high_ptr, low_ptr,
+            low_noise_only);
         if (!pipeline) {
           set_error(err_out, BOOM_ERRKIND_WEIGHT, pipeline.error().c_str());
           return BOOM_ERR_UNSUPPORTED;
@@ -208,6 +209,21 @@ boom_status boom_video_model_load_loras(const char *dir,
   }
   return load_video_model_common(dir, lora_high_path, lora_low_path,
                                  lora_scale, out, err_out);
+}
+
+boom_status boom_video_model_load_refine(const char *dir,
+                                         const char *lora_path,
+                                         float lora_scale,
+                                         boom_video_model **out,
+                                         boom_error **err_out) {
+  if (!std::isfinite(lora_scale)) {
+    set_error(err_out, BOOM_ERRKIND_BINDING, "lora_scale must be finite");
+    return BOOM_ERR_BINDING;
+  }
+  const char *lora =
+      (lora_path != nullptr && lora_path[0] != '\0') ? lora_path : nullptr;
+  return load_video_model_common(dir, lora, nullptr, lora_scale, out, err_out,
+                                 /*low_noise_only=*/true);
 }
 
 void boom_video_model_free(boom_video_model *model) {
@@ -290,6 +306,21 @@ boom_status boom_video_generate(boom_video_model *model,
             field<float>(req, offsetof(boom_video_request, shift), 5.0f);
         const auto seed =
             field<uint64_t>(req, offsetof(boom_video_request, seed), 0);
+        const uint8_t *refine_rgb =
+            field<const uint8_t *>(req, offsetof(boom_video_request,
+                                                 refine_rgb),
+                                   nullptr);
+        const auto refine_width =
+            field<uint32_t>(req, offsetof(boom_video_request, refine_width),
+                            0);
+        const auto refine_height =
+            field<uint32_t>(req, offsetof(boom_video_request, refine_height),
+                            0);
+        const auto refine_frames =
+            field<uint32_t>(req, offsetof(boom_video_request, refine_frames),
+                            0);
+        const auto strength =
+            field<float>(req, offsetof(boom_video_request, strength), 0.35f);
 
         if (prompt == nullptr) {
           set_error(err_out, BOOM_ERRKIND_BINDING, "prompt must not be NULL");
@@ -323,6 +354,20 @@ boom_status boom_video_generate(boom_video_model *model,
             stats_out->struct_size < sizeof(boom_video_stats)) {
           set_error(err_out, BOOM_ERRKIND_BINDING,
                     "stats struct_size is too small");
+          return BOOM_ERR_BINDING;
+        }
+
+        if (!std::isfinite(strength) || strength <= 0.0f || strength > 1.0f) {
+          set_error(err_out, BOOM_ERRKIND_BINDING,
+                    "strength must be finite and in (0, 1]");
+          return BOOM_ERR_BINDING;
+        }
+        const bool refine = refine_rgb != nullptr;
+        if (refine && (image_rgb != nullptr || refine_width == 0 ||
+                       refine_height == 0 || refine_frames != frames)) {
+          set_error(err_out, BOOM_ERRKIND_BINDING,
+                    "refine_rgb requires positive refine dimensions, "
+                    "refine_frames == frames, and excludes image_rgb");
           return BOOM_ERR_BINDING;
         }
 
@@ -426,7 +471,40 @@ boom_status boom_video_generate(boom_video_model *model,
         wan::WanSampleStats st{};
         std::expected<wan::WanVideo, std::string> result =
             std::unexpected(std::string("image conversion failed"));
-        if (!i2v) {
+        if (refine) {
+          const size_t pixels =
+              static_cast<size_t>(refine_width) * refine_height;
+          if (pixels / refine_height != refine_width ||
+              pixels > std::numeric_limits<size_t>::max() / 3u ||
+              pixels * 3u >
+                  std::numeric_limits<size_t>::max() / refine_frames) {
+            set_error(err_out, BOOM_ERRKIND_BINDING,
+                      "refine input size overflow");
+            return BOOM_ERR_BINDING;
+          }
+          wan::WanVideo input;
+          input.channels = 3;
+          input.frames = refine_frames;
+          input.height = refine_height;
+          input.width = refine_width;
+          input.values.resize(pixels * 3u * refine_frames);
+          const size_t channel_stride =
+              static_cast<size_t>(refine_frames) * pixels;
+          for (uint32_t f = 0; f < refine_frames; ++f) {
+            const size_t frame_base = static_cast<size_t>(f) * pixels;
+            for (size_t i = 0; i < pixels; ++i) {
+              const uint8_t *px =
+                  refine_rgb + (frame_base + i) * 3u;
+              for (int c = 0; c < 3; ++c) {
+                input.values[static_cast<size_t>(c) * channel_stride +
+                             frame_base + i] =
+                    static_cast<float>(px[c]) / 255.0f * 2.0f - 1.0f;
+              }
+            }
+          }
+          result = model->pipeline->refine(prompt, input, cfg, strength, &st,
+                                           progress);
+        } else if (!i2v) {
           result = model->pipeline->t2v(prompt, cfg, &st, progress);
         } else {
           const size_t pixels =

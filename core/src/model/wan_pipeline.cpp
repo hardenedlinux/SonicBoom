@@ -140,6 +140,29 @@ WanFlowSchedule build_schedule(int64_t steps, float shift,
   return out;
 }
 
+// Partial FlowMatch grid for video latent refine: t starts at sigma_start and
+// descends linearly to 0, with no shift, so strength is the normalized flow
+// time directly. timesteps truncate sigma*N to int64 and store f32.
+WanFlowSchedule build_refine_schedule(int64_t steps, float sigma_start,
+                                      int64_t num_train_timesteps) {
+  WanFlowSchedule out;
+  if (steps < 1 || num_train_timesteps < 2 || !std::isfinite(sigma_start) ||
+      sigma_start <= 0.0f || sigma_start > 1.0f)
+    return out;
+  const double s0 = static_cast<double>(sigma_start);
+  const double step = (0.0 - s0) / static_cast<double>(steps);
+  out.sigmas.resize(static_cast<size_t>(steps) + 1);
+  out.timesteps.resize(static_cast<size_t>(steps));
+  for (int64_t i = 0; i < steps; ++i) {
+    const double s = s0 + step * static_cast<double>(i);
+    out.sigmas[static_cast<size_t>(i)] = static_cast<float>(s);
+    out.timesteps[static_cast<size_t>(i)] = static_cast<float>(
+        static_cast<int64_t>(s * static_cast<double>(num_train_timesteps)));
+  }
+  out.sigmas[static_cast<size_t>(steps)] = 0.0f;
+  return out;
+}
+
 double lambda_of(double sigma) {
   return std::log(1.0 - sigma) - std::log(sigma);
 }
@@ -261,6 +284,114 @@ WanFlowSchedule wan_flow_schedule(int64_t steps, float shift,
   return build_schedule(steps, shift, num_train_timesteps);
 }
 
+WanFlowSchedule wan_flow_refine_schedule(int64_t steps, float sigma_start,
+                                         int64_t num_train_timesteps) {
+  return build_refine_schedule(steps, sigma_start, num_train_timesteps);
+}
+
+std::vector<float> wan_flow_noise(std::span<const float> clean, float sigma,
+                                  uint64_t seed) {
+  const int64_t n = static_cast<int64_t>(clean.size());
+  std::vector<float> noise = seeded_noise(n, seed);
+  std::vector<float> out(clean.size());
+  const float keep = 1.0f - sigma;
+  for (size_t i = 0; i < clean.size(); ++i)
+    out[i] = keep * clean[i] + sigma * noise[i];
+  return out;
+}
+
+bool wan_refine_skips_high_noise(const WanFlowSchedule& schedule,
+                                 float threshold) {
+  if (schedule.sigmas.size() < 2 || !std::isfinite(threshold))
+    return false;
+  const size_t steps = schedule.sigmas.size() - 1;
+  for (size_t i = 0; i < steps; ++i) {
+    if (!std::isfinite(schedule.sigmas[i]) ||
+        schedule.sigmas[i] >= threshold)
+      return false;
+  }
+  return true;
+}
+
+std::expected<WanLatent, std::string> wan_upsample_latent(
+    const WanLatent& input, int64_t out_height, int64_t out_width) {
+  if (input.channels < 1 || input.frames < 1 || input.height < 1 ||
+      input.width < 1 ||
+      static_cast<int64_t>(input.values.size()) != input.count())
+    return std::unexpected("wan upsample: invalid latent geometry");
+  if (out_height < 1 || out_width < 1)
+    return std::unexpected("wan upsample: output size must be positive");
+  WanLatent out;
+  out.channels = input.channels;
+  out.frames = input.frames;
+  out.height = out_height;
+  out.width = out_width;
+  const size_t out_plane =
+      static_cast<size_t>(out_height) * static_cast<size_t>(out_width);
+  out.values.resize(static_cast<size_t>(out.channels) *
+                    static_cast<size_t>(out.frames) * out_plane);
+  if (input.height == out_height && input.width == out_width) {
+    out.values = input.values;
+    return out;
+  }
+  const double sy = static_cast<double>(input.height) /
+                    static_cast<double>(out_height);
+  const double sx = static_cast<double>(input.width) /
+                    static_cast<double>(out_width);
+  auto clamp_row = [&](int64_t y) {
+    return std::clamp<int64_t>(y, 0, input.height - 1);
+  };
+  auto clamp_col = [&](int64_t x) {
+    return std::clamp<int64_t>(x, 0, input.width - 1);
+  };
+  const size_t in_plane =
+      static_cast<size_t>(input.height) * static_cast<size_t>(input.width);
+  for (int64_t c = 0; c < input.channels; ++c) {
+    for (int64_t f = 0; f < input.frames; ++f) {
+      const float* src = input.values.data() +
+                         static_cast<size_t>(c * input.frames + f) * in_plane;
+      float* dst = out.values.data() +
+                   static_cast<size_t>(c * out.frames + f) * out_plane;
+      for (int64_t oy = 0; oy < out_height; ++oy) {
+        const double cy = (static_cast<double>(oy) + 0.5) * sy - 0.5;
+        const int64_t y0 = static_cast<int64_t>(std::floor(cy));
+        const double fy = cy - static_cast<double>(y0);
+        const int64_t ya = clamp_row(y0);
+        const int64_t yb = clamp_row(y0 + 1);
+        for (int64_t ox = 0; ox < out_width; ++ox) {
+          const double cx = (static_cast<double>(ox) + 0.5) * sx - 0.5;
+          const int64_t x0 = static_cast<int64_t>(std::floor(cx));
+          const double fx = cx - static_cast<double>(x0);
+          const int64_t xa = clamp_col(x0);
+          const int64_t xb = clamp_col(x0 + 1);
+          const double v00 =
+              static_cast<double>(src[static_cast<size_t>(ya) *
+                                          static_cast<size_t>(input.width) +
+                                      static_cast<size_t>(xa)]);
+          const double v01 =
+              static_cast<double>(src[static_cast<size_t>(ya) *
+                                          static_cast<size_t>(input.width) +
+                                      static_cast<size_t>(xb)]);
+          const double v10 =
+              static_cast<double>(src[static_cast<size_t>(yb) *
+                                          static_cast<size_t>(input.width) +
+                                      static_cast<size_t>(xa)]);
+          const double v11 =
+              static_cast<double>(src[static_cast<size_t>(yb) *
+                                          static_cast<size_t>(input.width) +
+                                      static_cast<size_t>(xb)]);
+          const double top = v00 + (v01 - v00) * fx;
+          const double bottom = v10 + (v11 - v10) * fx;
+          dst[static_cast<size_t>(oy) * static_cast<size_t>(out_width) +
+              static_cast<size_t>(ox)] =
+              static_cast<float>(top + (bottom - top) * fy);
+        }
+      }
+    }
+  }
+  return out;
+}
+
 const char* wan_default_negative_prompt() noexcept {
   return "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，"
          "静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，"
@@ -342,6 +473,23 @@ std::expected<WanImage, std::string> wan_prepare_i2v_image(
 void FlowUniPC::set_timesteps(int64_t steps, float shift,
                               int64_t num_train_timesteps) {
   WanFlowSchedule s = build_schedule(steps, shift, num_train_timesteps);
+  sigmas_ = std::move(s.sigmas);
+  timesteps_ = std::move(s.timesteps);
+  steps_ = static_cast<int64_t>(timesteps_.size());
+  step_index_ = 0;
+  outputs_[0].clear();
+  outputs_[1].clear();
+  has_older_ = false;
+  lower_order_nums_ = 0;
+  this_order_ = 1;
+  last_sample_.clear();
+  has_last_sample_ = false;
+}
+
+void FlowUniPC::set_timesteps_from(int64_t steps, float sigma_start,
+                                   int64_t num_train_timesteps) {
+  WanFlowSchedule s =
+      build_refine_schedule(steps, sigma_start, num_train_timesteps);
   sigmas_ = std::move(s.sigmas);
   timesteps_ = std::move(s.timesteps);
   steps_ = static_cast<int64_t>(timesteps_.size());
@@ -644,6 +792,7 @@ struct WanPipeline::Impl {
   int64_t vae_measured_latent_pixels = 0;
   bool a14b = false;
   bool a14b_i2v = false;
+  bool low_noise_only_mode = false;
   A14BPaths a14b_paths;
   int active_expert = -1;  // 0 = high noise, 1 = low noise
   int a14b_switches = 0;
@@ -936,6 +1085,9 @@ struct WanPipeline::Impl {
                                                  int64_t tokens) {
 #if defined(SONICBOOM_USE_CUDA)
     if (!a14b || desired == active_expert) return {};
+    if (low_noise_only_mode && desired == 0)
+      return std::unexpected(
+          "wan a14b: high-noise expert is disabled in low-noise-only mode");
     const bool to_low = desired == 1;
     const auto& cfg_path =
         to_low ? a14b_paths.low_config : a14b_paths.high_config;
@@ -1145,7 +1297,7 @@ std::string WanPipeline::stage_summary() const {
 std::expected<std::unique_ptr<WanPipeline>, std::string> WanPipeline::load(
     const std::filesystem::path& root, bool with_text, bool use_cuda,
     WanVaeConfig vae_config, const WanLoraSpec* lora,
-    const WanLoraSpec* lora_low) {
+    const WanLoraSpec* lora_low, bool low_noise_only) {
   auto impl = std::make_unique<Impl>();
   auto a14b = detect_a14b(root);
   if (!a14b) return std::unexpected(a14b.error());
@@ -1153,11 +1305,23 @@ std::expected<std::unique_ptr<WanPipeline>, std::string> WanPipeline::load(
     if (!use_cuda)
       return std::unexpected(
           "Wan2.2-T2V-A14B requires CUDA (use_cuda=false is unsupported)");
-    if (lora_low != nullptr && lora == nullptr)
+    if (!low_noise_only && lora_low != nullptr && lora == nullptr)
       return std::unexpected(
           "wan lora: low-noise LoRA requires a high-noise LoRA");
     std::optional<WanLoraSpec> high_spec, low_spec;
-    if (lora != nullptr) {
+    if (low_noise_only) {
+      if (lora_low != nullptr) {
+        low_spec = *lora_low;
+      } else if (lora != nullptr) {
+        if (std::filesystem::is_directory(lora->path)) {
+          auto pair = find_wan_lora_pair(lora->path);
+          if (!pair) return std::unexpected(pair.error());
+          low_spec = WanLoraSpec{pair->low, lora->scale};
+        } else {
+          low_spec = *lora;
+        }
+      }
+    } else if (lora != nullptr) {
       if (std::filesystem::is_directory(lora->path)) {
         if (lora_low != nullptr)
           return std::unexpected(
@@ -1174,23 +1338,33 @@ std::expected<std::unique_ptr<WanPipeline>, std::string> WanPipeline::load(
     }
     impl->lora_high = high_spec;
     impl->lora_low = low_spec;
+    impl->low_noise_only_mode = low_noise_only;
 #if defined(SONICBOOM_USE_CUDA)
     if (!dit_cuda_available())
       return std::unexpected("Wan2.2-T2V-A14B requires CUDA");
+    const bool start_low = low_noise_only;
+    const auto& cfg_path =
+        start_low ? (*a14b)->low_config : (*a14b)->high_config;
+    const auto& gguf_path =
+        start_low ? (*a14b)->low_gguf : (*a14b)->high_gguf;
+    const WanLoraSpec* start_lora =
+        start_low ? (low_spec ? &*low_spec : nullptr)
+                  : (high_spec ? &*high_spec : nullptr);
     auto dc = CudaWanDiffusionTransformer::load_gguf(
-        (*a14b)->high_config, (*a14b)->high_gguf,
-        high_spec ? &*high_spec : nullptr, "high-noise");
+        cfg_path, gguf_path, start_lora,
+        start_low ? "low-noise" : "high-noise");
     if (!dc) return std::unexpected("wan dit a14b: " + dc.error());
     impl->dit_cuda = std::move(*dc);
     impl->a14b = true;
     impl->a14b_i2v = (*a14b)->i2v;
     impl->a14b_paths = **a14b;
-    impl->active_expert = 0;
-    std::printf("[wan.a14b] arch=%s high=%s low=%s switch=%.3f\n",
+    impl->active_expert = start_low ? 1 : 0;
+    std::printf("[wan.a14b] arch=%s high=%s low=%s switch=%.3f mode=%s\n",
                 impl->a14b_i2v ? "wan2.2-i2v-a14b" : "wan2.2-t2v-a14b",
                 impl->a14b_paths.high_gguf.filename().string().c_str(),
                 impl->a14b_paths.low_gguf.filename().string().c_str(),
-                double(impl->a14b_threshold()));
+                double(impl->a14b_threshold()),
+                low_noise_only ? "low-only" : "dual");
 #else
     return std::unexpected("Wan2.2-T2V-A14B requires a CUDA build");
 #endif
@@ -1323,7 +1497,8 @@ std::expected<WanLatent, std::string> WanPipeline::sample(
     const WanTextStates& uncond, const WanPipelineConfig& cfg,
     std::span<const float> frame_mask, WanSampleStats* stats,
     const WanProgress& progress, std::vector<WanLatent>* trace,
-    std::span<const float> conditioning) const {
+    std::span<const float> conditioning, float start_sigma,
+    bool low_noise_only) const {
   WanSampleStats local{};
   WanSampleStats* st = stats ? stats : &local;
   const WanDitConfig& dc = impl_->dit_config();
@@ -1331,6 +1506,9 @@ std::expected<WanLatent, std::string> WanPipeline::sample(
     return std::unexpected("wan sample: steps must be >= 1");
   if (!std::isfinite(cfg.shift) || !std::isfinite(cfg.guide_scale))
     return std::unexpected("wan sample: non-finite sampler parameter");
+  if (!std::isfinite(start_sigma) || start_sigma < 0.0f ||
+      start_sigma > 1.0f)
+    return std::unexpected("wan sample: start_sigma must be in (0, 1]");
   if (dc.in_dim < dc.out_dim)
     return std::unexpected("wan sample: DiT in_dim < out_dim");
   if (initial.channels != dc.out_dim || initial.frames < 1 ||
@@ -1366,7 +1544,10 @@ std::expected<WanLatent, std::string> WanPipeline::sample(
     return std::unexpected(r.error());
 
   FlowUniPC sched;
-  sched.set_timesteps(cfg.steps, cfg.shift);
+  if (start_sigma > 0.0f)
+    sched.set_timesteps_from(cfg.steps, start_sigma);
+  else
+    sched.set_timesteps(cfg.steps, cfg.shift);
   if (sched.steps() != cfg.steps)
     return std::unexpected("wan sample: failed to build the flow schedule");
 
@@ -1389,12 +1570,14 @@ std::expected<WanLatent, std::string> WanPipeline::sample(
     if (impl_->a14b) {
       const float sigma = sched.sigmas()[static_cast<size_t>(step)];
       const float thr = impl_->a14b_threshold();
-      const int desired = sigma >= thr ? 0 : 1;
+      const bool force_low = low_noise_only || impl_->low_noise_only_mode;
+      const int desired = force_low ? 1 : (sigma >= thr ? 0 : 1);
       if (desired != impl_->active_expert) {
         std::printf("[wan.a14b] step=%lld sigma=%.6f threshold=%.4f "
-                    "expert=%s\n",
+                    "expert=%s%s\n",
                     static_cast<long long>(step), double(sigma), double(thr),
-                    desired == 0 ? "high-noise" : "low-noise");
+                    desired == 0 ? "high-noise" : "low-noise",
+                    force_low ? " forced=low-only" : "");
         std::fflush(stdout);
         if (auto r = impl_->switch_expert(desired, tokens); !r)
           return std::unexpected(r.error());
@@ -1717,6 +1900,122 @@ std::expected<WanVideo, std::string> WanPipeline::i2v(
   eff.width = ow;
   eff.max_area = cfg.max_area;
   auto latent = sample(init, *cond, uncond, eff, mask, st, progress, trace);
+  if (!latent) return std::unexpected(latent.error());
+  return decode(*latent, st);
+}
+
+std::expected<WanVideo, std::string> WanPipeline::refine(
+    std::string_view prompt, const WanVideo& input,
+    const WanPipelineConfig& cfg, float strength, WanSampleStats* stats,
+    const WanProgress& progress, std::vector<WanLatent>* trace) const {
+  if (cfg.frame_num < 1 || (cfg.frame_num - 1) % 4 != 0)
+    return std::unexpected("wan refine: frame_num must be 1 mod 4");
+  if (!std::isfinite(strength) || strength <= 0.0f || strength > 1.0f)
+    return std::unexpected("wan refine: strength must be in (0, 1]");
+  if (input.channels != 3 || input.height <= 0 || input.width <= 0 ||
+      input.frames != cfg.frame_num ||
+      static_cast<int64_t>(input.values.size()) !=
+          input.channels * input.frames * input.height * input.width)
+    return std::unexpected("wan refine: invalid input video");
+  if (!has_text()) return std::unexpected("wan refine: text encoder is not loaded");
+  const WanDitConfig& dc = impl_->dit_config();
+  const int64_t scale = impl_->spatial_scale();
+  const int64_t token_h = dc.patch_h * scale;
+  const int64_t token_w = dc.patch_w * scale;
+  if (cfg.height <= 0 || cfg.height % token_h != 0 || cfg.width <= 0 ||
+      cfg.width % token_w != 0)
+    return std::unexpected(
+        "wan refine: height/width must be multiples of " +
+        std::to_string(token_h) + "x" + std::to_string(token_w));
+  if (input.height % scale != 0 || input.width % scale != 0)
+    return std::unexpected(
+        "wan refine: input height/width must be multiples of the VAE scale");
+  const int64_t z_dim = impl_->vae_cfg.z_dim;
+  if (dc.out_dim != z_dim || dc.in_dim < dc.out_dim)
+    return std::unexpected("wan refine: DiT channels do not match the VAE");
+  WanSampleStats local{};
+  WanSampleStats* st = stats ? stats : &local;
+  st->text_seconds = 0.0;
+  const std::string neg = cfg.negative_prompt.empty()
+                              ? std::string(wan_default_negative_prompt())
+                              : cfg.negative_prompt;
+  const auto text_t0 = std::chrono::steady_clock::now();
+  auto cond = encode_text(prompt);
+  if (!cond) return std::unexpected("wan refine text: " + cond.error());
+  WanTextStates uncond;
+  if (cfg.guide_scale != 1.0f) {
+    auto u = encode_text(neg);
+    if (!u) return std::unexpected("wan refine text: " + u.error());
+    uncond = std::move(*u);
+  }
+  st->text_seconds = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - text_t0)
+                         .count();
+  const int64_t f_lat = (cfg.frame_num - 1) / 4 + 1;
+  const int64_t h_lat_in = input.height / scale;
+  const int64_t w_lat_in = input.width / scale;
+  const int64_t h_lat = cfg.height / scale;
+  const int64_t w_lat = cfg.width / scale;
+  if (auto r = impl_->acquire_vae("encode_video", h_lat_in, w_lat_in); !r)
+    return std::unexpected(r.error());
+  NvtxRange enc_range("wan.vae_encode_video");
+  const auto enc_t0 = std::chrono::steady_clock::now();
+  auto mu = impl_->vae->encode_video(input.values, input.frames, input.height,
+                                     input.width);
+  const double enc_ms = ms_since(enc_t0);
+  auto vst = impl_->vae->last_stats();
+  impl_->finish_vae_op("encode_video", enc_ms, vst, nullptr);
+  if (!mu) return std::unexpected("wan refine encode_video: " + mu.error());
+  if (static_cast<int64_t>(mu->size()) !=
+      z_dim * f_lat * h_lat_in * w_lat_in)
+    return std::unexpected("wan refine encode_video: unexpected latent size");
+  WanLatent z_in;
+  z_in.channels = z_dim;
+  z_in.frames = f_lat;
+  z_in.height = h_lat_in;
+  z_in.width = w_lat_in;
+  z_in.values = std::move(*mu);
+  auto z_up = wan_upsample_latent(z_in, h_lat, w_lat);
+  if (!z_up) return std::unexpected(z_up.error());
+
+  const int64_t latent_plane = h_lat * w_lat;
+  const int64_t cond_channels = dc.in_dim - dc.out_dim;
+  std::vector<float> conditioning;
+  if (cond_channels > 0) {
+    const int64_t mask_channels = cond_channels - z_dim;
+    if (mask_channels < 0)
+      return std::unexpected("wan refine: invalid conditioning channels");
+    conditioning.assign(
+        static_cast<size_t>(cond_channels * f_lat * latent_plane), 0.0f);
+    for (int64_t c = 0; c < mask_channels; ++c)
+      std::fill(conditioning.begin() +
+                    static_cast<std::ptrdiff_t>(c * f_lat * latent_plane),
+                conditioning.begin() +
+                    static_cast<std::ptrdiff_t>(c * f_lat * latent_plane +
+                                                latent_plane),
+                1.0f);
+    std::copy(z_up->values.begin(), z_up->values.end(),
+              conditioning.begin() +
+                  static_cast<std::ptrdiff_t>(mask_channels * f_lat *
+                                              latent_plane));
+  }
+  WanLatent init;
+  init.channels = z_dim;
+  init.frames = f_lat;
+  init.height = h_lat;
+  init.width = w_lat;
+  init.values = wan_flow_noise(z_up->values, strength, cfg.seed);
+  std::printf("[wan.refine] strength=%.3f steps=%lld cfg=%.2f "
+              "input_latent=%lldx%lld target_latent=%lldx%lld "
+              "high_noise_skipped=%s\n",
+              double(strength), static_cast<long long>(cfg.steps),
+              double(cfg.guide_scale), static_cast<long long>(w_lat_in),
+              static_cast<long long>(h_lat_in), static_cast<long long>(w_lat),
+              static_cast<long long>(h_lat),
+              impl_->low_noise_only_mode ? "yes" : "no");
+  std::fflush(stdout);
+  auto latent = sample(init, *cond, uncond, cfg, {}, st, progress, trace,
+                       conditioning, strength, impl_->low_noise_only_mode);
   if (!latent) return std::unexpected(latent.error());
   return decode(*latent, st);
 }

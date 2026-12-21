@@ -1463,7 +1463,17 @@ typedef struct boom_video_model boom_video_model;
  * With image_rgb NULL the request is text-to-video and width/height are the
  * output size, both multiples of 32. frames must be >= 1 and 1 mod 4 (e.g.
  * 17, 33, 49); steps >= 1; guide_scale, shift finite (shift > 0, reference
- * default 5.0). */
+ * default 5.0).
+ *
+ * refine_rgb non-NULL selects video latent refinement: it holds
+ * refine_frames x refine_height x refine_width RGB pixels (HWC, 8 bits each,
+ * frame-major), refine_frames must equal frames, and width/height are the
+ * output size. The input is VAE-encoded to latents, bilinearly upsampled to
+ * the output latent grid, noised at `strength` (default 0.35, range (0, 1])
+ * along a partial FlowMatch schedule starting at that sigma, denoised with
+ * `steps` solver steps, and decoded. refine_rgb and image_rgb are mutually
+ * exclusive. Fields beyond struct_size take defaults, keeping older callers
+ * working. */
 typedef struct boom_video_request {
   size_t struct_size;
   const char *prompt;
@@ -1478,6 +1488,11 @@ typedef struct boom_video_request {
   float guide_scale;
   float shift;
   uint64_t seed;
+  const uint8_t *refine_rgb;
+  uint32_t refine_width;
+  uint32_t refine_height;
+  uint32_t refine_frames;
+  float strength;
 } boom_video_request;
 
 /* Called after each denoising step with the steps completed (1-based) and the
@@ -1533,6 +1548,17 @@ boom_status boom_video_model_load_loras(const char *dir,
                                         float lora_scale,
                                         boom_video_model **out,
                                         boom_error **err_out);
+
+/* Load a Wan2.2-A14B model in low-noise-only mode for video latent
+ * refinement: only the low-noise expert GGUF is opened and HighNoise is
+ * never loaded or dispatched. lora_path may be NULL or empty (no adapter), a
+ * low-noise .safetensors file, or a directory containing a high/low pair
+ * whose low-noise adapter is selected. lora_scale must be finite. */
+boom_status boom_video_model_load_refine(const char *dir,
+                                         const char *lora_path,
+                                         float lora_scale,
+                                         boom_video_model **out,
+                                         boom_error **err_out);
 
 /* Release a video-model handle. Idempotent: NULL and an already-released
  * handle are no-ops. A generation in flight holds the model, so the pipeline

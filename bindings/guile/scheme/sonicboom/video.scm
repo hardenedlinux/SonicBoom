@@ -39,7 +39,7 @@
 ;;; --- model ------------------------------------------------------------------
 
 (define* (load-video-model dir #:key (lora #f) (lora-high #f) (lora-low #f)
-                           (lora-scale 1.0))
+                           (lora-scale 1.0) (low-noise-only #f))
   "Load a video-generation model directory, optionally applying LoRA.
 
 The directory is a Wan2.2-TI2V-5B or T2V-A14B model root, holding config.json,
@@ -55,6 +55,9 @@ Args:
   lora-high, lora-low: #f, or explicit high-noise and low-noise A14B LoRA
         .safetensors paths (must be given together, and not with lora).
   lora-scale: multiplier for the LoRA delta (default 1.0).
+  low-noise-only: when true, load only the A14B low-noise expert for video
+        latent refinement (HighNoise is never opened); lora or lora-low names
+        the optional low-noise adapter.
 Returns: an opaque video-model handle.
 PyTorch: none
 Note: Video diffusion inference is not part of PyTorch's core library."
@@ -62,6 +65,17 @@ Note: Video diffusion inference is not part of PyTorch's core library."
          (err-slot (make-slot))
          (both (and lora-high lora-low))
          (st (cond
+              (low-noise-only
+               (when (or lora-high (and lora lora-low))
+                 (raise-sonicboom-error
+                  BOOM_ERR_BINDING 'binding
+                  "load-video-model: low-noise-only accepts one low-noise LoRA path"))
+               ((proc 'boom_video_model_load_refine) (string->pointer dir)
+                (if (or lora lora-low)
+                    (string->pointer (or lora lora-low))
+                    %null-pointer)
+                (exact->inexact lora-scale)
+                (slot-ptr model-slot) (slot-ptr err-slot)))
               ((and (or lora-high lora-low) (not both))
                (raise-sonicboom-error
                 BOOM_ERR_BINDING 'binding
@@ -121,13 +135,17 @@ PyTorch: none"
 ;;   struct_size size_t@0, prompt ptr@8, negative_prompt ptr@16,
 ;;   image_rgb ptr@24, image_width u32@32, image_height u32@36,
 ;;   width u32@40, height u32@44, frames u32@48, steps u32@52,
-;;   guide_scale f32@56, shift f32@60, seed u64@64  -> 72 bytes.
+;;   guide_scale f32@56, shift f32@60, seed u64@64, refine_rgb ptr@72,
+;;   refine_width u32@80, refine_height u32@84, refine_frames u32@88,
+;;   strength f32@92  -> 96 bytes.
 (define (make-video-request-bv prompt-ptr negative-ptr image-ptr
                                image-width image-height
                                width height frames steps
-                               guidance shift seed)
-  (let ((bv (make-bytevector 72 0)))
-    (bytevector-u64-native-set! bv 0 72)
+                               guidance shift seed
+                               refine-ptr refine-width refine-height
+                               refine-frames strength)
+  (let ((bv (make-bytevector 96 0)))
+    (bytevector-u64-native-set! bv 0 96)
     (bytevector-u64-native-set! bv 8 (pointer-address prompt-ptr))
     (bytevector-u64-native-set! bv 16
                                 (if negative-ptr
@@ -146,6 +164,14 @@ PyTorch: none"
     (bytevector-ieee-single-native-set! bv 56 (exact->inexact guidance))
     (bytevector-ieee-single-native-set! bv 60 (exact->inexact shift))
     (bytevector-u64-native-set! bv 64 seed)
+    (bytevector-u64-native-set! bv 72
+                                (if refine-ptr
+                                    (pointer-address refine-ptr)
+                                    0))
+    (bytevector-u32-native-set! bv 80 refine-width)
+    (bytevector-u32-native-set! bv 84 refine-height)
+    (bytevector-u32-native-set! bv 88 refine-frames)
+    (bytevector-ieee-single-native-set! bv 92 (exact->inexact strength))
     bv))
 
 ;; The C progress callback returns non-zero to cancel; the Scheme procedure
@@ -170,6 +196,8 @@ PyTorch: none"
                          (prompt "")
                          (negative #f)
                          (image #f)
+                         (refine-video #f)
+                         (strength 0.35)
                          (width 832)
                          (height 480)
                          (frames 33)
@@ -192,6 +220,9 @@ Args:
             the pipeline's default negative prompt.
   image: #f for text-to-video, or (width height rgb-bytevector) for
          image-to-video.
+  refine-video: #f, or (width height frames rgb-bytevector) for pure-video
+         latent refinement. Mutually exclusive with image.
+  strength: refinement starting sigma in (0, 1]; 0.35 by default.
   width, height: the output size for text-to-video, or the maximum pixel
                  area for image-to-video; 832 by 480 by default.
   frames: the number of output frames, >= 1 and 1 mod 4 (e.g. 17, 33, 49);
@@ -226,12 +257,45 @@ PyTorch: none"
                          (set! img-width (car image))
                          (set! img-height (cadr image))
                          (bytevector->pointer (caddr image)))))
+         (ref-width 0)
+         (ref-height 0)
+         (ref-frames 0)
+         (ref-bv (and refine-video (cadddr refine-video)))
+         (ref-ptr (and refine-video
+                       (begin
+                         (when image
+                           (raise-sonicboom-error
+                            BOOM_ERR_BINDING 'binding
+                            "generate-video: refine-video conflicts with image"))
+                         (unless (and (list? refine-video)
+                                      (= (length refine-video) 4)
+                                      (integer? (car refine-video))
+                                      (integer? (cadr refine-video))
+                                      (integer? (caddr refine-video))
+                                      (bytevector? (cadddr refine-video))
+                                      (> (car refine-video) 0)
+                                      (> (cadr refine-video) 0)
+                                      (> (caddr refine-video) 0)
+                                      (= (bytevector-length
+                                          (cadddr refine-video))
+                                         (* (car refine-video)
+                                            (cadr refine-video)
+                                            (caddr refine-video) 3)))
+                           (raise-sonicboom-error
+                            BOOM_ERR_BINDING 'binding
+                            "generate-video: refine-video must be (width height frames rgb-bytevector)"))
+                         (set! ref-width (car refine-video))
+                         (set! ref-height (cadr refine-video))
+                         (set! ref-frames (caddr refine-video))
+                         (bytevector->pointer (cadddr refine-video)))))
          (prompt-ptr (string->pointer prompt))
          (negative-ptr (and negative (string->pointer negative)))
          (req (make-video-request-bv prompt-ptr negative-ptr img-ptr
                                      img-width img-height
                                      width height frames steps
-                                     guidance shift seed))
+                                     guidance shift seed
+                                     ref-ptr ref-width ref-height
+                                     ref-frames strength))
          (failure #f)
          (cb (make-progress-callback progress
                                      (lambda (f) (set! failure f))))
@@ -292,5 +356,5 @@ PyTorch: none"
                 (text-seconds . ,(bytevector-ieee-double-native-ref stats 56))
                 (sample-seconds . ,(bytevector-ieee-double-native-ref stats 64))
                 (decode-seconds . ,(bytevector-ieee-double-native-ref stats 72)))))
-        (keep! prompt-ptr negative-ptr img-bv cb stats)
+        (keep! prompt-ptr negative-ptr img-bv ref-bv cb stats)
         (values frame-list info)))))
