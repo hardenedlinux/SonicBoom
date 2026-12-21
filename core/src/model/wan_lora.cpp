@@ -126,6 +126,41 @@ std::expected<float, std::string> read_element(std::span<const std::byte> data,
       std::memcpy(&out, &bits, sizeof(out));
       return out;
     }
+    case DType::I64: {
+      int64_t v = 0;
+      std::memcpy(&v, data.data() + index * 8, 8);
+      return static_cast<float>(v);
+    }
+    case DType::I32: {
+      int32_t v = 0;
+      std::memcpy(&v, data.data() + index * 4, 4);
+      return static_cast<float>(v);
+    }
+    case DType::I16: {
+      int16_t v = 0;
+      std::memcpy(&v, data.data() + index * 2, 2);
+      return static_cast<float>(v);
+    }
+    case DType::I8:
+    case DType::U8:
+    case DType::BOOL:
+      return static_cast<float>(
+          static_cast<uint8_t>(data[index]));
+    case DType::U16: {
+      uint16_t v = 0;
+      std::memcpy(&v, data.data() + index * 2, 2);
+      return static_cast<float>(v);
+    }
+    case DType::U32: {
+      uint32_t v = 0;
+      std::memcpy(&v, data.data() + index * 4, 4);
+      return static_cast<float>(v);
+    }
+    case DType::U64: {
+      uint64_t v = 0;
+      std::memcpy(&v, data.data() + index * 8, 8);
+      return static_cast<float>(v);
+    }
     default:
       return std::unexpected(
           std::string("unsupported dtype ") + std::string(safetensors::dtype_name(dtype)));

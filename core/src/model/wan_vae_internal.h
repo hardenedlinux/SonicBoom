@@ -57,6 +57,10 @@ bool cuda_vae_ensure_device_resident(CudaVaeState* st, std::string* error);
 bool cuda_vae_encode(CudaVaeState* st, std::span<const float> image,
                      int64_t height, int64_t width, std::span<float> mu,
                      WanVaeStats& stats, std::string* error);
+bool cuda_vae_encode_video(CudaVaeState* st, std::span<const float> video,
+                           int64_t frames, int64_t height, int64_t width,
+                           std::span<float> mu, WanVaeStats& stats,
+                           std::string* error);
 bool cuda_vae_decode(CudaVaeState* st, std::span<const float> latent,
                      int64_t f_lat, int64_t h_lat, int64_t w_lat,
                      std::span<float> out, WanVaeStats& stats,

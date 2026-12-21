@@ -298,11 +298,15 @@ static double spec_gate_advantage(std::span<const double> cost_us,
   if (k >= cost_us.size() || !(cost_us[k] > 0.0)) {
     return -std::numeric_limits<double>::infinity();
   }
+  // Expected tokens emitted per plain-step-equivalent: E[accepted + 1] over
+  // the relative verify cost c(k)/c(0). The gate opens only when this clears
+  // 1 + margin; a length whose price is below the plain step still gains only
+  // by emitting more than one token per step.
   const double e = k < expected_run.size() && expected_run[k] > 0.0
-                       ? expected_run[k] - 1.0
-                       : 0.0;
-  const double l = std::max(0.0, cost_us[k] / plain_us - 1.0);
-  return e - (1.0 + margin) * l;
+                       ? expected_run[k]
+                       : 1.0;
+  const double r = cost_us[k] / plain_us;
+  return e / r - (1.0 + margin);
 }
 
 
@@ -749,6 +753,13 @@ struct SpecLengthPolicy {
   static constexpr size_t kWindow = 64;
   std::string key;
   std::array<double, kMax + 1> cost_us{};
+  // MTP's cost curve is whole-iteration (trunk + draft tower + catch-up), so
+  // it already carries the tower overhead that the base spec curve lacks.
+  bool mtp_curve_whole = false;
+  // No tuned record and no base n-gram curve: the prior is a dimensionless
+  // shape, priced from the measured plain step plus the expert-union misses
+  // of the k additional rows rather than from absolute anchor microseconds.
+  bool mtp_prior_generic = false;
   std::array<double, kMax + 1> draft_us{};
   std::array<uint32_t, kWindow> proposed{};
   std::array<uint32_t, kWindow> accepted{};
@@ -1284,13 +1295,17 @@ static std::map<std::string,
     g_spec_cost_rings;
 
 
-static std::string spec_cost_identity(const Gemma4Model& m, uint64_t n_ctx) {
+static std::string spec_cost_identity(const Gemma4Model& m, uint64_t n_ctx,
+                                      bool mtp = false) {
   std::string key = spec_cost_cache_key(
       m.config.arch == ModelArch::Gemma4 ? "gemma4" : "qwen2",
       m.config.embedding_length, n_ctx);
   // The verify path is part of what a price means: reckless prices the prefill
-  // kernels, every other mode the decode-dealt verify set. Sharing one record
-  // would price one path from the other's timings, so the mode is in the key.
+  // kernels, every other mode the decode-dealt verify set, and MTP carries its
+  // draft tower on every verify step (so its c(k) includes k draft-tower rows
+  // as well as the trunk rows). Sharing one record would price one path from
+  // another's timings, so the path is in the key.
+  if (mtp) key += "|mtp";
   if (spec_mode() == SpecMode::Reckless) key += "|vm=reckless";
   return key;
 }
@@ -1298,18 +1313,18 @@ static std::string spec_cost_identity(const Gemma4Model& m, uint64_t n_ctx) {
 
 // One observed step time (ms) for length k.
 static void spec_note_step_ms(const Gemma4Model& m, uint64_t n_ctx, int k,
-                              double ms) {
+                              double ms, bool mtp = false) {
   if (!(ms > 0.0) || k < 0 || k > SpecLengthPolicy::kMax) return;
   std::lock_guard<std::mutex> lk(g_spec_cost_mutex);
-  g_spec_cost_rings[spec_cost_identity(m, n_ctx)][size_t(k)].push(ms);
+  g_spec_cost_rings[spec_cost_identity(m, n_ctx, mtp)][size_t(k)].push(ms);
 }
 
 
 // The refined median for k in µs, when the ring holds enough observations.
 static bool spec_refined_cost_us(const Gemma4Model& m, uint64_t n_ctx, int k,
-                                 double* us) {
+                                 double* us, bool mtp = false) {
   std::lock_guard<std::mutex> lk(g_spec_cost_mutex);
-  const auto it = g_spec_cost_rings.find(spec_cost_identity(m, n_ctx));
+  const auto it = g_spec_cost_rings.find(spec_cost_identity(m, n_ctx, mtp));
   if (it == g_spec_cost_rings.end()) return false;
   double ms = 0.0;
   if (!it->second[size_t(k)].median(&ms)) return false;
@@ -1321,9 +1336,9 @@ static bool spec_refined_cost_us(const Gemma4Model& m, uint64_t n_ctx, int k,
 // Replace k's anchor/interpolated price with the refined median, if any, for
 // one length (called after each real step it prices).
 static void spec_refine_cost(const Gemma4Model& m, uint64_t n_ctx,
-                             SpecLengthPolicy& p, int k) {
+                             SpecLengthPolicy& p, int k, bool mtp = false) {
   double us = 0.0;
-  if (spec_refined_cost_us(m, n_ctx, k, &us)) p.cost_us[size_t(k)] = us;
+  if (spec_refined_cost_us(m, n_ctx, k, &us, mtp)) p.cost_us[size_t(k)] = us;
   // One freshly measured point, one re-projection: the live curve the policy
   // prices from is always non-decreasing.
   spec_costs_isotonic(p.cost_us);
@@ -1333,10 +1348,11 @@ static void spec_refine_cost(const Gemma4Model& m, uint64_t n_ctx,
 // Fold every refined median into a whole curve (call start).
 static void spec_apply_refined_costs(
     const Gemma4Model& m, uint64_t n_ctx,
-    std::array<double, size_t(SpecLengthPolicy::kMax) + 1>& cost_us) {
+    std::array<double, size_t(SpecLengthPolicy::kMax) + 1>& cost_us,
+    bool mtp = false) {
   for (int k = 0; k <= SpecLengthPolicy::kMax; ++k) {
     double us = 0.0;
-    if (spec_refined_cost_us(m, n_ctx, k, &us)) cost_us[size_t(k)] = us;
+    if (spec_refined_cost_us(m, n_ctx, k, &us, mtp)) cost_us[size_t(k)] = us;
   }
   // Medians are independent samples; the merged curve must still be
   // non-decreasing before the policy prices lengths from it.
@@ -4608,6 +4624,163 @@ bool mtp_prompt_catchup(const Gemma4Model& m,
 }
 
 
+// The MTP gate uses the same shadow-scored policy as the n-gram path, but its
+// drafter is a real tower that costs device time on every look, so the closed
+// gate samples it on a schedule instead of every plain step. The schedule is
+// tunable per device/workload (default every eighth step).
+static uint64_t mtp_shadow_every() {
+  static const uint64_t v = [] {
+    const char* e = std::getenv("SONICBOOM_MTP_SHADOW_EVERY");
+    if (!e || !*e) return uint64_t(kShadowSparseEvery);
+    const long n = std::strtol(e, nullptr, 10);
+    if (n >= 1 && n <= 1024) return uint64_t(n);
+    return uint64_t(kShadowSparseEvery);
+  }();
+  return v;
+}
+
+
+// MTP's own cost record, keyed like the n-gram curve plus "|mtp". The live
+// gate prices c(k) from the same tune cache and refines it from this process's
+// timings; a device with no MTP record yet starts from the base spec curve (or
+// a generic monotone prior) and learns c(k) from real iterations.
+static void mtp_policy_init(const Gemma4Model& m, uint64_t n_ctx,
+                            SpecLengthPolicy& p) {
+  p.loss.window = spec_stoploss_window();
+  p.key = spec_cost_identity(m, n_ctx, true);
+  p.warm_next = -1;
+  bool have = false;
+  if (tune::enabled()) {
+    const std::map<std::string, int> cached =
+        tune::lookup("spec-length", p.key, tune::build_fingerprint_key());
+    std::array<double, SpecLengthPolicy::kMax + 1> read{};
+    size_t measured = 0;
+    for (int k = 0; k <= SpecLengthPolicy::kMax; ++k) {
+      const auto it = cached.find("c" + std::to_string(k));
+      if (it != cached.end() && it->second > 0) {
+        read[size_t(k)] = double(it->second);
+        ++measured;
+      }
+    }
+    const auto curve = spec_interpolate_costs(read);
+    if (measured >= 2 && read[0] > 0.0 &&
+        spec_cost_record_valid(curve)) {
+      p.cost_us = curve;
+      p.mtp_curve_whole = true;
+      have = true;
+    }
+    if (!have) {
+      SpecLengthPolicy base;
+      spec_policy_init(m, n_ctx, base);
+      if (base.cost_us[0] > 0.0 &&
+          spec_cost_record_valid(base.cost_us)) {
+        p.cost_us = base.cost_us;
+        have = true;
+      }
+    }
+  }
+  if (!have) {
+    // Generic prior: one plain step plus a monotone draft/catch-up cost per
+    // additional row. It is replaced by measured iterations as they arrive.
+    p.mtp_prior_generic = true;
+    for (int k = 0; k <= SpecLengthPolicy::kMax; ++k)
+      p.cost_us[size_t(k)] = 1000.0 * (1.0 + 0.5 * double(k));
+  }
+  if (tune::enabled())
+    spec_apply_refined_costs(m, n_ctx, p.cost_us, true);
+  spec_costs_isotonic(std::span<double>(p.cost_us.data(), p.cost_us.size()));
+  p.warm_next = -1;
+}
+
+
+// MTP's live price curve. c(0) is the measured whole plain MTP iteration in
+// this depth band (falling back to the curve prior); c(k) is the measured
+// whole verify iteration when this band has one, else the fitted line through
+// the sampled lengths, else the prior curve plus the measured draft work.
+// Every price is whole-iteration wall, the same basis as the realized gain.
+static void mtp_policy_prices(const Gemma4Model& m, const SpecLengthPolicy& p,
+                              uint64_t pos, int64_t max_k,
+                              std::array<double, size_t(SpecLengthPolicy::kMax) + 1>* cost,
+                              double* plain_out) {
+  const size_t band = spec_band_of(pos);
+  std::array<double, size_t(SpecLengthPolicy::kMax) + 1> prior{};
+  if (p.mtp_curve_whole) {
+    // A stored MTP curve was measured whole-iteration on this path, so its
+    // expert movement is already in the sample; only the measured plain step
+    // rescales it to the current session (adding movement again would price
+    // the union twice).
+    for (int64_t k = 0; k <= max_k && k <= SpecLengthPolicy::kMax; ++k)
+      prior[size_t(k)] = p.cost_us[size_t(k)];
+  } else {
+    spec_policy_prices(m, p, band, max_k, &prior);
+  }
+  double plain = 0.0;
+  if (band < p.t_plain_us.size() && p.t_plain_us[band] > 0.0)
+    plain = p.t_plain_us[band];
+  if (!(plain > 0.0) && p.w_plain_us > 0.0) plain = p.w_plain_us;
+  if (!(plain > 0.0) && prior[0] > 0.0) plain = prior[0];
+  if (!(plain > 0.0)) plain = 1000.0;
+  (*cost)[0] = plain;
+  if (plain_out) *plain_out = plain;
+  const double base0 = prior[0] > 0.0 ? prior[0] : plain;
+  const double tower_extra = std::max(0.0, plain - base0);
+  const double draft1 =
+      p.draft_us[1] > 0.0 ? p.draft_us[1] : plain * 0.35;
+  double fa = 0.0, fb = 0.0;
+  const bool fit = spec_measured_fit(p, band, &fa, &fb);
+  const double used = double(std::max<uint32_t>(1, m.config.n_expert_used));
+  const double blocks = double(std::max<uint32_t>(1, p.moe_blocks));
+  auto move_us = [&](int64_t k) -> double {
+    if (!(p.expert_bytes > 0.0) || !(p.bw_live > 0.0)) return 0.0;
+    const double u = spec_distinct_rows(p, uint64_t(k) + 1, used);
+    return 1e6 * u * p.expert_bytes * (1.0 - p.hit_rate) * blocks / p.bw_live;
+  };
+  const double move0 = p.mtp_prior_generic ? move_us(0) : 0.0;
+  for (int64_t k = 1; k <= max_k && k <= SpecLengthPolicy::kMax; ++k) {
+    double c = 0.0;
+    if (p.t_verify_us[size_t(k)][band] > 0.0) {
+      c = p.t_verify_us[size_t(k)][band];
+    } else if (fit) {
+      const double t = fa + fb * double(k);
+      if (t > 0.0) c = t;
+    }
+    if (!(c > 0.0) && p.mtp_prior_generic) {
+      // The measured plain step is in absolute microseconds and already
+      // carries one row's expert movement. Scale only its non-movement part
+      // by the dimensionless row prior, then add the union movement of the
+      // k additional rows priced at the current residency.
+      const double fixed = std::max(0.0, plain - move0);
+      c = plain + 0.5 * double(k) * fixed +
+          std::max(0.0, move_us(k) - move0);
+    } else if (!(c > 0.0)) {
+      const double anchor =
+          prior[size_t(k)] > 0.0
+              ? prior[size_t(k)]
+              : (prior[1] > 0.0 ? prior[1] * double(k)
+                                : plain * 0.5 * double(k));
+      if (p.mtp_curve_whole) {
+        c = anchor * (base0 > 0.0 ? plain / base0 : 1.0);
+      } else {
+        const double dk =
+            p.draft_us[size_t(k)] > 0.0
+                ? p.draft_us[size_t(k)]
+                : draft1 * double(k);
+        c = anchor + dk + tower_extra * double(k);
+      }
+    }
+    if (!(c > 0.0)) c = plain * (1.0 + 0.5 * double(k));
+    (*cost)[size_t(k)] = c;
+  }
+  // An adaptive curve must stay monotone before spec_gate_choose prices it.
+  std::array<double, size_t(SpecLengthPolicy::kMax) + 1> trimmed{};
+  const int64_t nk = std::min<int64_t>(max_k, SpecLengthPolicy::kMax);
+  for (int64_t k = 0; k <= nk; ++k) trimmed[size_t(k)] = (*cost)[size_t(k)];
+  spec_costs_isotonic(
+      std::span<double>(trimmed.data(), trimmed.size()));
+  for (int64_t k = 0; k <= nk; ++k) (*cost)[size_t(k)] = trimmed[size_t(k)];
+}
+
+
 // Greedy MTP decode loop. `token` is the next input at position `pos`, and
 // `step` tokens have already been emitted; the loop emits into `tokens` until
 // full. Returns the number of tokens emitted.
@@ -4626,11 +4799,137 @@ uint64_t run_mtp_greedy_steps(const Gemma4Model& m,
   const uint32_t k_max = mtp_draft_count();
   const uint64_t limit = kv_position_limit(session);
   uint64_t steps = 0, emitted = 0, drafts_n = 0, accepted_n = 0;
+  using Clock = std::chrono::steady_clock;
   auto fail = [](const char* what, const std::string& err) {
     std::cerr << "[mtp] " << what << ": " << err << "\n";
     return false;
   };
+  // The MTP loop shares the shadow-scored gate policy with the n-gram path.
+  // The gate starts closed; a sparse draft proposal is scored against the
+  // plain emissions and opens the gate only when its expected emitted tokens
+  // per relative cost clear the margin. Once open, every step is priced and
+  // verified at the chosen length; the stop loss closes the gate on realized
+  // losses. All timing/pricing is live wall time in the current depth band,
+  // with the tuned curve reused from the autotune cache.
+  SpecLengthPolicy policy;
+  mtp_policy_init(m, n_ctx, policy);
+  spec_policy_refresh_live(m, policy);
+  spec_evidence_load(session, policy);
+  if (spec_force_closed()) policy.gate_open = false;
+  bool fatal_qsa = false;
+
+  auto max_k_fits = [&]() -> uint32_t {
+    uint32_t kk = k_max;
+    while (kk > 0) {
+      const int bucket = verify_bucket_of(int(kk) + 1);
+      if (bucket == 0 || pos + uint64_t(bucket) > limit) {
+        --kk;
+        continue;
+      }
+      if (mtp.verifies.count(bucket) && !mtp.verifies[bucket]) {
+        --kk;
+        continue;
+      }
+      break;
+    }
+    return kk;
+  };
+  auto find_verify = [&](uint32_t want, uint32_t* out_k,
+                         double* build_us) -> VerifyRuntime* {
+    uint32_t kk = want;
+    while (kk > 0) {
+      const int bucket = verify_bucket_of(int(kk) + 1);
+      if (bucket == 0 || pos + uint64_t(bucket) > limit ||
+          (mtp.verifies.count(bucket) && !mtp.verifies[bucket])) {
+        --kk;
+        continue;
+      }
+      const bool existed = mtp.verifies.count(bucket) > 0;
+      const auto bt0 = Clock::now();
+      VerifyRuntime* r = get_mtp_verify(mtp, m, n_ctx, session, int(kk) + 1);
+      if (r) {
+        *out_k = kk;
+        if (!existed && build_us)
+          *build_us = std::chrono::duration<double, std::micro>(
+                          Clock::now() - bt0)
+                          .count();
+        return r;
+      }
+      --kk;
+    }
+    *out_k = 0;
+    return nullptr;
+  };
+  // Draft one proposal through the MTP tower. QSA state is marked before the
+  // draft and always rewound: the draft mutates the tower's recurrent state
+  // and writes KV rows ahead of the trunk position, which later plain/prompt
+  // batches overwrite in order. The hidden rows it captures are likewise
+  // overwritten by the next copy_pending_to_hin.
+  auto draft_proposal = [&](uint32_t want, std::vector<int64_t>* out,
+                            double* us_out) -> bool {
+    if (want == 0 || !mtp.draft) return false;
+    planner::QsaStateDev& qs =
+        set->qsa(std::get<SelfAttention>(recipe_for(m).mtp->block.mixer)
+                     .indexer->state);
+    auto mr = qs.mark(mtp_layer);
+    if (!mr) {
+      fail("mark failed", mr.error());
+      fatal_qsa = true;
+      return false;
+    }
+    bool marked = true;
+    auto rw = [&]() -> bool {
+      if (!marked) return true;
+      marked = false;
+      auto r = qs.rewind(mtp_layer, 0);
+      if (!r) {
+        fail("rewind failed", r.error());
+        fatal_qsa = true;
+        return false;
+      }
+      return true;
+    };
+    auto cr = hid->copy_pending_to_hin();
+    if (!cr) {
+      fail("pending->hin failed", cr.error());
+      rw();
+      return false;
+    }
+    const auto t0 = Clock::now();
+    uint64_t cur = token;
+    out->clear();
+    out->reserve(want);
+    bool ok = true;
+    for (uint32_t j = 0; j < want; ++j) {
+      float d_f = -1.0f;
+      if (!mtp_exec1(*mtp.draft, cur, pos - 1 + j, &d_f,
+                     "[mtp] draft: ")) {
+        ok = false;
+        break;
+      }
+      if (d_f < 0.0f) {
+        ok = false;
+        break;
+      }
+      const int64_t d = int64_t(d_f);
+      out->push_back(d);
+      cur = uint64_t(d);
+    }
+    if (us_out)
+      *us_out = std::chrono::duration<double, std::micro>(
+                    Clock::now() - t0)
+                    .count();
+    if (!rw()) return false;
+    if (!ok || out->size() != want) {
+      clear_cuda_oom();
+      out->clear();
+      return false;
+    }
+    return true;
+  };
+
   while (step < tokens.size()) {
+    ++g_spec_counters.iterations;
     // Boot (no prompt): one trunk capture at position 0 produces the first
     // token and the first trunk hidden row, which becomes the pending row.
     if (pos == 0 && step == 0) {
@@ -4647,13 +4946,16 @@ uint64_t run_mtp_greedy_steps(const Gemma4Model& m,
       }
       const size_t took = emit_take(on_emit, &next, 1);
       if (took == 0) break;
-      if (t_first && step == 0) *t_first = std::chrono::steady_clock::now();
+      if (t_first && step == 0) *t_first = Clock::now();
       tokens[step] = next;
       token = uint64_t(next);
       pos = 1;
       step += 1;
       emitted += 1;
       ++steps;
+      ++g_spec_counters.plain_steps;
+      ++g_spec_counters.k_hist[0];
+      ++g_spec_counters.emitted_tokens;
       continue;
     }
     if (!mtp_session_ready(m, session, pos, pos - 1)) {
@@ -4661,78 +4963,180 @@ uint64_t run_mtp_greedy_steps(const Gemma4Model& m,
                 << "); stopping\n";
       break;
     }
-    // Pick the largest draft count whose verify bucket fits the cache and
-    // whose verify runtime can be built.
-    uint32_t k = k_max;
+    const uint64_t L = pos;
+    const size_t band = spec_band_of(L);
+    const auto iter_start = Clock::now();
+    uint32_t k = 0;
     VerifyRuntime* vrt = nullptr;
-    while (k > 0) {
-      const int bucket = verify_bucket_of(int(k) + 1);
-      if (bucket == 0 || pos + uint64_t(bucket) > limit) {
-        --k;
-        continue;
-      }
-      if (mtp.verifies.count(bucket) && !mtp.verifies[bucket]) {
-        --k;
-        continue;
-      }
-      vrt = get_mtp_verify(mtp, m, n_ctx, session, int(k) + 1);
-      if (vrt) break;
-      --k;
-    }
-    bool draft_failed = false;
     std::vector<int64_t> drafts;
-    if (k > 0) {
-      if (!mtp.draft) break;
-      planner::QsaStateDev& qs =
-          set->qsa(std::get<SelfAttention>(recipe_for(m).mtp->block.mixer)
-                       .indexer->state);
-      auto mr = qs.mark(mtp_layer);
-      if (!mr) {
-        if (fail("mark failed", mr.error())) break;
-        break;
-      }
-      bool marked = true;
-      auto rw = [&]() {
-        if (!marked) return true;
-        marked = false;
-        auto r = qs.rewind(mtp_layer, 0);
-        if (!r) {
-          fail("rewind failed", r.error());
-          return false;
+    bool closed_iter = false;
+    double iter_build_us = 0.0;
+
+    if (!policy.gate_open && policy.loss.closed()) {
+      // Stop-loss cooldown: a plain stretch, no shadow drafting until the
+      // budget is consumed.
+      closed_iter = true;
+      policy.loss.consume();
+      ++g_spec_counters.shadow_steps;
+      ++g_spec_counters.policy_steps;
+      ++policy.shadow_steps;
+      ++policy.shadow_decisions;
+    } else if (!policy.gate_open) {
+      ++g_spec_counters.shadow_steps;
+      ++g_spec_counters.policy_steps;
+      ++policy.shadow_steps;
+      ++policy.shadow_decisions;
+      closed_iter = true;
+      const bool forced = spec_force_closed();
+      const uint32_t mk = max_k_fits();
+      const uint64_t every = mtp_shadow_every();
+      const bool due = !forced && mk > 0 && !policy.sh_pending &&
+                       (policy.shadow_steps % every == 0);
+      if (due) {
+        ++policy.shadow_looks;
+        std::vector<int64_t> sd;
+        double dus = 0.0;
+        const bool ok = draft_proposal(mk, &sd, &dus);
+        if (fatal_qsa) break;
+        if (ok && !sd.empty()) {
+          ++policy.shadow_hits;
+          const size_t got = sd.size();
+          policy.draft_us[got] =
+              policy.draft_us[got] > 0.0
+                  ? spec_ewma(policy.draft_us[got], dus, 0.25)
+                  : dus;
+          policy.shadow_draft_us += dus;
+          policy.shadow_draft_us_total += dus;
+          policy.sh_pending = true;
+          policy.sh_base = L;
+          policy.sh_bucket = spec_bucket_of(got);
+          policy.sh_len = uint32_t(got);
+          policy.sh_pos = 0;
+          for (size_t i = 0; i < got; ++i)
+            policy.sh_drafts[i] = uint64_t(sd[i]);
+          spec_policy_refresh_live(m, policy);
+          std::array<double, size_t(SpecLengthPolicy::kMax) + 1> prices{};
+          std::array<double, size_t(SpecLengthPolicy::kMax) + 1> e_b{};
+          double plain_us = 0.0;
+          mtp_policy_prices(m, policy, L, int64_t(got), &prices, &plain_us);
+          policy.live_cost = prices;
+          const size_t b = policy.sh_bucket;
+          for (int64_t kk = 0; kk <= int64_t(got); ++kk)
+            e_b[size_t(kk)] = spec_bucket_expected(policy, kk, b);
+          int64_t chosen = spec_gate_choose(
+              std::span<const double>(prices.data(), got + 1),
+              std::span<const double>(e_b.data(), got + 1), prices[0],
+              int64_t(got), -1, spec_gate_margin());
+          if (chosen > 0 && policy.obs_count < kSpecBucketMin)
+            chosen = std::min<int64_t>(chosen, kSpecFirstDepth);
+          if (spec_diag_enabled())
+            std::fprintf(stderr,
+                         "[mtp-shadow] L=%llu got=%zu p0=%.0f pk=%.0f "
+                         "E=%.2f chosen=%lld steps=%llu\n",
+                         (unsigned long long)L, got, prices[0],
+                         prices[got], e_b[got], (long long)chosen,
+                         (unsigned long long)policy.shadow_steps);
+          if (chosen > 0) {
+            uint32_t actual = 0;
+            VerifyRuntime* rv = find_verify(
+                uint32_t(std::min<int64_t>(chosen, int64_t(got))), &actual,
+                &iter_build_us);
+            if (rv && actual > 0) {
+              drafts.assign(sd.begin(), sd.begin() + actual);
+              k = actual;
+              vrt = rv;
+              const uint64_t closed_for = policy.shadow_steps;
+              policy.sh_pending = false;
+              policy.gate_open = true;
+              policy.shadow_steps = 0;
+              policy.shadow_sparse = false;
+              policy.shadow_near_max = 0.0;
+              policy.shadow_draft_us = 0.0;
+              policy.shadow_emitted = 0;
+              policy.loss.clear_window();
+              policy.current_k = int64_t(k);
+              ++g_spec_counters.gate_opens;
+              if (spec_diag_enabled())
+                std::fprintf(stderr,
+                             "[mtp-gate] open k=%u got=%zu c0=%.0f c=%.0f "
+                             "E=%.2f closed_steps=%llu\n",
+                             k, got, prices[0], prices[k], e_b[k],
+                             (unsigned long long)closed_for);
+            }
+          }
+        } else {
+          ++g_spec_counters.proposal_misses;
         }
-        return true;
-      };
-      auto cr = hid->copy_pending_to_hin();
-      if (!cr) {
-        fail("pending->hin failed", cr.error());
-        rw();
-        break;
       }
-      uint64_t cur = token;
-      drafts.reserve(k);
-      for (uint32_t j = 0; j < k; ++j) {
-        float d_f = -1.0f;
-        if (!mtp_exec1(*mtp.draft, cur, pos - 1 + j, &d_f,
-                       "[mtp] draft: ")) {
-          draft_failed = true;
-          break;
+    } else {
+      // Open gate: price every allowed length and choose the profitable
+      // depth; when no length clears the margin, close the gate so closed
+      // steps sample again rather than paying a plain no-op lock forever.
+      ++g_spec_counters.gate_open_steps;
+      ++g_spec_counters.policy_steps;
+      const uint32_t mk = max_k_fits();
+      int64_t chosen = 0;
+      std::array<double, size_t(SpecLengthPolicy::kMax) + 1> prices{};
+      double plain_us = 0.0;
+      if (mk > 0) {
+        spec_policy_refresh_live(m, policy);
+        std::array<double, size_t(SpecLengthPolicy::kMax) + 1> e{};
+        mtp_policy_prices(m, policy, L, int64_t(mk), &prices, &plain_us);
+        policy.live_cost = prices;
+        for (int64_t kk = 0; kk <= int64_t(mk); ++kk)
+          e[size_t(kk)] = spec_policy_expected(policy, kk);
+        chosen = spec_gate_choose(
+            std::span<const double>(prices.data(), size_t(mk) + 1),
+            std::span<const double>(e.data(), size_t(mk) + 1), prices[0],
+            int64_t(mk), policy.current_k, spec_gate_margin());
+        if (chosen > 0 && policy.obs_count < kSpecBucketMin)
+          chosen = std::min<int64_t>(chosen, kSpecFirstDepth);
+        if (chosen > 0) {
+          uint32_t actual = 0;
+          VerifyRuntime* rv =
+              find_verify(uint32_t(chosen), &actual, &iter_build_us);
+          if (rv && actual > 0) {
+            k = actual;
+            vrt = rv;
+            std::vector<int64_t> fd;
+            double dus = 0.0;
+            const bool ok = draft_proposal(k, &fd, &dus);
+            if (fatal_qsa) break;
+            if (ok && fd.size() == k) {
+              drafts = std::move(fd);
+              policy.draft_us[k] =
+                  policy.draft_us[k] > 0.0
+                      ? spec_ewma(policy.draft_us[k], dus, 0.25)
+                      : dus;
+            } else {
+              k = 0;
+              vrt = nullptr;
+              drafts.clear();
+              ++g_spec_counters.proposal_misses;
+            }
+          }
         }
-        if (d_f < 0.0f) {
-          draft_failed = true;
-          break;
-        }
-        const int64_t d = int64_t(d_f);
-        drafts.push_back(d);
-        cur = uint64_t(d);
-        ++drafts_n;
+        if (spec_diag_enabled())
+          std::fprintf(stderr,
+                       "[mtp-choice] L=%llu max_k=%llu chosen=%lld c0=%.0f "
+                       "ck=%.0f E=%.2f\n",
+                       (unsigned long long)L, (unsigned long long)mk,
+                       (long long)chosen, prices[0],
+                       chosen > 0 ? prices[size_t(chosen)] : 0.0,
+                       chosen > 0 ? e[size_t(chosen)] : 1.0);
       }
-      if (!rw()) break;
-      if (draft_failed || drafts.size() != k) {
-        clear_cuda_oom();
-        drafts.clear();
-        k = 0;
+      if (k == 0) {
+        policy.gate_open = false;
+        policy.shadow_steps = 0;
+        policy.shadow_sparse = false;
+        policy.shadow_near_max = 0.0;
+        policy.shadow_draft_us = 0.0;
+        policy.shadow_emitted = 0;
+        policy.current_k = 0;
+        ++g_spec_counters.gate_closes;
       }
     }
+
     if (k == 0) {
       // Single plain step: capture the trunk hidden row, advance the tower
       // through the one pending pair, emit the token.
@@ -4758,15 +5162,53 @@ uint64_t run_mtp_greedy_steps(const Gemma4Model& m,
                          "[mtp] step batch: "))
         break;
       if (emit_take(on_emit, &next, 1) == 0) break;
-      if (t_first && step == 0) *t_first = std::chrono::steady_clock::now();
+      if (t_first && step == 0) *t_first = Clock::now();
+      const double wall_us =
+          std::chrono::duration<double, std::micro>(Clock::now() - iter_start)
+              .count();
+      if (wall_us > 0.0) {
+        policy.w_plain_us = spec_ewma(policy.w_plain_us, wall_us, 0.25);
+        double& t = policy.t_plain_us[band];
+        t = spec_ewma(t, wall_us, 0.25);
+        spec_note_step_ms(m, session.n_ctx, 0, wall_us / 1000.0, true);
+        spec_refine_cost(m, session.n_ctx, policy, 0, true);
+      }
+      if (policy.sh_pending) {
+        const bool expected = L == policy.sh_base + policy.sh_pos;
+        if (expected && policy.sh_pos < policy.sh_len &&
+            policy.sh_drafts[policy.sh_pos] == uint64_t(next)) {
+          const uint32_t target =
+              std::min<uint32_t>(policy.sh_len, kShadowEvalCap);
+          if (++policy.sh_pos >= target) {
+            spec_shadow_observe(policy, policy.sh_bucket, policy.sh_pos,
+                                policy.sh_pos);
+            policy.sh_pending = false;
+          }
+        } else if (expected) {
+          spec_shadow_observe(policy, policy.sh_bucket,
+                              std::min<uint32_t>(policy.sh_len, kShadowEvalCap),
+                              policy.sh_pos);
+          policy.sh_pending = false;
+        } else if (L > policy.sh_base + policy.sh_pos) {
+          policy.sh_pending = false;
+        }
+      }
+      if (closed_iter) {
+        ++policy.shadow_emitted;
+        ++policy.shadow_emitted_total;
+      }
       tokens[step] = next;
       token = uint64_t(next);
       pos += 1;
       step += 1;
       emitted += 1;
       ++steps;
+      ++g_spec_counters.plain_steps;
+      ++g_spec_counters.k_hist[0];
+      ++g_spec_counters.emitted_tokens;
       continue;
     }
+
     // Verify the feed [token, drafts...] through the trunk, tentatively.
     std::vector<uint64_t> feed(k + 1);
     feed[0] = token;
@@ -4775,6 +5217,7 @@ uint64_t run_mtp_greedy_steps(const Gemma4Model& m,
     if (!run_verify_step(m, session, feed, pos, vrt, out_v,
                          "[mtp] verify: ", /*tentative_states=*/true)) {
       (void)verify_resolve_states(m, session, 0);
+      clear_cuda_oom();
       break;
     }
     uint32_t a = 0;
@@ -4804,7 +5247,7 @@ uint64_t run_mtp_greedy_steps(const Gemma4Model& m,
     if (!verify_resolve_states(m, session, rows_keep)) break;
     for (size_t j = 0; j < m_emit; ++j) tokens[step + j] = E[j];
     if (m_emit > 0 && t_first && step == 0)
-      *t_first = std::chrono::steady_clock::now();
+      *t_first = Clock::now();
     if (rows_keep == 0) break;
     // Catch the tower up through the accepted rows: row 0 uses the previous
     // pending hidden, rows 1.. use the verify's captured trunk hidden rows.
@@ -4834,8 +5277,74 @@ uint64_t run_mtp_greedy_steps(const Gemma4Model& m,
     step += m_emit;
     emitted += m_emit;
     ++steps;
+    drafts_n += k;
+    ++g_spec_counters.verify_steps;
+    ++g_spec_counters.k_hist[k];
+    g_spec_counters.draft_tokens += k;
+    g_spec_counters.accepted_tokens += a;
+    g_spec_counters.emitted_tokens += m_emit;
+    const double iter_wall_us =
+        std::chrono::duration<double, std::micro>(Clock::now() - iter_start)
+            .count();
+    // A first-use verify runtime build is a one-time cost, not the price of a
+    // verify iteration; exclude it from the measured curve and the stop loss.
+    const double priced_wall_us =
+        std::max(0.0, iter_wall_us - iter_build_us);
+    const double plain_ref =
+        policy.t_plain_us[band] > 0.0
+            ? policy.t_plain_us[band]
+            : (policy.w_plain_us > 0.0
+                   ? policy.w_plain_us
+                   : (policy.live_cost[0] > 0.0 ? policy.live_cost[0]
+                                                : 1000.0));
+    if (priced_wall_us > 0.0) {
+      policy.w_verify_us[k] =
+          spec_ewma(policy.w_verify_us[k], priced_wall_us, 0.25);
+      policy.t_verify_us[k][band] =
+          spec_ewma(policy.t_verify_us[k][band], priced_wall_us, 0.25);
+      spec_note_step_ms(m, session.n_ctx, int(k),
+                        priced_wall_us / 1000.0, true);
+      spec_refine_cost(m, session.n_ctx, policy, int(k), true);
+    }
+    spec_policy_observe(policy, k, a);
+    if (k > 0) {
+      const size_t b = spec_bucket_of(k);
+      spec_bucket_observe(policy, b, k, a);
+      if (priced_wall_us > 0.0 && plain_ref > 0.0) {
+        const double gain =
+            double(a + 1) * plain_ref / priced_wall_us;
+        ++policy.bucket_gain_n[b];
+        policy.bucket_gain[b] =
+            policy.bucket_gain_n[b] > 1
+                ? 0.75 * policy.bucket_gain[b] + 0.25 * gain
+                : gain;
+        if (policy.loss.observe(gain)) {
+          policy.gate_open = false;
+          policy.shadow_steps = 0;
+          policy.shadow_sparse = false;
+          policy.shadow_near_max = 0.0;
+          policy.shadow_draft_us = 0.0;
+          policy.shadow_emitted = 0;
+          policy.current_k = 0;
+          ++g_spec_counters.gate_closes;
+          if (spec_diag_enabled())
+            std::fprintf(stderr,
+                         "[mtp-loss] realized=%.3f plain=%.0f verify=%.0f "
+                         "closed=%llu budget=%llu streak=%llu\n",
+                         gain, plain_ref, priced_wall_us,
+                         (unsigned long long)policy.loss.closed_left,
+                         (unsigned long long)policy.loss.budget,
+                         (unsigned long long)policy.loss.streak);
+        }
+      }
+    }
     if (m_emit < e) break;
   }
+  if (policy.sh_pending && policy.sh_pos > 0) {
+    spec_shadow_observe(policy, policy.sh_bucket, policy.sh_pos, policy.sh_pos);
+    policy.sh_pending = false;
+  }
+  spec_evidence_store(session, policy);
   if (mtp_diag_enabled()) {
     std::fprintf(stderr,
                  "[mtp] steps=%llu emitted=%llu drafts=%llu accepted=%llu "
@@ -4848,7 +5357,6 @@ uint64_t run_mtp_greedy_steps(const Gemma4Model& m,
   }
   return step;
 }
-
 
 // One batch of forced tokens: rows 2..15, the same per-row arithmetic as plain
 // decode, through the set that does not depend on the speculation mode.

@@ -81,7 +81,8 @@ struct TensorGen {
   double amp = 0.2, center = 0.0;
 };
 
-std::vector<TensorGen> make_dit_tensors() {
+std::vector<TensorGen> make_dit_tensors(int64_t in_dim = 2,
+                                        int64_t out_dim = 2) {
   std::vector<TensorGen> t;
   auto add = [&](std::string name, std::vector<uint64_t> shape, double amp,
                  double center = 0.0) {
@@ -99,10 +100,10 @@ std::vector<TensorGen> make_dit_tensors() {
   add("text_embedding.0.bias", {12}, 0.05);
   add("text_embedding.2.weight", {12, 12}, 0.2);
   add("text_embedding.2.bias", {12}, 0.05);
-  add("patch_embedding.weight", {12, 2, 1, 2, 2}, 0.2);
+  add("patch_embedding.weight", {12, uint64_t(in_dim), 1, 2, 2}, 0.2);
   add("patch_embedding.bias", {12}, 0.05);
-  add("head.head.weight", {8, 12}, 0.2);
-  add("head.head.bias", {8}, 0.05);
+  add("head.head.weight", {uint64_t(out_dim * 4), 12}, 0.2);
+  add("head.head.bias", {uint64_t(out_dim * 4)}, 0.05);
   add("head.modulation", {1, 2, 12}, 0.1);
   for (int l = 0; l < 2; ++l) {
     const std::string p = "blocks." + std::to_string(l) + ".";
@@ -131,11 +132,12 @@ void write_le(uint32_t v, std::string& out) {
     out.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
 }
 
-bool write_dit_checkpoint(const fs::path& dir) {
+bool write_dit_checkpoint(const fs::path& dir, int64_t in_dim = 2,
+                          int64_t out_dim = 2) {
   std::error_code ec;
   fs::create_directories(dir, ec);
   if (ec) return false;
-  const auto tensors = make_dit_tensors();
+  const auto tensors = make_dit_tensors(in_dim, out_dim);
   std::ostringstream header;
   header << "{";
   std::string body;
@@ -180,7 +182,8 @@ bool write_dit_checkpoint(const fs::path& dir) {
   if (!idx) return false;
   std::ofstream cfg(dir / "config.json");
   cfg << "{\"dim\":12,\"ffn_dim\":16,\"num_heads\":2,\"num_layers\":2,"
-         "\"in_dim\":2,\"out_dim\":2,\"text_dim\":4,\"freq_dim\":4,"
+         "\"in_dim\":" << in_dim << ",\"out_dim\":" << out_dim
+      << ",\"text_dim\":4,\"freq_dim\":4,"
          "\"text_len\":6,\"eps\":1e-6,\"patch_size\":[1,2,2]}";
   return static_cast<bool>(cfg);
 }
@@ -781,7 +784,241 @@ int main() {
       bad_shift.shift = std::nanf("");
       check(!pipe->sample(init, cond, uncond, bad_shift, mask).has_value(),
             "sample rejects non-finite shift");
+      const std::vector<float> stray_cond(static_cast<size_t>(init.count()),
+                                          0.25f);
+      check(!pipe->sample(init, cond, uncond, cfg, mask, nullptr, {}, nullptr,
+                          stray_cond)
+                 .has_value(),
+            "sample rejects conditioning when in_dim == out_dim");
     }
+  }
+
+  // ---- synthetic I2V (in_dim = out_dim + 2 conditioning channels) ----
+  {
+    const fs::path i2v_dir =
+        fs::temp_directory_path() / "sonicboom-test-wan-pipeline-dit-i2v";
+    const fs::path bad_dir =
+        fs::temp_directory_path() / "sonicboom-test-wan-pipeline-dit-bad";
+    if (!write_dit_checkpoint(i2v_dir, 4, 2)) {
+      std::cerr << "cannot write synthetic I2V DiT checkpoint\n";
+      return 1;
+    }
+    auto dit_i2v = wan::WanDiffusionTransformer::load(i2v_dir);
+    check(dit_i2v.has_value(), "I2V DiT load ok");
+    if (!dit_i2v) std::cerr << dit_i2v.error() << "\n";
+    if (dit_i2v) {
+      check((*dit_i2v)->config().in_dim == 4 &&
+                (*dit_i2v)->config().out_dim == 2,
+            "I2V DiT config in_dim=4 out_dim=2");
+      wan::WanVaeConfig vcfg2 = vcfg;
+      auto vae2 =
+          wan::WanVae::from_tensors(make_vae_weights(vcfg2, 54321), vcfg2);
+      check(vae2.has_value(), "I2V synthetic VAE load");
+      if (vae2) {
+        auto pipe2 = wan::WanPipeline::from_components(std::move(*dit_i2v),
+                                                       std::move(*vae2));
+        check(pipe2->uses_i2v_a14b() == false,
+              "synthetic I2V has no A14B metadata");
+        check(pipe2->dit_config().in_dim == 4 &&
+                  pipe2->dit_config().out_dim == 2,
+              "I2V pipeline preserves DiT config");
+        wan::WanLatent init;
+        init.channels = 2;
+        init.frames = 3;
+        init.height = 2;
+        init.width = 2;
+        init.values.resize(static_cast<size_t>(init.count()));
+        uint64_t s = 321;
+        for (float& v : init.values)
+          v = static_cast<float>(
+              1.5 * (double(lcg64(s)) / double(1ull << 53) - 0.5));
+        const wan::WanTextStates cond = make_text(2, 4, 3003);
+        const wan::WanTextStates uncond = make_text(2, 4, 4004);
+        std::vector<float> conditioning(
+            static_cast<size_t>(2 * init.count() / init.channels));
+        s = 654;
+        for (float& v : conditioning)
+          v = static_cast<float>(
+              2.0 * (double(lcg64(s)) / double(1ull << 53)) - 1.0);
+        wan::WanPipelineConfig cfg2;
+        cfg2.steps = 2;
+        cfg2.shift = 5.0f;
+        cfg2.guide_scale = 1.0f;
+        cfg2.seed = 7;
+        auto out = pipe2->sample(init, cond, uncond, cfg2, {}, nullptr, {},
+                                 nullptr, conditioning);
+        if (!out) std::cerr << "I2V sample error: " << out.error() << "\n";
+        check(out.has_value(), "I2V sample with conditioning ok");
+        if (out) {
+          check(out->channels == 2 && out->frames == 3 &&
+                    out->height == 2 && out->width == 2 &&
+                    out->values.size() ==
+                        static_cast<size_t>(init.count()),
+                "I2V sample output keeps out_dim geometry");
+          check(all_finite(out->values), "I2V sample output finite");
+          bool moved = false;
+          for (size_t i = 0; i < out->values.size(); ++i)
+            if (std::fabs(out->values[i] - init.values[i]) > 1e-6)
+              moved = true;
+          check(moved, "I2V sample changes latent");
+          auto again = pipe2->sample(init, cond, uncond, cfg2, {}, nullptr,
+                                     {}, nullptr, conditioning);
+          check(again.has_value() && again->values == out->values,
+                "I2V sample deterministic");
+          std::vector<float> other = conditioning;
+          for (float& v : other) v = -v;
+          auto out2 = pipe2->sample(init, cond, uncond, cfg2, {}, nullptr,
+                                    {}, nullptr, other);
+          check(out2.has_value() && out2->values != out->values,
+                "I2V conditioning channels affect the output");
+          check(!pipe2->sample(init, cond, uncond, cfg2, {}, nullptr, {},
+                               nullptr, {})
+                     .has_value(),
+                "I2V sample rejects missing conditioning");
+          std::vector<float> short_cond(conditioning.begin(),
+                                        conditioning.end() - 1);
+          check(!pipe2->sample(init, cond, uncond, cfg2, {}, nullptr, {},
+                               nullptr, short_cond)
+                     .has_value(),
+                "I2V sample rejects wrong conditioning size");
+        }
+        // Direct DiT forward on the concatenated [noisy, cond] hidden.
+        const int64_t ff = 2, hh = 2, ww = 2, toks = 2;
+        std::vector<float> hidden4(static_cast<size_t>(4 * ff * hh * ww));
+        s = 77;
+        for (float& v : hidden4)
+          v = static_cast<float>(
+              1.0 * (double(lcg64(s)) / double(1ull << 53) - 0.5));
+        std::vector<float> ts(toks, 0.5f);
+        std::vector<float> text(3 * 4);
+        for (float& v : text) v = 0.1f;
+        auto dit_direct = wan::WanDiffusionTransformer::load(i2v_dir);
+        check(dit_direct.has_value(), "I2V direct DiT load");
+        if (dit_direct) {
+          auto f4 = (*dit_direct)->forward(hidden4, ff, hh, ww, ts, text);
+          if (!f4) std::cerr << "I2V direct forward error: " << f4.error()
+                             << "\n";
+          check(f4.has_value() &&
+                    f4->size() == static_cast<size_t>(2 * ff * hh * ww),
+                "I2V DiT forward accepts 4-channel hidden");
+          if (f4) check(all_finite(*f4), "I2V DiT forward finite");
+          std::vector<float> hidden2(static_cast<size_t>(2 * ff * hh * ww),
+                                     0.1f);
+          check(!(*dit_direct)->forward(hidden2, ff, hh, ww, ts, text)
+                     .has_value(),
+                "I2V DiT forward rejects 2-channel hidden for in_dim=4");
+        }
+      }
+    }
+    // Config/tensor mismatch: patch_embedding has 2 input channels but the
+    // config declares in_dim=4.
+    if (write_dit_checkpoint(bad_dir, 2, 2)) {
+      std::ofstream cfg(bad_dir / "config.json");
+      cfg << "{\"dim\":12,\"ffn_dim\":16,\"num_heads\":2,"
+             "\"num_layers\":2,\"in_dim\":4,\"out_dim\":2,"
+             "\"text_dim\":4,\"freq_dim\":4,\"text_len\":6,"
+             "\"eps\":1e-6,\"patch_size\":[1,2,2]}";
+      cfg.close();
+      auto bad = wan::WanDiffusionTransformer::load(bad_dir);
+      check(!bad.has_value(),
+            "DiT load rejects patch_embedding in_channels != config in_dim");
+    }
+    fs::remove_all(i2v_dir);
+    fs::remove_all(bad_dir);
+  }
+
+  // Partial FlowMatch refine schedule, noise mixing, latent upsample and
+  // low-noise-only routing.
+  {
+    auto rs = wan::wan_flow_refine_schedule(2, 0.35f);
+    check(rs.sigmas.size() == 3 && rs.timesteps.size() == 2,
+          "refine schedule shapes");
+    check(near(rs.sigmas[0], 0.35, 1e-7) && near(rs.sigmas[1], 0.175, 1e-7) &&
+              near(rs.sigmas[2], 0.0, 1e-7),
+          "refine sigmas linear from strength to 0");
+    check(rs.timesteps[0] ==
+                  static_cast<float>(static_cast<int64_t>(
+                      static_cast<double>(rs.sigmas[0]) * 1000.0)) &&
+              rs.timesteps[1] ==
+                  static_cast<float>(static_cast<int64_t>(
+                      static_cast<double>(rs.sigmas[1]) * 1000.0)) &&
+              rs.timesteps[0] >= 349.0f && rs.timesteps[0] <= 350.0f,
+          "refine timesteps truncate sigma*1000");
+    check(wan::wan_refine_skips_high_noise(rs, 0.875f),
+          "refine at 0.35 skips HighNoise under 0.875 threshold");
+    auto hi = wan::wan_flow_refine_schedule(2, 0.9f);
+    check(!wan::wan_refine_skips_high_noise(hi, 0.875f),
+          "refine above threshold does not claim HighNoise skip");
+    check(wan::wan_flow_refine_schedule(0, 0.35f).sigmas.empty(),
+          "refine rejects zero steps");
+    check(wan::wan_flow_refine_schedule(2, 0.0f).sigmas.empty(),
+          "refine rejects zero strength");
+    check(wan::wan_flow_refine_schedule(2, 1.5f).sigmas.empty(),
+          "refine rejects strength above 1");
+
+    std::vector<float> clean = {0.5f, -0.25f, 1.0f, -1.0f, 0.125f, 0.75f};
+    auto n1 = wan::wan_flow_noise(clean, 0.35f, 42);
+    auto n2 = wan::wan_flow_noise(clean, 0.35f, 42);
+    check(n1 == n2, "refine noise deterministic");
+    auto n3 = wan::wan_flow_noise(clean, 0.35f, 43);
+    check(n1 != n3, "refine noise depends on seed");
+    bool linear = true;
+    auto a = wan::wan_flow_noise(clean, 0.5f, 7);
+    auto b = wan::wan_flow_noise(clean, 0.25f, 7);
+    for (size_t i = 0; i < clean.size(); ++i) {
+      float eps_a = (a[i] - 0.5f * clean[i]) / 0.5f;
+      float eps_b = (b[i] - 0.75f * clean[i]) / 0.25f;
+      if (std::fabs(eps_a - eps_b) > 1e-5f) linear = false;
+    }
+    check(linear, "refine noise mixes clean and noise linearly");
+    std::vector<float> other = clean;
+    for (float& v : other) v = -v;
+    check(wan::wan_flow_noise(clean, 1.0f, 7) ==
+              wan::wan_flow_noise(other, 1.0f, 7) &&
+              wan::wan_flow_noise(clean, 1.0f, 7).size() == clean.size(),
+          "refine noise at sigma 1 is pure seeded noise");
+
+    wan::WanLatent small;
+    small.channels = 1;
+    small.frames = 1;
+    small.height = 2;
+    small.width = 2;
+    small.values = {1.0f, 2.0f, 3.0f, 4.0f};
+    auto up = wan::wan_upsample_latent(small, 4, 4);
+    check(up.has_value(), "latent upsample 2x2 -> 4x4");
+    if (up) {
+      check(up->channels == 1 && up->frames == 1 && up->height == 4 &&
+                up->width == 4 && up->count() == 16,
+            "latent upsample geometry");
+      check(near(up->values[0], 1.0, 1e-6) &&
+                near(up->values[3], 2.0, 1e-6) &&
+                near(up->values[12], 3.0, 1e-6) &&
+                near(up->values[15], 4.0, 1e-6),
+            "latent upsample edge-clamped corners");
+      check(near(up->values[5], 1.75, 1e-6) &&
+                near(up->values[6], 2.25, 1e-6) &&
+                near(up->values[9], 2.75, 1e-6) &&
+                near(up->values[10], 3.25, 1e-6),
+            "latent upsample bilinear interior");
+    }
+    auto same = wan::wan_upsample_latent(small, 2, 2);
+    check(same.has_value() && same->values == small.values,
+          "latent upsample same size copies");
+    auto geom = wan::wan_upsample_latent(small, 88, 160);
+    check(geom.has_value() && geom->height == 88 && geom->width == 160 &&
+              geom->count() == 88 * 160,
+          "latent upsample 88x160 target");
+    auto bad_up = wan::wan_upsample_latent(small, 0, 4);
+    check(!bad_up.has_value(), "latent upsample rejects non-positive size");
+    wan::WanLatent bad_lat = small;
+    bad_lat.values.pop_back();
+    check(!wan::wan_upsample_latent(bad_lat, 4, 4).has_value(),
+          "latent upsample rejects size mismatch");
+
+    auto sched_flow = wan::FlowUniPC{};
+    sched_flow.set_timesteps_from(2, 0.35f);
+    check(sched_flow.steps() == 2 && sched_flow.step_index() == 0,
+          "FlowUniPC partial schedule");
   }
 
   // t2v / i2v validation paths without a text encoder.
@@ -829,6 +1066,34 @@ int main() {
     r = pipe->i2v("hello", bad_im, cfg);
     check(!r.has_value() && r.error().find("input image") != std::string::npos,
           "i2v validates input image");
+
+    // refine validation paths without a text encoder.
+    wan::WanVideo rin;
+    rin.channels = 3;
+    rin.frames = 9;
+    rin.height = 32;
+    rin.width = 32;
+    rin.values.assign(static_cast<size_t>(3 * 9 * 32 * 32), 0.0f);
+    auto rr = pipe->refine("hello", rin, cfg, 0.35f);
+    check(!rr.has_value() &&
+              rr.error().find("text encoder is not loaded") !=
+                  std::string::npos,
+          "refine requires text encoder");
+    rr = pipe->refine("hello", rin, cfg, 0.0f);
+    check(!rr.has_value() && rr.error().find("strength") != std::string::npos,
+          "refine validates strength");
+    rr = pipe->refine("hello", rin, cfg, 1.5f);
+    check(!rr.has_value() && rr.error().find("strength") != std::string::npos,
+          "refine rejects strength above 1");
+    wan::WanPipelineConfig badr = cfg;
+    badr.frame_num = 10;
+    rr = pipe->refine("hello", rin, badr, 0.35f);
+    check(!rr.has_value() && rr.error().find("frame_num") != std::string::npos,
+          "refine validates frame_num");
+    rin.frames = 5;
+    rr = pipe->refine("hello", rin, cfg, 0.35f);
+    check(!rr.has_value() && rr.error().find("input video") != std::string::npos,
+          "refine validates input video geometry");
   }
 
   fs::remove_all(dit_dir);

@@ -236,11 +236,18 @@ std::string_view cache_tag_for(quant::QuantType body) {
 
 // Convert a row range of an F32 matrix to the task's quant format. Row ranges
 // are disjoint, so conversion fans out across cores with no synchronization.
-void convert_rows_f32(quant::QuantType qt, const float* src, uint64_t cols,
-                      std::byte* dst, uint64_t begin, uint64_t end) {
+void convert_rows_f32(quant::QuantType qt, const float* src,
+                      uint64_t src_cols, uint64_t cols, std::byte* dst,
+                      uint64_t begin, uint64_t end) {
   const uint64_t row_bytes = row_bytes_for(qt, cols);
+  std::vector<float> padded;
+  if (src_cols != cols) padded.resize(size_t(cols), 0.0f);
   for (uint64_t r = begin; r < end; ++r) {
-    const float* in = src + r * cols;
+    const float* in = src + r * src_cols;
+    if (src_cols != cols) {
+      std::copy_n(in, size_t(src_cols), padded.data());
+      in = padded.data();
+    }
     std::byte* out = dst + r * row_bytes;
     switch (qt) {
       case quant::QuantType::Q4_K:
@@ -1348,11 +1355,15 @@ struct CudaWanDiffusionTransformer::Impl {
   struct Task {
     std::string name;
     uint64_t rows = 0, cols = 0;
+    // Source tensor width when the block-quantized destination pads columns;
+    // 0 means the source width equals `cols`.
+    uint64_t src_cols = 0;
     QMat* dst = nullptr;
     std::string bias;
     bool has_bias = false;
     quant::QuantType quant = quant::QuantType::Q8_0;
 
+    uint64_t source_cols() const { return src_cols == 0 ? cols : src_cols; }
     uint64_t expected_bytes() const {
       return rows * row_bytes_for(quant, cols);
     }
@@ -1390,7 +1401,16 @@ struct CudaWanDiffusionTransformer::Impl {
              "time_projection.1.bias");
     add_task("text_embedding.0.weight", d, td, text0, "text_embedding.0.bias");
     add_task("text_embedding.2.weight", d, d, text2, "text_embedding.2.bias");
-    add_task("patch_embedding.weight", d, kern, patch_w, "patch_embedding.bias");
+    uint64_t patch_cols = kern;
+    {
+      const auto* pinfo = quant::quant_type_info(quant::QuantType::Q8_0);
+      const uint64_t block = pinfo != nullptr ? uint64_t(pinfo->block_size) : 1;
+      if (block > 1 && patch_cols % block != 0)
+        patch_cols = ((patch_cols + block - 1) / block) * block;
+      add_task("patch_embedding.weight", d, patch_cols, patch_w,
+               "patch_embedding.bias");
+      tasks.back().src_cols = kern;
+    }
     add_task("head.head.weight", head_out, d, head_w, "head.head.bias");
   }
 
@@ -1448,14 +1468,15 @@ struct CudaWanDiffusionTransformer::Impl {
                                                  uint64_t elements, Task& task,
                                                  void* up) {
     QMat& m = *task.dst;
-    if (elements != task.rows * task.cols)
+    const uint64_t src_cols = task.source_cols();
+    if (elements != task.rows * src_cols)
       return std::unexpected(task.name + ": element count mismatch");
     std::vector<float> lora_merged;
     if (lora != nullptr) {
       auto it = lora->tensors.find(task.name);
       if (it != lora->tensors.end()) {
         const WanLoraTensor& lt = it->second;
-        if (lt.rows != task.rows || lt.cols != task.cols)
+        if (lt.rows != task.rows || lt.cols != src_cols)
           return std::unexpected(task.name + ": LoRA shape mismatch");
         lora_merged.assign(src, src + elements);
         wan_lora_apply(lt, lora_merged.data(), lt.rows, lt.cols);
@@ -1479,14 +1500,15 @@ struct CudaWanDiffusionTransformer::Impl {
         const uint64_t begin = std::min(task.rows, uint64_t(t) * chunk);
         if (begin >= task.rows) break;
         const uint64_t end = std::min(task.rows, begin + chunk);
-        workers.emplace_back(convert_rows_f32, task.quant, src, task.cols, dst,
-                             begin, end);
+        workers.emplace_back(convert_rows_f32, task.quant, src, src_cols,
+                             task.cols, dst, begin, end);
       }
-      convert_rows_f32(task.quant, src, task.cols, dst, 0,
+      convert_rows_f32(task.quant, src, src_cols, task.cols, dst, 0,
                        std::min(task.rows, chunk));
       for (auto& w : workers) w.join();
     } else {
-      convert_rows_f32(task.quant, src, task.cols, dst, 0, task.rows);
+      convert_rows_f32(task.quant, src, src_cols, task.cols, dst, 0,
+                       task.rows);
     }
     m.bytes.assign(static_cast<const std::byte*>(stage),
                    static_cast<const std::byte*>(stage) + bytes);
@@ -1554,12 +1576,13 @@ struct CudaWanDiffusionTransformer::Impl {
       if (t->info.shape.size() >= 2)
         for (size_t k = 1; k < t->info.shape.size(); ++k)
           tail *= t->info.shape[k];
+      const uint64_t src_cols = task.source_cols();
       if (t->info.shape.size() < 2 || t->info.shape[0] != task.rows ||
-          tail != task.cols || t->info.n_elements != task.rows * task.cols) {
+          tail != src_cols || t->info.n_elements != task.rows * src_cols) {
         return std::unexpected(task.name + ": shape " +
                                shape_string(t->info.shape) + " != [" +
                                std::to_string(task.rows) + ", " +
-                               std::to_string(task.cols) + "]");
+                               std::to_string(src_cols) + "]");
       }
       const auto& shard = reader->shards()[t->shard];
       entries.push_back(Entry{t, shard.file_offset(t->info),
@@ -1706,7 +1729,7 @@ struct CudaWanDiffusionTransformer::Impl {
       }
       auto data = reader->tensor_data(task.name);
       if (!data) return std::unexpected("unreadable tensor " + task.name);
-      if (data->size() != task.rows * task.cols * 4)
+      if (data->size() != task.rows * task.source_cols() * 4)
         return std::unexpected(task.name + ": size mismatch");
       const auto* src = reinterpret_cast<const float*>(data->data());
       if (auto r = ingest_tensor(src, data->size() / 4, task, up); !r)
@@ -1837,8 +1860,10 @@ struct CudaWanDiffusionTransformer::Impl {
                       int64_t h_lat, int64_t w_lat) {
     const size_t d = size_t(cfg.dim), f = size_t(cfg.ffn_dim);
     const size_t tsz = size_t(tokens), tl = size_t(text_len);
-    const size_t kern = size_t(cfg.in_dim) * size_t(cfg.patch_t) *
-                        size_t(cfg.patch_h) * size_t(cfg.patch_w);
+    const size_t kern = std::max(
+        size_t(cfg.in_dim) * size_t(cfg.patch_t) * size_t(cfg.patch_h) *
+            size_t(cfg.patch_w),
+        size_t(patch_w.cols != 0 ? patch_w.cols : 0));
     const size_t hid = size_t(std::max(cfg.in_dim, cfg.out_dim)) *
                        size_t(f_lat * h_lat * w_lat);
     const size_t layers_n = size_t(cfg.num_layers);
@@ -2298,10 +2323,11 @@ struct CudaWanDiffusionTransformer::Impl {
     // Patch embedding: hidden -> patches -> x (through patch_w + bias).
     if (!cdit::upload(d_hidden.p, hidden.data(), hidden.size() * 4))
       return fail("input upload");
-    if (!cdit::patchify(static_cast<const float*>(d_hidden.p),
-                        static_cast<float*>(d_patch.p), int(cfg.in_dim),
-                        long(f_lat), long(h_lat), long(w_lat),
-                        int(cfg.patch_t), int(cfg.patch_h), int(cfg.patch_w)))
+    if (!cdit::patchify_strided(
+            static_cast<const float*>(d_hidden.p),
+            static_cast<float*>(d_patch.p), int(cfg.in_dim), long(f_lat),
+            long(h_lat), long(w_lat), int(cfg.patch_t), int(cfg.patch_h),
+            int(cfg.patch_w), long(patch_w.cols)))
       return fail("wan patchify");
     ++dispatch_count;
     if (!mm(patch_w, static_cast<const float*>(d_patch.p),
@@ -2565,20 +2591,20 @@ struct CudaWanDiffusionTransformer::Impl {
     active_context = d_ctx.p;
 
     // Patch embedding of both CFG halves into one [2*tokens, dim] residual.
-    const size_t patch_f = size_t(tokens) * size_t(cfg.in_dim) *
-                           size_t(cfg.patch_t) * size_t(cfg.patch_h) *
-                           size_t(cfg.patch_w);
+    const size_t patch_f = size_t(tokens) * size_t(patch_w.cols);
     if (!cdit::upload(d_hidden.p, hidden.data(), hidden.size() * 4) ||
-        !cdit::patchify(static_cast<const float*>(d_hidden.p),
-                        static_cast<float*>(d_patch.p), int(cfg.in_dim),
-                        long(f_lat), long(h_lat), long(w_lat), int(cfg.patch_t),
-                        int(cfg.patch_h), int(cfg.patch_w)))
+        !cdit::patchify_strided(
+            static_cast<const float*>(d_hidden.p),
+            static_cast<float*>(d_patch.p), int(cfg.in_dim), long(f_lat),
+            long(h_lat), long(w_lat), int(cfg.patch_t), int(cfg.patch_h),
+            int(cfg.patch_w), long(patch_w.cols)))
       return fail("wan patchify cond");
     if (!cdit::upload(d_hidden.p, hidden.data(), hidden.size() * 4) ||
-        !cdit::patchify(static_cast<const float*>(d_hidden.p),
-                        static_cast<float*>(d_patch.p) + patch_f,
-                        int(cfg.in_dim), long(f_lat), long(h_lat), long(w_lat),
-                        int(cfg.patch_t), int(cfg.patch_h), int(cfg.patch_w)))
+        !cdit::patchify_strided(
+            static_cast<const float*>(d_hidden.p),
+            static_cast<float*>(d_patch.p) + patch_f, int(cfg.in_dim),
+            long(f_lat), long(h_lat), long(w_lat), int(cfg.patch_t),
+            int(cfg.patch_h), int(cfg.patch_w), long(patch_w.cols)))
       return fail("wan patchify uncond");
     ++dispatch_count;
     if (!mm(patch_w, static_cast<const float*>(d_patch.p),
@@ -2811,17 +2837,18 @@ struct CudaWanDiffusionTransformer::Impl {
     const gguf::TensorInfo* ti = gguf_reader->tensor(task.name);
     if (ti == nullptr)
       return std::unexpected("wan gguf: missing tensor " + task.name);
+    const uint64_t src_cols = task.source_cols();
     if (ti->dims.size() < 2 || ti->dims.back() != task.rows)
       return std::unexpected("wan gguf: " + task.name + " shape mismatch");
     uint64_t prod = 1;
     for (size_t i = 0; i + 1 < ti->dims.size(); ++i) prod *= ti->dims[i];
-    if (prod != task.cols)
+    if (prod != src_cols)
       return std::unexpected("wan gguf: " + task.name +
                              " contiguous length mismatch");
-    if (ti->n_elements != task.rows * task.cols)
+    if (ti->n_elements != task.rows * src_cols)
       return std::unexpected("wan gguf: " + task.name +
                              " element count mismatch");
-    auto flat = gguf_f32_tensor(task.name, task.rows * task.cols);
+    auto flat = gguf_f32_tensor(task.name, task.rows * src_cols);
     if (!flat) return std::unexpected(flat.error());
     QMat& m = *task.dst;
     m.rows = task.rows;
@@ -2835,15 +2862,16 @@ struct CudaWanDiffusionTransformer::Impl {
     const unsigned threads = convert_threads();
     const uint64_t rows = task.rows;
     if (threads <= 1 || rows < 2) {
-      convert_rows_f32(qt, flat->data(), task.cols, m.bytes.data(), 0, rows);
+      convert_rows_f32(qt, flat->data(), src_cols, task.cols, m.bytes.data(), 0,
+                       rows);
     } else {
       std::vector<std::thread> workers;
       const uint64_t nthreads = std::min<uint64_t>(threads, rows);
       for (uint64_t t = 0; t < nthreads; ++t) {
         const uint64_t begin = rows * t / nthreads;
         const uint64_t end = rows * (t + 1) / nthreads;
-        workers.emplace_back(convert_rows_f32, qt, flat->data(), task.cols,
-                             m.bytes.data(), begin, end);
+        workers.emplace_back(convert_rows_f32, qt, flat->data(), src_cols,
+                             task.cols, m.bytes.data(), begin, end);
       }
       for (auto& w : workers) w.join();
     }
@@ -3786,8 +3814,10 @@ struct CudaWanDiffusionTransformer::Impl {
                              int64_t h_lat, int64_t w_lat) {
     const size_t d = size_t(cfg.dim), f = size_t(cfg.ffn_dim);
     const size_t tsz = size_t(tokens), tl = size_t(text_len);
-    const size_t kern = size_t(cfg.in_dim) * size_t(cfg.patch_t) *
-                        size_t(cfg.patch_h) * size_t(cfg.patch_w);
+    const size_t kern = std::max(
+        size_t(cfg.in_dim) * size_t(cfg.patch_t) * size_t(cfg.patch_h) *
+            size_t(cfg.patch_w),
+        size_t(patch_w.cols != 0 ? patch_w.cols : 0));
     const size_t hid = size_t(std::max(cfg.in_dim, cfg.out_dim)) *
                        size_t(f_lat * h_lat * w_lat);
     const size_t head_out =
@@ -3795,10 +3825,10 @@ struct CudaWanDiffusionTransformer::Impl {
         size_t(cfg.patch_w);
     const size_t q_cols = std::max(d, head_out);
     const size_t layers_n = size_t(cfg.num_layers);
-    const size_t ffn_elems =
-        std::max<size_t>(2 * tsz * d, ffn_chunk_rows(tsz) * f);
-    bool ok = d_x.ensure(tsz * d * 4) && d_y.ensure(tsz * d * 4) &&
-              d_q.ensure(tsz * q_cols * 4) &&
+    const size_t chunk = ffn_chunk_rows(tsz);
+    const size_t ffn_elems = std::max<size_t>(2 * tsz * d, chunk * f);
+    bool ok = d_x.ensure(tsz * d * 4) && d_y.ensure(chunk * d * 4) &&
+              d_q.ensure(chunk * q_cols * 4) &&
               d_ffn.ensure(ffn_elems * 4) &&
               d_ctx_k.ensure(tl * d * 4) && d_ctx_v.ensure(tl * d * 4) &&
               d_hidden.ensure(hid * 4) &&
@@ -3860,9 +3890,10 @@ struct CudaWanDiffusionTransformer::Impl {
 
     if (!cdit::upload(d_hidden.p, hidden.data(), hidden.size() * 4))
       return fail("wan stream input upload");
-    if (!cdit::patchify(static_cast<const float*>(d_hidden.p),
-                        static_cast<float*>(d_patch.p), int(cfg.in_dim),
-                        long(f_lat), long(h_lat), long(w_lat), pt, ph, pw))
+    if (!cdit::patchify_strided(
+            static_cast<const float*>(d_hidden.p),
+            static_cast<float*>(d_patch.p), int(cfg.in_dim), long(f_lat),
+            long(h_lat), long(w_lat), pt, ph, pw, long(patch_w.cols)))
       return fail("wan stream patchify");
     ++dispatch_count;
     if (!mm(patch_w, static_cast<const float*>(d_patch.p),
@@ -4009,41 +4040,62 @@ struct CudaWanDiffusionTransformer::Impl {
         }
         return true;
       };
-      // self-attention
-      if (!bump(cdit::ln_modulate(x, mod_at(l, 0), mod_at(l, 1), eps, y, dim,
-                                  long(n), int(groups), long(split), 0)))
-        return fail("wan stream self ln1");
-      if (!bump(smm(0, y, q, n)) || !bump(add_bias(v.q, q, n)))
-        return std::unexpected("wan stream self q matmul failed");
-      if (!bump(smm(1, y, kbuf, n)) || !bump(add_bias(v.k, kbuf, n)))
-        return std::unexpected("wan stream self k matmul failed");
-      if (!bump(smm(2, y, vbuf, n)) || !bump(add_bias(v.v, vbuf, n)))
-        return std::unexpected("wan stream self v matmul failed");
-      if (!bump(cdit::rms_norm_rope(q, static_cast<const float*>(v.d_qn), rcos,
-                                    rsin, eps, q, heads, hd, long(n), long(n))))
-        return fail("wan stream self q norm+rope");
+      const int64_t chunk = int64_t(ffn_chunk_rows(size_t(n)));
+      auto split_local = [&](int64_t off, int64_t c) -> long {
+        long sl = long(split - off);
+        if (sl < 0) sl = 0;
+        if (sl > long(c)) sl = long(c);
+        return sl;
+      };
+      // self-attention: K/V are produced in full (attention streams them per
+      // query tile); Q and the attention output are processed in token chunks
+      // so the scratch stays bounded at long video lengths.
+      for (int64_t off = 0; off < n; off += chunk) {
+        const int64_t c = std::min<int64_t>(chunk, n - off);
+        const long sl = split_local(off, c);
+        if (!bump(cdit::ln_modulate(x + off * dim, mod_at(l, 0),
+                                    mod_at(l, 1), eps, y, dim, long(c),
+                                    int(groups), sl, 0)))
+          return fail("wan stream self ln1");
+        if (!bump(smm(1, y, kbuf + off * dim, int(c))) ||
+            !bump(add_bias(v.k, kbuf + off * dim, int(c))))
+          return std::unexpected("wan stream self k matmul failed");
+        if (!bump(smm(2, y, vbuf + off * dim, int(c))) ||
+            !bump(add_bias(v.v, vbuf + off * dim, int(c))))
+          return std::unexpected("wan stream self v matmul failed");
+      }
       if (!bump(cdit::rms_norm_rope(kbuf, static_cast<const float*>(v.d_kn),
                                     rcos, rsin, eps, kbuf, heads, hd, long(n),
                                     long(n))))
         return fail("wan stream self k norm+rope");
-      if (!bump(cdit::sdpa(q, kbuf, vbuf, long(n), long(n), heads, hd, scale,
-                           y, 1)))
-        return fail("wan stream self sdpa");
-      if (!bump(smm(3, y, q, n)) || !bump(add_bias(v.o, q, n)))
-        return std::unexpected("wan stream self o matmul failed");
-      if (!bump(cdit::gated_add(x, q, mod_at(l, 2), x, dim, long(n),
-                                int(groups), long(split), 0)))
-        return fail("wan stream self gate");
-      // cross-attention
-      if (!bump(cdit::ln_affine(x, static_cast<const float*>(v.d_norm3_w),
-                                static_cast<const float*>(v.d_norm3_b), eps, y,
-                                dim, long(n))))
-        return fail("wan stream cross ln");
-      if (!bump(smm(4, y, q, n)) || !bump(add_bias(v.ca_q, q, n)))
-        return std::unexpected("wan stream cross q matmul failed");
-      if (!bump(cdit::rms_norm(q, static_cast<const float*>(v.d_ca_qn), eps, q,
-                               dim, long(n))))
-        return fail("wan stream cross q norm");
+      const int64_t rope_pairs = int64_t(hd / 2);
+      for (int64_t off = 0; off < n; off += chunk) {
+        const int64_t c = std::min<int64_t>(chunk, n - off);
+        const long sl = split_local(off, c);
+        if (!bump(cdit::ln_modulate(x + off * dim, mod_at(l, 0),
+                                    mod_at(l, 1), eps, y, dim, long(c),
+                                    int(groups), sl, 0)))
+          return fail("wan stream self ln1");
+        if (!bump(smm(0, y, q, int(c))) ||
+            !bump(add_bias(v.q, q, int(c))))
+          return std::unexpected("wan stream self q matmul failed");
+        if (!bump(cdit::rms_norm_rope(
+                q, static_cast<const float*>(v.d_qn),
+                rcos + off * rope_pairs, rsin + off * rope_pairs, eps, q,
+                heads, hd, long(c), long(c))))
+          return fail("wan stream self q norm+rope");
+        if (!bump(cdit::sdpa(q, kbuf, vbuf, long(c), long(n), heads, hd,
+                             scale, y, 1)))
+          return fail("wan stream self sdpa");
+        if (!bump(smm(3, y, q, int(c))) ||
+            !bump(add_bias(v.o, q, int(c))))
+          return std::unexpected("wan stream self o matmul failed");
+        if (!bump(cdit::gated_add(x + off * dim, q, mod_at(l, 2),
+                                  x + off * dim, dim, long(c), int(groups), sl,
+                                  0)))
+          return fail("wan stream self gate");
+      }
+      // cross-attention: context K/V once, then chunked queries
       if (!bump(smm(5, ctx, ctx_k, int(text_len))) ||
           !bump(add_bias(v.ca_k, ctx_k, int(text_len))))
         return std::unexpected("wan stream cross k matmul failed");
@@ -4053,33 +4105,51 @@ struct CudaWanDiffusionTransformer::Impl {
       if (!bump(smm(6, ctx, ctx_v, int(text_len))) ||
           !bump(add_bias(v.ca_v, ctx_v, int(text_len))))
         return std::unexpected("wan stream cross v matmul failed");
-      if (!bump(cdit::sdpa(q, ctx_k, ctx_v, long(n), long(text_len), heads, hd,
-                           scale, y, 1)))
-        return fail("wan stream cross sdpa");
-      if (!bump(smm(7, y, q, n)) || !bump(add_bias(v.ca_o, q, n)))
-        return std::unexpected("wan stream cross o matmul failed");
-      if (!bump(cdit::add(x, q, x, total))) return fail("wan stream cross add");
+      for (int64_t off = 0; off < n; off += chunk) {
+        const int64_t c = std::min<int64_t>(chunk, n - off);
+        if (!bump(cdit::ln_affine(x + off * dim,
+                                  static_cast<const float*>(v.d_norm3_w),
+                                  static_cast<const float*>(v.d_norm3_b), eps,
+                                  y, dim, long(c))))
+          return fail("wan stream cross ln");
+        if (!bump(smm(4, y, q, int(c))) ||
+            !bump(add_bias(v.ca_q, q, int(c))))
+          return std::unexpected("wan stream cross q matmul failed");
+        if (!bump(cdit::rms_norm(q, static_cast<const float*>(v.d_ca_qn), eps,
+                                 q, dim, long(c))))
+          return fail("wan stream cross q norm");
+        if (!bump(cdit::sdpa(q, ctx_k, ctx_v, long(c), long(text_len), heads,
+                             hd, scale, y, 1)))
+          return fail("wan stream cross sdpa");
+        if (!bump(smm(7, y, q, int(c))) ||
+            !bump(add_bias(v.ca_o, q, int(c))))
+          return std::unexpected("wan stream cross o matmul failed");
+        if (!bump(cdit::add(x + off * dim, q, x + off * dim,
+                            long(c) * dim)))
+          return fail("wan stream cross add");
+      }
       // ffn (tile tokens so the FFN scratch stays within the K/V buffer)
-      if (!bump(cdit::ln_modulate(x, mod_at(l, 3), mod_at(l, 4), eps, y, dim,
-                                  long(n), int(groups), long(split), 0)))
-        return fail("wan stream ffn ln2");
-      const int64_t chunk = int64_t(ffn_chunk_rows(size_t(n)));
       for (int64_t off = 0; off < n;) {
         int64_t end = std::min<int64_t>(n, off + chunk);
         if (groups > 1 && off < split && end > split) end = split;
         const int64_t c = end - off;
+        const long sl = split_local(off, c);
         const float* gate =
             (groups > 1 && off >= split) ? mod_at(l, 5) + dim : mod_at(l, 5);
-        if (!bump(smm(8, y + off * dim, ffn_buf, int(c))) ||
+        if (!bump(cdit::ln_modulate(x + off * dim, mod_at(l, 3),
+                                    mod_at(l, 4), eps, y, dim, long(c),
+                                    int(groups), sl, 0)))
+          return fail("wan stream ffn ln2");
+        if (!bump(smm(8, y, ffn_buf, int(c))) ||
             !bump(add_bias(v.ffn0, ffn_buf, int(c))))
           return std::unexpected("wan stream ffn0 matmul failed");
         if (!bump(cdit::gelu_tanh(ffn_buf, ffn_buf, long(c) * ffn)))
           return fail("wan stream ffn gelu");
-        if (!bump(smm(9, ffn_buf, q + off * dim, int(c))) ||
-            !bump(add_bias(v.ffn2, q + off * dim, int(c))))
+        if (!bump(smm(9, ffn_buf, q, int(c))) ||
+            !bump(add_bias(v.ffn2, q, int(c))))
           return std::unexpected("wan stream ffn2 matmul failed");
-        if (!bump(cdit::gated_add(x + off * dim, q + off * dim, gate,
-                                  x + off * dim, dim, long(c), 1, 0, 0)))
+        if (!bump(cdit::gated_add(x + off * dim, q, gate, x + off * dim, dim,
+                                  long(c), 1, 0, 0)))
           return fail("wan stream ffn gate");
         off = end;
       }
@@ -4121,18 +4191,29 @@ struct CudaWanDiffusionTransformer::Impl {
       slotp->skip_age = 0;
     }
     }
-    // head
+    // head (chunked to the query scratch)
     const float* head_modp = static_cast<const float*>(d_head_mod.p);
     const float* head_scale = head_modp + groups * dim;
-    if (!bump(cdit::ln_modulate(x, head_modp, head_scale, eps, y, dim, long(n),
-                                int(groups), long(split), 0)))
-      return fail("wan stream head ln");
-    if (!bump(mm(head_w, y, q, n)) || !bump(add_bias(head_w, q, n)))
-      return std::unexpected("wan stream head matmul failed");
-    if (!bump(cdit::unpatchify(q, static_cast<float*>(d_hidden.p),
-                               int(cfg.out_dim), long(f_lat), long(h_lat),
-                               long(w_lat), pt, ph, pw)))
-      return fail("wan stream unpatchify");
+    {
+      const int64_t hchunk = int64_t(ffn_chunk_rows(size_t(n)));
+      for (int64_t off = 0; off < n; off += hchunk) {
+        const int64_t c = std::min<int64_t>(hchunk, n - off);
+        long sl = long(split - off);
+        if (sl < 0) sl = 0;
+        if (sl > long(c)) sl = long(c);
+        if (!bump(cdit::ln_modulate(x + off * dim, head_modp, head_scale, eps,
+                                    y, dim, long(c), int(groups), sl, 0)))
+          return fail("wan stream head ln");
+        if (!bump(mm(head_w, y, q, int(c))) ||
+            !bump(add_bias(head_w, q, int(c))))
+          return std::unexpected("wan stream head matmul failed");
+        if (!bump(cdit::unpatchify_range(q, static_cast<float*>(d_hidden.p),
+                                         int(cfg.out_dim), long(f_lat),
+                                         long(h_lat), long(w_lat), pt, ph, pw,
+                                         off, c)))
+          return fail("wan stream unpatchify");
+      }
+    }
     out.resize(size_t(cfg.out_dim * f_lat * h_lat * w_lat));
     if (!cdit::download(out.data(), d_hidden.p, out.size() * 4))
       return fail("wan stream output download");
@@ -4162,15 +4243,18 @@ struct CudaWanDiffusionTransformer::Impl {
 
   int64_t streaming_workspace_bytes(int64_t tokens) const noexcept {
     const int64_t d = cfg.dim, f = cfg.ffn_dim, tl = cfg.text_len;
-    const int64_t kern = cfg.in_dim * cfg.patch_t * cfg.patch_h * cfg.patch_w;
+    const int64_t raw_kern =
+        cfg.in_dim * cfg.patch_t * cfg.patch_h * cfg.patch_w;
+    const int64_t patch_block = 32;
+    const int64_t kern =
+        ((raw_kern + patch_block - 1) / patch_block) * patch_block;
     const int64_t head_out =
         cfg.out_dim * cfg.patch_t * cfg.patch_h * cfg.patch_w;
     const int64_t q_cols = std::max(d, head_out);
-    const int64_t ffn_elems = std::max<int64_t>(
-        2 * tokens * d,
-        int64_t(ffn_chunk_rows(size_t(tokens))) * f);
+    const int64_t chunk = int64_t(ffn_chunk_rows(size_t(tokens)));
+    const int64_t ffn_elems = std::max<int64_t>(2 * tokens * d, chunk * f);
     int64_t bytes =
-        tokens * d * 4 + tokens * d * 4 + tokens * q_cols * 4 +
+        tokens * d * 4 + chunk * d * 4 + chunk * q_cols * 4 +
         ffn_elems * 4 + tl * d * 4 * 2 + tokens * kern * 4 +
         tl * int64_t(cfg.text_dim) * 4 + tl * d * 4 +
         int64_t(cfg.num_layers) * 6 * 2 * d * 4 + 4 * d * 4;

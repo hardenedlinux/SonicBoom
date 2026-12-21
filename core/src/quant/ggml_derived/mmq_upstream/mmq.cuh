@@ -1267,8 +1267,8 @@ static __global__ void mul_mat_q(
             constexpr int blocks_per_iter = ITER_K / qk;
 
             const int s  = blockIdx.z;
-            const int jt = blockIdx.y;
-            const int it = blockIdx.x;
+            const int jt = blockIdx.x;
+            const int it = blockIdx.y;
 
             const int nblocks = blocks_per_ne00.z;
             const int ntiles  = (nblocks + blocks_per_iter - 1) / blocks_per_iter;
@@ -1303,8 +1303,8 @@ static __global__ void mul_mat_q(
         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
         const int wt = tmp2.x;
         const int zt = tmp2.y;
-        const int jt = blockIdx.y;
-        const int it = blockIdx.x;
+        const int jt = blockIdx.x;
+        const int it = blockIdx.y;
 
         // Defaults for regular matrix multiplication:
         int col_low    = 0;
@@ -1758,7 +1758,9 @@ static void launch_mul_mat_q_impl(const boom_cuda_props & props, const mmq_args 
     const int nty  = (args.nrows_x   + config.I - 1) / config.I;
     const int ntx  = (args.ncols_max + config.J - 1) / config.J;
     const int ntzw = args.nchannels_y * args.nsamples_y;
-    const dim3 block_nums_xy_tiling(nty, ntx, ntzw);
+    // SonicBoom: column tiles (jt) vary fastest so the blocks sharing one
+    // weight row tile (it) run together and reuse it through L2.
+    const dim3 block_nums_xy_tiling(ntx, nty, ntzw);
 
     GGML_ASSERT(args.nchannels_y % args.nchannels_x == 0);
     GGML_ASSERT(args.nsamples_y  % args.nsamples_x  == 0);
@@ -1787,7 +1789,7 @@ static void launch_mul_mat_q_impl(const boom_cuda_props & props, const mmq_args 
 
     if (!config.stream_k) {
         if (split_k_eff > 1) {
-            const dim3 block_nums_split(nty, ntx, split_k_eff);
+            const dim3 block_nums_split(ntx, nty, split_k_eff);
             BOOM_NOTE_LAUNCH_TP(
                 "mul_mat_q",
                 ::sonicboom::planner::plan_detail::tp_label(

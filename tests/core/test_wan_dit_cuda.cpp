@@ -87,7 +87,11 @@ constexpr int64_t kOutDim = 2;
 constexpr int64_t kTextDim = 64;
 constexpr int64_t kFreqDim = 32;
 
-std::vector<TensorGen> make_tensors() {
+std::vector<TensorGen> make_tensors(int64_t in_dim = kInDim,
+                                    int64_t out_dim = kOutDim,
+                                    int64_t patch_t = 1,
+                                    int64_t patch_h = 4,
+                                    int64_t patch_w = 4) {
   std::vector<TensorGen> t;
   auto add = [&](std::string name, std::vector<uint64_t> shape, double amp,
                  double center = 0.0) {
@@ -106,10 +110,13 @@ std::vector<TensorGen> make_tensors() {
   add("text_embedding.0.bias", {d}, 0.05);
   add("text_embedding.2.weight", {d, d}, 0.1);
   add("text_embedding.2.bias", {d}, 0.05);
-  add("patch_embedding.weight", {d, uint64_t(kInDim), 1, 4, 4}, 0.1);
+  add("patch_embedding.weight",
+      {d, uint64_t(in_dim), uint64_t(patch_t), uint64_t(patch_h),
+       uint64_t(patch_w)}, 0.1);
   add("patch_embedding.bias", {d}, 0.05);
-  add("head.head.weight", {uint64_t(kOutDim * 16), d}, 0.1);
-  add("head.head.bias", {uint64_t(kOutDim * 16)}, 0.05);
+  const uint64_t head_out = uint64_t(out_dim * patch_t * patch_h * patch_w);
+  add("head.head.weight", {head_out, d}, 0.1);
+  add("head.head.bias", {head_out}, 0.05);
   add("head.modulation", {1, 2, d}, 0.1);
   for (int64_t l = 0; l < kLayers; ++l) {
     const std::string p = "blocks." + std::to_string(l) + ".";
@@ -138,11 +145,13 @@ void write_le(uint32_t v, std::string& out) {
     out.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
 }
 
-bool write_checkpoint(const fs::path& dir) {
+bool write_checkpoint(const fs::path& dir, int64_t in_dim = kInDim,
+                      int64_t out_dim = kOutDim, int64_t patch_t = 1,
+                      int64_t patch_h = 4, int64_t patch_w = 4) {
   std::error_code ec;
   fs::create_directories(dir, ec);
   if (ec) return false;
-  const auto tensors = make_tensors();
+  const auto tensors = make_tensors(in_dim, out_dim, patch_t, patch_h, patch_w);
   std::ostringstream header;
   header << "{";
   std::string body;
@@ -191,9 +200,10 @@ bool write_checkpoint(const fs::path& dir) {
   std::ofstream cfg(dir / "config.json");
   cfg << "{\"dim\":" << kDim << ",\"ffn_dim\":" << kFfn
       << ",\"num_heads\":" << kHeads << ",\"num_layers\":" << kLayers
-      << ",\"in_dim\":" << kInDim << ",\"out_dim\":" << kOutDim
+      << ",\"in_dim\":" << in_dim << ",\"out_dim\":" << out_dim
       << ",\"text_dim\":" << kTextDim << ",\"freq_dim\":" << kFreqDim
-      << ",\"text_len\":6,\"eps\":1e-6,\"patch_size\":[1,4,4]}";
+      << ",\"text_len\":6,\"eps\":1e-6,\"patch_size\":["
+      << patch_t << "," << patch_h << "," << patch_w << "]}";
   return static_cast<bool>(cfg);
 }
 
@@ -642,6 +652,159 @@ int main() {
     ::unsetenv("SONICBOOM_WAN_HOST_CACHE");
     ::unsetenv("SONICBOOM_WAN_PREFETCH");
     ::setenv("SONICBOOM_WAN_CLO", "1", 1);
+  }
+
+  // ---- I2V-style 36->16 channel shape (synthetic 4->2 here) ----
+  {
+    const fs::path i2v_dir = dir / "i2v";
+    check(write_checkpoint(i2v_dir, 4, 2), "I2V synthetic checkpoint written");
+    auto cpu_i = wan::WanDiffusionTransformer::load(i2v_dir);
+    if (!cpu_i) {
+      std::cerr << "  FAIL: I2V cpu load: " << cpu_i.error() << "\n";
+      ++g_failures;
+    } else {
+      check((*cpu_i)->config().in_dim == 4 && (*cpu_i)->config().out_dim == 2,
+            "I2V DiT config parsed");
+      ::setenv("SONICBOOM_WAN_QUANT", "q8_0", 1);
+      ::setenv("SONICBOOM_WAN_CLO", "1", 1);
+      auto dut_i = wan::CudaWanDiffusionTransformer::load(i2v_dir);
+      if (!dut_i) {
+        std::cerr << "  FAIL: I2V cuda load: " << dut_i.error() << "\n";
+        ++g_failures;
+      } else {
+        check((*dut_i)->config().in_dim == 4 &&
+                  (*dut_i)->config().out_dim == 2,
+              "I2V CUDA config parsed");
+        const int64_t f2 = 2, h2 = 8, w2 = 8, tok2 = 8;
+        std::vector<float> h4(static_cast<size_t>(4 * f2 * h2 * w2));
+        for (int64_t ch = 0; ch < 4; ++ch)
+          for (int64_t fi = 0; fi < f2; ++fi)
+            for (int64_t hi = 0; hi < h2; ++hi)
+              for (int64_t wi = 0; wi < w2; ++wi)
+                h4[static_cast<size_t>(((ch * f2 + fi) * h2 + hi) * w2 + wi)] =
+                    static_cast<float>(
+                        std::sin(0.13 * (ch * 64 + fi * 16 + hi * 4 + wi)) *
+                        0.5);
+        std::vector<float> ts2(tok2, 0.5f);
+        std::vector<float> text2(3 * static_cast<size_t>((*cpu_i)->config().text_dim));
+        for (int64_t r = 0; r < 3; ++r)
+          for (int64_t col = 0; col < (*cpu_i)->config().text_dim; ++col)
+            text2[static_cast<size_t>(
+                r * (*cpu_i)->config().text_dim + col)] =
+                static_cast<float>(std::cos(0.19 * (r * 4 + col)) * 0.3);
+        auto c_ref = (*cpu_i)->forward(h4, f2, h2, w2, ts2, text2);
+        check(c_ref.has_value() &&
+                  c_ref->size() == static_cast<size_t>(2 * f2 * h2 * w2),
+              "I2V CPU forward 4-channel hidden -> 2-channel output");
+        if (c_ref) {
+          auto g = (*dut_i)->forward(h4, f2, h2, w2, ts2, text2);
+          if (!g) {
+            std::cerr << "  FAIL: I2V CUDA forward: " << g.error() << "\n";
+            ++g_failures;
+          } else {
+            check(g->size() == static_cast<size_t>(2 * f2 * h2 * w2),
+                  "I2V CUDA output channels == out_dim");
+            compare("I2V CLO vs CPU", *g, *c_ref, 6e-2);
+            auto g2 = (*dut_i)->forward(h4, f2, h2, w2, ts2, text2);
+            check(g2 && *g2 == *g, "I2V CUDA repeated forward bit-identical");
+            ::setenv("SONICBOOM_WAN_CLO", "0", 1);
+            auto gh = (*dut_i)->forward(h4, f2, h2, w2, ts2, text2);
+            if (!gh) {
+              std::cerr << "  FAIL: I2V CUDA hand forward: " << gh.error()
+                        << "\n";
+              ++g_failures;
+            } else {
+              compare("I2V hand vs CPU", *gh, *c_ref, 6e-2);
+              compare("I2V CLO vs hand", *g, *gh, 5e-3);
+            }
+            ::setenv("SONICBOOM_WAN_CLO", "1", 1);
+          }
+        }
+        std::vector<float> h2_bad(static_cast<size_t>(2 * f2 * h2 * w2), 0.1f);
+        check(!(*dut_i)->forward(h2_bad, f2, h2, w2, ts2, text2).has_value(),
+              "I2V CUDA rejects hidden with wrong channel count");
+      }
+      ::unsetenv("SONICBOOM_WAN_QUANT");
+    }
+    // patch_embedding in_channels (2) != config in_dim (4) is rejected.
+    const fs::path bad_dir = dir / "i2v-bad";
+    if (write_checkpoint(bad_dir, 2, 2)) {
+      std::ofstream cfg(bad_dir / "config.json");
+      cfg << "{\"dim\":" << kDim << ",\"ffn_dim\":" << kFfn
+          << ",\"num_heads\":" << kHeads << ",\"num_layers\":" << kLayers
+          << ",\"in_dim\":4,\"out_dim\":2,\"text_dim\":" << kTextDim
+          << ",\"freq_dim\":" << kFreqDim
+          << ",\"text_len\":6,\"eps\":1e-6,\"patch_size\":[1,4,4]}";
+      cfg.close();
+      auto b = wan::WanDiffusionTransformer::load(bad_dir);
+      check(!b.has_value(),
+            "DiT load rejects patch_embedding channels != config in_dim");
+    }
+  }
+
+  // ---- Real I2V-A14B 36-channel patch embedding with 2x2 patches ----
+  // kern = 36*1*2*2 = 144 is not a multiple of the Q8_0 block (32); the
+  // loader pads the projection to 160 columns and patchify zero-fills them.
+  {
+    const fs::path i2v36_dir = dir / "i2v36";
+    check(write_checkpoint(i2v36_dir, 36, 16, 1, 2, 2),
+          "I2V-36 synthetic checkpoint written");
+    auto cpu_i = wan::WanDiffusionTransformer::load(i2v36_dir);
+    if (!cpu_i) {
+      std::cerr << "  FAIL: I2V-36 cpu load: " << cpu_i.error() << "\n";
+      ++g_failures;
+    } else {
+      const auto& cfg = (*cpu_i)->config();
+      check(cfg.in_dim == 36 && cfg.out_dim == 16 && cfg.patch_h == 2 &&
+                cfg.patch_w == 2,
+            "I2V-36 DiT config parsed");
+      ::setenv("SONICBOOM_WAN_QUANT", "q8_0", 1);
+      ::setenv("SONICBOOM_WAN_CLO", "1", 1);
+      auto dut_i = wan::CudaWanDiffusionTransformer::load(i2v36_dir);
+      if (!dut_i) {
+        std::cerr << "  FAIL: I2V-36 cuda load: " << dut_i.error() << "\n";
+        ++g_failures;
+      } else {
+        const int64_t f2 = 2, h2 = 8, w2 = 8, tok2 = 32;
+        std::vector<float> h36(static_cast<size_t>(36 * f2 * h2 * w2));
+        for (int64_t ch = 0; ch < 36; ++ch)
+          for (int64_t fi = 0; fi < f2; ++fi)
+            for (int64_t hi = 0; hi < h2; ++hi)
+              for (int64_t wi = 0; wi < w2; ++wi)
+                h36[static_cast<size_t>(
+                    ((ch * f2 + fi) * h2 + hi) * w2 + wi)] =
+                    static_cast<float>(
+                        std::sin(0.11 * (ch * 64 + fi * 16 + hi * 4 + wi)) *
+                        0.5);
+        std::vector<float> ts2(tok2, 0.5f);
+        const int64_t td = cfg.text_dim;
+        std::vector<float> text2(3 * static_cast<size_t>(td));
+        for (int64_t r = 0; r < 3; ++r)
+          for (int64_t col = 0; col < td; ++col)
+            text2[static_cast<size_t>(r * td + col)] =
+                static_cast<float>(std::cos(0.17 * (r * 4 + col)) * 0.3);
+        auto c_ref = (*cpu_i)->forward(h36, f2, h2, w2, ts2, text2);
+        check(c_ref.has_value() &&
+                  c_ref->size() == static_cast<size_t>(16 * f2 * h2 * w2),
+              "I2V-36 CPU forward 36-channel hidden -> 16-channel output");
+        if (c_ref) {
+          auto g = (*dut_i)->forward(h36, f2, h2, w2, ts2, text2);
+          if (!g) {
+            std::cerr << "  FAIL: I2V-36 CUDA forward: " << g.error() << "\n";
+            ++g_failures;
+          } else {
+            check(g->size() == static_cast<size_t>(16 * f2 * h2 * w2),
+                  "I2V-36 CUDA output channels == 16");
+            compare("I2V-36 CLO vs CPU", *g, *c_ref, 6e-2);
+          }
+        }
+        std::vector<float> h35(static_cast<size_t>(35 * f2 * h2 * w2), 0.1f);
+        check(!(*dut_i)->forward(h35, f2, h2, w2, ts2, text2).has_value(),
+              "I2V-36 CUDA rejects hidden with wrong channel count");
+      }
+      ::unsetenv("SONICBOOM_WAN_QUANT");
+      ::setenv("SONICBOOM_WAN_CLO", "1", 1);
+    }
   }
 
   fs::remove_all(dir);

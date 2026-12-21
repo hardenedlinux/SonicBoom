@@ -401,6 +401,80 @@ int main() {
               "Wan2.1 encode CUDA vs CPU rel_l2=" + std::to_string(d.rel_l2) +
                   " max_abs=" + std::to_string(d.max_abs));
       }
+      // Chunked causal encode_video: chunks 1,4,4,... with persistent feature
+      // caches and temporal downsample caches.
+      auto make_video = [&](int64_t frames, uint64_t seed) {
+        std::vector<float> vid(static_cast<size_t>(3 * frames * PHc * PWc));
+        uint64_t s2 = seed;
+        for (float& v : vid) {
+          const double u =
+              static_cast<double>(lcg(s2)) / static_cast<double>(1ull << 53);
+          v = static_cast<float>((u - 0.5) * 2.0);
+        }
+        return vid;
+      };
+      const auto pvid1 = make_video(1, 910);
+      auto pe1 = (*p1_cpu)->encode(pvid1, PHc, PWc);
+      auto ec1 = (*p1_cpu)->encode_video(pvid1, 1, PHc, PWc);
+      check(ec1.has_value() && pe1 && ec1->size() == pe1->size(),
+            "Wan2.1 encode_video 1 frame shape");
+      if (ec1 && pe1) {
+        auto d = compare(*ec1, *pe1);
+        check(d.finite && d.max_abs < 1e-5,
+              "Wan2.1 CPU encode_video(1) equals encode max_abs=" +
+                  std::to_string(d.max_abs));
+      }
+      auto pg1v = (*p1_cuda)->encode_video(pvid1, 1, PHc, PWc);
+      if (pg1v && pe1) {
+        check(pg1v->size() == pe1->size(),
+              "Wan2.1 CUDA encode_video 1 shape");
+        auto d = compare(*pg1v, *pe1);
+        check(d.finite && d.rel_l2 < 2e-2,
+              "Wan2.1 CUDA encode_video(1) vs CPU encode rel_l2=" +
+                  std::to_string(d.rel_l2) + " max_abs=" +
+                  std::to_string(d.max_abs));
+      }
+      const auto pvid5 = make_video(5, 911);
+      auto ec5 = (*p1_cpu)->encode_video(pvid5, 5, PHc, PWc);
+      auto eg5 = (*p1_cuda)->encode_video(pvid5, 5, PHc, PWc);
+      check(ec5.has_value() && eg5.has_value(),
+            "Wan2.1 encode_video 5 frames ok");
+      if (ec5 && eg5) {
+        check(eg5->size() ==
+                  static_cast<size_t>(pz * 2 * PHL * PWL),
+              "Wan2.1 encode_video 5 shape, got " +
+                  std::to_string(eg5->size()));
+        check(all_finite(*eg5), "Wan2.1 encode_video 5 finite");
+        auto d = compare(*eg5, *ec5);
+        check(d.finite && d.rel_l2 < 3e-2,
+              "Wan2.1 encode_video 5 CUDA vs CPU rel_l2=" +
+                  std::to_string(d.rel_l2) + " max_abs=" +
+                  std::to_string(d.max_abs));
+      }
+      auto eg5b = (*p1_cuda)->encode_video(pvid5, 5, PHc, PWc);
+      check(eg5 && eg5b && *eg5 == *eg5b,
+            "Wan2.1 encode_video deterministic");
+      const auto pvid9 = make_video(9, 912);
+      auto ec9 = (*p1_cpu)->encode_video(pvid9, 9, PHc, PWc);
+      auto eg9 = (*p1_cuda)->encode_video(pvid9, 9, PHc, PWc);
+      check(ec9.has_value() && eg9.has_value(),
+            "Wan2.1 encode_video 9 frames ok");
+      if (ec9 && eg9) {
+        check(eg9->size() ==
+                  static_cast<size_t>(pz * 3 * PHL * PWL),
+              "Wan2.1 encode_video 9 shape, got " +
+                  std::to_string(eg9->size()));
+        check(all_finite(*eg9), "Wan2.1 encode_video 9 finite");
+        auto d = compare(*eg9, *ec9);
+        check(d.finite && d.rel_l2 < 4e-2,
+              "Wan2.1 encode_video 9 CUDA vs CPU rel_l2=" +
+                  std::to_string(d.rel_l2) + " max_abs=" +
+                  std::to_string(d.max_abs));
+      }
+      check(!(*p1_cuda)->encode_video(pvid5, 3, PHc, PWc).has_value(),
+            "Wan2.1 encode_video rejects non-1-mod-4 frames");
+      check(!(*p1_cuda)->encode_video(pvid5, 5, PHc, PWc + 1).has_value(),
+            "Wan2.1 encode_video rejects non-multiple-of-8 width");
     }
   }
 

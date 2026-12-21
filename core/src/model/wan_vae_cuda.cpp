@@ -276,14 +276,21 @@ bool conv_gemm(CudaVaeState* st, std::string* err, const void* x, int64_t T,
                int64_t prefix, int64_t kt, int64_t kh, int64_t kw, int64_t sh,
                int64_t sw, int64_t pad_top, int64_t pad_left,
                const std::string& wname, const std::string& bname, int64_t cout,
-               int64_t cin, void* out, int64_t out_h, int64_t out_w) {
+               int64_t cin, void* out, int64_t out_h, int64_t out_w,
+               int64_t st_in = 1, int64_t out_t_in = 0) {
   if (T <= 0 || H <= 0 || W <= 0 || out_h <= 0 || out_w <= 0) {
     *err = "wan_vae_cuda: invalid conv shape";
     return false;
   }
-  if (prefix + cache_n != kt - 1) {
+  if (prefix + cache_n > kt - 1) {
     *err = "wan_vae_cuda: unsupported causal prefix for kt=" +
            std::to_string(kt);
+    return false;
+  }
+  const int64_t out_t =
+      out_t_in > 0 ? out_t_in : (prefix + cache_n + T - kt) / st_in + 1;
+  if (out_t <= 0) {
+    *err = "wan_vae_cuda: empty conv output";
     return false;
   }
   const int64_t K = cin * kt * kh * kw;
@@ -311,8 +318,8 @@ bool conv_gemm(CudaVaeState* st, std::string* err, const void* x, int64_t T,
   if (!ensure_pipeline(st, err)) return false;
   std::vector<ConvBand> bands;
   const int64_t rows_per_frame = (out_h + band_rows - 1) / band_rows;
-  bands.reserve(static_cast<size_t>(T * rows_per_frame));
-  for (int64_t ot = 0; ot < T; ++ot) {
+  bands.reserve(static_cast<size_t>(out_t * rows_per_frame));
+  for (int64_t ot = 0; ot < out_t; ++ot) {
     for (int64_t oh0 = 0; oh0 < out_h; oh0 += band_rows) {
       const int64_t br = std::min<int64_t>(band_rows, out_h - oh0);
       bands.push_back({ot, oh0, br, ot * out_hw + oh0 * out_w, br * out_w});
@@ -342,8 +349,8 @@ bool conv_gemm(CudaVaeState* st, std::string* err, const void* x, int64_t T,
       return false;
     }
     if (!cv::conv_im2col_band(x, cache, cache_n, patch, cin, T, H, W, kt, kh,
-                              kw, 1, sh, sw, pad_top, pad_left, prefix, out_h,
-                              out_w, b.m0, b.M, im2col_stream)) {
+                              kw, st_in, sh, sw, pad_top, pad_left, prefix,
+                              out_h, out_w, b.m0, b.M, im2col_stream)) {
       *err = std::string("wan_vae_cuda: im2col: ") + cv::last_error();
       return false;
     }
@@ -1870,6 +1877,267 @@ bool encode_impl(CudaVaeState* st, std::span<const float> image,
   return true;
 }
 
+bool encode_video_impl(CudaVaeState* st, std::span<const float> video,
+                       int64_t frames, int64_t height, int64_t width,
+                       std::span<float> mu, WanVaeStats& stats,
+                       std::string* err) {
+  const vae_layout::Network& net = st->net;
+  if (net.patch != 1) {
+    *err = "wan_vae_cuda: encode_video requires the patch-1 encoder";
+    return false;
+  }
+  if (net.nb != 4) {
+    *err = "wan_vae_cuda: encoder layout requires 4 down-blocks";
+    return false;
+  }
+  if (net.skip_add) {
+    *err = "wan_vae_cuda: encode_video does not support skip_add";
+    return false;
+  }
+  if (frames < 1 || (frames - 1) % 4 != 0) {
+    *err = "wan_vae_cuda: video frames must be >= 1 and 1 mod 4";
+    return false;
+  }
+  if (height <= 0 || width <= 0 || height % 8 != 0 || width % 8 != 0) {
+    *err = "wan_vae_cuda: encode_video height/width must be multiples of 8";
+    return false;
+  }
+  const int64_t z_dim = net.z_dim;
+  const int64_t f_lat = 1 + (frames - 1) / 4;
+  const int64_t hl = height / 8, wl = width / 8;
+  const int64_t hw_out = hl * wl;
+  if (static_cast<int64_t>(video.size()) != 3 * frames * height * width) {
+    *err = "wan_vae_cuda: encode_video video size mismatch";
+    return false;
+  }
+  if (mu.size() != static_cast<size_t>(z_dim) * f_lat * hw_out) {
+    *err = "wan_vae_cuda: encode_video mu size mismatch";
+    return false;
+  }
+  av::aten_vae_release_cached_memory();
+  st->peak_device = cv::device_used_bytes();
+
+  const int64_t nb = net.nb;
+  const int64_t nrb = net.num_res_blocks;
+  // Persistent feature-cache rings (the reference keeps one cache list
+  // across all temporal chunks).
+  DevBuf conv1_ring, head_ring;
+  int conv1_n = 0, head_n = 0;
+  std::vector<std::vector<DevBuf>> ring2(nb), ring6(nb);
+  std::vector<std::vector<int>> ring2_n(nb), ring6_n(nb);
+  std::vector<DevBuf> down_cache(nb);
+  std::vector<int> down_n(nb, 0);
+  DevBuf mid0_r2, mid0_r6, mid2_r2, mid2_r6;
+  int mid0_n2 = 0, mid0_n6 = 0, mid2_n2 = 0, mid2_n6 = 0;
+  {
+    int64_t hh = height, ww = width;
+    int64_t Tc = 4;
+    int64_t max_elems = 0;
+    for (int64_t i = 0; i < nb; ++i) {
+      const int64_t in = net.enc_dims[i], out = net.enc_dims[i + 1];
+      const bool down_flag = i != nb - 1;
+      max_elems = std::max(max_elems, std::max(in, out) * Tc * hh * ww);
+      ring2[i].resize(nrb);
+      ring6[i].resize(nrb);
+      ring2_n[i].assign(nrb, 0);
+      ring6_n[i].assign(nrb, 0);
+      const int64_t hw = hh * ww;
+      for (int64_t j = 0; j < nrb; ++j) {
+        const int64_t cap_in = std::max(in, out);
+        if (!ring2[i][j].alloc(static_cast<size_t>(2) * cap_in * hw * 2, err))
+          return false;
+        if (!ring6[i][j].alloc(static_cast<size_t>(2) * out * hw * 2, err))
+          return false;
+      }
+      if (down_flag) {
+        const int64_t nh = hh / 2, nw = ww / 2;
+        max_elems = std::max(max_elems, out * Tc * nh * nw);
+        if (net.t_down[i]) {
+          if (!down_cache[i].alloc(static_cast<size_t>(out) * nh * nw * 2,
+                                   err))
+            return false;
+          Tc = (Tc + 1 - 3) / 2 + 1;
+        }
+        hh = nh;
+        ww = nw;
+      }
+    }
+    if (hh != hl || ww != wl) {
+      *err = "wan_vae_cuda: encode_video encoder geometry mismatch";
+      return false;
+    }
+    const int64_t C = net.enc_dims[nb];
+    max_elems = std::max(max_elems, C * hl * wl);
+    if (!conv1_ring.alloc(static_cast<size_t>(2) * net.enc_dims[0] * height *
+                              width * 2,
+                          err))
+      return false;
+    if (!mid0_r2.alloc(static_cast<size_t>(2) * C * hl * wl * 2, err))
+      return false;
+    if (!mid0_r6.alloc(static_cast<size_t>(2) * C * hl * wl * 2, err))
+      return false;
+    if (!mid2_r2.alloc(static_cast<size_t>(2) * C * hl * wl * 2, err))
+      return false;
+    if (!mid2_r6.alloc(static_cast<size_t>(2) * C * hl * wl * 2, err))
+      return false;
+    if (!head_ring.alloc(static_cast<size_t>(2) * C * hl * wl * 2, err))
+      return false;
+    DevBuf cur, next, x_chunk;
+    if (!cur.alloc(static_cast<size_t>(max_elems) * 2, err)) return false;
+    if (!next.alloc(static_cast<size_t>(max_elems) * 2, err)) return false;
+    const size_t chunk_max = static_cast<size_t>(3) * 4 * height * width;
+    if (!x_chunk.alloc(chunk_max * 2, err)) return false;
+    st->note_peak();
+
+    const int64_t plane = height * width;
+    std::vector<float> chunk_buf(static_cast<size_t>(3) * 4 * plane);
+    for (int64_t chunk = 0; chunk < f_lat; ++chunk) {
+      const int64_t start = chunk == 0 ? 0 : 1 + 4 * (chunk - 1);
+      const int64_t tlen = chunk == 0 ? 1 : 4;
+      for (int64_t t = 0; t < tlen; ++t) {
+        for (int64_t c = 0; c < 3; ++c) {
+          const float* src = video.data() +
+                             (static_cast<size_t>(c) * frames +
+                              static_cast<size_t>(start + t)) *
+                                 plane;
+          std::copy(src, src + plane,
+                    chunk_buf.data() + (static_cast<size_t>(t) * 3 + c) * plane);
+        }
+      }
+      if (!cv::upload_from_f32(x_chunk.p, chunk_buf.data(),
+                               static_cast<size_t>(tlen) * 3 * plane)) {
+        *err = std::string("wan_vae_cuda: encode_video upload: ") +
+               cv::last_error();
+        return false;
+      }
+      int64_t H = height, W = width;
+      if (!ring_conv(st, err, x_chunk.p, tlen, H, W, conv1_ring.p,
+                     static_cast<int64_t>(net.enc_ch_in) * H * W, &conv1_n,
+                     3, 3, 3, 1, 1, "encoder.conv1.weight",
+                     "encoder.conv1.bias", net.enc_dims[0], net.enc_ch_in,
+                     cur.p, H, W))
+        return false;
+      int64_t T = tlen;
+      for (int64_t i = 0; i < nb; ++i) {
+        const int64_t in = net.enc_dims[i], out = net.enc_dims[i + 1];
+        const bool down_flag = i != nb - 1;
+        for (int64_t j = 0; j < nrb; ++j) {
+          const int64_t rin = (j == 0) ? in : out;
+          const std::string rb = "encoder.downsamples." + std::to_string(i) +
+                                 ".downsamples." + std::to_string(j);
+          if (!residual_block(st, err, rb, cur.p, T, H, W, rin, out, next.p,
+                              true, ring2[i][j].p, &ring2_n[i][j],
+                              ring6[i][j].p, &ring6_n[i][j], 0))
+            return false;
+          std::swap(cur, next);
+        }
+        if (down_flag) {
+          const std::string base = "encoder.downsamples." + std::to_string(i) +
+                                   ".downsamples." + std::to_string(nrb);
+          const int64_t nh = H / 2, nw = W / 2;
+          if (!conv_gemm(st, err, cur.p, T, H, W, nullptr, 0, 0, 1, 3, 3, 2, 2,
+                         0, 0, base + ".resample.1.weight",
+                         base + ".resample.1.bias", out, out, next.p, nh, nw))
+            return false;
+          std::swap(cur, next);
+          H = nh;
+          W = nw;
+          if (net.t_down[i]) {
+            const size_t hw = static_cast<size_t>(H) * W;
+            if (down_n[i] == 0) {
+              if (!cv::copy_half(down_cache[i].p, cur.p,
+                                 static_cast<size_t>(out) * hw)) {
+                *err = std::string("wan_vae_cuda: resample3d cache: ") +
+                       cv::last_error();
+                return false;
+              }
+              down_n[i] = 1;
+            } else {
+              const int64_t out_t = (T + 1 - 3) / 2 + 1;
+              if (!conv_gemm(st, err, cur.p, T, H, W, down_cache[i].p, 1, 0, 3,
+                             1, 1, 1, 1, 0, 0, base + ".time_conv.weight",
+                             base + ".time_conv.bias", out, out, next.p, H, W,
+                             2, out_t))
+                return false;
+              const uint16_t* last = static_cast<const uint16_t*>(cur.p) +
+                                     static_cast<size_t>(T - 1) * out * hw;
+              if (!cv::copy_half(down_cache[i].p, last,
+                                 static_cast<size_t>(out) * hw)) {
+                *err = std::string("wan_vae_cuda: resample3d cache: ") +
+                       cv::last_error();
+                return false;
+              }
+              std::swap(cur, next);
+              T = out_t;
+            }
+          }
+        }
+      }
+      const int64_t C = net.enc_dims[nb];
+      if (!residual_block(st, err, "encoder.middle.0", cur.p, T, H, W, C, C,
+                          next.p, true, mid0_r2.p, &mid0_n2, mid0_r6.p,
+                          &mid0_n6, 0))
+        return false;
+      std::swap(cur, next);
+      for (int64_t t = 0; t < T; ++t) {
+        void* fp = static_cast<uint16_t*>(cur.p) +
+                   static_cast<size_t>(t) * C * H * W;
+        if (!attention_run(st, err, "encoder.middle.1", fp, C, H, W))
+          return false;
+      }
+      if (!residual_block(st, err, "encoder.middle.2", cur.p, T, H, W, C, C,
+                          next.p, true, mid2_r2.p, &mid2_n2, mid2_r6.p,
+                          &mid2_n6, 0))
+        return false;
+      std::swap(cur, next);
+      const void* head_g = stream_tensor(st, "encoder.head.0.gamma", err);
+      if (!head_g) return false;
+      if (!cv::rmsnorm(cur.p, head_g, next.p, T, C, H * W, 1)) {
+        *err = std::string("wan_vae_cuda: enc head rmsnorm: ") +
+               cv::last_error();
+        return false;
+      }
+      if (!ring_conv(st, err, next.p, T, H, W, head_ring.p, C * H * W,
+                     &head_n, 3, 3, 3, 1, 1, "encoder.head.2.weight",
+                     "encoder.head.2.bias", net.enc_out_ch, C, cur.p, H, W))
+        return false;
+      if (!conv_gemm(st, err, cur.p, T, H, W, nullptr, 0, 0, 1, 1, 1, 1, 1, 0,
+                     0, "conv1.weight", "conv1.bias", net.enc_out_ch,
+                     net.enc_out_ch, next.p, H, W))
+        return false;
+      if (T != 1 || H != hl || W != wl) {
+        *err = "wan_vae_cuda: encode_video chunk produced unexpected shape";
+        return false;
+      }
+      const size_t hw = static_cast<size_t>(H) * W;
+      std::vector<float> c1(static_cast<size_t>(net.enc_out_ch) * hw);
+      if (!cv::download_to_f32(c1.data(), next.p,
+                               static_cast<size_t>(net.enc_out_ch) * hw)) {
+        *err = std::string("wan_vae_cuda: encode_video download: ") +
+               cv::last_error();
+        return false;
+      }
+      for (int64_t c = 0; c < z_dim; ++c) {
+        const float mean = st->mean[static_cast<size_t>(c)];
+        const float stdv = st->stdv[static_cast<size_t>(c)];
+        const float* src = c1.data() + static_cast<size_t>(c) * hw;
+        float* dst = mu.data() +
+                     (static_cast<size_t>(c) * f_lat +
+                      static_cast<size_t>(chunk)) *
+                         hw;
+        for (size_t p = 0; p < hw; ++p) dst[p] = (src[p] - mean) / stdv;
+      }
+      st->note_peak();
+    }
+    st->note_peak();
+    stats.tile_count = 1;
+    stats.tile_frames = frames;
+    stats.peak_device_bytes = static_cast<int64_t>(st->peak_report());
+    av::aten_vae_release_cached_memory();
+    return true;
+  }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -2065,6 +2333,21 @@ bool cuda_vae_encode(CudaVaeState* st, std::span<const float> image,
     if (!cuda_vae_ensure_device_resident(st, error)) return false;
   }
   return encode_impl(st, image, height, width, mu, stats, error);
+}
+
+bool cuda_vae_encode_video(CudaVaeState* st, std::span<const float> video,
+                           int64_t frames, int64_t height, int64_t width,
+                           std::span<float> mu, WanVaeStats& stats,
+                           std::string* error) {
+  if (!st) {
+    *error = "wan_vae_cuda: null state";
+    return false;
+  }
+  if (!st->device_ready) {
+    if (!cuda_vae_ensure_device_resident(st, error)) return false;
+  }
+  return encode_video_impl(st, video, frames, height, width, mu, stats,
+                           error);
 }
 
 }  // namespace sonicboom::wan::detail

@@ -129,6 +129,16 @@ class WanVae {
   std::expected<std::vector<float>, std::string> encode(
       std::span<const float> image, int64_t height, int64_t width);
 
+  // video: [3, frames, height, width] f32 in [-1, 1] (channel-major);
+  // frames must be 1 mod 4, height/width multiples of spatial_scale().
+  // Encodes with the reference chunked causal flow (chunks of 1, 4, 4, ...
+  // frames sharing the feature caches) and returns the normalized mu
+  // [z_dim, 1 + (frames-1)/4, height/spatial_scale(),
+  //  width/spatial_scale()].
+  std::expected<std::vector<float>, std::string> encode_video(
+      std::span<const float> video, int64_t frames, int64_t height,
+      int64_t width);
+
   WanVaeStats last_stats() const noexcept;
 
  private:
