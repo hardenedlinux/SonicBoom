@@ -104,17 +104,17 @@ a single **RTX 3050 8 GB** through the same `libsonicboom.so` and `boom` CLI.
 <table>
   <tr>
     <th align="center">MOSS-Image-SFT · 1024×1024 · 12 steps</th>
-    <th align="center">Wan2.2-T2V-A14B · 704×1280 · 61f · 4 steps</th>
+    <th align="center">Wan2.2-A14B · 704×1280 · 81f · 2-step refine</th>
   </tr>
   <tr>
     <td align="center">
       <img src="assets/moss-image-1024-12step.webp" alt="MOSS-Image-SFT 1024x1024 12-step portrait generated on RTX 3050 8 GB" width="380">
     </td>
     <td align="center">
-      <a href="assets/wan22-a14b-720p-4step.mp4">
-        <img src="assets/wan22-a14b-720p-4step.webp" alt="Wan2.2-T2V-A14B 704x1280 61-frame 4-step video generated on RTX 3050 8 GB" width="214">
+      <a href="assets/wan22-a14b-720p-81f-refine.mp4">
+        <img src="assets/wan22-a14b-720p-81f-refine.webp" alt="Wan2.2-A14B 704x1280 81-frame 2-step refined video generated on RTX 3050 8 GB" width="214">
       </a>
-      <br><sub>Click for full 704×1280 MP4 (16 fps, 3.81 s)</sub>
+      <br><sub>Click for full 704×1280 MP4 (16 fps, 5.06 s, 480p → 720p 2-step refine)</sub>
     </td>
   </tr>
 </table>
@@ -123,6 +123,8 @@ a single **RTX 3050 8 GB** through the same `libsonicboom.so` and `boom` CLI.
 |---|---|---:|---|
 | **Wan2.2-T2V-A14B** (27B / 14B active, Q4_K_M, LightX2V 4-step LoRA, `cfg=1`) | `480×832`, 81f (5.06 s), 4 steps | **501 s** (8m 21s, **7.99×** vs 20-step 4,006 s) | 5,674 MiB / 10.7 GB RSS |
 | **Wan2.2-T2V-A14B** (27B / 14B active, Q4_K_M, LightX2V 4-step LoRA, `cfg=1`) | `704×1280`, 61f (3.81 s), 4 steps | **1,120 s** (18m 40s) | 7,818 MiB / 11.1 GB RSS |
+| **Wan2.2-A14B** (480p → 720p 2-step latent refine, `--refine-video`) | `704×1280`, 61f / 81f (5.06 s), 2 steps | **658 s** (**1.70×** vs direct) / **994 s** (16m 34s) | 6,509 / 7,589 MiB |
+| **Wan2.2-I2V-A14B** (first-frame-locked I2V, 4-step LoRA, `cfg=1`) | `480×832`, 81f (5.06 s), 4 steps | **542 s** (9m 02s) | 5,857 MiB / 11.1 GB RSS |
 | **MOSS-Image-SFT** (T2I, `boom_fattn_full` + AVX2 BF16 text encode) | `1024×1024`, 8 steps (warm / cold) | **41.1 s** / 61.4 s (text encode **5.1×**: 30.0 → 5.84 s, warm hit **0.0 ms**) | 6,875 MiB |
 | **MOSS-Image-SFT** (I2I `--image --strength 0.6`, `--step-cache fast`) | `1024×1024`, 12 steps | **55.4 s** (45.3 dB PSNR vs off) | Zero OOM |
 | **MOSS-Image-SFT** (Inpainting `--image --mask`) | `1024×1024`, keep-region fidelity | **42.49 dB** PSNR | Zero OOM |
