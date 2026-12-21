@@ -322,6 +322,17 @@ if(SONICBOOM_USE_CUDA)
   boom_add_cpp_test(test_qwen3_tts)
   set_tests_properties(test_qwen3_tts PROPERTIES
     SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
+  # Ming-3.0-TTS native backend (Ming-3.0-tts-0.5B, CUDA): metadata detection,
+  # load, deterministic 44.1 kHz WAV synthesis and segments-file parity.
+  # Skips (77) without the model.
+  add_executable(test_ming_tts test_ming_tts.cpp)
+  target_link_libraries(test_ming_tts PRIVATE sonicboom)
+  target_compile_definitions(test_ming_tts PRIVATE
+    SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+  boom_add_cpp_test(test_ming_tts)
+  set_tests_properties(test_ming_tts PROPERTIES
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 endif()
 
 # Unloading a model must return its pinned GGUF expert ranges: the expert pool

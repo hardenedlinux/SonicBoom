@@ -331,6 +331,8 @@ pass --tokenizer FILE or --gguf FILE" model-path))
 ;; A TTS model directory is recognized by its metadata, never its directory
 ;; name: CosyVoice3 declares task "text-to-speech" in configuration.json;
 ;; Qwen3-TTS declares model_type "qwen3_tts" in config.json beside the
+;; single-file model.safetensors; Ming-3.0-TTS declares architectures
+;; ["BailingMMNativeForConditionalGeneration"] in config.json beside its
 ;; single-file model.safetensors.
 (define (cosyvoice-tts-dir? path)
   (let ((cfg (string-append path "/configuration.json")))
@@ -350,9 +352,19 @@ pass --tokenizer FILE or --gguf FILE" model-path))
                (and (list? archs)
                     (member "Qwen3TTSForConditionalGeneration" archs)))))))
 
+(define (ming-tts-dir? path)
+  (let ((cfg (string-append path "/config.json")))
+    (and (file-exists? cfg)
+         (file-exists? (string-append path "/model.safetensors"))
+         (let* ((obj (json-parse-string (read-text-file cfg)))
+                (archs (and (list? obj) (assoc-ref obj "architectures"))))
+           (and (list? archs)
+                (member "BailingMMNativeForConditionalGeneration" archs))))))
+
 (define (tts-model-dir? path)
   (or (cosyvoice-tts-dir? path)
-      (qwen3-tts-dir? path)))
+      (qwen3-tts-dir? path)
+      (ming-tts-dir? path)))
 
 ;; True when FILE holds a JSON config naming _class_name "WanModel" with the
 ;; expected model_type (ti2v for the 5B Transformer, t2v/i2v for each A14B

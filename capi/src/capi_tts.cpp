@@ -34,6 +34,7 @@
 
 #include <sonicboom/capi.h>
 
+#include <sonicboom/model/ming_tts.h>
 #include <sonicboom/model/qwen3_tts.h>
 #include <sonicboom/vocab/vocab.h>
 
@@ -255,7 +256,9 @@ struct boom_tts_model {
   fs::path dir;
   // Model family selected at load time.
   bool is_qwen3 = false;
+  bool is_ming = false;
   std::unique_ptr<sonicboom::model::Qwen3Tts> qwen3;
+  std::unique_ptr<sonicboom::model::MingTts> ming;
   sonicboom::vocab::Vocab vocab;
   std::unique_ptr<WeightsHandle> flow_w;
   std::unique_ptr<WeightsHandle> hift_w;
@@ -1017,6 +1020,24 @@ boom_status boom_tts_model_load(const char *model_dir,
           *model_out = model.release();
           return BOOM_OK;
         }
+        if (sonicboom::model::is_ming_tts_model_dir(model_dir)) {
+          auto model = std::make_unique<boom_tts_model>();
+          model->dir = dir;
+          model->is_ming = true;
+          std::string merr;
+          model->ming = sonicboom::model::MingTts::load(model_dir, &merr);
+          if (!model->ming)
+            return fail_binding(err_out,
+                                "cannot load Ming-3.0-TTS model " +
+                                    std::string(model_dir) +
+                                    (merr.empty() ? "" : ": " + merr));
+          {
+            std::lock_guard<std::mutex> lk(g_tts_models_mu);
+            g_tts_models.insert(model.get());
+          }
+          *model_out = model.release();
+          return BOOM_OK;
+        }
         std::string why;
         if (!check_tts_configuration(dir, &why))
           return fail_binding(err_out,
@@ -1222,6 +1243,34 @@ boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
           if (samples_out) *samples_out = wav.size();
           return BOOM_OK;
         }
+        if (model->is_ming) {
+          if (speaker != nullptr && speaker[0] != '\0')
+            return fail_binding(
+                err_out,
+                "speaker is not supported by Ming-3.0-TTS; use prompt_wav");
+          if (prompt_dir != nullptr && prompt_dir[0] != '\0')
+            return fail_binding(
+                err_out,
+                "prompt_dir is not supported by Ming-3.0-TTS; use prompt_wav");
+          sonicboom::model::MingTtsOptions mo;
+          mo.text = text;
+          if (instruct != nullptr) mo.instruct = instruct;
+          if (prompt_wav != nullptr && prompt_wav[0] != '\0')
+            mo.prompt_wav = prompt_wav;
+          if (language != nullptr && language[0] != '\0')
+            mo.language = language;
+          mo.seed = static_cast<uint64_t>(seed);
+          std::vector<float> wav;
+          std::string merr;
+          if (!model->ming->synthesize(mo, &wav, &merr))
+            return fail_runtime(err_out,
+                                "Ming-3.0-TTS synthesis failed: " + merr);
+          if (!write_wav(wav_path, wav, model->ming->sample_rate()))
+            return fail_runtime(err_out,
+                                "cannot write " + std::string(wav_path));
+          if (samples_out) *samples_out = wav.size();
+          return BOOM_OK;
+        }
         if ((speaker != nullptr && speaker[0] != '\0') ||
             (language != nullptr && language[0] != '\0') ||
             (prompt_wav != nullptr && prompt_wav[0] != '\0'))
@@ -1319,6 +1368,7 @@ boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
 int boom_tts_model_sample_rate(const boom_tts_model *model) {
   if (!model) return 0;
   if (model->is_qwen3 && model->qwen3) return model->qwen3->sample_rate();
+  if (model->is_ming && model->ming) return model->ming->sample_rate();
   return kSampleRate;
 }
 
@@ -1353,14 +1403,25 @@ boom_status boom_tts_synthesize_segments_wav(
         (void)prompt_dir;
         TtsModelRef ref(model);
         if (!ref) return fail_freed(err_out);
-        if (!model->is_qwen3)
+        if (!model->is_qwen3 && !model->is_ming)
           return fail_binding(
               err_out,
               "segments-file synthesis is supported by Qwen3-TTS and "
               "Ming-3.0-TTS models");
-        if (prompt_wav != nullptr && prompt_wav[0] != '\0')
+        if (model->is_qwen3 && prompt_wav != nullptr &&
+            prompt_wav[0] != '\0')
           return fail_binding(
               err_out, "prompt_wav is not supported by Qwen3-TTS; use speaker");
+        if (model->is_ming) {
+          if (speaker != nullptr && speaker[0] != '\0')
+            return fail_binding(
+                err_out,
+                "speaker is not supported by Ming-3.0-TTS; use prompt_wav");
+          if (prompt_dir != nullptr && prompt_dir[0] != '\0')
+            return fail_binding(
+                err_out,
+                "prompt_dir is not supported by Ming-3.0-TTS; use prompt_wav");
+        }
         std::string perr;
         auto root = sonicboom::safetensors::detail::parse_json(segments_json,
                                                                &perr);
@@ -1385,7 +1446,9 @@ boom_status boom_tts_synthesize_segments_wav(
         const std::string base_instruct = instruct ? instruct : "";
         const std::string base_speaker = speaker ? speaker : "";
         const std::string base_language = language ? language : "";
-        const int rate = model->qwen3->sample_rate();
+        const std::string base_prompt_wav = prompt_wav ? prompt_wav : "";
+        const int rate = model->is_ming ? model->ming->sample_rate()
+                                        : model->qwen3->sample_rate();
         std::lock_guard<std::mutex> lk(model->mu);
         std::vector<float> all;
         for (size_t i = 0; i < arr->array.size(); ++i) {
@@ -1394,6 +1457,7 @@ boom_status boom_tts_synthesize_segments_wav(
           std::string seg_instruct = base_instruct;
           std::string seg_speaker = base_speaker;
           std::string seg_language = base_language;
+          std::string seg_prompt_wav = base_prompt_wav;
           uint64_t seg_seed = static_cast<uint64_t>(seed);
           double pause_ms = 0.0;
           if (seg.type == JV::Type::String) {
@@ -1413,9 +1477,16 @@ boom_status boom_tts_synthesize_segments_wav(
             opt_str("speaker", &seg_speaker);
             opt_str("language", &seg_language);
             const JV *pv = seg.find("prompt_wav");
-            if (pv && pv->type == JV::Type::String && !pv->string.empty())
+            if (pv && pv->type == JV::Type::String) {
+              if (model->is_qwen3 && !pv->string.empty())
+                return fail_binding(
+                    err_out, "prompt_wav is not supported by Qwen3-TTS");
+              if (model->is_ming) seg_prompt_wav = pv->string;
+            }
+            if (model->is_ming && !seg_speaker.empty())
               return fail_binding(
-                  err_out, "prompt_wav is not supported by Qwen3-TTS");
+                  err_out,
+                  "speaker is not supported by Ming-3.0-TTS; use prompt_wav");
             const JV *sv = seg.find("seed");
             if (sv) {
               if (sv->type != JV::Type::Number || !sv->is_integer)
@@ -1437,17 +1508,30 @@ boom_status boom_tts_synthesize_segments_wav(
                 err_out, "segment " + std::to_string(i) +
                              " must be a string or an object");
           }
-          sonicboom::model::Qwen3TtsOptions qo;
-          qo.text = text;
-          if (!seg_speaker.empty()) qo.speaker = seg_speaker;
-          if (!seg_language.empty()) qo.language = seg_language;
-          qo.instruct = seg_instruct;
-          qo.seed = seg_seed;
           std::vector<float> wav;
-          std::string qerr;
-          if (!model->qwen3->synthesize(qo, &wav, &qerr))
-            return fail_runtime(err_out, "Qwen3-TTS synthesis failed: " +
-                                             qerr);
+          if (model->is_ming) {
+            sonicboom::model::MingTtsOptions mo;
+            mo.text = text;
+            mo.instruct = seg_instruct;
+            if (!seg_prompt_wav.empty()) mo.prompt_wav = seg_prompt_wav;
+            if (!seg_language.empty()) mo.language = seg_language;
+            mo.seed = seg_seed;
+            std::string merr;
+            if (!model->ming->synthesize(mo, &wav, &merr))
+              return fail_runtime(err_out, "Ming-3.0-TTS synthesis failed: " +
+                                               merr);
+          } else {
+            sonicboom::model::Qwen3TtsOptions qo;
+            qo.text = text;
+            if (!seg_speaker.empty()) qo.speaker = seg_speaker;
+            if (!seg_language.empty()) qo.language = seg_language;
+            qo.instruct = seg_instruct;
+            qo.seed = seg_seed;
+            std::string qerr;
+            if (!model->qwen3->synthesize(qo, &wav, &qerr))
+              return fail_runtime(err_out, "Qwen3-TTS synthesis failed: " +
+                                               qerr);
+          }
           all.insert(all.end(), wav.begin(), wav.end());
           if (i + 1 < arr->array.size() && pause_ms > 0.0) {
             const size_t pad = static_cast<size_t>(
