@@ -696,7 +696,7 @@ if(GUILE_EXECUTABLE)
     LABELS quick
     PASS_REGULAR_EXPRESSION "Usage: boom image"
     ENVIRONMENT_MODIFICATION
-      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+      "LD_LIBRARY_PATH=unset:"")
 
   add_test(
     NAME boom-cli-help-lists-image
@@ -729,7 +729,7 @@ if(GUILE_EXECUTABLE)
     LABELS quick
     PASS_REGULAR_EXPRESSION "Usage: boom video"
     ENVIRONMENT_MODIFICATION
-      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+      "LD_LIBRARY_PATH=unset:"")
 
   add_test(
     NAME boom-cli-help-lists-video
@@ -762,7 +762,7 @@ if(GUILE_EXECUTABLE)
     LABELS quick
     PASS_REGULAR_EXPRESSION "Usage: boom tts"
     ENVIRONMENT_MODIFICATION
-      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+      "LD_LIBRARY_PATH=unset:"")
 
   add_test(
     NAME boom-cli-help-lists-tts
