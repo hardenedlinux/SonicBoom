@@ -34,6 +34,8 @@
 #include <string>
 #include <vector>
 
+#include <sonicboom/model/moss_lora.h>
+
 namespace sonicboom::moss {
 
 struct DitConfig {
@@ -73,7 +75,8 @@ struct DitDebug {
 class DiffusionTransformer {
  public:
   static std::expected<std::unique_ptr<DiffusionTransformer>, std::string>
-  load(const std::filesystem::path& dir);
+  load(const std::filesystem::path& dir,
+       const std::vector<MossLoraSpec>& loras = {});
 
   DiffusionTransformer(const DiffusionTransformer&) = delete;
   DiffusionTransformer& operator=(const DiffusionTransformer&) = delete;

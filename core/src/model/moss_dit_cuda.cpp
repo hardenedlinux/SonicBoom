@@ -331,6 +331,12 @@ struct CudaDiffusionTransformer::Impl {
   std::unique_ptr<safetensors::ShardedReader> reader;
   int64_t weight_bytes = 0;
 
+  // Optional runtime LoRA adapters; merged into the BF16 bytes before
+  // quantization at load time. The converted-weight cache is bypassed when
+  // any adapter has a nonzero effective scale.
+  std::vector<MossLoraAdapter> loras;
+  bool lora_active = false;
+
   struct QMat {
     std::vector<std::byte> bytes;  // permanent quantized storage (pageable)
     quant::QuantizedTensor tensor;
@@ -1515,6 +1521,17 @@ struct CudaDiffusionTransformer::Impl {
     const auto* qinfo = quant::quant_type_info(task.quant);
     if (qinfo == nullptr || task.cols % qinfo->block_size != 0)
       return std::unexpected(task.name + ": cols not a whole number of blocks");
+    std::vector<uint16_t> lora_merged;
+    const uint16_t* src_effective = src;
+    if (lora_active) {
+      std::vector<const MossLoraAdapter*> ptrs;
+      ptrs.reserve(loras.size());
+      for (const MossLoraAdapter& a : loras) ptrs.push_back(&a);
+      auto r = merge_moss_lora_tensor(task.name, task.rows, task.cols, src,
+                                      ptrs, lora_merged);
+      if (!r) return std::unexpected(r.error());
+      if (*r) src_effective = lora_merged.data();
+    }
     const size_t bytes = size_t(task.expected_bytes());
     void* stage = q8_stage.get(up, bytes);
     if (stage == nullptr)
@@ -1528,14 +1545,14 @@ struct CudaDiffusionTransformer::Impl {
         const uint64_t begin = std::min(task.rows, uint64_t(t) * chunk);
         if (begin >= task.rows) break;
         const uint64_t end = std::min(task.rows, begin + chunk);
-        workers.emplace_back(convert_rows, task.quant, src, task.cols, dst,
-                             begin, end);
+        workers.emplace_back(convert_rows, task.quant, src_effective, task.cols,
+                             dst, begin, end);
       }
-      convert_rows(task.quant, src, task.cols, dst, 0,
+      convert_rows(task.quant, src_effective, task.cols, dst, 0,
                    std::min(task.rows, chunk));
       for (auto& w : workers) w.join();
     } else {
-      convert_rows(task.quant, src, task.cols, dst, 0, task.rows);
+      convert_rows(task.quant, src_effective, task.cols, dst, 0, task.rows);
     }
     // Permanent host storage mirrors the staged bytes; the device copy is
     // taken from the pinned stage so it can proceed asynchronously.
@@ -1573,21 +1590,25 @@ struct CudaDiffusionTransformer::Impl {
 
   std::expected<void, std::string> load_weights_pread(void* up) {
     // The converted bytes are device-independent: a cache hit replaces the
-    // read-and-convert phases with a read of the cache file.
-    if (auto cached = load_weights_cache(up)) {
-      if (*cached) {
-        if (!cdit::stream_sync(up))
-          return std::unexpected("weight upload stream failed");
-        return {};
+    // read-and-convert phases with a read of the cache file. Active LoRA
+    // adapters change the BF16 weights before quantization, so the cache
+    // (keyed only on the base checkpoint) is bypassed.
+    if (!lora_active) {
+      if (auto cached = load_weights_cache(up)) {
+        if (*cached) {
+          if (!cdit::stream_sync(up))
+            return std::unexpected("weight upload stream failed");
+          return {};
+        }
+      } else {
+        return std::unexpected(cached.error());
       }
-    } else {
-      return std::unexpected(cached.error());
     }
     // A miss converts and then writes the cache. Hashing the checkpoint is a
     // full read of the same files the producer is reading; run it across the
     // conversion instead of adding it to the critical path.
     std::future<std::string> checkpoint_sha;
-    if (weight_cache::directory())
+    if (!lora_active && weight_cache::directory())
       checkpoint_sha = std::async(std::launch::async, [this] {
         return weight_cache::checkpoint_sha256(shard_paths());
       });
@@ -2721,7 +2742,8 @@ struct CudaDiffusionTransformer::Impl {
 bool dit_cuda_available() noexcept { return cdit::device_available(); }
 
 std::expected<std::unique_ptr<CudaDiffusionTransformer>, std::string>
-CudaDiffusionTransformer::load(const std::filesystem::path& dir) {
+CudaDiffusionTransformer::load(const std::filesystem::path& dir,
+                               const std::vector<MossLoraSpec>& loras) {
   if (!dit_cuda_available()) return std::unexpected("CUDA is not available");
   auto impl = std::unique_ptr<Impl>(new Impl());
   if (auto r = impl->load_config(dir); !r) return std::unexpected(r.error());
@@ -2731,6 +2753,12 @@ CudaDiffusionTransformer::load(const std::filesystem::path& dir) {
   if (!reader) return std::unexpected("safetensors: " + reader.error().message);
   impl->reader = std::make_unique<safetensors::ShardedReader>(std::move(*reader));
   impl->plan_tasks();
+  for (const MossLoraSpec& spec : loras) {
+    auto adapter = load_moss_lora(spec.path, spec.scale, impl->cfg);
+    if (!adapter) return std::unexpected(adapter.error());
+    impl->loras.push_back(std::move(*adapter));
+  }
+  impl->lora_active = moss_lora_has_effect(impl->loras);
   // Report the quantized storage the object actually holds, not the
   // checkpoint's bf16 size: per-task block bytes plus f32 biases.
   for (const auto& t : impl->tasks) {

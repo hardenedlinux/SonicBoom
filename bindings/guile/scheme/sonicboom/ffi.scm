@@ -509,6 +509,8 @@ PyTorch: none"
                ;; image generation (MOSS-Image) — see capi.h boom_image_*
                (boom_image_model_load . ,(foreign-proc "boom_image_model_load" int
                                                      (list '* '* '*)))
+               (boom_image_model_load_loras . ,(foreign-proc "boom_image_model_load_loras" int
+                                                           (list '* '* '* size_t '* '*)))
                (boom_image_model_free . ,(foreign-proc "boom_image_model_free" void
                                                      (list '*)))
                (boom_image_model_arch . ,(foreign-proc "boom_image_model_arch" int

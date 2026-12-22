@@ -55,7 +55,8 @@ bool dit_cuda_available() noexcept;
 class CudaDiffusionTransformer {
  public:
   static std::expected<std::unique_ptr<CudaDiffusionTransformer>, std::string>
-  load(const std::filesystem::path& dir);
+  load(const std::filesystem::path& dir,
+       const std::vector<MossLoraSpec>& loras = {});
 
   CudaDiffusionTransformer(const CudaDiffusionTransformer&) = delete;
   CudaDiffusionTransformer& operator=(const CudaDiffusionTransformer&) = delete;

@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <sstream>
 
@@ -79,6 +80,11 @@ struct DiffusionTransformer::Impl {
   DitConfig cfg;
   std::unique_ptr<safetensors::ShardedReader> reader;
   int64_t weight_bytes = 0;
+
+  // Optional runtime LoRA adapters merged lazily into BF16 weight bytes.
+  std::vector<MossLoraAdapter> loras;
+  std::map<std::string, std::vector<uint16_t>> lora_merged;
+  bool lora_active = false;
 
   // Per-block norm vectors, f32 from bf16 (the weights are plain scales: the
   // reference applies them after the normalization, no 1+ convention).
@@ -142,7 +148,7 @@ struct DiffusionTransformer::Impl {
 
   // --- weight access -------------------------------------------------------
 
-  std::expected<std::span<const uint16_t>, std::string> bf16(
+  std::expected<std::span<const uint16_t>, std::string> base_bf16(
       std::string_view name, std::initializer_list<int64_t> shape) {
     const safetensors::ShardedTensor* t = reader->tensor(name);
     if (!t) return std::unexpected("missing tensor " + std::string(name));
@@ -165,6 +171,32 @@ struct DiffusionTransformer::Impl {
     if (!bytes) return std::unexpected("unreadable tensor " + std::string(name));
     return std::span<const uint16_t>(
         reinterpret_cast<const uint16_t*>(bytes->data()), t->info.n_elements);
+  }
+
+  std::expected<std::span<const uint16_t>, std::string> bf16(
+      std::string_view name, std::initializer_list<int64_t> shape) {
+    auto base = base_bf16(name, shape);
+    if (!base) return std::unexpected(base.error());
+    if (!lora_active) return *base;
+    const std::string key(name);
+    auto cached = lora_merged.find(key);
+    if (cached != lora_merged.end())
+      return std::span<const uint16_t>(cached->second);
+    if (shape.size() != 2) return *base;
+    const auto it = shape.begin();
+    const uint64_t rows = static_cast<uint64_t>(*it);
+    const uint64_t cols = static_cast<uint64_t>(*(it + 1));
+    std::vector<const MossLoraAdapter*> ptrs;
+    ptrs.reserve(loras.size());
+    for (const MossLoraAdapter& a : loras) ptrs.push_back(&a);
+    std::vector<uint16_t> merged;
+    auto r = merge_moss_lora_tensor(name, rows, cols, base->data(), ptrs,
+                                    merged);
+    if (!r) return std::unexpected(r.error());
+    if (!*r) return *base;
+    auto [pos, inserted] = lora_merged.emplace(key, std::move(merged));
+    (void)inserted;
+    return std::span<const uint16_t>(pos->second);
   }
 
   std::vector<float> f32_of(std::span<const uint16_t> w) {
@@ -474,7 +506,8 @@ struct DiffusionTransformer::Impl {
 };
 
 std::expected<std::unique_ptr<DiffusionTransformer>, std::string>
-DiffusionTransformer::load(const std::filesystem::path& dir) {
+DiffusionTransformer::load(const std::filesystem::path& dir,
+                           const std::vector<MossLoraSpec>& loras) {
   auto impl = std::unique_ptr<Impl>(new Impl());
   if (auto r = impl->load_config(dir); !r) return std::unexpected(r.error());
 
@@ -487,6 +520,12 @@ DiffusionTransformer::load(const std::filesystem::path& dir) {
     impl->weight_bytes += static_cast<int64_t>(
         t.info.n_elements * safetensors::dtype_size(t.info.dtype).value_or(0));
   }
+  for (const MossLoraSpec& spec : loras) {
+    auto adapter = load_moss_lora(spec.path, spec.scale, impl->cfg);
+    if (!adapter) return std::unexpected(adapter.error());
+    impl->loras.push_back(std::move(*adapter));
+  }
+  impl->lora_active = moss_lora_has_effect(impl->loras);
   if (auto r = impl->load_weights(); !r) return std::unexpected(r.error());
   return std::unique_ptr<DiffusionTransformer>(new DiffusionTransformer(std::move(impl)));
 }

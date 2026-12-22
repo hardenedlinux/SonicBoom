@@ -40,24 +40,63 @@
 
 ;;; --- model ------------------------------------------------------------------
 
-(define (load-image-model dir)
-  "Load an image-generation model directory.
+(define* (load-image-model dir #:key (loras '()))
+  "Load an image-generation model directory, optionally stacking LoRA adapters.
 
 The directory is the model root, holding text_encoder/, transformer/, vae/
 and tokenizer/. The returned handle is a resident session: reuse it across
 generate-images calls for consecutive T2I/I2I requests instead of reloading
 the model.
+
+LORAS is a list of (path . scale) pairs applied in order over the BF16 DiT
+weights; scale defaults to 1.0 at the CLI, and a scale of 0 disables that
+adapter (all-zero adapters leave the model byte-identical to no LoRA).
 Args:
   dir: the model directory.
+  loras: optional list of (lora-safetensors-path . scale) pairs.
 Returns: an opaque image-model handle.
 PyTorch: none
 Note: Diffusion-model inference is not part of PyTorch's core library."
-  (let* ((model-slot (make-slot))
-         (err-slot (make-slot))
-         (st ((proc 'boom_image_model_load) (string->pointer dir)
-              (slot-ptr model-slot) (slot-ptr err-slot))))
-    (sb-check! st err-slot "load-image-model")
-    (slot-ref model-slot)))
+  (let ((model-slot (make-slot))
+        (err-slot (make-slot)))
+    (if (null? loras)
+        (let ((st ((proc 'boom_image_model_load) (string->pointer dir)
+                   (slot-ptr model-slot) (slot-ptr err-slot))))
+          (sb-check! st err-slot "load-image-model")
+          (slot-ref model-slot))
+        (let* ((n (length loras))
+               (paths-bv (make-bytevector (* 8 n) 0))
+               (scales-bv (make-bytevector (* 4 n) 0))
+               (path-ptrs
+                (map (lambda (entry)
+                       (unless (and (pair? entry) (string? (car entry))
+                                    (not (string-null? (car entry))))
+                         (raise-sonicboom-error
+                          BOOM_ERR_BINDING 'binding
+                          "load-image-model: each lora must be (path . scale)"))
+                       (let ((scale (cdr entry)))
+                         (unless (and (real? scale) (finite? scale))
+                           (raise-sonicboom-error
+                            BOOM_ERR_BINDING 'binding
+                            "load-image-model: LoRA scale must be finite")))
+                       (string->pointer (car entry)))
+                     loras)))
+          (let loop ((i 0) (rest loras) (ptrs path-ptrs))
+            (unless (null? rest)
+              (bytevector-u64-native-set! paths-bv (* i 8)
+                                          (pointer-address (car ptrs)))
+              (bytevector-ieee-single-native-set!
+               scales-bv (* i 4) (exact->inexact (cdar rest)))
+              (loop (+ i 1) (cdr rest) (cdr ptrs))))
+          (let ((st ((proc 'boom_image_model_load_loras)
+                     (string->pointer dir)
+                     (bytevector->pointer paths-bv)
+                     (bytevector->pointer scales-bv)
+                     n
+                     (slot-ptr model-slot) (slot-ptr err-slot))))
+            (sb-check! st err-slot "load-image-model")
+            (keep! path-ptrs loras paths-bv scales-bv)
+            (slot-ref model-slot))))))
 
 (define (free-image-model! model)
   "Release an image-model handle.

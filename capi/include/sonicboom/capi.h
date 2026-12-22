@@ -1385,6 +1385,21 @@ typedef int (*boom_image_progress_cb)(void *user, uint32_t image_index,
 boom_status boom_image_model_load(const char *dir, boom_image_model **out,
                               boom_error **err_out);
 
+/* Load the MOSS-Image pipeline with `lora_count` LoRA adapters stacked in
+ * argument order over the BF16 DiT weights. lora_paths[i] is a safetensors
+ * file (Kohya or diffusers/PEFT keys) and lora_scales[i] its user scale
+ * (default 1.0; 0 disables that adapter). lora_count must be >= 1, every
+ * path non-empty, every scale finite. Unmatched targets, rank/shape
+ * mismatches and malformed adapters fail with BOOM_ERR_BINDING and a
+ * diagnostic naming the offending key or tensor. A scale of 0 for every
+ * adapter leaves the model byte-identical to boom_image_model_load. */
+boom_status boom_image_model_load_loras(const char *dir,
+                                        const char *const *lora_paths,
+                                        const float *lora_scales,
+                                        size_t lora_count,
+                                        boom_image_model **out,
+                                        boom_error **err_out);
+
 /* Release an image-model handle. Idempotent: NULL and an already-released
  * handle are no-ops. A generation in flight holds the model, so the pipeline
  * is destroyed only after it returns; a call through a released handle fails

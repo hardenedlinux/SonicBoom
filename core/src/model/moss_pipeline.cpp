@@ -274,14 +274,15 @@ const DiffusionTransformer* MossPipeline::transformer() const noexcept {
 const VaeDecoder* MossPipeline::vae() const noexcept { return impl_->vae.get(); }
 
 std::expected<std::unique_ptr<MossPipeline>, std::string> MossPipeline::load(
-    const std::filesystem::path& root, bool with_text) {
+    const std::filesystem::path& root, bool with_text,
+    const std::vector<MossLoraSpec>& loras) {
   auto impl = std::make_unique<Impl>();
   if (with_text) {
     auto text = TextEncoder::load(root / "text_encoder");
     if (!text) return std::unexpected("text encoder: " + text.error());
     impl->text = std::move(*text);
   }
-  auto dit = DiffusionTransformer::load(root / "transformer");
+  auto dit = DiffusionTransformer::load(root / "transformer", loras);
   if (!dit) return std::unexpected("transformer: " + dit.error());
   impl->dit = std::move(*dit);
 
@@ -305,7 +306,7 @@ std::expected<std::unique_ptr<MossPipeline>, std::string> MossPipeline::load(
 #if defined(SONICBOOM_USE_CUDA)
     std::string cuda_error;
     if (!want_cpu && moss::dit_cuda_available()) {
-      auto cuda = CudaDiffusionTransformer::load(root / "transformer");
+      auto cuda = CudaDiffusionTransformer::load(root / "transformer", loras);
       if (cuda) {
         impl->dit_cuda = std::move(*cuda);
       } else {
