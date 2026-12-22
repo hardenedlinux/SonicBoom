@@ -1497,15 +1497,16 @@ typedef struct boom_video_model boom_video_model;
  * 17, 33, 49); steps >= 1; guide_scale, shift finite (shift > 0, reference
  * default 5.0).
  *
- * refine_rgb non-NULL selects video latent refinement: it holds
+ * refine_rgb non-NULL selects video refinement: it holds
  * refine_frames x refine_height x refine_width RGB pixels (HWC, 8 bits each,
  * frame-major), refine_frames must equal frames, and width/height are the
- * output size. The input is VAE-encoded to latents, bilinearly upsampled to
- * the output latent grid, noised at `strength` (default 0.35, range (0, 1])
- * along a partial FlowMatch schedule starting at that sigma, denoised with
- * `steps` solver steps, and decoded. refine_rgb and image_rgb are mutually
- * exclusive. Fields beyond struct_size take defaults, keeping older callers
- * working. */
+ * output size. The input frames are upscaled in pixel space with separable
+ * Lanczos-3 to width x height and VAE-encoded at that resolution (not
+ * interpolated in latent space), noised at `strength` (default 0.45, range
+ * (0, 1], recommended 0.40-0.60 to suppress ghosting) along a partial
+ * FlowMatch schedule starting at that sigma, denoised with `steps` solver
+ * steps, and decoded. refine_rgb and image_rgb are mutually exclusive. Fields
+ * beyond struct_size take defaults, keeping older callers working. */
 typedef struct boom_video_request {
   size_t struct_size;
   const char *prompt;

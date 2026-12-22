@@ -320,7 +320,7 @@ boom_status boom_video_generate(boom_video_model *model,
             field<uint32_t>(req, offsetof(boom_video_request, refine_frames),
                             0);
         const auto strength =
-            field<float>(req, offsetof(boom_video_request, strength), 0.35f);
+            field<float>(req, offsetof(boom_video_request, strength), 0.45f);
 
         if (prompt == nullptr) {
           set_error(err_out, BOOM_ERRKIND_BINDING, "prompt must not be NULL");

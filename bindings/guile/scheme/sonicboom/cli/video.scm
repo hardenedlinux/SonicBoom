@@ -49,10 +49,12 @@ Options:
   --image PATH      I2V input image (.png from `boom image' or .ppm P6);
                     omit for T2V
   --refine-video PATH
-                    pure-video latent refinement input (decoded by ffmpeg):
-                    VAE-encode, upsample latents, re-noise at --strength and
-                    denoise; conflicts with --image
-  --strength X      refinement starting sigma in (0, 1] (default 0.35)
+                    pure-video refinement input (decoded by ffmpeg): upscale
+                    frames in pixel space (Lanczos-3) to --size, VAE-encode
+                    at output size, re-noise at --strength and denoise;
+                    conflicts with --image
+  --strength X      refinement starting sigma in (0, 1] (default 0.45;
+                    recommended 0.40-0.60)
   --size WxH        output size, multiples of 32 (default 832x480; alias 480p)
   --frames N        number of frames, 1 mod 4 (default 33; e.g. 17, 33, 49)
   --steps N         denoising steps (default 20)
@@ -192,7 +194,7 @@ PyTorch: none"
              (negative (opt-string opts "negative" ""))
              (image-path (opt-string opts "image" #f))
              (refine-path (opt-string opts "refine-video" #f))
-             (strength (opt-number opts "strength" 0.35))
+             (strength (opt-number opts "strength" 0.45))
              (size (opt-string opts "size" "832x480"))
              (frames (opt-integer opts "frames" 33))
              (steps (opt-integer opts "steps" 20))

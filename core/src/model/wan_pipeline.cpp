@@ -1927,9 +1927,6 @@ std::expected<WanVideo, std::string> WanPipeline::refine(
     return std::unexpected(
         "wan refine: height/width must be multiples of " +
         std::to_string(token_h) + "x" + std::to_string(token_w));
-  if (input.height % scale != 0 || input.width % scale != 0)
-    return std::unexpected(
-        "wan refine: input height/width must be multiples of the VAE scale");
   const int64_t z_dim = impl_->vae_cfg.z_dim;
   if (dc.out_dim != z_dim || dc.in_dim < dc.out_dim)
     return std::unexpected("wan refine: DiT channels do not match the VAE");
@@ -1952,31 +1949,41 @@ std::expected<WanVideo, std::string> WanPipeline::refine(
                          std::chrono::steady_clock::now() - text_t0)
                          .count();
   const int64_t f_lat = (cfg.frame_num - 1) / 4 + 1;
-  const int64_t h_lat_in = input.height / scale;
-  const int64_t w_lat_in = input.width / scale;
   const int64_t h_lat = cfg.height / scale;
   const int64_t w_lat = cfg.width / scale;
-  if (auto r = impl_->acquire_vae("encode_video", h_lat_in, w_lat_in); !r)
-    return std::unexpected(r.error());
-  NvtxRange enc_range("wan.vae_encode_video");
-  const auto enc_t0 = std::chrono::steady_clock::now();
-  auto mu = impl_->vae->encode_video(input.values, input.frames, input.height,
-                                     input.width);
-  const double enc_ms = ms_since(enc_t0);
-  auto vst = impl_->vae->last_stats();
-  impl_->finish_vae_op("encode_video", enc_ms, vst, nullptr);
-  if (!mu) return std::unexpected("wan refine encode_video: " + mu.error());
-  if (static_cast<int64_t>(mu->size()) !=
-      z_dim * f_lat * h_lat_in * w_lat_in)
-    return std::unexpected("wan refine encode_video: unexpected latent size");
   WanLatent z_in;
   z_in.channels = z_dim;
   z_in.frames = f_lat;
-  z_in.height = h_lat_in;
-  z_in.width = w_lat_in;
-  z_in.values = std::move(*mu);
-  auto z_up = wan_upsample_latent(z_in, h_lat, w_lat);
-  if (!z_up) return std::unexpected(z_up.error());
+  z_in.height = h_lat;
+  z_in.width = w_lat;
+  {
+    // Upscale the RGB input in pixel space with separable Lanczos-3 before VAE
+    // encoding. Latent-space interpolation of the lower-resolution encode
+    // soften structure and caused ghosting once re-noised at an upscaled grid.
+    std::vector<float> pixel_scaled;
+    std::span<const float> pixels(input.values);
+    if (input.height != cfg.height || input.width != cfg.width) {
+      pixel_scaled = resize_lanczos3(
+          input.values, input.channels * input.frames, input.height,
+          input.width, cfg.height, cfg.width);
+      pixels = pixel_scaled;
+    }
+    if (auto r = impl_->acquire_vae("encode_video", h_lat, w_lat); !r)
+      return std::unexpected(r.error());
+    NvtxRange enc_range("wan.vae_encode_video");
+    const auto enc_t0 = std::chrono::steady_clock::now();
+    auto mu =
+        impl_->vae->encode_video(pixels, input.frames, cfg.height, cfg.width);
+    const double enc_ms = ms_since(enc_t0);
+    auto vst = impl_->vae->last_stats();
+    impl_->finish_vae_op("encode_video", enc_ms, vst, nullptr);
+    if (!mu) return std::unexpected("wan refine encode_video: " + mu.error());
+    if (static_cast<int64_t>(mu->size()) !=
+        z_dim * f_lat * h_lat * w_lat)
+      return std::unexpected(
+          "wan refine encode_video: unexpected latent size");
+    z_in.values = std::move(*mu);
+  }
 
   const int64_t latent_plane = h_lat * w_lat;
   const int64_t cond_channels = dc.in_dim - dc.out_dim;
@@ -1994,7 +2001,7 @@ std::expected<WanVideo, std::string> WanPipeline::refine(
                     static_cast<std::ptrdiff_t>(c * f_lat * latent_plane +
                                                 latent_plane),
                 1.0f);
-    std::copy(z_up->values.begin(), z_up->values.end(),
+    std::copy(z_in.values.begin(), z_in.values.end(),
               conditioning.begin() +
                   static_cast<std::ptrdiff_t>(mask_channels * f_lat *
                                               latent_plane));
@@ -2004,13 +2011,15 @@ std::expected<WanVideo, std::string> WanPipeline::refine(
   init.frames = f_lat;
   init.height = h_lat;
   init.width = w_lat;
-  init.values = wan_flow_noise(z_up->values, strength, cfg.seed);
+  init.values = wan_flow_noise(z_in.values, strength, cfg.seed);
   std::printf("[wan.refine] strength=%.3f steps=%lld cfg=%.2f "
-              "input_latent=%lldx%lld target_latent=%lldx%lld "
-              "high_noise_skipped=%s\n",
+              "input_pixels=%lldx%lld target_pixels=%lldx%lld "
+              "latent=%lldx%lld high_noise_skipped=%s\n",
               double(strength), static_cast<long long>(cfg.steps),
-              double(cfg.guide_scale), static_cast<long long>(w_lat_in),
-              static_cast<long long>(h_lat_in), static_cast<long long>(w_lat),
+              double(cfg.guide_scale), static_cast<long long>(input.width),
+              static_cast<long long>(input.height),
+              static_cast<long long>(cfg.width),
+              static_cast<long long>(cfg.height), static_cast<long long>(w_lat),
               static_cast<long long>(h_lat),
               impl_->low_noise_only_mode ? "yes" : "no");
   std::fflush(stdout);
