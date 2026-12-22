@@ -1801,6 +1801,37 @@ boom_status boom_tts_synthesize_segments_wav(
     const char *wav_path, const boom_tts_options *options,
     size_t *samples_out, boom_error **err_out);
 
+/* --- Background removal / matting (BiRefNet_lite) --------------------------
+ *
+ * Produce a foreground alpha matte from an RGB image with a native BiRefNet
+ * port (no Python, no ONNX Runtime). The model directory holds model.safetensors
+ * and config.json for ZhengPeng7/BiRefNet_lite. The matte runs on CUDA when the
+ * library was built with CUDA and a device is available, otherwise on the
+ * native CPU reference path. The output is straight RGBA (original RGB with the
+ * predicted alpha).
+ */
+typedef struct boom_matte_model boom_matte_model;
+
+/* Load a BiRefNet_lite model directory. On success *model_out receives a new
+ * handle (release with boom_matte_model_free). A missing or incompatible
+ * checkpoint fails with BOOM_ERR_UNSUPPORTED. */
+boom_status boom_matte_model_load(const char *dir, boom_matte_model **model_out,
+                                  boom_error **err_out);
+
+/* Release a matte model handle. NULL is safe. */
+void boom_matte_model_free(boom_matte_model *model);
+
+/* Compute a matte for `rgb` (height rows of width*3 bytes, RGB HWC, top row
+ * first) and write straight RGBA to `rgba_out` (height rows of width*4 bytes).
+ * `threshold` in [0, 1) rescales the soft alpha above t:
+ * a' = clamp((a - t) / (1 - t), 0, 1); 0 keeps the model output. Two-call
+ * sizing: pass rgba_out NULL (or a cap smaller than width*height*4) to receive
+ * the required byte count in *bytes_out and BOOM_ERR_BINDING. */
+boom_status boom_matte_process(boom_matte_model *model, const uint8_t *rgb,
+                               uint32_t width, uint32_t height, float threshold,
+                               uint8_t *rgba_out, size_t cap, size_t *bytes_out,
+                               boom_error **err_out);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -315,6 +315,9 @@ if(SONICBOOM_USE_CUDA)
     # aggregator and 44.1 kHz decoder with cuFFT ISTFT (host .cpp + kernels).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/ming_tts_cuda.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/ming_tts_kernels.cu
+    # BiRefNet_lite native matting: host loader/CPU reference in matte.cpp
+    # (unconditional) + CUDA kernels for the GPU forward.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/matte_kernels.cu
     # The device-resident recurrent state: host orchestration over the CUDA scan
     # kernel (compiled by g++, C++23; only the kernel itself is a .cu).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/gdn_state_dev.cpp

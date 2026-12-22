@@ -495,6 +495,16 @@ boom_add_cpp_test(test_moss_vae_encode)
 set_tests_properties(test_moss_vae_encode PROPERTIES
   SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 
+# Native BiRefNet_lite matting: CPU reference determinism, threshold
+# semantics, CUDA/CPU agreement at 64x64 and the boom_matte_* C ABI.
+add_executable(test_matte test_matte.cpp)
+target_link_libraries(test_matte PRIVATE sonicboom)
+target_compile_definitions(test_matte PRIVATE
+  SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+boom_add_cpp_test(test_matte)
+set_tests_properties(test_matte PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
 add_executable(test_wan_vae test_wan_vae.cpp)
 target_link_libraries(test_wan_vae PRIVATE sonicboom)
 boom_add_cpp_test(test_wan_vae)
@@ -619,4 +629,4 @@ boom_mark_gpu(
   test_capi_sampling test_capi_token_batch test_capi_image
   test_capi_expert_unpin test_capi_unload_lifecycle test_guarantees
   test_prefill_large_ctx test_plan_record_smoke test_wan_dit_cuda
-  test_moss_vae_encode test_boom_fattn_full)
+  test_moss_vae_encode test_matte test_boom_fattn_full)

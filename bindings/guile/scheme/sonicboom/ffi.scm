@@ -556,7 +556,15 @@ PyTorch: none"
                (boom_tts_synthesize_segments_wav . ,(foreign-proc "boom_tts_synthesize_segments_wav" int
                                                                (list '* '* int64 '* '* '* '*)))
                (boom_tts_model_sample_rate . ,(foreign-proc "boom_tts_model_sample_rate" int
-                                                             (list '*))))))
+                                                             (list '*)))
+               ;; background removal / matting (BiRefNet_lite) — capi.h boom_matte_*
+               (boom_matte_model_load . ,(foreign-proc "boom_matte_model_load" int
+                                                       (list '* '* '*)))
+               (boom_matte_model_free . ,(foreign-proc "boom_matte_model_free" void
+                                                       (list '*)))
+               (boom_matte_process . ,(foreign-proc "boom_matte_process" int
+                                                    (list '* '* uint32 uint32 float
+                                                          '* size_t '* '*))))))
         (%procs table)
         table)))
 
