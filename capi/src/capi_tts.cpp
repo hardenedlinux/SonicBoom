@@ -34,8 +34,14 @@
 
 #include <sonicboom/capi.h>
 
+#ifndef BOOM_BUILD_CUDA_ENABLED
+#define BOOM_BUILD_CUDA_ENABLED 0
+#endif
+
+#if BOOM_BUILD_CUDA_ENABLED
 #include <sonicboom/model/ming_tts.h>
 #include <sonicboom/model/qwen3_tts.h>
+#endif
 #include <sonicboom/vocab/vocab.h>
 
 #include "capi_private.h"
@@ -59,10 +65,6 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
-
-#ifndef BOOM_BUILD_CUDA_ENABLED
-#define BOOM_BUILD_CUDA_ENABLED 0
-#endif
 
 using sonicboom::capi_private::guard;
 using sonicboom::capi_private::set_error;
@@ -254,11 +256,13 @@ struct TtsVoice {
 
 struct boom_tts_model {
   fs::path dir;
-  // Model family selected at load time.
+  // Model family selected at load time (CUDA-only native backends).
+#if BOOM_BUILD_CUDA_ENABLED
   bool is_qwen3 = false;
   bool is_ming = false;
   std::unique_ptr<sonicboom::model::Qwen3Tts> qwen3;
   std::unique_ptr<sonicboom::model::MingTts> ming;
+#endif
   sonicboom::vocab::Vocab vocab;
   std::unique_ptr<WeightsHandle> flow_w;
   std::unique_ptr<WeightsHandle> hift_w;
@@ -1001,6 +1005,7 @@ boom_status boom_tts_model_load(const char *model_dir,
         if (!fs::is_directory(dir, ec))
           return fail_binding(err_out,
                               std::string(model_dir) + " is not a directory");
+#if BOOM_BUILD_CUDA_ENABLED
         if (sonicboom::model::is_qwen3_tts_model_dir(model_dir)) {
           auto model = std::make_unique<boom_tts_model>();
           model->dir = dir;
@@ -1038,6 +1043,7 @@ boom_status boom_tts_model_load(const char *model_dir,
           *model_out = model.release();
           return BOOM_OK;
         }
+#endif
         std::string why;
         if (!check_tts_configuration(dir, &why))
           return fail_binding(err_out,
@@ -1221,6 +1227,7 @@ boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
         if (text[0] == '\0')
           return fail_runtime(err_out, "text is empty");
 
+#if BOOM_BUILD_CUDA_ENABLED
         if (model->is_qwen3) {
           if (prompt_wav != nullptr && prompt_wav[0] != '\0')
             return fail_binding(
@@ -1271,6 +1278,7 @@ boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
           if (samples_out) *samples_out = wav.size();
           return BOOM_OK;
         }
+#endif
         if ((speaker != nullptr && speaker[0] != '\0') ||
             (language != nullptr && language[0] != '\0') ||
             (prompt_wav != nullptr && prompt_wav[0] != '\0'))
@@ -1367,8 +1375,10 @@ boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
 
 int boom_tts_model_sample_rate(const boom_tts_model *model) {
   if (!model) return 0;
+#if BOOM_BUILD_CUDA_ENABLED
   if (model->is_qwen3 && model->qwen3) return model->qwen3->sample_rate();
   if (model->is_ming && model->ming) return model->ming->sample_rate();
+#endif
   return kSampleRate;
 }
 
@@ -1379,7 +1389,9 @@ boom_status boom_tts_synthesize_segments_wav(
   return guard(
       [&]() -> boom_status {
         if (!model || !segments_json || !wav_path) return fail_arg(err_out);
-        if (!BOOM_BUILD_CUDA_ENABLED) return fail_unsupported(err_out);
+#if !BOOM_BUILD_CUDA_ENABLED
+        return fail_unsupported(err_out);
+#else
         const char *instruct = nullptr;
         const char *prompt_dir = nullptr;
         const char *speaker = nullptr;
@@ -1544,6 +1556,7 @@ boom_status boom_tts_synthesize_segments_wav(
                               "cannot write " + std::string(wav_path));
         if (samples_out) *samples_out = all.size();
         return BOOM_OK;
+#endif
       },
       err_out);
 }
