@@ -213,6 +213,8 @@ target_include_directories(sonicboom
 # later MLIR/LLVM deps stay normally-linked.
 target_link_libraries(sonicboom PRIVATE
   "-Wl,--whole-archive" aten_core c10 "-Wl,--no-whole-archive")
+# Standard image codecs used by capi_image_io.cpp (PNG, JPEG, WebP).
+target_link_libraries(sonicboom PRIVATE PNG::PNG JPEG::JPEG PkgConfig::WEBP)
 
 # CUDA: define the adapter's build-time switch (guards cuda_available() and the
 # CUDA tensor factory in core/layer1/adapter/tensor.cpp) and link cudart for

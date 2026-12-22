@@ -521,6 +521,11 @@ PyTorch: none"
                (boom_image_write_png . ,(foreign-proc "boom_image_write_png" int
                                                     (list '* '* uint32 uint32
                                                           '*)))
+               (boom_image_write_png_rgba . ,(foreign-proc "boom_image_write_png_rgba" int
+                                                         (list '* '* uint32 uint32
+                                                               '*)))
+               (boom_image_read_file . ,(foreign-proc "boom_image_read_file" int
+                                                     (list '* '* size_t '* '* '* '*)))
                ;; video generation (Wan2.2-TI2V-5B) — see capi.h boom_video_*
                (boom_video_model_load . ,(foreign-proc "boom_video_model_load" int
                                                        (list '* '* '*)))

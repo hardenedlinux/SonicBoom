@@ -1437,6 +1437,23 @@ boom_status boom_image_write_png(const char *path, const uint8_t *rgb,
                              uint32_t width, uint32_t height,
                              boom_error **err_out);
 
+/* Write `rgba` (height rows of width*4 bytes, straight RGBA) as an 8-bit
+ * RGBA PNG (colour type 6), one IDAT of stored deflate blocks. */
+boom_status boom_image_write_png_rgba(const char *path, const uint8_t *rgba,
+                                      uint32_t width, uint32_t height,
+                                      boom_error **err_out);
+
+/* Read an image file as 8-bit RGB HWC pixels, top row first. The format is
+ * detected from the file's magic bytes: PNG (8/16-bit gray/gray+alpha/RGB/RGBA,
+ * any standard deflate/filter; alpha is dropped), JPEG (baseline and
+ * progressive), WebP (lossy and lossless), or binary PPM P6/PGM P5. A gray
+ * image is expanded to RGB. Two-call sizing: pass rgb NULL (or a cap smaller
+ * than width*height*3) to receive the dimensions and *bytes_out and
+ * BOOM_ERR_BINDING. */
+boom_status boom_image_read_file(const char *path, uint8_t *rgb, size_t cap,
+                                 uint32_t *width, uint32_t *height,
+                                 size_t *bytes_out, boom_error **err_out);
+
 /* --- Video generation (Wan2.2-TI2V-5B) -------------------------------------
  *
  * Wan2.2-TI2V-5B text-to-video and image-to-video through the same stable

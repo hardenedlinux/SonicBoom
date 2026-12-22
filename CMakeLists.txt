@@ -268,6 +268,12 @@ if(NOT EXISTS "${MLIR_DIR}/MLIRConfig.cmake")
 endif()
 
 find_package(MLIR CONFIG REQUIRED)
+# Standard image codecs for the C ABI image I/O surface (boom_image_read_file /
+# boom_image_write_png_rgba). System libraries; installed by quality.yml.
+find_package(PNG REQUIRED)
+find_package(JPEG REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
 
 # The MLIR path is developed and tested against one LLVM major. A different
 # one is a warning, not an error: the failure mode is a lowering that needs

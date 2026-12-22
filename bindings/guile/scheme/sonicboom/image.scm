@@ -22,7 +22,7 @@
   #:use-module (ice-9 optargs)
   #:use-module (json)
   #:export (load-image-model free-image-model! image-model-arch
-            image-model-info generate-images write-png))
+            image-model-info generate-images write-png write-png-rgba))
 
 ;;; --- errors -----------------------------------------------------------------
 
@@ -306,4 +306,33 @@ Note: An rgb bytevector shorter than width*height*3 signals a
     (sb-check! ((proc 'boom_image_write_png) (string->pointer path)
                 (bytevector->pointer rgb) width height (slot-ptr err-slot))
                err-slot "write-png")
+    #t))
+
+(define (write-png-rgba path rgba width height)
+  "Write an RGBA image to an 8-bit RGBA PNG file.
+
+The PNG has four channels (colour type 6), with alpha straight (not
+premultiplied).
+Args:
+  path: the file to write, overwritten if it exists.
+  rgba: the pixels as a bytevector of width*height*4 bytes, RGBA order.
+  width: the image width in pixels.
+  height: the image height in pixels.
+Returns: #t.
+Example:
+  (use-modules (sonicboom image) (rnrs bytevectors))
+  (write-png-rgba \"/tmp/sonicboom-docs-1x1-rgba.png\"
+                  (make-bytevector 4 255) 1 1)
+  => #t
+PyTorch: none
+Note: An rgba bytevector shorter than width*height*4 signals a
+&sonicboom-error."
+  (unless (and (bytevector? rgba)
+               (>= (bytevector-length rgba) (* width height 4)))
+    (raise-sonicboom-error BOOM_ERR_BINDING 'binding
+                           "write-png-rgba: rgba is shorter than width*height*4"))
+  (let ((err-slot (make-slot)))
+    (sb-check! ((proc 'boom_image_write_png_rgba) (string->pointer path)
+                (bytevector->pointer rgba) width height (slot-ptr err-slot))
+               err-slot "write-png-rgba")
     #t))
