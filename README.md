@@ -11,20 +11,14 @@ On a desktop RTX 3050, SonicBoom edits code at **657 tok/s with Gemma 4 E4B
 and 519 tok/s with Qwen2.5-7B** — decode to decode, 1.39× and 1.38×
 llama.cpp's fastest speculative mode. Its output is identical, bit for bit,
 with speculation on or off; llama.cpp's differs from its own plain output on
-2 of the 10 turns.
-
-It also runs Qwen3.6-35B-A3B — 35B parameters, 3B active, 20.5 GB of weights —
-on the same 8 GB card, streaming its experts from pinned host memory.
-
-The same single `.so` on the same 8 GB RTX 3050 also drives multimodal
-generation — **Wan2.2-T2V-A14B** 720p video, **MOSS-Image** text-to-image /
-image-to-image / inpainting, and **CosyVoice3** TTS — plus native
-deterministic **LoRA and ChatML training**. Zero Python. Zero PyTorch.
-Zero OOM.
+2 of the 10 turns. It also runs Qwen3.6-35B-A3B — 35B parameters, 3B active,
+20.5 GB of weights — on the same 8 GB card, streaming its experts from pinned
+host memory.
 
 SonicBoom is written from the ground up in C++ and CUDA, exposed through a
-stable C ABI, with GNU Guile as its first-class language. No Python
-interpreter, pip or wheel tree is involved in inference.
+stable C ABI, with GNU Guile as its first-class language. The same single
+`.so` on the same 8 GB card also drives multimodal generation and native
+deterministic training.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
@@ -98,8 +92,8 @@ use. Qwen3.6-35B-A3B, a 35B-parameter routed-expert model, runs on the same
 
 ## Multimodal
 
-Zero Python. Zero PyTorch. Zero OOM. Every sample below was generated locally on
-a single **RTX 3050 8 GB** through the same `libsonicboom.so` and `boom` CLI.
+Every sample below was generated locally on a single **RTX 3050 8 GB** through
+the same `libsonicboom.so` and `boom` CLI.
 
 <table>
   <tr>
@@ -128,7 +122,7 @@ a single **RTX 3050 8 GB** through the same `libsonicboom.so` and `boom` CLI.
 | **MOSS-Image-SFT** (T2I, `boom_fattn_full` + AVX2 BF16 text encode) | `1024×1024`, 8 steps (warm / cold) | **41.1 s** / 61.4 s (text encode **5.1×**: 30.0 → 5.84 s, warm hit **0.0 ms**) | 6,875 MiB |
 | **MOSS-Image-SFT** (I2I `--image --strength 0.6`, `--step-cache fast`) | `1024×1024`, 12 steps | **55.4 s** (45.3 dB PSNR vs off) | Zero OOM |
 | **MOSS-Image-SFT** (Inpainting `--image --mask`) | `1024×1024`, keep-region fidelity | **42.49 dB** PSNR | Zero OOM |
-| **CosyVoice3-0.5B** (TTS) | Native `--instruct` & `--prompt-dir` voice control | Local GPU | Zero OOM |
+| **CosyVoice3-0.5B**, **Qwen3-TTS-12Hz-1.7B**, **Ming-3.0-tts-0.5B** (TTS) | Native `--instruct` & `--prompt-dir` voice control | Local GPU | Zero OOM |
 
 - **Generic VRAM-adaptive residency.** Zero GPU-name hardcoding: `Wan2.2-T2V-A14B` computes resident layers from free VRAM automatically (`8 GB → 0/40 stream`, `12 GB → 18/40 hybrid`, `16 GB → 37/40 hybrid`, `24/32 GB → 40/40 full`), paired with background pinned prefetch and capability-keyed `boom_fattn_full` per-device autotuning.
 - **Warm resident image batching.** `boom image --prompts-file` keeps text encoder, DiT, and VAE resident across consecutive T2I/I2I calls with bounded embedding caching.
@@ -166,7 +160,6 @@ tools/community-multimodal-bench.sh \
 ## Training
 
 End-to-end native training runs in C++ and CUDA through the same `boom` CLI.
-Zero Python. Zero PyTorch.
 
 - **Full pipeline:** `boom prep` (ChatML JSONL → shards) → `boom train` (LoRA or full fine-tuning) → merge (`float32` / `bfloat16`) → `boom prune` (corpus vocabulary pruning) → `boom quant` (GGUF quantization).
 - **Deterministic release gates:** `train determinism (chatml)` and `train determinism (lora)` are verified on every release gate run.
@@ -237,10 +230,8 @@ A SonicBoom-packaged Artanis is planned.
 ## Quick start
 
 Requirements: Linux x86-64, g++-13, CMake, Ninja, CUDA 13.0 (12.0 is the
-minimum supported toolkit), an NVIDIA GPU
-(tested on sm_86), GNU Guile 3.0 with
-[guile-json](https://github.com/aconchillo/guile-json) 4.7.3 built from
-source (not the distribution package), and
+minimum supported toolkit), an NVIDIA GPU (tested on sm_86), GNU Guile 3.0 and
+guile-json 4.7.3 as set up in [Install](#install), and
 [SonicCross](https://github.com/hardenedlinux/SonicCross) v0.0.2 at build
 time. Full details are in [docs/build.md](docs/build.md).
 
@@ -271,10 +262,7 @@ The same calls are available from C (`boom_llm_*` in
 ### Use the command line
 
 `boom`, built at `build/bin/boom` and installed to `bin/boom`, needs no
-environment variables and no Python. It runs the full pipeline — prepare
-ChatML JSONL, LoRA fine-tune, merge (float32 or bfloat16), prune the
-vocabulary to the corpus, quantize to GGUF, evaluate — and then chats with or
-serves the result:
+environment variables. It chats, serves, and runs the training pipeline:
 
 ```sh
 build/bin/boom chat --model models/qwen2.5-7b-instruct-1m-q4_k_m.gguf
@@ -294,14 +282,12 @@ Every subcommand is documented in [docs/cli.md](docs/cli.md).
 
 ### Serve an OpenAI-compatible API
 
-The server is a GNU Artanis app; its dependencies are listed in
-[docs/serve-openai.md](docs/serve-openai.md#7-running).
+Start the server with `boom serve`; server dependencies and options are in
+[Install](#install) and [docs/serve-openai.md](docs/serve-openai.md#7-running).
 
 ```sh
-LD_LIBRARY_PATH=build/core guile -L bindings/guile/scheme \
-  bindings/guile/scheme/sonicboom/serve/app.scm \
-  --model models/qwen2.5-7b-instruct-1m-q4_k_m.gguf --model-id qwen2.5-7b \
-  --context-length 16384 --max-sessions 1 --port 8000
+build/bin/boom serve --model models/qwen2.5-7b-instruct-1m-q4_k_m.gguf \
+  --model-id qwen2.5-7b --n-ctx 16384 --port 8000
 ```
 
 ```sh
@@ -314,9 +300,10 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 Any OpenAI client, or a writing tool that speaks the OpenAI API, can use
 `http://127.0.0.1:8000/v1` as its base URL; no API key is checked. A
 conversation reuses its shared prefix automatically, so asking for a revision
-of a long chapter only prefills the new instruction. `--max-sessions 1` keeps
-one KV cache on an 8 GB card; raise it on larger GPUs to serve several
-conversations at once.
+of a long chapter only prefills the new instruction. The real backend keeps
+one session on an 8 GB card; see
+[docs/serve-openai.md](docs/serve-openai.md#7-running) to serve several
+conversations on larger GPUs.
 
 ### Reproduce the table
 
@@ -409,25 +396,17 @@ also surfaced the CUDA 12.9/13.x build and benchmark-harness fixes.
 ## What's inside
 
 - **Runtime.** Each decode step is one CUDA Graph replay, with an on-device KV
-  cache and exact prefix reuse: a continued prompt gives the same tokens as
-  recomputing it from scratch.
-- **Models.** Dense and routed-expert families run through the same planner
-  and backends. Qwen3.6-35B-A3B streams its experts from pinned host memory
-  through a bounded device pool, and its recurrent blocks carry per-sequence
-  state across prefill segments.
+  cache and exact prefix reuse.
 - **Kernels.** SonicBoom's own attention kernels (`boom_fattn` for prefill,
-  `boom_fdec` for decode and verification) and ggml-derived quantized
-  matmuls. 6.6% of the engine's code is line-identical to llama.cpp (commit
+  `boom_fdec` for decode and verification) and ggml-derived quantized matmuls,
+  6.2% of the engine's code being line-identical to llama.cpp (commit
   `43fe9c642`), almost all of it these matmuls (measured by
-  [tools/provenance](tools/provenance/README.md)). The ggml code is
-  MIT-attributed in [NOTICE](NOTICE) and is not linked as a dependency.
+  [tools/provenance](tools/provenance/README.md)), MIT-attributed in
+  [NOTICE](NOTICE) and not linked as a dependency.
 - **Compiler.** An MLIR dialect, Boom IR, that lowers fused glue kernels
-  straight to PTX. Every pass has an on/off switch.
-- **Beyond LLMs.** Wan2.2-T2V-A14B video (VRAM-adaptive streaming, runtime
-  LoRA, 16-channel tiled 3D VAE), MOSS-Image T2I/I2I/inpainting (resident
-  sessions, AVX2 BF16 text encode, step cache), CosyVoice3 TTS, and native
-  deterministic LoRA/ChatML training — all through the same C ABI — alongside
-  a research route that traces Scheme models into graphs with autograd and
+  straight to PTX; every pass has an on/off switch.
+- **Beyond LLMs.** Video, image, TTS, and native deterministic training run
+  through the same C ABI, alongside a Scheme research route with autograd and
   AdamW.
 
 Architecture, scope and roadmap: [docs/architecture.md](docs/architecture.md),
