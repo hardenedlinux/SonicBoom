@@ -127,7 +127,8 @@ class MossPipeline {
   // Opens the components under `root` (text_encoder/, transformer/, vae/).
   // `with_text` also maps the 16.8 GiB text encoder.
   static std::expected<std::unique_ptr<MossPipeline>, std::string> load(
-      const std::filesystem::path& root, bool with_text = true);
+      const std::filesystem::path& root, bool with_text = true,
+      const std::vector<MossLoraSpec>& loras = {});
 
   MossPipeline(const MossPipeline&) = delete;
   MossPipeline& operator=(const MossPipeline&) = delete;

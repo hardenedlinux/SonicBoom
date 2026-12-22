@@ -1385,6 +1385,21 @@ typedef int (*boom_image_progress_cb)(void *user, uint32_t image_index,
 boom_status boom_image_model_load(const char *dir, boom_image_model **out,
                               boom_error **err_out);
 
+/* Load the MOSS-Image pipeline with `lora_count` LoRA adapters stacked in
+ * argument order over the BF16 DiT weights. lora_paths[i] is a safetensors
+ * file (Kohya or diffusers/PEFT keys) and lora_scales[i] its user scale
+ * (default 1.0; 0 disables that adapter). lora_count must be >= 1, every
+ * path non-empty, every scale finite. Unmatched targets, rank/shape
+ * mismatches and malformed adapters fail with BOOM_ERR_BINDING and a
+ * diagnostic naming the offending key or tensor. A scale of 0 for every
+ * adapter leaves the model byte-identical to boom_image_model_load. */
+boom_status boom_image_model_load_loras(const char *dir,
+                                        const char *const *lora_paths,
+                                        const float *lora_scales,
+                                        size_t lora_count,
+                                        boom_image_model **out,
+                                        boom_error **err_out);
+
 /* Release an image-model handle. Idempotent: NULL and an already-released
  * handle are no-ops. A generation in flight holds the model, so the pipeline
  * is destroyed only after it returns; a call through a released handle fails
@@ -1437,6 +1452,23 @@ boom_status boom_image_write_png(const char *path, const uint8_t *rgb,
                              uint32_t width, uint32_t height,
                              boom_error **err_out);
 
+/* Write `rgba` (height rows of width*4 bytes, straight RGBA) as an 8-bit
+ * RGBA PNG (colour type 6), one IDAT of stored deflate blocks. */
+boom_status boom_image_write_png_rgba(const char *path, const uint8_t *rgba,
+                                      uint32_t width, uint32_t height,
+                                      boom_error **err_out);
+
+/* Read an image file as 8-bit RGB HWC pixels, top row first. The format is
+ * detected from the file's magic bytes: PNG (8/16-bit gray/gray+alpha/RGB/RGBA,
+ * any standard deflate/filter; alpha is dropped), JPEG (baseline and
+ * progressive), WebP (lossy and lossless), or binary PPM P6/PGM P5. A gray
+ * image is expanded to RGB. Two-call sizing: pass rgb NULL (or a cap smaller
+ * than width*height*3) to receive the dimensions and *bytes_out and
+ * BOOM_ERR_BINDING. */
+boom_status boom_image_read_file(const char *path, uint8_t *rgb, size_t cap,
+                                 uint32_t *width, uint32_t *height,
+                                 size_t *bytes_out, boom_error **err_out);
+
 /* --- Video generation (Wan2.2-TI2V-5B) -------------------------------------
  *
  * Wan2.2-TI2V-5B text-to-video and image-to-video through the same stable
@@ -1465,15 +1497,16 @@ typedef struct boom_video_model boom_video_model;
  * 17, 33, 49); steps >= 1; guide_scale, shift finite (shift > 0, reference
  * default 5.0).
  *
- * refine_rgb non-NULL selects video latent refinement: it holds
+ * refine_rgb non-NULL selects video refinement: it holds
  * refine_frames x refine_height x refine_width RGB pixels (HWC, 8 bits each,
  * frame-major), refine_frames must equal frames, and width/height are the
- * output size. The input is VAE-encoded to latents, bilinearly upsampled to
- * the output latent grid, noised at `strength` (default 0.35, range (0, 1])
- * along a partial FlowMatch schedule starting at that sigma, denoised with
- * `steps` solver steps, and decoded. refine_rgb and image_rgb are mutually
- * exclusive. Fields beyond struct_size take defaults, keeping older callers
- * working. */
+ * output size. The input frames are upscaled in pixel space with separable
+ * Lanczos-3 to width x height and VAE-encoded at that resolution (not
+ * interpolated in latent space), noised at `strength` (default 0.45, range
+ * (0, 1], recommended 0.40-0.60 to suppress ghosting) along a partial
+ * FlowMatch schedule starting at that sigma, denoised with `steps` solver
+ * steps, and decoded. refine_rgb and image_rgb are mutually exclusive. Fields
+ * beyond struct_size take defaults, keeping older callers working. */
 typedef struct boom_video_request {
   size_t struct_size;
   const char *prompt;
@@ -1768,6 +1801,127 @@ boom_status boom_tts_synthesize_segments_wav(
     boom_tts_model *model, const char *segments_json, int64_t seed,
     const char *wav_path, const boom_tts_options *options,
     size_t *samples_out, boom_error **err_out);
+
+/* --- Background removal / matting (BiRefNet_lite) --------------------------
+ *
+ * Produce a foreground alpha matte from an RGB image with a native BiRefNet
+ * port (no Python, no ONNX Runtime). The model directory holds model.safetensors
+ * and config.json for ZhengPeng7/BiRefNet_lite. The matte runs on CUDA when the
+ * library was built with CUDA and a device is available, otherwise on the
+ * native CPU reference path. The output is straight RGBA (original RGB with the
+ * predicted alpha).
+ */
+typedef struct boom_matte_model boom_matte_model;
+
+/* Load a BiRefNet_lite model directory. On success *model_out receives a new
+ * handle (release with boom_matte_model_free). A missing or incompatible
+ * checkpoint fails with BOOM_ERR_UNSUPPORTED. */
+boom_status boom_matte_model_load(const char *dir, boom_matte_model **model_out,
+                                  boom_error **err_out);
+
+/* Release a matte model handle. NULL is safe. */
+void boom_matte_model_free(boom_matte_model *model);
+
+/* Compute a matte for `rgb` (height rows of width*3 bytes, RGB HWC, top row
+ * first) and write straight RGBA to `rgba_out` (height rows of width*4 bytes).
+ * `threshold` in [0, 1) rescales the soft alpha above t:
+ * a' = clamp((a - t) / (1 - t), 0, 1); 0 keeps the model output. Two-call
+ * sizing: pass rgba_out NULL (or a cap smaller than width*height*4) to receive
+ * the required byte count in *bytes_out and BOOM_ERR_BINDING. */
+boom_status boom_matte_process(boom_matte_model *model, const uint8_t *rgb,
+                               uint32_t width, uint32_t height, float threshold,
+                               uint8_t *rgba_out, size_t cap, size_t *bytes_out,
+                               boom_error **err_out);
+
+
+/* --- Foley sound synthesis (MMAudio) ---------------------------------------
+ *
+ * Native video-to-audio (V2A) and text-to-audio (T2A) Foley synthesis with an
+ * MMAudio medium_44k model directory (clip/, ext_weights/, weights/,
+ * vocoder/): CLIP text/video conditioning, Synchformer visual sync features,
+ * the flow-matching DiT, the 44.1 kHz VAE decoder and the BigVGAN v2 vocoder.
+ * Synthesis is deterministic for a fixed seed, prompt, negative prompt,
+ * duration and video: the initial latent noise comes from a splitmix64 stream
+ * seeded from `seed`. It runs on CUDA and requires a CUDA build (a CPU-only
+ * build answers BOOM_ERR_UNSUPPORTED).
+ */
+typedef struct boom_foley_model boom_foley_model;
+
+/* Load an MMAudio model directory. On success *model_out receives a new handle
+ * (release with boom_foley_model_free). A missing or incomplete model
+ * directory fails with BOOM_ERR_UNSUPPORTED. */
+boom_status boom_foley_model_load(const char *dir,
+                                  boom_foley_model **model_out,
+                                  boom_error **err_out);
+
+/* Release a Foley model handle. NULL is safe. */
+void boom_foley_model_free(boom_foley_model *model);
+
+/* Native sample rate of the loaded Foley model (44100). Returns 0 for a NULL
+ * handle. */
+int boom_foley_model_sample_rate(const boom_foley_model *model);
+
+/* Generation options. Fields beyond `struct_size` take their defaults, so a
+ * caller built against an older header keeps working. NULL selects all the
+ * defaults.
+ *
+ * prompt           text prompt; NULL or "" uses the model's empty-string
+ *                  feature (video-only conditioning for V2A).
+ * negative_prompt  classifier-free-guidance negative text prompt. NULL selects
+ *                  the default "speech, talking, vocals, singing, music"; an
+ *                  empty string disables negative conditioning (empty-string
+ *                  feature).
+ * duration         requested duration in seconds. <= 0 uses 8.0 s for T2A and
+ *                  the full video duration (upstream truncation rules) for
+ *                  V2A.
+ * seed             deterministic noise seed (default 42).
+ * num_steps        Euler steps in [1, 256] (default 25).
+ * cfg_strength     classifier-free guidance scale (default 4.5). */
+typedef struct boom_foley_options {
+  size_t struct_size;
+  const char *prompt;
+  const char *negative_prompt;
+  double duration;
+  int64_t seed;
+  int num_steps;
+  float cfg_strength;
+} boom_foley_options;
+
+/* Optional decoded video for V2A. `rgb` holds num_frames consecutive frames of
+ * width*height*3 bytes (RGB HWC, top row first); `frame_times` holds one
+ * presentation timestamp in seconds per frame (non-decreasing). NULL
+ * frame_times treats frame i as i/25 seconds. A NULL video pointer selects
+ * text-to-audio. Fields beyond `struct_size` take their defaults. */
+typedef struct boom_foley_video {
+  size_t struct_size;
+  const uint8_t *rgb;
+  uint32_t width;
+  uint32_t height;
+  uint32_t num_frames;
+  const double *frame_times;
+} boom_foley_video;
+
+/* Generation statistics written by boom_foley_generate_wav when stats is
+ * non-NULL. The caller sets struct_size to sizeof(boom_foley_stats) before the
+ * call; a smaller struct_size is BOOM_ERR_BINDING. */
+typedef struct boom_foley_stats {
+  size_t struct_size;
+  double seconds;
+  size_t peak_device_bytes;
+  uint32_t sample_rate;
+  uint32_t cuda;
+  uint64_t samples;
+} boom_foley_stats;
+
+/* Synthesize mono 44.1 kHz Foley audio and write a 16-bit PCM WAV to
+ * `wav_path`. `video` may be NULL for text-to-audio; `options` may be NULL for
+ * defaults. The same inputs and seed produce a byte-identical WAV. */
+boom_status boom_foley_generate_wav(boom_foley_model *model,
+                                    const boom_foley_video *video,
+                                    const boom_foley_options *options,
+                                    const char *wav_path,
+                                    boom_foley_stats *stats,
+                                    boom_error **err_out);
 
 #ifdef __cplusplus
 } /* extern "C" */

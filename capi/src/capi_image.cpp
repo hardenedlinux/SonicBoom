@@ -301,8 +301,12 @@ std::vector<float> mask_to_latent(const uint8_t *mask, uint32_t mw,
 
 // --- Model -----------------------------------------------------------------
 
-boom_status boom_image_model_load(const char *dir, boom_image_model **out,
-                              boom_error **err_out) {
+namespace {
+
+boom_status load_image_model_common(const char *dir,
+                                    const std::vector<moss::MossLoraSpec>& loras,
+                                    boom_image_model **out,
+                                    boom_error **err_out) {
   return guard(
       [&]() -> boom_status {
         if (out == nullptr || dir == nullptr || dir[0] == '\0')
@@ -315,10 +319,15 @@ boom_status boom_image_model_load(const char *dir, boom_image_model **out,
         // The pipeline uploads its DiT weights (and may keep some resident);
         // those device copies belong to this image model.
         sonicboom::model::DeviceOwnerScope owner_scope(model->owner.owner);
-        auto pipeline = moss::MossPipeline::load(root, /*with_text=*/true);
+        auto pipeline =
+            moss::MossPipeline::load(root, /*with_text=*/true, loras);
         if (!pipeline) {
-          set_error(err_out, BOOM_ERRKIND_WEIGHT, pipeline.error().c_str());
-          return BOOM_ERR_UNSUPPORTED;
+          const bool lora_error =
+              pipeline.error().find("moss lora:") != std::string::npos;
+          set_error(err_out,
+                    lora_error ? BOOM_ERRKIND_BINDING : BOOM_ERRKIND_WEIGHT,
+                    pipeline.error().c_str());
+          return lora_error ? BOOM_ERR_BINDING : BOOM_ERR_UNSUPPORTED;
         }
         std::filesystem::path tok = root / "tokenizer" / "tokenizer.json";
         if (!std::filesystem::exists(tok)) tok = root / "tokenizer.json";
@@ -340,6 +349,57 @@ boom_status boom_image_model_load(const char *dir, boom_image_model **out,
         }
         *out = h;
         return BOOM_OK;
+      },
+      err_out);
+}
+
+}  // namespace
+
+boom_status boom_image_model_load(const char *dir, boom_image_model **out,
+                              boom_error **err_out) {
+  return load_image_model_common(dir, {}, out, err_out);
+}
+
+boom_status boom_image_model_load_loras(const char *dir,
+                                        const char *const *lora_paths,
+                                        const float *lora_scales,
+                                        size_t lora_count,
+                                        boom_image_model **out,
+                                        boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (out == nullptr) return BOOM_ERR_INTERNAL;
+        *out = nullptr;
+        if (dir == nullptr || dir[0] == '\0') {
+          set_error(err_out, BOOM_ERRKIND_BINDING,
+                    "image model directory must not be empty");
+          return BOOM_ERR_BINDING;
+        }
+        if (lora_count == 0 || lora_paths == nullptr ||
+            lora_scales == nullptr) {
+          set_error(err_out, BOOM_ERRKIND_BINDING,
+                    "lora_count must be >= 1 with lora_paths and lora_scales set");
+          return BOOM_ERR_BINDING;
+        }
+        std::vector<moss::MossLoraSpec> loras;
+        loras.reserve(lora_count);
+        for (size_t i = 0; i < lora_count; ++i) {
+          if (lora_paths[i] == nullptr || lora_paths[i][0] == '\0') {
+            set_error(err_out, BOOM_ERRKIND_BINDING,
+                      "every LoRA path must not be empty");
+            return BOOM_ERR_BINDING;
+          }
+          if (!std::isfinite(lora_scales[i])) {
+            set_error(err_out, BOOM_ERRKIND_BINDING,
+                      "every LoRA scale must be finite");
+            return BOOM_ERR_BINDING;
+          }
+          moss::MossLoraSpec spec;
+          spec.path = lora_paths[i];
+          spec.scale = lora_scales[i];
+          loras.push_back(std::move(spec));
+        }
+        return load_image_model_common(dir, loras, out, err_out);
       },
       err_out);
 }

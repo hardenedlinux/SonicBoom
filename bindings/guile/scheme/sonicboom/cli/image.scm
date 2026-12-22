@@ -46,6 +46,8 @@ Options:
   --cfg X           classifier-free guidance scale (default 3.0)
   --seed N          noise seed (default 0)
   --quant F         body weight format: q8_0 (default), q4_k or q4_0
+  --lora PATH[:S]   stack a LoRA adapter (repeatable; default scale 1.0;
+                    scale 0 disables that adapter)
   --step-cache T    cross-step residual cache: off (default), balanced or fast
   --cache T         alias for --step-cache
   --no-cfg-batch    run the unconditional pass as a second forward
@@ -63,7 +65,8 @@ Options:
 (define %spec
   '(("model" #t) ("prompt" #t) ("prompts-file" #t) ("negative" #t)
     ("size" #t) ("steps" #t)
-    ("cfg" #t) ("seed" #t) ("quant" #t) ("step-cache" #t) ("cache" #t)
+    ("cfg" #t) ("seed" #t) ("quant" #t) ("lora" #t)
+    ("step-cache" #t) ("cache" #t)
     ("no-cfg-batch" #f)
     ("image" #t) ("strength" #t) ("mask" #t) ("out" #t)))
 
@@ -77,6 +80,27 @@ Options:
       (die "--size expects WIDTHxHEIGHT with positive multiples of 16, got: ~a"
            text))
     (values w h)))
+
+(define (parse-lora text)
+  "Parse a --lora PATH[:SCALE] argument.
+
+The scale suffix is recognized only when the text after the last colon parses
+as a number; otherwise the whole argument is the path and the scale is 1.0.
+Returns: a (path . scale) pair."
+  (let* ((len (string-length text))
+         (sep (string-index-right text #\:))
+         (scale-text (and sep (substring text (+ sep 1) len)))
+         (parsed (and scale-text (string->number scale-text)))
+         (has-scale (and sep parsed))
+         (path (if has-scale (substring text 0 sep) text))
+         (scale (if has-scale parsed 1.0)))
+    (when (string-null? path)
+      (die "--lora path must not be empty: ~a" text))
+    (unless (and (real? scale) (finite? scale))
+      (die "--lora scale must be a finite number: ~a" text))
+    (unless (file-exists? path)
+      (die "--lora file not found: ~a" path))
+    (cons path (exact->inexact scale))))
 
 (define (write-ppm path rgb width height)
   "Write an RGB image to a binary PPM (P6) file.
@@ -201,6 +225,11 @@ PyTorch: none"
              (cfg (opt-number opts "cfg" 3.0))
              (seed (opt-integer opts "seed" 0))
              (quant (opt-string opts "quant" "q8_0"))
+             (loras (map parse-lora
+                         (filter-map (lambda (entry)
+                                       (and (string=? (car entry) "lora")
+                                            (cdr entry)))
+                                     opts)))
              (step-cache (opt-value opts "step-cache"))
              (cache-opt (opt-value opts "cache"))
              (cache (or (or step-cache cache-opt) "off"))
@@ -260,7 +289,7 @@ PyTorch: none"
                       (if (opt-value opts "no-cfg-batch") "0" "1"))
               (unless (eq? 'image (detect-model-kind model-path))
                 (die "~a is not an image model" model-path))
-              (let* ((model (load-image-model model-path))
+              (let* ((model (load-image-model model-path #:loras loras))
                      (images (dynamic-wind
                                (lambda () #t)
                                (lambda ()

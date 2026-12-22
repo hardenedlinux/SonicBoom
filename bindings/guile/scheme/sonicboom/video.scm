@@ -197,7 +197,7 @@ PyTorch: none"
                          (negative #f)
                          (image #f)
                          (refine-video #f)
-                         (strength 0.35)
+                         (strength 0.45)
                          (width 832)
                          (height 480)
                          (frames 33)
@@ -222,7 +222,7 @@ Args:
          image-to-video.
   refine-video: #f, or (width height frames rgb-bytevector) for pure-video
          latent refinement. Mutually exclusive with image.
-  strength: refinement starting sigma in (0, 1]; 0.35 by default.
+  strength: refinement starting sigma in (0, 1]; 0.45 by default (recommended 0.40-0.60).
   width, height: the output size for text-to-video, or the maximum pixel
                  area for image-to-video; 832 by 480 by default.
   frames: the number of output frames, >= 1 and 1 mod 4 (e.g. 17, 33, 49);

@@ -70,7 +70,7 @@ WanFlowSchedule wan_flow_schedule(int64_t steps, float shift = 5.0f,
 // `sigma_start` (= strength) and decreases linearly to the terminal 0 over
 // `steps`; `timesteps[i] = int64(sigma * num_train_timesteps)` cast to f32.
 // Unlike the full schedule no shift is applied, so t = strength is the
-// normalized flow time directly (the default 0.35 lies below the A14B 0.875
+// normalized flow time directly (the default 0.45 lies below the A14B 0.875
 // high/low expert threshold).
 WanFlowSchedule wan_flow_refine_schedule(
     int64_t steps, float sigma_start, int64_t num_train_timesteps = 1000);
@@ -145,8 +145,7 @@ struct WanLatent {
 };
 
 // Bilinear spatial upsample of a latent [channels, frames, height, width] to
-// (out_height, out_width), using half-pixel centers and edge clamping. Used by
-// the 480p -> 720p latent refine path before re-noising.
+// (out_height, out_width), using half-pixel centers and edge clamping.
 std::expected<WanLatent, std::string> wan_upsample_latent(
     const WanLatent& input, int64_t out_height, int64_t out_width);
 
@@ -316,16 +315,18 @@ class WanPipeline {
       const WanProgress& progress = {},
       std::vector<WanLatent>* trace = nullptr) const;
 
-  // Pure-video latent refinement (e.g. 480p -> 720p): encodes the input
-  // frames [3, frames, height, width] in [-1,1] (channel-major) through the
-  // chunked VAE, bilinearly upsamples the latent spatially to cfg.width x
-  // cfg.height, noises it at FlowMatch t = strength, and denoises cfg.steps
-  // steps with the LowNoise expert only (high_noise skipped entirely when the
-  // pipeline was loaded with low_noise_only). For I2V-A14B roots the 36-channel
-  // DiT conditioning is derived from latent frame 0; T2V-A14B is 16 -> 16.
+  // Pure-video refinement (e.g. 480p -> 720p): resamples the input frames
+  // [3, frames, height, width] in [-1,1] (channel-major) to cfg.width x
+  // cfg.height with separable Lanczos-3 in pixel space, encodes those pixels
+  // through the chunked VAE at the output resolution, noises the latent at
+  // FlowMatch t = strength (recommended 0.40-0.60 to suppress ghosting), and
+  // denoises cfg.steps steps with the LowNoise expert only (high_noise skipped
+  // entirely when the pipeline was loaded with low_noise_only). For I2V-A14B
+  // roots the 36-channel DiT conditioning is derived from latent frame 0;
+  // T2V-A14B is 16 -> 16.
   std::expected<WanVideo, std::string> refine(
       std::string_view prompt, const WanVideo& input,
-      const WanPipelineConfig& cfg, float strength = 0.35f,
+      const WanPipelineConfig& cfg, float strength = 0.45f,
       WanSampleStats* stats = nullptr, const WanProgress& progress = {},
       std::vector<WanLatent>* trace = nullptr) const;
 

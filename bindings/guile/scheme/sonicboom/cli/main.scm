@@ -24,6 +24,8 @@
     ("image"   "generate images from a diffusion model directory")
     ("video"   "generate videos from a Wan2.2 video model directory")
     ("tts"     "synthesize speech from a TTS model directory")
+    ("matte"   "remove image background and write an RGBA PNG")
+    ("foley"   "synthesize Foley sound effects from video or text")
     ("prep"    "tokenize ChatML JSONL into training shards")
     ("train"   "LoRA fine-tune, export merged weights or an adapter")
     ("export"  "merge a checkpoint into base weights or write an adapter")

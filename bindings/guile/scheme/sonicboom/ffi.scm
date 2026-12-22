@@ -509,6 +509,8 @@ PyTorch: none"
                ;; image generation (MOSS-Image) — see capi.h boom_image_*
                (boom_image_model_load . ,(foreign-proc "boom_image_model_load" int
                                                      (list '* '* '*)))
+               (boom_image_model_load_loras . ,(foreign-proc "boom_image_model_load_loras" int
+                                                           (list '* '* '* size_t '* '*)))
                (boom_image_model_free . ,(foreign-proc "boom_image_model_free" void
                                                      (list '*)))
                (boom_image_model_arch . ,(foreign-proc "boom_image_model_arch" int
@@ -521,6 +523,11 @@ PyTorch: none"
                (boom_image_write_png . ,(foreign-proc "boom_image_write_png" int
                                                     (list '* '* uint32 uint32
                                                           '*)))
+               (boom_image_write_png_rgba . ,(foreign-proc "boom_image_write_png_rgba" int
+                                                         (list '* '* uint32 uint32
+                                                               '*)))
+               (boom_image_read_file . ,(foreign-proc "boom_image_read_file" int
+                                                     (list '* '* size_t '* '* '* '*)))
                ;; video generation (Wan2.2-TI2V-5B) — see capi.h boom_video_*
                (boom_video_model_load . ,(foreign-proc "boom_video_model_load" int
                                                        (list '* '* '*)))
@@ -549,7 +556,24 @@ PyTorch: none"
                (boom_tts_synthesize_segments_wav . ,(foreign-proc "boom_tts_synthesize_segments_wav" int
                                                                (list '* '* int64 '* '* '* '*)))
                (boom_tts_model_sample_rate . ,(foreign-proc "boom_tts_model_sample_rate" int
-                                                             (list '*))))))
+                                                             (list '*)))
+               ;; background removal / matting (BiRefNet_lite) — capi.h boom_matte_*
+               (boom_matte_model_load . ,(foreign-proc "boom_matte_model_load" int
+                                                       (list '* '* '*)))
+               (boom_matte_model_free . ,(foreign-proc "boom_matte_model_free" void
+                                                       (list '*)))
+               (boom_matte_process . ,(foreign-proc "boom_matte_process" int
+                                                    (list '* '* uint32 uint32 float
+                                                          '* size_t '* '*)))
+               ;; Foley sound synthesis (MMAudio) — capi.h boom_foley_*
+               (boom_foley_model_load . ,(foreign-proc "boom_foley_model_load" int
+                                                       (list '* '* '*)))
+               (boom_foley_model_free . ,(foreign-proc "boom_foley_model_free" void
+                                                       (list '*)))
+               (boom_foley_model_sample_rate . ,(foreign-proc "boom_foley_model_sample_rate" int
+                                                              (list '*)))
+               (boom_foley_generate_wav . ,(foreign-proc "boom_foley_generate_wav" int
+                                                         (list '* '* '* '* '* '*))))))
         (%procs table)
         table)))
 

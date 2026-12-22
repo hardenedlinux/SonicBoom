@@ -22,6 +22,7 @@
 #include <bit>
 #include <cerrno>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -748,8 +749,23 @@ std::expected<std::unique_ptr<PthArchive>, std::string> PthArchive::open(
     return std::unexpected(archive->path_ + ": root pickle object is not a dict");
   }
 
-  for (const auto& [name, val] : root->dict) {
-    if (val.kind != PVal::Kind::Tensor) continue;
+  // Flatten nested state_dict dicts into dotted names ("generator.conv_pre.
+  // weight_v"), preserving the top-level tensor set. Non-tensor leaves (e.g.
+  // config scalars) are skipped.
+  std::function<std::expected<void, std::string>(const PVal&, const std::string&)>
+      collect = [&](const PVal& val, const std::string& name)
+      -> std::expected<void, std::string> {
+    if (val.kind == PVal::Kind::Dict) {
+      for (const auto& [key, child] : val.dict) {
+        auto res = collect(child, name + key + ".");
+        if (!res) return res;
+      }
+      return {};
+    }
+    if (val.kind != PVal::Kind::Tensor) return {};
+    const std::string key = name.empty() || name.back() != '.'
+                                ? name
+                                : name.substr(0, name.size() - 1);
     uint64_t elem_size = 0;
     PthDType dtype = PthDType::Unknown;
     if (val.s == "FloatStorage") {
@@ -759,21 +775,18 @@ std::expected<std::unique_ptr<PthArchive>, std::string> PthArchive::open(
       elem_size = 2;
       dtype = PthDType::BFloat16;
     } else {
-      unmap();
       return std::unexpected(archive->path_ + ": unsupported tensor dtype " +
-                             val.s + " for " + name);
+                             val.s + " for " + key);
     }
     auto st_it = storages.find(val.s2);
     if (st_it == storages.end()) {
-      unmap();
       return std::unexpected(archive->path_ + ": missing storage " + val.s2 +
-                             " for " + name);
+                             " for " + key);
     }
     int64_t numel = 1;
     for (int64_t dim : val.shape) {
       if (dim < 0) {
-        unmap();
-        return std::unexpected(archive->path_ + ": negative dim for " + name);
+        return std::unexpected(archive->path_ + ": negative dim for " + key);
       }
       numel *= dim;
     }
@@ -781,19 +794,26 @@ std::expected<std::unique_ptr<PthArchive>, std::string> PthArchive::open(
     const uint64_t bytes = static_cast<uint64_t>(numel) * elem_size;
     const auto& [data_off, entry_size] = st_it->second;
     if ((off + static_cast<uint64_t>(numel)) * elem_size > entry_size) {
-      unmap();
-      return std::unexpected(archive->path_ + ": tensor " + name +
+      return std::unexpected(archive->path_ + ": tensor " + key +
                              " exceeds its storage");
     }
     PthTensor t;
-    t.name = name;
+    t.name = key;
     t.shape = val.shape;
     t.dtype = dtype;
     t.data_offset = data_off + off * elem_size;
     t.byte_size = bytes;
     t.numel = numel;
-    archive->index_[name] = archive->tensors_.size();
+    archive->index_[key] = archive->tensors_.size();
     archive->tensors_.push_back(std::move(t));
+    return {};
+  };
+  for (const auto& [name, val] : root->dict) {
+    auto res = collect(val, name + ".");
+    if (!res) {
+      unmap();
+      return std::unexpected(res.error());
+    }
   }
   return archive;
 }

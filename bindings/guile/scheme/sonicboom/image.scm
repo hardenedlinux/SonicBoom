@@ -22,7 +22,7 @@
   #:use-module (ice-9 optargs)
   #:use-module (json)
   #:export (load-image-model free-image-model! image-model-arch
-            image-model-info generate-images write-png))
+            image-model-info generate-images write-png write-png-rgba))
 
 ;;; --- errors -----------------------------------------------------------------
 
@@ -40,24 +40,63 @@
 
 ;;; --- model ------------------------------------------------------------------
 
-(define (load-image-model dir)
-  "Load an image-generation model directory.
+(define* (load-image-model dir #:key (loras '()))
+  "Load an image-generation model directory, optionally stacking LoRA adapters.
 
 The directory is the model root, holding text_encoder/, transformer/, vae/
 and tokenizer/. The returned handle is a resident session: reuse it across
 generate-images calls for consecutive T2I/I2I requests instead of reloading
 the model.
+
+LORAS is a list of (path . scale) pairs applied in order over the BF16 DiT
+weights; scale defaults to 1.0 at the CLI, and a scale of 0 disables that
+adapter (all-zero adapters leave the model byte-identical to no LoRA).
 Args:
   dir: the model directory.
+  loras: optional list of (lora-safetensors-path . scale) pairs.
 Returns: an opaque image-model handle.
 PyTorch: none
 Note: Diffusion-model inference is not part of PyTorch's core library."
-  (let* ((model-slot (make-slot))
-         (err-slot (make-slot))
-         (st ((proc 'boom_image_model_load) (string->pointer dir)
-              (slot-ptr model-slot) (slot-ptr err-slot))))
-    (sb-check! st err-slot "load-image-model")
-    (slot-ref model-slot)))
+  (let ((model-slot (make-slot))
+        (err-slot (make-slot)))
+    (if (null? loras)
+        (let ((st ((proc 'boom_image_model_load) (string->pointer dir)
+                   (slot-ptr model-slot) (slot-ptr err-slot))))
+          (sb-check! st err-slot "load-image-model")
+          (slot-ref model-slot))
+        (let* ((n (length loras))
+               (paths-bv (make-bytevector (* 8 n) 0))
+               (scales-bv (make-bytevector (* 4 n) 0))
+               (path-ptrs
+                (map (lambda (entry)
+                       (unless (and (pair? entry) (string? (car entry))
+                                    (not (string-null? (car entry))))
+                         (raise-sonicboom-error
+                          BOOM_ERR_BINDING 'binding
+                          "load-image-model: each lora must be (path . scale)"))
+                       (let ((scale (cdr entry)))
+                         (unless (and (real? scale) (finite? scale))
+                           (raise-sonicboom-error
+                            BOOM_ERR_BINDING 'binding
+                            "load-image-model: LoRA scale must be finite")))
+                       (string->pointer (car entry)))
+                     loras)))
+          (let loop ((i 0) (rest loras) (ptrs path-ptrs))
+            (unless (null? rest)
+              (bytevector-u64-native-set! paths-bv (* i 8)
+                                          (pointer-address (car ptrs)))
+              (bytevector-ieee-single-native-set!
+               scales-bv (* i 4) (exact->inexact (cdar rest)))
+              (loop (+ i 1) (cdr rest) (cdr ptrs))))
+          (let ((st ((proc 'boom_image_model_load_loras)
+                     (string->pointer dir)
+                     (bytevector->pointer paths-bv)
+                     (bytevector->pointer scales-bv)
+                     n
+                     (slot-ptr model-slot) (slot-ptr err-slot))))
+            (sb-check! st err-slot "load-image-model")
+            (keep! path-ptrs loras paths-bv scales-bv)
+            (slot-ref model-slot))))))
 
 (define (free-image-model! model)
   "Release an image-model handle.
@@ -306,4 +345,33 @@ Note: An rgb bytevector shorter than width*height*3 signals a
     (sb-check! ((proc 'boom_image_write_png) (string->pointer path)
                 (bytevector->pointer rgb) width height (slot-ptr err-slot))
                err-slot "write-png")
+    #t))
+
+(define (write-png-rgba path rgba width height)
+  "Write an RGBA image to an 8-bit RGBA PNG file.
+
+The PNG has four channels (colour type 6), with alpha straight (not
+premultiplied).
+Args:
+  path: the file to write, overwritten if it exists.
+  rgba: the pixels as a bytevector of width*height*4 bytes, RGBA order.
+  width: the image width in pixels.
+  height: the image height in pixels.
+Returns: #t.
+Example:
+  (use-modules (sonicboom image) (rnrs bytevectors))
+  (write-png-rgba \"/tmp/sonicboom-docs-1x1-rgba.png\"
+                  (make-bytevector 4 255) 1 1)
+  => #t
+PyTorch: none
+Note: An rgba bytevector shorter than width*height*4 signals a
+&sonicboom-error."
+  (unless (and (bytevector? rgba)
+               (>= (bytevector-length rgba) (* width height 4)))
+    (raise-sonicboom-error BOOM_ERR_BINDING 'binding
+                           "write-png-rgba: rgba is shorter than width*height*4"))
+  (let ((err-slot (make-slot)))
+    (sb-check! ((proc 'boom_image_write_png_rgba) (string->pointer path)
+                (bytevector->pointer rgba) width height (slot-ptr err-slot))
+               err-slot "write-png-rgba")
     #t))

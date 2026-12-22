@@ -213,6 +213,8 @@ target_include_directories(sonicboom
 # later MLIR/LLVM deps stay normally-linked.
 target_link_libraries(sonicboom PRIVATE
   "-Wl,--whole-archive" aten_core c10 "-Wl,--no-whole-archive")
+# Standard image codecs used by capi_image_io.cpp (PNG, JPEG, WebP).
+target_link_libraries(sonicboom PRIVATE PNG::PNG JPEG::JPEG PkgConfig::WEBP)
 
 # CUDA: define the adapter's build-time switch (guards cuda_available() and the
 # CUDA tensor factory in core/layer1/adapter/tensor.cpp) and link cudart for
@@ -313,6 +315,14 @@ if(SONICBOOM_USE_CUDA)
     # aggregator and 44.1 kHz decoder with cuFFT ISTFT (host .cpp + kernels).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/ming_tts_cuda.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/ming_tts_kernels.cu
+    # BiRefNet_lite native matting: host loader/CPU reference in matte.cpp
+    # (unconditional) + CUDA kernels for the GPU forward.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/matte_kernels.cu
+    # MMAudio native Foley backend: host orchestration in mmaudio.cpp
+    # (unconditional, CPU stub without CUDA) + device kernels for the CLIP /
+    # Synchformer conditioning encoders, flow-matching DiT, 44 kHz VAE
+    # decoder and BigVGAN v2 vocoder.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/mmaudio_kernels.cu
     # The device-resident recurrent state: host orchestration over the CUDA scan
     # kernel (compiled by g++, C++23; only the kernel itself is a .cu).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/gdn_state_dev.cpp
