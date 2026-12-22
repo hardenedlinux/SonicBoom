@@ -1832,6 +1832,96 @@ boom_status boom_matte_process(boom_matte_model *model, const uint8_t *rgb,
                                uint8_t *rgba_out, size_t cap, size_t *bytes_out,
                                boom_error **err_out);
 
+
+/* --- Foley sound synthesis (MMAudio) ---------------------------------------
+ *
+ * Native video-to-audio (V2A) and text-to-audio (T2A) Foley synthesis with an
+ * MMAudio medium_44k model directory (clip/, ext_weights/, weights/,
+ * vocoder/): CLIP text/video conditioning, Synchformer visual sync features,
+ * the flow-matching DiT, the 44.1 kHz VAE decoder and the BigVGAN v2 vocoder.
+ * Synthesis is deterministic for a fixed seed, prompt, negative prompt,
+ * duration and video: the initial latent noise comes from a splitmix64 stream
+ * seeded from `seed`. It runs on CUDA and requires a CUDA build (a CPU-only
+ * build answers BOOM_ERR_UNSUPPORTED).
+ */
+typedef struct boom_foley_model boom_foley_model;
+
+/* Load an MMAudio model directory. On success *model_out receives a new handle
+ * (release with boom_foley_model_free). A missing or incomplete model
+ * directory fails with BOOM_ERR_UNSUPPORTED. */
+boom_status boom_foley_model_load(const char *dir,
+                                  boom_foley_model **model_out,
+                                  boom_error **err_out);
+
+/* Release a Foley model handle. NULL is safe. */
+void boom_foley_model_free(boom_foley_model *model);
+
+/* Native sample rate of the loaded Foley model (44100). Returns 0 for a NULL
+ * handle. */
+int boom_foley_model_sample_rate(const boom_foley_model *model);
+
+/* Generation options. Fields beyond `struct_size` take their defaults, so a
+ * caller built against an older header keeps working. NULL selects all the
+ * defaults.
+ *
+ * prompt           text prompt; NULL or "" uses the model's empty-string
+ *                  feature (video-only conditioning for V2A).
+ * negative_prompt  classifier-free-guidance negative text prompt. NULL selects
+ *                  the default "speech, talking, vocals, singing, music"; an
+ *                  empty string disables negative conditioning (empty-string
+ *                  feature).
+ * duration         requested duration in seconds. <= 0 uses 8.0 s for T2A and
+ *                  the full video duration (upstream truncation rules) for
+ *                  V2A.
+ * seed             deterministic noise seed (default 42).
+ * num_steps        Euler steps in [1, 256] (default 25).
+ * cfg_strength     classifier-free guidance scale (default 4.5). */
+typedef struct boom_foley_options {
+  size_t struct_size;
+  const char *prompt;
+  const char *negative_prompt;
+  double duration;
+  int64_t seed;
+  int num_steps;
+  float cfg_strength;
+} boom_foley_options;
+
+/* Optional decoded video for V2A. `rgb` holds num_frames consecutive frames of
+ * width*height*3 bytes (RGB HWC, top row first); `frame_times` holds one
+ * presentation timestamp in seconds per frame (non-decreasing). NULL
+ * frame_times treats frame i as i/25 seconds. A NULL video pointer selects
+ * text-to-audio. Fields beyond `struct_size` take their defaults. */
+typedef struct boom_foley_video {
+  size_t struct_size;
+  const uint8_t *rgb;
+  uint32_t width;
+  uint32_t height;
+  uint32_t num_frames;
+  const double *frame_times;
+} boom_foley_video;
+
+/* Generation statistics written by boom_foley_generate_wav when stats is
+ * non-NULL. The caller sets struct_size to sizeof(boom_foley_stats) before the
+ * call; a smaller struct_size is BOOM_ERR_BINDING. */
+typedef struct boom_foley_stats {
+  size_t struct_size;
+  double seconds;
+  size_t peak_device_bytes;
+  uint32_t sample_rate;
+  uint32_t cuda;
+  uint64_t samples;
+} boom_foley_stats;
+
+/* Synthesize mono 44.1 kHz Foley audio and write a 16-bit PCM WAV to
+ * `wav_path`. `video` may be NULL for text-to-audio; `options` may be NULL for
+ * defaults. The same inputs and seed produce a byte-identical WAV. */
+boom_status boom_foley_generate_wav(boom_foley_model *model,
+                                    const boom_foley_video *video,
+                                    const boom_foley_options *options,
+                                    const char *wav_path,
+                                    boom_foley_stats *stats,
+                                    boom_error **err_out);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

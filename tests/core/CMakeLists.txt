@@ -505,6 +505,16 @@ boom_add_cpp_test(test_matte)
 set_tests_properties(test_matte PROPERTIES
   SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 
+# Native MMAudio Foley synthesis: boom_foley_* C ABI contracts, deterministic
+# T2A WAV output and a small synthetic V2A generation.
+add_executable(test_foley test_foley.cpp)
+target_link_libraries(test_foley PRIVATE sonicboom)
+target_compile_definitions(test_foley PRIVATE
+  SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+boom_add_cpp_test(test_foley)
+set_tests_properties(test_foley PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
 add_executable(test_wan_vae test_wan_vae.cpp)
 target_link_libraries(test_wan_vae PRIVATE sonicboom)
 boom_add_cpp_test(test_wan_vae)
@@ -629,4 +639,4 @@ boom_mark_gpu(
   test_capi_sampling test_capi_token_batch test_capi_image
   test_capi_expert_unpin test_capi_unload_lifecycle test_guarantees
   test_prefill_large_ctx test_plan_record_smoke test_wan_dit_cuda
-  test_moss_vae_encode test_matte test_boom_fattn_full)
+  test_moss_vae_encode test_matte test_foley test_boom_fattn_full)

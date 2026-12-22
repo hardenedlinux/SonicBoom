@@ -564,7 +564,16 @@ PyTorch: none"
                                                        (list '*)))
                (boom_matte_process . ,(foreign-proc "boom_matte_process" int
                                                     (list '* '* uint32 uint32 float
-                                                          '* size_t '* '*))))))
+                                                          '* size_t '* '*)))
+               ;; Foley sound synthesis (MMAudio) — capi.h boom_foley_*
+               (boom_foley_model_load . ,(foreign-proc "boom_foley_model_load" int
+                                                       (list '* '* '*)))
+               (boom_foley_model_free . ,(foreign-proc "boom_foley_model_free" void
+                                                       (list '*)))
+               (boom_foley_model_sample_rate . ,(foreign-proc "boom_foley_model_sample_rate" int
+                                                              (list '*)))
+               (boom_foley_generate_wav . ,(foreign-proc "boom_foley_generate_wav" int
+                                                         (list '* '* '* '* '* '*))))))
         (%procs table)
         table)))
 

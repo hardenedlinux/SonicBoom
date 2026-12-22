@@ -318,6 +318,11 @@ if(SONICBOOM_USE_CUDA)
     # BiRefNet_lite native matting: host loader/CPU reference in matte.cpp
     # (unconditional) + CUDA kernels for the GPU forward.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/matte_kernels.cu
+    # MMAudio native Foley backend: host orchestration in mmaudio.cpp
+    # (unconditional, CPU stub without CUDA) + device kernels for the CLIP /
+    # Synchformer conditioning encoders, flow-matching DiT, 44 kHz VAE
+    # decoder and BigVGAN v2 vocoder.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/mmaudio_kernels.cu
     # The device-resident recurrent state: host orchestration over the CUDA scan
     # kernel (compiled by g++, C++23; only the kernel itself is a .cu).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/gdn_state_dev.cpp
