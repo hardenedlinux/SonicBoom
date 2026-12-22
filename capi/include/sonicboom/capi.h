@@ -1727,6 +1727,16 @@ typedef struct boom_tts_options {
   size_t struct_size;
   const char *instruct;
   const char *prompt_dir;
+  /* Built-in speaker name for model families that select a voice by name
+   * (Qwen3-TTS CustomVoice, e.g. "aiden"); NULL or "" uses the backend
+   * default. Ignored by CosyVoice3 (which uses prompt_dir/builtin voice). */
+  const char *speaker;
+  /* Language name for Qwen3-TTS (e.g. "english", "chinese", "auto"); NULL or
+   * "" uses the backend default. */
+  const char *language;
+  /* Optional reference WAV path for model families that clone/condition on a
+   * prompt audio (Ming-3.0-TTS). NULL or "" uses the built-in voice. */
+  const char *prompt_wav;
 } boom_tts_options;
 
 /* Extended synthesis: like boom_tts_synthesize_wav with optional voice and
@@ -1738,6 +1748,26 @@ boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
                                        const boom_tts_options *options,
                                        size_t *samples_out,
                                        boom_error **err_out);
+
+/* Native sample rate of the loaded TTS model (24000 for CosyVoice3 and
+ * Qwen3-TTS; 44100 for Ming-3.0-TTS). Returns 0 for a NULL handle. */
+int boom_tts_model_sample_rate(const boom_tts_model *model);
+
+/* Synthesize a JSON-encoded segment script into one WAV file. The JSON is
+ * either an array of segments or an object with a "segments" array. A segment
+ * is either a string (the text) or an object:
+ *   {"text": "...",
+ *    "instruct": "...", "speaker": "...", "language": "...",
+ *    "prompt_wav": "...", "seed": 123, "pause_ms": 250}
+ * Every field except "text" is optional and overrides the corresponding
+ * boom_tts_options/seed value for that segment. Segments are synthesized in
+ * order and their mono PCM is concatenated; pause_ms inserts that much silence
+ * between segments (ignored after the last segment). Deterministic for a fixed
+ * seed, options and script. */
+boom_status boom_tts_synthesize_segments_wav(
+    boom_tts_model *model, const char *segments_json, int64_t seed,
+    const char *wav_path, const boom_tts_options *options,
+    size_t *samples_out, boom_error **err_out);
 
 #ifdef __cplusplus
 } /* extern "C" */
