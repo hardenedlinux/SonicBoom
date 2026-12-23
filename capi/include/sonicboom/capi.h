@@ -1978,6 +1978,68 @@ boom_status boom_classify_train_run(const boom_classify_train_config *config,
                                     boom_classify_train_stats *stats,
                                     boom_error **err_out);
 
+/* Generic multi-head XLM-R classification inference. A model directory is the
+ * self-contained output of `boom train --task classify` / the offline merge:
+ * config.json, tokenizer.json, labels.scm, model.safetensors with the encoder
+ * and one `classifier.<head>.weight`/`.bias` pair per labels.scm head. */
+typedef struct boom_classify_model boom_classify_model;
+
+/* Query the free CUDA device memory in bytes without loading a model. Returns
+ * BOOM_ERR_UNSUPPORTED when the library was built without CUDA and
+ * BOOM_ERR_RUNTIME when no usable CUDA device is present. The CLI uses this
+ * before model load to enforce --min-free-vram (exit code 75, EX_TEMPFAIL). */
+boom_status boom_classify_free_vram(int64_t *free_bytes,
+                                    boom_error **err_out);
+
+/* Load a classifier model directory. `labels_path` NULL/empty selects
+ * <model_dir>/labels.scm. `use_cuda` non-zero selects the CUDA XLM-R backend.
+ * Release the handle with boom_classify_model_free. */
+boom_status boom_classify_model_load(const char *model_dir,
+                                     const char *labels_path,
+                                     int use_cuda,
+                                     boom_classify_model **model_out,
+                                     boom_error **err_out);
+
+void boom_classify_model_free(boom_classify_model *model);
+
+/* Options for boom_classify_run. Zero numeric fields select the defaults:
+ * batch_size 32, top_k 1, max_tokens 0 (labels.scm value). Fields beyond
+ * `struct_size` take their defaults. */
+typedef struct boom_classify_options {
+  size_t struct_size;
+  int64_t batch_size;
+  int64_t top_k;
+  int64_t max_tokens;
+  int64_t reserved;
+} boom_classify_options;
+
+/* Inference statistics written when stats is non-NULL; the caller sets
+ * struct_size = sizeof(boom_classify_stats). */
+typedef struct boom_classify_stats {
+  size_t struct_size;
+  int64_t items;
+  int64_t peak_device_bytes;
+  double seconds;
+  int32_t cuda;
+  int32_t reserved;
+} boom_classify_stats;
+
+/* Classify the JSONL records in `input_path` and write one S-expression line
+ * per record in input order to `output_path`:
+ *   (item "id" (model NAME SCHEMA "BUILD") (head LABEL P 0.91) ...)
+ * with probabilities rounded to two decimals and up to top_k - 1
+ * `(alt LABEL P)` entries per head when top_k > 1. When `embed_path` is
+ * non-NULL and non-empty, the pooled embeddings are also written as raw
+ * little-endian float32, one consecutive hidden_size (1024 for bge-m3) vector
+ * per input record. The same inputs produce byte-identical files. */
+boom_status boom_classify_run(boom_classify_model *model,
+                              const char *input_path,
+                              const char *output_path,
+                              const char *embed_path,
+                              const boom_classify_options *options,
+                              boom_classify_stats *stats,
+                              boom_error **err_out);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

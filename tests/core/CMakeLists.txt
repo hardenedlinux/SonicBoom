@@ -536,6 +536,16 @@ boom_add_cpp_test(test_classify_train)
 set_tests_properties(test_classify_train PROPERTIES
   SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 
+# Generic multi-head XLM-R classification inference: CPU/CUDA tiny model
+# format/top-k/embed/determinism and bge-m3 batch-32 smoke.
+add_executable(test_classify test_classify.cpp)
+target_link_libraries(test_classify PRIVATE sonicboom)
+target_compile_definitions(test_classify PRIVATE
+  SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+boom_add_cpp_test(test_classify)
+set_tests_properties(test_classify PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
 add_executable(test_wan_vae test_wan_vae.cpp)
 target_link_libraries(test_wan_vae PRIVATE sonicboom)
 boom_add_cpp_test(test_wan_vae)

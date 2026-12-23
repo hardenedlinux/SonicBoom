@@ -554,7 +554,9 @@ std::string format_result_sexpr(const Result& result, const LabelsSpec& spec,
        << hs.labels[static_cast<size_t>(hr.top_label)] << ' '
        << format_prob2(hr.top_prob);
     const auto& alts = hr.alts;
-    for (size_t a = 0; a < alts.size(); ++a) {
+    const int64_t alt_limit = top_k > 1 ? top_k - 1 : 0;
+    for (size_t a = 0;
+         a < alts.size() && static_cast<int64_t>(a) < alt_limit; ++a) {
       const int64_t label = alts[a].first;
       if (label < 0 || label >= static_cast<int64_t>(hs.labels.size())) {
         continue;

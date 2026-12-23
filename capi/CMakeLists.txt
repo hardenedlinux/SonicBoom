@@ -34,7 +34,7 @@ add_custom_command(
   VERBATIM)
 add_custom_target(tts_embedded DEPENDS ${SONICBOOM_TTS_EMBEDDED_HEADER})
 
-add_library(sonicboom_capi OBJECT src/capi.cpp src/capi_image.cpp src/capi_image_io.cpp src/capi_tts.cpp src/capi_video.cpp src/capi_matte.cpp src/capi_foley.cpp src/capi_classify_train.cpp)
+add_library(sonicboom_capi OBJECT src/capi.cpp src/capi_image.cpp src/capi_image_io.cpp src/capi_tts.cpp src/capi_video.cpp src/capi_matte.cpp src/capi_foley.cpp src/capi_classify_train.cpp src/capi_classify.cpp)
 
 # SONICBOOM_SANITIZE: this is SonicBoom-owned code (the object library is
 # folded into libsonicboom.so, whose link carries the same flags).
