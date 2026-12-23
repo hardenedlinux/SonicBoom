@@ -22,9 +22,12 @@
 #ifdef SONICBOOM_USE_CUDA
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 namespace sonicboom::classify::detail {
 namespace {
@@ -35,6 +38,39 @@ int blocks_for(int64_t n) {
 }
 
 int check_cuda() { return static_cast<int>(cudaGetLastError()); }
+
+template <typename T>
+__device__ __forceinline__ T lp_from_float(float v);
+template <>
+__device__ __forceinline__ float lp_from_float<float>(float v) {
+  return v;
+}
+template <>
+__device__ __forceinline__ __half lp_from_float<__half>(float v) {
+  return __float2half_rn(v);
+}
+template <>
+__device__ __forceinline__ __nv_bfloat16 lp_from_float<__nv_bfloat16>(float v) {
+  return __float2bfloat16_rn(v);
+}
+
+template <typename T>
+__global__ void cast_f32_to_lp_kernel(void* dst, const float* src, int64_t n) {
+  T* o = static_cast<T*>(dst);
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < n; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    o[i] = lp_from_float<T>(src[i]);
+  }
+}
+
+__global__ void add_bias_kernel(float* y, const float* bias, int64_t M,
+                                int64_t N) {
+  const int64_t total = M * N;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < total; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    y[i] += bias[i % N];
+  }
+}
 
 __global__ void copy_kernel(float* dst, const float* src, int64_t n) {
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -278,6 +314,31 @@ int ct_add_scaled(float* dst, const float* src, float scale, int64_t n) {
 int ct_copy_scaled(float* dst, const float* src, float scale, int64_t n) {
   if (n <= 0) return 0;
   copy_scaled_kernel<<<blocks_for(n), 256>>>(dst, src, scale, n);
+  return check_cuda();
+}
+
+int ct_cast_f32_to_lp(void* dst, const float* src, int64_t n, int dtype) {
+  if (n <= 0) return 0;
+  switch (dtype) {
+    case 0:
+      cast_f32_to_lp_kernel<float><<<blocks_for(n), 256>>>(dst, src, n);
+      break;
+    case 1:
+      cast_f32_to_lp_kernel<__half><<<blocks_for(n), 256>>>(dst, src, n);
+      break;
+    case 2:
+      cast_f32_to_lp_kernel<__nv_bfloat16><<<blocks_for(n), 256>>>(dst, src,
+                                                                  n);
+      break;
+    default:
+      return -1;
+  }
+  return check_cuda();
+}
+
+int ct_add_bias(float* y, const float* bias, int64_t M, int64_t N) {
+  if (M <= 0 || N <= 0) return 0;
+  add_bias_kernel<<<blocks_for(M * N), 256>>>(y, bias, M, N);
   return check_cuda();
 }
 

@@ -65,6 +65,7 @@ struct WsLayout {
   size_t off_q = 0, off_k = 0, off_v = 0, off_attn = 0, off_proj = 0;
   size_t off_tq = 0, off_tk = 0, off_tv = 0, off_to = 0;
   size_t off_probs = 0, off_dp = 0, off_rowsum = 0;
+  size_t off_lp_scratch = 0;
   size_t off_x1 = 0, off_ln1 = 0, off_x2 = 0;
   size_t off_ffn_pre = 0, off_ffn_act = 0;
   size_t off_pooled = 0;
@@ -80,6 +81,9 @@ struct CudaTrainState {
   void* base = nullptr;
   size_t base_bytes = 0;
   DevBase off;
+  int lowp_dtype = 0;
+  cudaDataType_t lowp_ab_type = CUDA_R_32F;
+  size_t lp_elem = 4;
   float* lora_params = nullptr;
   float* lora_grads = nullptr;
   int64_t lora_total = 0;
@@ -113,12 +117,14 @@ struct CudaTrainState {
   }
   ~CudaTrainState() { reset(); }
 
-  const float* base_f(int64_t offset) const {
-    return reinterpret_cast<const float*>(static_cast<const char*>(base) +
-                                          offset * 4);
+  const void* base_raw(int64_t offset) const {
+    return static_cast<const char*>(base) + offset;
   }
-  float* base_fw(int64_t offset) {
-    return reinterpret_cast<float*>(static_cast<char*>(base) + offset * 4);
+  void* base_raw_mut(int64_t offset) {
+    return static_cast<char*>(base) + offset;
+  }
+  const float* base_f(int64_t offset) const {
+    return reinterpret_cast<const float*>(base_raw(offset));
   }
 };
 
@@ -146,6 +152,7 @@ struct Acts {
   float* x2;
   float* ffn_pre;
   float* ffn_act;
+  void* lp_scratch;
 };
 
 Acts make_acts(void* ws, const WsLayout& l) {
@@ -164,11 +171,12 @@ Acts make_acts(void* ws, const WsLayout& l) {
               reinterpret_cast<float*>(b + l.off_ln1),
               reinterpret_cast<float*>(b + l.off_x2),
               reinterpret_cast<float*>(b + l.off_ffn_pre),
-              reinterpret_cast<float*>(b + l.off_ffn_act)};
+              reinterpret_cast<float*>(b + l.off_ffn_act),
+              reinterpret_cast<void*>(b + l.off_lp_scratch)};
 }
 
 WsLayout make_ws_layout(const xlmr::Config& c, const ParamLayout& layout,
-                        int64_t B, int64_t S) {
+                        int64_t B, int64_t S, size_t lp_elem) {
   WsLayout l;
   auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
   size_t off = 0;
@@ -210,6 +218,8 @@ WsLayout make_ws_layout(const xlmr::Config& c, const ParamLayout& layout,
   l.off_dp = take(sc);
   l.off_rowsum = take(static_cast<size_t>(B) * heads *
                       static_cast<size_t>(S) * sizeof(float));
+  l.off_lp_scratch =
+      take(lp_elem == 2 ? M * std::max(H, I) * lp_elem : 0);
   l.off_x1 = take(mh);
   l.off_ln1 = take(mh);
   l.off_x2 = take(mh);
@@ -253,12 +263,50 @@ bool ensure_workspace(CudaTrainState& st, size_t bytes, std::string* err) {
   return true;
 }
 
+uint16_t f32_to_bf16_bits(float f) {
+  uint32_t x = 0;
+  std::memcpy(&x, &f, sizeof(x));
+  if ((x & 0x7fffffffu) > 0x7f800000u) {
+    return static_cast<uint16_t>((x >> 16) | 0x0040u);
+  }
+  x += 0x7fffu + ((x >> 16) & 1u);
+  return static_cast<uint16_t>(x >> 16);
+}
+
+uint16_t f32_to_f16_bits(float f) {
+  uint32_t x = 0;
+  std::memcpy(&x, &f, sizeof(x));
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  const uint32_t exp = (x >> 23) & 0xffu;
+  const uint32_t mant = x & 0x7fffffu;
+  if (exp == 255u) {
+    return static_cast<uint16_t>(sign | 0x7c00u |
+                                 (mant ? 0x0200u | (mant >> 13) : 0u));
+  }
+  const int32_t e = static_cast<int32_t>(exp) - 127 + 15;
+  if (e <= 0) {
+    if (e < -10) return static_cast<uint16_t>(sign);
+    const uint32_t m = mant | 0x800000u;
+    const int shift = 14 - e;
+    uint32_t half = m >> shift;
+    const uint32_t rem = m & ((1u << shift) - 1u);
+    const uint32_t halfway = 1u << (shift - 1);
+    if (rem > halfway || (rem == halfway && (half & 1u))) ++half;
+    return static_cast<uint16_t>(sign | half);
+  }
+  if (e >= 31) return static_cast<uint16_t>(sign | 0x7c00u);
+  uint32_t half = (static_cast<uint32_t>(e) << 10) | (mant >> 13);
+  const uint32_t rem = mant & 0x1fffu;
+  if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) ++half;
+  return static_cast<uint16_t>(sign | half);
+}
+
 bool upload_host_tensor(CudaTrainState& st, int64_t offset,
                         const std::vector<float>& host, const char* name,
                         std::string* err) {
   const cudaError_t ce =
-      cudaMemcpy(st.base_fw(offset), host.data(), host.size() * sizeof(float),
-                 cudaMemcpyHostToDevice);
+      cudaMemcpy(st.base_raw_mut(offset), host.data(),
+                 host.size() * sizeof(float), cudaMemcpyHostToDevice);
   if (ce != cudaSuccess) {
     if (err) {
       *err = std::string("classify train cuda: upload ") + name +
@@ -269,6 +317,73 @@ bool upload_host_tensor(CudaTrainState& st, int64_t offset,
   return true;
 }
 
+bool upload_host_tensor_lp(CudaTrainState& st, int64_t offset,
+                           const std::vector<float>& host, const char* name,
+                           std::string* err) {
+  if (st.lp_elem == sizeof(float)) {
+    return upload_host_tensor(st, offset, host, name, err);
+  }
+  constexpr size_t kChunk = 1u << 20;
+  std::vector<uint16_t> buf;
+  char* dst = static_cast<char*>(st.base_raw_mut(offset));
+  for (size_t pos = 0; pos < host.size(); pos += kChunk) {
+    const size_t n = std::min(kChunk, host.size() - pos);
+    buf.resize(n);
+    if (st.lowp_dtype == 2) {
+      for (size_t i = 0; i < n; ++i) {
+        buf[i] = f32_to_bf16_bits(host[pos + i]);
+      }
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        buf[i] = f32_to_f16_bits(host[pos + i]);
+      }
+    }
+    const cudaError_t ce =
+        cudaMemcpy(dst + pos * sizeof(uint16_t), buf.data(),
+                   n * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    if (ce != cudaSuccess) {
+      if (err) {
+        *err = std::string("classify train cuda: upload ") + name +
+               " failed: " + cudaGetErrorString(ce);
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+int detect_lowp_dtype(CudaTrainState& st, std::string* err) {
+  int dev = 0;
+  cudaError_t ce = cudaGetDevice(&dev);
+  if (ce == cudaSuccess) {
+    int major = 0;
+    ce = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (ce == cudaSuccess) {
+      if (major >= 8) {
+        st.lowp_dtype = 2;
+        st.lowp_ab_type = CUDA_R_16BF;
+        st.lp_elem = 2;
+        return 0;
+      }
+      if (major == 7) {
+        st.lowp_dtype = 1;
+        st.lowp_ab_type = CUDA_R_16F;
+        st.lp_elem = 2;
+        return 0;
+      }
+      st.lowp_dtype = 0;
+      st.lowp_ab_type = CUDA_R_32F;
+      st.lp_elem = 4;
+      return 0;
+    }
+  }
+  if (err) {
+    *err = std::string("classify train cuda: compute capability query failed: ") +
+           cudaGetErrorString(ce);
+  }
+  return 1;
+}
+
 bool build_device_base(CudaTrainState& st,
                        const xlmr::detail::HostWeights& host,
                        const ParamLayout& layout, std::string* err) {
@@ -277,11 +392,17 @@ bool build_device_base(CudaTrainState& st,
   const int64_t I = c.intermediate_size;
   DevBase& b = st.off;
   int64_t cur = 0;
-  auto add = [&](int64_t count) -> int64_t {
-    cur = ((cur + 7) / 8) * 8;
+  auto add_bytes = [&](int64_t bytes) -> int64_t {
+    cur = ((cur + 255) / 256) * 256;
     const int64_t r = cur;
-    cur += count;
+    cur += bytes;
     return r;
+  };
+  auto add = [&](int64_t count) -> int64_t {
+    return add_bytes(count * static_cast<int64_t>(sizeof(float)));
+  };
+  auto add_w = [&](int64_t count) -> int64_t {
+    return add_bytes(count * static_cast<int64_t>(st.lp_elem));
   };
   b.word_emb = add(static_cast<int64_t>(host.word_emb.size()));
   b.pos_emb = add(static_cast<int64_t>(host.pos_emb.size()));
@@ -291,25 +412,25 @@ bool build_device_base(CudaTrainState& st,
   b.layers.resize(static_cast<size_t>(c.num_hidden_layers));
   for (int64_t l = 0; l < c.num_hidden_layers; ++l) {
     DevLayer& lo = b.layers[static_cast<size_t>(l)];
-    lo.qw = add(H * H);
+    lo.qw = add_w(H * H);
     lo.qb = add(H);
-    lo.kw = add(H * H);
+    lo.kw = add_w(H * H);
     lo.kb = add(H);
-    lo.vw = add(H * H);
+    lo.vw = add_w(H * H);
     lo.vb = add(H);
-    lo.ow = add(H * H);
+    lo.ow = add_w(H * H);
     lo.ob = add(H);
     lo.alng = add(H);
     lo.alnb = add(H);
-    lo.f1w = add(I * H);
+    lo.f1w = add_w(I * H);
     lo.f1b = add(I);
-    lo.f2w = add(H * I);
+    lo.f2w = add_w(H * I);
     lo.f2b = add(H);
     lo.olng = add(H);
     lo.olnb = add(H);
   }
   b.total = cur;
-  st.base_bytes = static_cast<size_t>(cur) * sizeof(float);
+  st.base_bytes = static_cast<size_t>(cur);
   cudaError_t ce = cudaMalloc(&st.base, st.base_bytes);
   if (ce != cudaSuccess) {
     if (err) {
@@ -330,21 +451,23 @@ bool build_device_base(CudaTrainState& st,
         host.layers[static_cast<size_t>(l)];
     const DevLayer& lo = b.layers[static_cast<size_t>(l)];
     const std::string p = xlmr::detail::layer_prefix(l);
-    if (!upload_host_tensor(st, lo.qw, lw.q.w, (p + "q.w").c_str(), err) ||
+    if (!upload_host_tensor_lp(st, lo.qw, lw.q.w, (p + "q.w").c_str(), err) ||
         !upload_host_tensor(st, lo.qb, lw.q.b, (p + "q.b").c_str(), err) ||
-        !upload_host_tensor(st, lo.kw, lw.k.w, (p + "k.w").c_str(), err) ||
+        !upload_host_tensor_lp(st, lo.kw, lw.k.w, (p + "k.w").c_str(), err) ||
         !upload_host_tensor(st, lo.kb, lw.k.b, (p + "k.b").c_str(), err) ||
-        !upload_host_tensor(st, lo.vw, lw.v.w, (p + "v.w").c_str(), err) ||
+        !upload_host_tensor_lp(st, lo.vw, lw.v.w, (p + "v.w").c_str(), err) ||
         !upload_host_tensor(st, lo.vb, lw.v.b, (p + "v.b").c_str(), err) ||
-        !upload_host_tensor(st, lo.ow, lw.o.w, (p + "o.w").c_str(), err) ||
+        !upload_host_tensor_lp(st, lo.ow, lw.o.w, (p + "o.w").c_str(), err) ||
         !upload_host_tensor(st, lo.ob, lw.o.b, (p + "o.b").c_str(), err) ||
         !upload_host_tensor(st, lo.alng, lw.attn_ln.g, (p + "aln.g").c_str(),
                             err) ||
         !upload_host_tensor(st, lo.alnb, lw.attn_ln.b, (p + "aln.b").c_str(),
                             err) ||
-        !upload_host_tensor(st, lo.f1w, lw.fc1.w, (p + "f1.w").c_str(), err) ||
+        !upload_host_tensor_lp(st, lo.f1w, lw.fc1.w, (p + "f1.w").c_str(),
+                               err) ||
         !upload_host_tensor(st, lo.f1b, lw.fc1.b, (p + "f1.b").c_str(), err) ||
-        !upload_host_tensor(st, lo.f2w, lw.fc2.w, (p + "f2.w").c_str(), err) ||
+        !upload_host_tensor_lp(st, lo.f2w, lw.fc2.w, (p + "f2.w").c_str(),
+                               err) ||
         !upload_host_tensor(st, lo.f2b, lw.fc2.b, (p + "f2.b").c_str(), err) ||
         !upload_host_tensor(st, lo.olng, lw.out_ln.g, (p + "oln.g").c_str(),
                             err) ||
@@ -386,14 +509,57 @@ int upload_lora(CudaTrainState& st, const std::vector<float>& params) {
   return ce == cudaSuccess ? 0 : static_cast<int>(ce);
 }
 
-int lora_fwd(CudaTrainState& st, const float* x, const float* base_w,
-             const float* base_b, const float* A, const float* B, int64_t M,
-             int64_t K, int64_t N, int64_t r, double scale, float* t,
-             float* y) {
-  int rc = xlmr::detail::k_linear(st.handle, xlmr::detail::kDtypeF32, x,
-                                  base_w, base_b, nullptr,
-                                  static_cast<int>(M), static_cast<int>(K),
-                                  static_cast<int>(N), y);
+int base_gemm_fwd(CudaTrainState& st, const float* x, const void* base_w,
+                  const float* base_b, void* scratch, int64_t M, int64_t K,
+                  int64_t N, float* y) {
+  if (st.lowp_dtype == 0) {
+    return xlmr::detail::k_linear(
+        st.handle, xlmr::detail::kDtypeF32, x, base_w, base_b, nullptr,
+        static_cast<int>(M), static_cast<int>(K), static_cast<int>(N), y);
+  }
+  int rc = ct_cast_f32_to_lp(scratch, x, M * K, st.lowp_dtype);
+  if (rc != 0) return rc;
+  const float one = 1.0f;
+  const float zero = 0.0f;
+  const cublasStatus_t s = cublasGemmEx(
+      st.handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N),
+      static_cast<int>(M), static_cast<int>(K), &one, base_w,
+      st.lowp_ab_type, static_cast<int>(K), scratch, st.lowp_ab_type,
+      static_cast<int>(K), &zero, y, CUDA_R_32F, static_cast<int>(N),
+      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+  if (s != CUBLAS_STATUS_SUCCESS) return cublas_rc(s);
+  return ct_add_bias(y, base_b, M, N);
+}
+
+int base_gemm_bwd_dx(CudaTrainState& st, const float* dy, const void* base_w,
+                     void* scratch, int64_t M, int64_t K, int64_t N,
+                     bool accumulate, float* dx) {
+  const float one = 1.0f;
+  const float beta = accumulate ? 1.0f : 0.0f;
+  if (st.lowp_dtype == 0) {
+    const cublasStatus_t s = cublasSgemm(
+        st.handle, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(K),
+        static_cast<int>(M), static_cast<int>(N), &one,
+        static_cast<const float*>(base_w), static_cast<int>(K), dy,
+        static_cast<int>(N), &beta, dx, static_cast<int>(K));
+    return cublas_rc(s);
+  }
+  int rc = ct_cast_f32_to_lp(scratch, dy, M * N, st.lowp_dtype);
+  if (rc != 0) return rc;
+  const cublasStatus_t s = cublasGemmEx(
+      st.handle, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(K),
+      static_cast<int>(M), static_cast<int>(N), &one, base_w,
+      st.lowp_ab_type, static_cast<int>(K), scratch, st.lowp_ab_type,
+      static_cast<int>(N), &beta, dx, CUDA_R_32F, static_cast<int>(K),
+      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+  return cublas_rc(s);
+}
+
+int lora_fwd(CudaTrainState& st, const float* x, const void* base_w,
+             const float* base_b, void* scratch, const float* A,
+             const float* B, int64_t M, int64_t K, int64_t N, int64_t r,
+             double scale, float* t, float* y) {
+  int rc = base_gemm_fwd(st, x, base_w, base_b, scratch, M, K, N, y);
   if (rc != 0) return rc;
   const float one = 1.0f;
   const float zero = 0.0f;
@@ -412,24 +578,20 @@ int lora_fwd(CudaTrainState& st, const float* x, const float* base_w,
 }
 
 int lora_bwd(CudaTrainState& st, const float* dy, const float* x,
-             const float* t_fwd, const float* base_w, const float* A,
-             const float* B, float* lora_grads, int64_t a_off, int64_t b_off,
-             int64_t M, int64_t K, int64_t N, int64_t r, double scale,
-             bool accumulate_dx, float* dx, float* dt) {
+             const float* t_fwd, const void* base_w, void* scratch,
+             const float* A, const float* B, float* lora_grads, int64_t a_off,
+             int64_t b_off, int64_t M, int64_t K, int64_t N, int64_t r,
+             double scale, bool accumulate_dx, float* dx, float* dt) {
   const float one = 1.0f;
   const float zero = 0.0f;
-  const float beta_dx = accumulate_dx ? 1.0f : 0.0f;
   const float sc = static_cast<float>(scale);
+  int rc = base_gemm_bwd_dx(st, dy, base_w, scratch, M, K, N, accumulate_dx,
+                            dx);
+  if (rc != 0) return rc;
   cublasStatus_t s = cublasSgemm(
-      st.handle, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(K),
-      static_cast<int>(M), static_cast<int>(N), &one, base_w,
-      static_cast<int>(K), dy, static_cast<int>(N), &beta_dx, dx,
-      static_cast<int>(K));
-  if (s != CUBLAS_STATUS_SUCCESS) return cublas_rc(s);
-  s = cublasSgemm(st.handle, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(r),
-                  static_cast<int>(M), static_cast<int>(N), &sc, B,
-                  static_cast<int>(r), dy, static_cast<int>(N), &zero, dt,
-                  static_cast<int>(r));
+      st.handle, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(r),
+      static_cast<int>(M), static_cast<int>(N), &sc, B, static_cast<int>(r),
+      dy, static_cast<int>(N), &zero, dt, static_cast<int>(r));
   if (s != CUBLAS_STATUS_SUCCESS) return cublas_rc(s);
   s = cublasSgemm(st.handle, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(K),
                   static_cast<int>(M), static_cast<int>(r), &one, A,
@@ -465,25 +627,25 @@ int layer_forward_gpu(CudaTrainState& st, const ParamLayout& layout,
   const LoRASlot& sv = layout.lora(layer, 2);
   const LoRASlot& so = layout.lora(layer, 3);
   const float* lp = st.lora_params;
-  int rc = lora_fwd(st, x_in, st.base_f(lo.qw), st.base_f(lo.qb),
-                    lp + sq.a_offset, lp + sq.b_offset, M, H, H, r, scale,
-                    a.tq, a.q);
+  int rc = lora_fwd(st, x_in, st.base_raw(lo.qw), st.base_f(lo.qb),
+                    a.lp_scratch, lp + sq.a_offset, lp + sq.b_offset, M, H,
+                    H, r, scale, a.tq, a.q);
   if (rc != 0) return rc;
-  rc = lora_fwd(st, x_in, st.base_f(lo.kw), st.base_f(lo.kb),
-                lp + sk.a_offset, lp + sk.b_offset, M, H, H, r, scale, a.tk,
-                a.k);
+  rc = lora_fwd(st, x_in, st.base_raw(lo.kw), st.base_f(lo.kb),
+                a.lp_scratch, lp + sk.a_offset, lp + sk.b_offset, M, H, H, r,
+                scale, a.tk, a.k);
   if (rc != 0) return rc;
-  rc = lora_fwd(st, x_in, st.base_f(lo.vw), st.base_f(lo.vb),
-                lp + sv.a_offset, lp + sv.b_offset, M, H, H, r, scale, a.tv,
-                a.v);
+  rc = lora_fwd(st, x_in, st.base_raw(lo.vw), st.base_f(lo.vb),
+                a.lp_scratch, lp + sv.a_offset, lp + sv.b_offset, M, H, H, r,
+                scale, a.tv, a.v);
   if (rc != 0) return rc;
   rc = xlmr::detail::k_attention(
       a.q, a.k, a.v, mask_dev, static_cast<int>(B), static_cast<int>(S),
       static_cast<int>(heads), static_cast<int>(Dh), a.probs, a.attn);
   if (rc != 0) return rc;
-  rc = lora_fwd(st, a.attn, st.base_f(lo.ow), st.base_f(lo.ob),
-                lp + so.a_offset, lp + so.b_offset, M, H, H, r, scale, a.to,
-                a.proj);
+  rc = lora_fwd(st, a.attn, st.base_raw(lo.ow), st.base_f(lo.ob),
+                a.lp_scratch, lp + so.a_offset, lp + so.b_offset, M, H, H, r,
+                scale, a.to, a.proj);
   if (rc != 0) return rc;
   rc = ct_copy(a.x1, x_in, M * H);
   if (rc != 0) return rc;
@@ -494,19 +656,15 @@ int layer_forward_gpu(CudaTrainState& st, const ParamLayout& layout,
       static_cast<int>(M), static_cast<int>(H),
       static_cast<float>(c.layer_norm_eps), a.ln1);
   if (rc != 0) return rc;
-  rc = xlmr::detail::k_linear(
-      st.handle, xlmr::detail::kDtypeF32, a.ln1, st.base_f(lo.f1w),
-      st.base_f(lo.f1b), nullptr, static_cast<int>(M), static_cast<int>(H),
-      static_cast<int>(I), a.ffn_pre);
+  rc = base_gemm_fwd(st, a.ln1, st.base_raw(lo.f1w), st.base_f(lo.f1b),
+                     a.lp_scratch, M, H, I, a.ffn_pre);
   if (rc != 0) return rc;
   rc = ct_copy(a.ffn_act, a.ffn_pre, M * I);
   if (rc != 0) return rc;
   rc = xlmr::detail::k_gelu(a.ffn_act, M * I);
   if (rc != 0) return rc;
-  rc = xlmr::detail::k_linear(
-      st.handle, xlmr::detail::kDtypeF32, a.ffn_act, st.base_f(lo.f2w),
-      st.base_f(lo.f2b), nullptr, static_cast<int>(M), static_cast<int>(I),
-      static_cast<int>(H), a.proj);
+  rc = base_gemm_fwd(st, a.ffn_act, st.base_raw(lo.f2w), st.base_f(lo.f2b),
+                     a.lp_scratch, M, I, H, a.proj);
   if (rc != 0) return rc;
   rc = ct_copy(a.x2, a.ln1, M * H);
   if (rc != 0) return rc;
@@ -533,26 +691,19 @@ int layer_backward_gpu(CudaTrainState& st, const ParamLayout& layout,
   const int64_t r = layout.rank;
   const double scale = layout.scale;
   const DevLayer& lo = st.off.layers[static_cast<size_t>(layer)];
-  const float one = 1.0f;
-  const float zero = 0.0f;
 
   int rc = ct_layernorm_bwd(
       dout, a.x2, st.base_f(lo.olng), static_cast<int>(M),
       static_cast<int>(H), static_cast<float>(c.layer_norm_eps), dx2);
   if (rc != 0) return rc;
-  cublasStatus_t s = cublasSgemm(
-      st.handle, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(I),
-      static_cast<int>(M), static_cast<int>(H), &one, st.base_f(lo.f2w),
-      static_cast<int>(I), dx2, static_cast<int>(H), &zero, dffn_act,
-      static_cast<int>(I));
-  if (s != CUBLAS_STATUS_SUCCESS) return cublas_rc(s);
+  rc = base_gemm_bwd_dx(st, dx2, st.base_raw(lo.f2w), a.lp_scratch, M, I, H,
+                        false, dffn_act);
+  if (rc != 0) return rc;
   rc = ct_gelu_bwd(dffn_pre, dffn_act, a.ffn_pre, M * I);
   if (rc != 0) return rc;
-  s = cublasSgemm(st.handle, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(H),
-                  static_cast<int>(M), static_cast<int>(I), &one,
-                  st.base_f(lo.f1w), static_cast<int>(H), dffn_pre,
-                  static_cast<int>(I), &zero, dln1, static_cast<int>(H));
-  if (s != CUBLAS_STATUS_SUCCESS) return cublas_rc(s);
+  rc = base_gemm_bwd_dx(st, dffn_pre, st.base_raw(lo.f1w), a.lp_scratch, M, H,
+                        I, false, dln1);
+  if (rc != 0) return rc;
   rc = ct_add_scaled(dln1, dx2, 1.0f, M * H);
   if (rc != 0) return rc;
   rc = ct_layernorm_bwd(dln1, a.x1, st.base_f(lo.alng), static_cast<int>(M),
@@ -561,7 +712,7 @@ int layer_backward_gpu(CudaTrainState& st, const ParamLayout& layout,
   if (rc != 0) return rc;
 
   const LoRASlot& so = layout.lora(layer, 3);
-  rc = lora_bwd(st, dx1, a.attn, a.to, st.base_f(lo.ow),
+  rc = lora_bwd(st, dx1, a.attn, a.to, st.base_raw(lo.ow), a.lp_scratch,
                 st.lora_params + so.a_offset,
                 st.lora_params + so.b_offset, st.lora_grads, so.a_offset,
                 so.b_offset, M, H, H, r, scale, false, dattn, dt);
@@ -585,19 +736,19 @@ int layer_backward_gpu(CudaTrainState& st, const ParamLayout& layout,
   if (rc != 0) return rc;
 
   const LoRASlot& sq = layout.lora(layer, 0);
-  rc = lora_bwd(st, dq, x_in, a.tq, st.base_f(lo.qw),
+  rc = lora_bwd(st, dq, x_in, a.tq, st.base_raw(lo.qw), a.lp_scratch,
                 st.lora_params + sq.a_offset,
                 st.lora_params + sq.b_offset, st.lora_grads, sq.a_offset,
                 sq.b_offset, M, H, H, r, scale, true, dx1, dt);
   if (rc != 0) return rc;
   const LoRASlot& sk = layout.lora(layer, 1);
-  rc = lora_bwd(st, dk, x_in, a.tk, st.base_f(lo.kw),
+  rc = lora_bwd(st, dk, x_in, a.tk, st.base_raw(lo.kw), a.lp_scratch,
                 st.lora_params + sk.a_offset,
                 st.lora_params + sk.b_offset, st.lora_grads, sk.a_offset,
                 sk.b_offset, M, H, H, r, scale, true, dx1, dt);
   if (rc != 0) return rc;
   const LoRASlot& sv = layout.lora(layer, 2);
-  rc = lora_bwd(st, dv, x_in, a.tv, st.base_f(lo.vw),
+  rc = lora_bwd(st, dv, x_in, a.tv, st.base_raw(lo.vw), a.lp_scratch,
                 st.lora_params + sv.a_offset,
                 st.lora_params + sv.b_offset, st.lora_grads, sv.a_offset,
                 sv.b_offset, M, H, H, r, scale, true, dx1, dt);
@@ -678,7 +829,7 @@ Logits eval_cuda_logits(CudaTrainState& st, const ParamLayout& layout,
         std::min(batch_size, static_cast<int64_t>(samples.size()) - start);
     const PaddedBatch b = build_batch(data, order, start, count, pad_id);
     if (b.B <= 0 || b.S <= 0) return logits;
-    const WsLayout wl = make_ws_layout(st.cfg, layout, b.B, b.S);
+    const WsLayout wl = make_ws_layout(st.cfg, layout, b.B, b.S, st.lp_elem);
     std::string werr;
     if (!ensure_workspace(st, wl.total, &werr)) return logits;
     char* wb = static_cast<char*>(st.ws);
@@ -743,6 +894,7 @@ std::expected<CudaTrainResult, std::string> train_cuda_and_eval(
                            std::to_string(static_cast<int>(cs)) + ")");
   }
   std::string err;
+  if (detect_lowp_dtype(st, &err) != 0) return std::unexpected(err);
   if (!build_device_base(st, host, layout, &err)) return std::unexpected(err);
 
   const auto t0 = std::chrono::steady_clock::now();
@@ -773,7 +925,7 @@ std::expected<CudaTrainResult, std::string> train_cuda_and_eval(
       const int64_t count = std::min(batch_size, n - start);
       const PaddedBatch b = build_batch(train_data, order, start, count, pad_id);
       if (b.B <= 0 || b.S <= 0) continue;
-      const WsLayout wl = make_ws_layout(st.cfg, layout, b.B, b.S);
+      const WsLayout wl = make_ws_layout(st.cfg, layout, b.B, b.S, st.lp_elem);
       std::string werr;
       if (!ensure_workspace(st, wl.total, &werr)) return std::unexpected(werr);
       char* wb = static_cast<char*>(st.ws);

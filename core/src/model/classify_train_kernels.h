@@ -27,6 +27,8 @@ int ct_copy(float* dst, const float* src, int64_t n);
 int ct_zero(float* dst, int64_t n);
 int ct_add_scaled(float* dst, const float* src, float scale, int64_t n);
 int ct_copy_scaled(float* dst, const float* src, float scale, int64_t n);
+int ct_cast_f32_to_lp(void* dst, const float* src, int64_t n, int dtype);
+int ct_add_bias(float* y, const float* bias, int64_t M, int64_t N);
 int ct_gelu_bwd(float* dx, const float* dy, const float* pre, int64_t n);
 int ct_layernorm_bwd(const float* dy, const float* x, const float* g,
                      int rows, int dim, float eps, float* dx);
