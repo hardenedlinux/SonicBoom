@@ -31,6 +31,9 @@
   #:use-module (sonicboom trace finetune)
   #:use-module (sonicboom trace device)
   #:use-module (sonicboom compile)
+  #:use-module (sonicboom ffi)
+  #:use-module (rnrs bytevectors)
+  #:use-module (system foreign)
   #:export (run help))
 
 (define (help)
@@ -39,13 +42,37 @@
 Returns: unspecified.
 PyTorch: none"
   (display "\
-Usage: boom train --model PATH --shards DIR [options]
+Usage: boom train --task classify --model DIR --labels FILE \\
+                   --train-data FILE --out DIR [options]
+       boom train --model PATH --shards DIR [options]
 
-LoRA fine-tune a Qwen2/Llama-layout safetensors model on ChatML shards from
-`boom prep'.  The base weights are frozen; q/k/v/o and gate/up/down get a
-low-rank adapter, and the embedding and tied output head are untouched.
+Without --task (or with --task lm) LoRA fine-tune a Qwen2/Llama-layout
+safetensors model on ChatML shards from `boom prep'.  The base weights are
+frozen; q/k/v/o and gate/up/down get a low-rank adapter, and the embedding and
+tied output head are untouched.
 
-Options:
+With --task classify, LoRA fine-tune the multi-head classification heads and
+q/k/v/o adapters over a native XLM-R encoder (e.g. BAAI/bge-m3), calibrate a
+per-head temperature on the held-out split, merge the adapters offline and
+write a self-contained model directory suitable for `boom classify'.
+
+Classification options:
+  --labels FILE        labels.scm declaring heads, labels and temperatures
+                       (default: <model>/labels.scm)
+  --train-data FILE    training JSONL records
+  --calib-data FILE    held-out calibration JSONL (default: --train-data)
+  --out DIR            output model directory (required)
+  --lora-rank N        LoRA rank (default 8)
+  --lora-alpha X       LoRA alpha (default 16)
+  --batch N            micro-batch size (default 4)
+  --grad-accum K       micro-batches per optimizer step (default 4)
+  --lr X               AdamW peak learning rate (default 2e-4)
+  --weight-decay X     AdamW weight decay (default 0.01)
+  --grad-clip X        gradient max-norm (default 1.0)
+  --max-tokens N       tokenizer truncation (default: labels.scm value)
+  --device DEV         cuda or cpu (default: cpu)
+
+Language-model options:
   --model PATH         base model.safetensors or its directory (required)
   --shards DIR         shard directory from `boom prep' (required)
   --def FILE           optional model definition (.def) for the architecture
@@ -83,7 +110,10 @@ Options:
   (newline))
 
 (define %spec
-  '(("model" #t) ("shards" #t) ("def" #t) ("gguf" #t) ("lora" #t)
+  '(("task" #t) ("labels" #t) ("train-data" #t) ("calib-data" #t)
+    ("out" #t) ("lora-rank" #t) ("lora-alpha" #t) ("batch" #t)
+    ("max-tokens" #t) ("device" #t)
+    ("model" #t) ("shards" #t) ("def" #t) ("gguf" #t) ("lora" #t)
     ("precision" #t) ("checkpoint" optional) ("no-checkpoint" #f)
     ("epochs" #t) ("steps" #t) ("max-steps" #t) ("grad-accum" #t)
     ("lr" #t) ("min-lr" #t) ("warmup" #t) ("weight-decay" #t)
@@ -547,6 +577,98 @@ KEEP is a vector of booleans, MODE the effective step ('none, 'all or
           (set! total-n (+ total-n n))
           (loop (cdr ss))))))
 
+;; boom_classify_train_config as a native-layout bytevector (x86-64; see
+;; capi.h): struct_size, 5 string pointers, lora_rank/alpha, epochs, batch,
+;; grad_accum, lr, weight_decay, grad_clip, seed, max_tokens, use_cuda, pad.
+(define (make-classify-config-bv model-ptr labels-ptr train-ptr calib-ptr
+                                 out-ptr rank alpha epochs batch grad-accum
+                                 lr weight-decay grad-clip seed max-tokens cuda)
+  (let ((bv (make-bytevector 136 0)))
+    (bytevector-u64-native-set! bv 0 136)
+    (bytevector-u64-native-set! bv 8 (pointer-address model-ptr))
+    (bytevector-u64-native-set! bv 16
+                                (if labels-ptr (pointer-address labels-ptr) 0))
+    (bytevector-u64-native-set! bv 24 (pointer-address train-ptr))
+    (bytevector-u64-native-set! bv 32
+                                (if calib-ptr (pointer-address calib-ptr) 0))
+    (bytevector-u64-native-set! bv 40 (pointer-address out-ptr))
+    (bytevector-s64-native-set! bv 48 rank)
+    (bytevector-ieee-double-native-set! bv 56 alpha)
+    (bytevector-s64-native-set! bv 64 epochs)
+    (bytevector-s64-native-set! bv 72 batch)
+    (bytevector-s64-native-set! bv 80 grad-accum)
+    (bytevector-ieee-double-native-set! bv 88 lr)
+    (bytevector-ieee-double-native-set! bv 96 weight-decay)
+    (bytevector-ieee-double-native-set! bv 104 grad-clip)
+    (bytevector-s64-native-set! bv 112 seed)
+    (bytevector-s64-native-set! bv 120 max-tokens)
+    (bytevector-s32-native-set! bv 128 (if cuda 1 0))
+    (bytevector-s32-native-set! bv 132 0)
+    bv))
+
+(define (run-classify opts)
+  (let* ((model (require-option opts "model" "XLM-R model directory"))
+         (train-data (require-option opts "train-data" "training JSONL"))
+         (out (require-option opts "out" "output model directory"))
+         (labels (opt-string opts "labels" #f))
+         (calib (opt-string opts "calib-data" #f))
+         (device (opt-string opts "device" "cpu"))
+         (rank (opt-integer opts "lora-rank" 8))
+         (alpha (opt-number opts "lora-alpha" 16.0))
+         (epochs (opt-integer opts "epochs" 3))
+         (batch (opt-integer opts "batch" 4))
+         (grad-accum (opt-integer opts "grad-accum" 4))
+         (lr (opt-number opts "lr" 2e-4))
+         (weight-decay (opt-number opts "weight-decay" 0.01))
+         (grad-clip (opt-number opts "grad-clip" 1.0))
+         (seed (opt-integer opts "seed" 42))
+         (max-tokens (opt-integer opts "max-tokens" 0)))
+    (unless (member device '("cuda" "cpu"))
+      (die "--device must be cuda or cpu (got ~a)" device))
+    (unless (> rank 0) (die "--lora-rank must be positive"))
+    (unless (and (> alpha 0) (> lr 0) (> weight-decay 0) (> grad-clip 0))
+      (die "--lora-alpha, --lr, --weight-decay and --grad-clip must be positive"))
+    (unless (and (>= epochs 1) (>= batch 1) (>= grad-accum 1))
+      (die "--epochs, --batch and --grad-accum must be at least 1"))
+    (unless (file-exists? model)
+      (die "model directory does not exist: ~a" model))
+    (unless (file-exists? train-data)
+      (die "training data does not exist: ~a" train-data))
+    (when (and calib (not (file-exists? calib)))
+      (die "calibration data does not exist: ~a" calib))
+    (let* ((model-ptr (string->pointer model))
+           (labels-ptr (and labels (string->pointer labels)))
+           (train-ptr (string->pointer train-data))
+           (calib-ptr (and calib (string->pointer calib)))
+           (out-ptr (string->pointer out))
+           (cfg (make-classify-config-bv model-ptr labels-ptr train-ptr
+                                         calib-ptr out-ptr rank
+                                         (exact->inexact alpha) epochs batch
+                                         grad-accum (exact->inexact lr)
+                                         (exact->inexact weight-decay)
+                                         (exact->inexact grad-clip) seed
+                                         max-tokens (string=? device "cuda")))
+           (stats (make-bytevector 64 0))
+           (err-slot (make-slot)))
+      (bytevector-u64-native-set! stats 0 64)
+      (let ((st ((proc 'boom_classify_train_run)
+                 (bytevector->pointer cfg)
+                 (bytevector->pointer stats)
+                 (slot-ptr err-slot))))
+        (sb-check! st err-slot "boom train --task classify")
+        (let ((steps (bytevector-s64-native-ref stats 8))
+              (micro (bytevector-s64-native-ref stats 16))
+              (first (bytevector-ieee-double-native-ref stats 24))
+              (final (bytevector-ieee-double-native-ref stats 32))
+              (secs (bytevector-ieee-double-native-ref stats 40))
+              (peak (bytevector-u64-native-ref stats 48))
+              (cuda (bytevector-s32-native-ref stats 56)))
+          (format #t
+                  "classify train: ~a steps (~a micro), loss ~,6f -> ~,6f, wall ~,2f s, peak ~,1f MiB device (~a), wrote ~a~%"
+                  steps micro first final secs
+                  (/ (exact->inexact peak) (* 1024.0 1024.0))
+                  (if (= cuda 1) "CUDA" "CPU") out))))))
+
 (define (run argv)
   "Run the train subcommand with ARGV.
 
@@ -560,6 +682,14 @@ PyTorch: none"
       (when (opt-value opts "help") (help) (exit 0))
       (unless (null? pos)
         (die "unexpected argument: ~a" (car pos)))
+      (let ((task (opt-string opts "task" "lm")))
+        (cond
+         ((string=? task "classify") (run-classify opts))
+         ((string=? task "lm") #t)
+         (else (die "--task must be lm or classify (got ~a)" task))))
+      (when (string=? (opt-string opts "task" "lm") "classify")
+        ;; run-classify already handled everything.
+        (exit 0))
       (let* ((model-path (require-option opts "model" "safetensors or directory"))
              (shards-dir (require-option opts "shards" "shard directory"))
              (def-path (opt-string opts "def" #f))

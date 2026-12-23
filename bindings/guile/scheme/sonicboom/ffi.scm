@@ -573,7 +573,19 @@ PyTorch: none"
                (boom_foley_model_sample_rate . ,(foreign-proc "boom_foley_model_sample_rate" int
                                                               (list '*)))
                (boom_foley_generate_wav . ,(foreign-proc "boom_foley_generate_wav" int
-                                                         (list '* '* '* '* '* '*))))))
+                                                         (list '* '* '* '* '* '*)))
+               ;; Multi-head XLM-R classification training — capi.h
+               (boom_classify_train_run . ,(foreign-proc "boom_classify_train_run" int
+                                                         (list '* '* '*)))
+               ;; Multi-head XLM-R classification inference — capi.h
+               (boom_classify_free_vram . ,(foreign-proc "boom_classify_free_vram" int
+                                                         (list '* '*)))
+               (boom_classify_model_load . ,(foreign-proc "boom_classify_model_load" int
+                                                          (list '* '* int '* '*)))
+               (boom_classify_model_free . ,(foreign-proc "boom_classify_model_free" void
+                                                          (list '*)))
+               (boom_classify_run . ,(foreign-proc "boom_classify_run" int
+                                                   (list '* '* '* '* '* '* '*))))))
         (%procs table)
         table)))
 

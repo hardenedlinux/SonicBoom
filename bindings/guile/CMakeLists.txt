@@ -607,7 +607,7 @@ if(GUILE_EXECUTABLE)
       guile-compile guile-trace-grad guile-trace-lower guile-train-tiny
       test_adamw_lr_input
       guile-nn-trace guile-serve-http guile-serve-units guile-cpp-e2e
-      guile-cli-image guile-cli-video guile-cli-tts)
+      guile-cli-image guile-cli-video guile-cli-tts guile-cli-classify)
     if(TEST ${_quick_test})
       set_tests_properties(${_quick_test} PROPERTIES LABELS quick)
     endif()
@@ -753,6 +753,56 @@ if(GUILE_EXECUTABLE)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test-cli-tts.scm)
   set_tests_properties(guile-cli-tts PROPERTIES LABELS quick)
 
+  # guile-cli-classify checks `boom classify' help and argument validation;
+  # no model is loaded, no device is needed.
+  add_test(
+    NAME guile-cli-classify
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test-cli-classify.scm)
+  set_tests_properties(guile-cli-classify PROPERTIES LABELS quick)
+
+  # boom-cli-classify-help runs the build-tree `boom help classify' the way a
+  # user does; the same wrapper resolution as boom-cli-smoke.
+  add_test(
+    NAME boom-cli-classify-help
+    COMMAND ${BOOM_BUILD_BIN} help classify)
+  set_tests_properties(boom-cli-classify-help PROPERTIES
+    LABELS quick
+    PASS_REGULAR_EXPRESSION "Usage: boom classify"
+    ENVIRONMENT_MODIFICATION
+      "LD_LIBRARY_PATH=unset:")
+
+  add_test(
+    NAME boom-cli-help-lists-classify
+    COMMAND ${BOOM_BUILD_BIN} --help)
+  set_tests_properties(boom-cli-help-lists-classify PROPERTIES
+    LABELS quick
+    PASS_REGULAR_EXPRESSION "classify +classify JSONL"
+    ENVIRONMENT_MODIFICATION
+      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+
+  # guile-cli-classify-e2e builds a synthetic 1024-hidden classifier and runs
+  # the real `boom classify' subprocess on CPU (and CUDA when available):
+  # S-expr format/top-k/order/2-decimals, embed N*1024*4, repeat-run byte
+  # identity, and --min-free-vram 999999 exiting 75 without writing output.
+  add_test(
+    NAME guile-cli-classify-e2e
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            SONICBOOM_SRC_DIR=${CMAKE_SOURCE_DIR}
+            BOOM_BIN=${BOOM_BUILD_BIN}
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test-cli-classify-e2e.scm)
+  set_tests_properties(guile-cli-classify-e2e PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    RESOURCE_LOCK gpu_vram LABELS model)
+
   # boom-cli-tts-help runs the build-tree `boom help tts' the way a user
   # does; the same wrapper resolution as boom-cli-smoke.
   add_test(
@@ -831,7 +881,7 @@ if(GUILE_EXECUTABLE)
   boom_mark_gpu(guile-param guile-train-tiny test_adamw_lr_input
     guile-grad-accum guile-tf32-precision guile-activation-checkpoint
     guile-inference guile-image guile-serve-images guile-cli-image-smoke guile-cli-video-smoke
-    guile-serve-switch-vmlck guile-serve-bos)
+    guile-cli-classify-e2e guile-serve-switch-vmlck guile-serve-bos)
 
 else()
   message(STATUS "Guile interpreter not found; skipping Guile binding tests")

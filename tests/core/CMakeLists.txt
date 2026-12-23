@@ -515,6 +515,37 @@ boom_add_cpp_test(test_foley)
 set_tests_properties(test_foley PROPERTIES
   SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 
+# Native XLM-R bidirectional encoder + Unigram tokenizer (BAAI/bge-m3):
+# tokenizer ids vs offline references, synthetic CPU/CUDA agreement, real
+# bge-m3 embeddings vs reference, repeat-run determinism.
+add_executable(test_xlmr_encoder test_xlmr_encoder.cpp)
+target_link_libraries(test_xlmr_encoder PRIVATE sonicboom)
+target_compile_definitions(test_xlmr_encoder PRIVATE
+  SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+boom_add_cpp_test(test_xlmr_encoder)
+set_tests_properties(test_xlmr_encoder PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
+# Multi-head XLM-R classification LoRA training: masked loss, calibration,
+# offline merge, determinism, CUDA small model and bge-m3 512-token smoke.
+add_executable(test_classify_train test_classify_train.cpp)
+target_link_libraries(test_classify_train PRIVATE sonicboom)
+target_compile_definitions(test_classify_train PRIVATE
+  SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+boom_add_cpp_test(test_classify_train)
+set_tests_properties(test_classify_train PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
+# Generic multi-head XLM-R classification inference: CPU/CUDA tiny model
+# format/top-k/embed/determinism and bge-m3 batch-32 smoke.
+add_executable(test_classify test_classify.cpp)
+target_link_libraries(test_classify PRIVATE sonicboom)
+target_compile_definitions(test_classify PRIVATE
+  SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+boom_add_cpp_test(test_classify)
+set_tests_properties(test_classify PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
 add_executable(test_wan_vae test_wan_vae.cpp)
 target_link_libraries(test_wan_vae PRIVATE sonicboom)
 boom_add_cpp_test(test_wan_vae)
