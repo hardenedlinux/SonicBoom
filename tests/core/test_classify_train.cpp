@@ -31,6 +31,8 @@
 #include <sonicboom/model/classify_train.h>
 #include <sonicboom/model/xlmr.h>
 
+#include "../../core/src/model/classify_train_cuda.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -428,6 +430,14 @@ void test_cuda_small(const fs::path& root, const fs::path& model,
     std::cout << "cuda small: skipped (no CUDA in build/device)\n";
     return;
   }
+  {
+    std::string perr;
+    const bool ok =
+        sonicboom::classify::detail::cuda_attention_parity_check(&perr);
+    if (!ok) std::cerr << "attention parity error: " << perr << "\n";
+    CHECK(ok);
+    std::cout << "cuda attention parity: PASS\n";
+  }
   const fs::path dir = root / "cuda";
   fs::remove_all(dir);
   fs::create_directories(dir);
@@ -486,6 +496,32 @@ void test_cuda_small(const fs::path& root, const fs::path& model,
             << " -> " << r->final_loss
             << " peak_mb=" << (r->peak_device_bytes / (1024 * 1024))
             << " repeat_max_diff=" << max_d << "\n";
+  // Masked head: no sentiment labels => zero grad, zero AdamW updates.
+  const fs::path mdir = dir / "masked";
+  fs::create_directories(mdir);
+  const fs::path mtrain = mdir / "train.jsonl";
+  std::string mbody;
+  mbody += jsonl_line("m1", "alpha input", "alpha", "");
+  mbody += jsonl_line("m2", "beta input", "beta", "");
+  mbody += jsonl_line("m3", "gamma input", "gamma", "");
+  mbody += jsonl_line("m4", "alpha beta", "alpha", "");
+  write_file(mtrain, mbody);
+  TrainConfig mc = base_config(model, labels, mtrain, mtrain, mdir / "out");
+  mc.epochs = 1;
+  mc.batch_size = 2;
+  mc.use_cuda = true;
+  auto mr = sonicboom::classify::run_classify_train(mc);
+  if (!mr) std::cerr << "cuda masked run error: " << mr.error() << "\n";
+  CHECK(mr.has_value());
+  CHECK(mr->cuda);
+  CHECK(mr->first_batch_head_grad_max.size() == 2);
+  CHECK(mr->first_batch_head_grad_max[0] > 0.0);
+  CHECK(mr->first_batch_head_grad_max[1] == 0.0);
+  CHECK(mr->head_update_steps[0] > 0);
+  CHECK(mr->head_update_steps[1] == 0);
+  std::cout << "cuda masked head: grad_max="
+            << mr->first_batch_head_grad_max[1]
+            << " update_steps=" << mr->head_update_steps[1] << "\n";
 }
 
 void test_bge_smoke(const fs::path& root, const fs::path& model_dir) {

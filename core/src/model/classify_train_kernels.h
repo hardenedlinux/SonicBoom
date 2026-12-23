@@ -32,16 +32,14 @@ int ct_add_bias(float* y, const float* bias, int64_t M, int64_t N);
 int ct_gelu_bwd(float* dx, const float* dy, const float* pre, int64_t n);
 int ct_layernorm_bwd(const float* dy, const float* x, const float* g,
                      int rows, int dim, float eps, float* dx);
-int ct_attn_bwd_dp(float* dp, const float* d_attn, const float* v,
-                   const float* probs, int B, int S, int H, int heads, int Dh);
-int ct_attn_bwd_rowsum(float* row_sum, const float* dp, const float* probs,
-                       int B, int heads, int S);
-int ct_attn_bwd_dq(float* dq, const float* dp, const float* row_sum,
-                   const float* probs, const float* k, int B, int S, int H,
-                   int heads, int Dh);
-int ct_attn_bwd_dkv(float* dk, float* dv, const float* dp,
-                    const float* row_sum, const float* probs, const float* q,
-                    const float* d_attn, int B, int S, int H, int heads,
-                    int Dh);
+int ct_transpose_bsh_to_bhsd_lp(void* dst, const float* src, int B, int S,
+                                int heads, int Dh, int dtype);
+int ct_transpose_bhsd_to_bsh_f32(float* dst, const float* src, int B, int S,
+                                 int heads, int Dh);
+int ct_mask_softmax_f32_to_lp(void* probs, const float* scores,
+                              const uint8_t* mask, int B, int heads, int S,
+                              int dtype);
+int ct_softmax_bwd_to_lp(void* ds, const void* probs, const float* dp, int B,
+                         int heads, int S, float scale, int dtype);
 
 }  // namespace sonicboom::classify::detail

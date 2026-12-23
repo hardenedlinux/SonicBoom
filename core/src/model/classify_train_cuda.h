@@ -54,4 +54,8 @@ std::expected<CudaTrainResult, std::string> train_cuda_and_eval(
     double grad_clip, uint64_t seed,
     const std::function<void(const std::string&)>& log);
 
+// Self-check of the batched training attention forward/backward kernels
+// against a CPU reference (CUDA builds only).
+bool cuda_attention_parity_check(std::string* err);
+
 }  // namespace sonicboom::classify::detail

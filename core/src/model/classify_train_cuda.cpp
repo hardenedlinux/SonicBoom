@@ -64,7 +64,10 @@ struct WsLayout {
   size_t off_xa = 0, off_xb = 0;
   size_t off_q = 0, off_k = 0, off_v = 0, off_attn = 0, off_proj = 0;
   size_t off_tq = 0, off_tk = 0, off_tv = 0, off_to = 0;
-  size_t off_probs = 0, off_dp = 0, off_rowsum = 0;
+  size_t off_probs = 0, off_dp = 0;
+  size_t off_q_lp = 0, off_k_lp = 0, off_v_lp = 0, off_do_lp = 0;
+  size_t off_probs_lp = 0, off_ds_lp = 0;
+  size_t off_bhsd_f32 = 0;
   size_t off_lp_scratch = 0;
   size_t off_x1 = 0, off_ln1 = 0, off_x2 = 0;
   size_t off_ffn_pre = 0, off_ffn_act = 0;
@@ -175,6 +178,31 @@ Acts make_acts(void* ws, const WsLayout& l) {
               reinterpret_cast<void*>(b + l.off_lp_scratch)};
 }
 
+struct AttnWs {
+  void* q_lp;
+  void* k_lp;
+  void* v_lp;
+  void* do_lp;
+  void* probs_lp;
+  void* ds_lp;
+  float* scores;
+  float* dp;
+  float* bhsd;
+};
+
+AttnWs make_attn_ws(void* ws, const WsLayout& l) {
+  char* b = static_cast<char*>(ws);
+  return AttnWs{static_cast<void*>(b + l.off_q_lp),
+                static_cast<void*>(b + l.off_k_lp),
+                static_cast<void*>(b + l.off_v_lp),
+                static_cast<void*>(b + l.off_do_lp),
+                static_cast<void*>(b + l.off_probs_lp),
+                static_cast<void*>(b + l.off_ds_lp),
+                reinterpret_cast<float*>(b + l.off_probs),
+                reinterpret_cast<float*>(b + l.off_dp),
+                reinterpret_cast<float*>(b + l.off_bhsd_f32)};
+}
+
 WsLayout make_ws_layout(const xlmr::Config& c, const ParamLayout& layout,
                         int64_t B, int64_t S, size_t lp_elem) {
   WsLayout l;
@@ -199,6 +227,8 @@ WsLayout make_ws_layout(const xlmr::Config& c, const ParamLayout& layout,
   const size_t mi = M * I * sizeof(float);
   const size_t mr = M * r * sizeof(float);
   const size_t sc = scores * sizeof(float);
+  const size_t mh_lp = M * H * lp_elem;
+  const size_t sc_lp = scores * lp_elem;
   l.off_ids = take(M * sizeof(int32_t));
   l.off_mask = take(M * sizeof(uint8_t));
   l.off_pos = take(M * sizeof(int32_t));
@@ -216,8 +246,13 @@ WsLayout make_ws_layout(const xlmr::Config& c, const ParamLayout& layout,
   l.off_to = take(mr);
   l.off_probs = take(sc);
   l.off_dp = take(sc);
-  l.off_rowsum = take(static_cast<size_t>(B) * heads *
-                      static_cast<size_t>(S) * sizeof(float));
+  l.off_q_lp = take(mh_lp);
+  l.off_k_lp = take(mh_lp);
+  l.off_v_lp = take(mh_lp);
+  l.off_do_lp = take(mh_lp);
+  l.off_probs_lp = take(sc_lp);
+  l.off_ds_lp = take(sc_lp);
+  l.off_bhsd_f32 = take(mh);
   l.off_lp_scratch =
       take(lp_elem == 2 ? M * std::max(H, I) * lp_elem : 0);
   l.off_x1 = take(mh);
@@ -610,15 +645,103 @@ int lora_bwd(CudaTrainState& st, const float* dy, const float* x,
   return cublas_rc(s);
 }
 
+int batched_gemm_lp(CudaTrainState& st, cublasOperation_t ta,
+                    cublasOperation_t tb, int m, int n, int k, float alpha,
+                    const void* a, int lda, long long stride_a, const void* b,
+                    int ldb, long long stride_b, float beta, float* c, int ldc,
+                    long long stride_c, int batch) {
+  const cublasGemmAlgo_t algo = st.lowp_dtype == 0
+                                    ? CUBLAS_GEMM_DEFAULT
+                                    : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+  const cublasStatus_t s = cublasGemmStridedBatchedEx(
+      st.handle, ta, tb, m, n, k, &alpha, a, st.lowp_ab_type, lda, stride_a, b,
+      st.lowp_ab_type, ldb, stride_b, &beta, c, CUDA_R_32F, ldc, stride_c,
+      batch, CUBLAS_COMPUTE_32F, algo);
+  return cublas_rc(s);
+}
+
+int attention_forward_lp(CudaTrainState& st, const xlmr::Config& c,
+                         const Acts& a, const uint8_t* mask_dev, int64_t B,
+                         int64_t S, const AttnWs& aw) {
+  const int heads = static_cast<int>(c.num_attention_heads);
+  const int Dh = static_cast<int>(c.head_dim());
+  const int bi = static_cast<int>(B);
+  const int si = static_cast<int>(S);
+  const int bh = bi * heads;
+  const long long s_dh = static_cast<long long>(si) * Dh;
+  const long long s_ss = static_cast<long long>(si) * si;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(Dh));
+  int rc = ct_transpose_bsh_to_bhsd_lp(aw.q_lp, a.q, bi, si, heads, Dh,
+                                       st.lowp_dtype);
+  if (rc != 0) return rc;
+  rc = ct_transpose_bsh_to_bhsd_lp(aw.k_lp, a.k, bi, si, heads, Dh,
+                                   st.lowp_dtype);
+  if (rc != 0) return rc;
+  rc = ct_transpose_bsh_to_bhsd_lp(aw.v_lp, a.v, bi, si, heads, Dh,
+                                   st.lowp_dtype);
+  if (rc != 0) return rc;
+  rc = batched_gemm_lp(st, CUBLAS_OP_T, CUBLAS_OP_N, si, si, Dh, scale, aw.k_lp,
+                       Dh, s_dh, aw.q_lp, Dh, s_dh, 0.0f, aw.scores, si, s_ss,
+                       bh);
+  if (rc != 0) return rc;
+  rc = ct_mask_softmax_f32_to_lp(aw.probs_lp, aw.scores, mask_dev, bi, heads,
+                                 si, st.lowp_dtype);
+  if (rc != 0) return rc;
+  rc = batched_gemm_lp(st, CUBLAS_OP_N, CUBLAS_OP_N, Dh, si, si, 1.0f,
+                       aw.v_lp, Dh, s_dh, aw.probs_lp, si, s_ss, 0.0f, aw.bhsd,
+                       Dh, s_dh, bh);
+  if (rc != 0) return rc;
+  return ct_transpose_bhsd_to_bsh_f32(a.attn, aw.bhsd, bi, si, heads, Dh);
+}
+
+int attention_backward_lp(CudaTrainState& st, const xlmr::Config& c,
+                          const Acts& a, const AttnWs& aw, const float* dattn,
+                          float* dq, float* dk, float* dv, int64_t B,
+                          int64_t S) {
+  const int heads = static_cast<int>(c.num_attention_heads);
+  const int Dh = static_cast<int>(c.head_dim());
+  const int bi = static_cast<int>(B);
+  const int si = static_cast<int>(S);
+  const int bh = bi * heads;
+  const long long s_dh = static_cast<long long>(si) * Dh;
+  const long long s_ss = static_cast<long long>(si) * si;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(Dh));
+  int rc = ct_transpose_bsh_to_bhsd_lp(aw.do_lp, dattn, bi, si, heads, Dh,
+                                       st.lowp_dtype);
+  if (rc != 0) return rc;
+  rc = batched_gemm_lp(st, CUBLAS_OP_N, CUBLAS_OP_T, Dh, si, si, 1.0f,
+                       aw.do_lp, Dh, s_dh, aw.probs_lp, si, s_ss, 0.0f, aw.bhsd,
+                       Dh, s_dh, bh);
+  if (rc != 0) return rc;
+  rc = ct_transpose_bhsd_to_bsh_f32(dv, aw.bhsd, bi, si, heads, Dh);
+  if (rc != 0) return rc;
+  rc = batched_gemm_lp(st, CUBLAS_OP_T, CUBLAS_OP_N, si, si, Dh, 1.0f, aw.v_lp,
+                       Dh, s_dh, aw.do_lp, Dh, s_dh, 0.0f, aw.dp, si, s_ss, bh);
+  if (rc != 0) return rc;
+  rc = ct_softmax_bwd_to_lp(aw.ds_lp, aw.probs_lp, aw.dp, bi, heads, si, scale,
+                            st.lowp_dtype);
+  if (rc != 0) return rc;
+  rc = batched_gemm_lp(st, CUBLAS_OP_N, CUBLAS_OP_N, Dh, si, si, 1.0f, aw.k_lp,
+                       Dh, s_dh, aw.ds_lp, si, s_ss, 0.0f, aw.bhsd, Dh, s_dh,
+                       bh);
+  if (rc != 0) return rc;
+  rc = ct_transpose_bhsd_to_bsh_f32(dq, aw.bhsd, bi, si, heads, Dh);
+  if (rc != 0) return rc;
+  rc = batched_gemm_lp(st, CUBLAS_OP_N, CUBLAS_OP_T, Dh, si, si, 1.0f, aw.q_lp,
+                       Dh, s_dh, aw.ds_lp, si, s_ss, 0.0f, aw.bhsd, Dh, s_dh,
+                       bh);
+  if (rc != 0) return rc;
+  return ct_transpose_bhsd_to_bsh_f32(dk, aw.bhsd, bi, si, heads, Dh);
+}
+
 int layer_forward_gpu(CudaTrainState& st, const ParamLayout& layout,
                       int64_t layer, const float* x_in, const uint8_t* mask_dev,
-                      int64_t B, int64_t S, const Acts& a, float* out) {
+                      int64_t B, int64_t S, const Acts& a, const AttnWs& aw,
+                      float* out) {
   const xlmr::Config& c = st.cfg;
   const int64_t H = c.hidden_size;
   const int64_t I = c.intermediate_size;
   const int64_t M = B * S;
-  const int64_t heads = c.num_attention_heads;
-  const int64_t Dh = c.head_dim();
   const int64_t r = layout.rank;
   const double scale = layout.scale;
   const DevLayer& lo = st.off.layers[static_cast<size_t>(layer)];
@@ -639,9 +762,7 @@ int layer_forward_gpu(CudaTrainState& st, const ParamLayout& layout,
                 a.lp_scratch, lp + sv.a_offset, lp + sv.b_offset, M, H, H, r,
                 scale, a.tv, a.v);
   if (rc != 0) return rc;
-  rc = xlmr::detail::k_attention(
-      a.q, a.k, a.v, mask_dev, static_cast<int>(B), static_cast<int>(S),
-      static_cast<int>(heads), static_cast<int>(Dh), a.probs, a.attn);
+  rc = attention_forward_lp(st, c, a, mask_dev, B, S, aw);
   if (rc != 0) return rc;
   rc = lora_fwd(st, a.attn, st.base_raw(lo.ow), st.base_f(lo.ob),
                 a.lp_scratch, lp + so.a_offset, lp + so.b_offset, M, H, H, r,
@@ -678,16 +799,14 @@ int layer_forward_gpu(CudaTrainState& st, const ParamLayout& layout,
 
 int layer_backward_gpu(CudaTrainState& st, const ParamLayout& layout,
                        int64_t layer, const float* x_in, const Acts& a,
-                       const float* dout, float* dp, float* row_sum,
-                       float* dx2, float* dffn_act, float* dffn_pre,
-                       float* dln1, float* dx1, float* dattn, float* dq,
-                       float* dk, float* dv, float* dt, int64_t B, int64_t S) {
+                       const AttnWs& aw, const float* dout, float* dx2,
+                       float* dffn_act, float* dffn_pre, float* dln1,
+                       float* dx1, float* dattn, float* dq, float* dk,
+                       float* dv, float* dt, int64_t B, int64_t S) {
   const xlmr::Config& c = st.cfg;
   const int64_t H = c.hidden_size;
   const int64_t I = c.intermediate_size;
   const int64_t M = B * S;
-  const int64_t heads = c.num_attention_heads;
-  const int64_t Dh = c.head_dim();
   const int64_t r = layout.rank;
   const double scale = layout.scale;
   const DevLayer& lo = st.off.layers[static_cast<size_t>(layer)];
@@ -718,21 +837,7 @@ int layer_backward_gpu(CudaTrainState& st, const ParamLayout& layout,
                 so.b_offset, M, H, H, r, scale, false, dattn, dt);
   if (rc != 0) return rc;
 
-  rc = ct_attn_bwd_dp(dp, dattn, a.v, a.probs, static_cast<int>(B),
-                      static_cast<int>(S), static_cast<int>(H),
-                      static_cast<int>(heads), static_cast<int>(Dh));
-  if (rc != 0) return rc;
-  rc = ct_attn_bwd_rowsum(row_sum, dp, a.probs, static_cast<int>(B),
-                          static_cast<int>(heads), static_cast<int>(S));
-  if (rc != 0) return rc;
-  rc = ct_attn_bwd_dq(dq, dp, row_sum, a.probs, a.k, static_cast<int>(B),
-                      static_cast<int>(S), static_cast<int>(H),
-                      static_cast<int>(heads), static_cast<int>(Dh));
-  if (rc != 0) return rc;
-  rc = ct_attn_bwd_dkv(dk, dv, dp, row_sum, a.probs, a.q, dattn,
-                       static_cast<int>(B), static_cast<int>(S),
-                       static_cast<int>(H), static_cast<int>(heads),
-                       static_cast<int>(Dh));
+  rc = attention_backward_lp(st, c, a, aw, dattn, dq, dk, dv, B, S);
   if (rc != 0) return rc;
 
   const LoRASlot& sq = layout.lora(layer, 0);
@@ -782,6 +887,7 @@ int forward_gpu(CudaTrainState& st, const ParamLayout& layout, void* ws,
       static_cast<float>(c.layer_norm_eps), xb);
   if (rc != 0) return rc;
   const Acts a = make_acts(ws, wl);
+  const AttnWs aw = make_attn_ws(ws, wl);
   float* cur = xb;
   float* nxt = xa;
   for (int64_t l = 0; l < c.num_hidden_layers; ++l) {
@@ -792,7 +898,7 @@ int forward_gpu(CudaTrainState& st, const ParamLayout& layout, void* ws,
       rc = ct_copy(ck, cur, M * H);
       if (rc != 0) return rc;
     }
-    rc = layer_forward_gpu(st, layout, l, cur, mask, B, S, a, nxt);
+    rc = layer_forward_gpu(st, layout, l, cur, mask, B, S, a, aw, nxt);
     if (rc != 0) return rc;
     std::swap(cur, nxt);
   }
@@ -989,9 +1095,8 @@ std::expected<CudaTrainResult, std::string> train_cuda_and_eval(
             cudaGetErrorString(ce));
       }
       const Acts a = make_acts(st.ws, wl);
+      const AttnWs aw = make_attn_ws(st.ws, wl);
       float* ckpt_base = reinterpret_cast<float*>(wb + wl.off_ckpts);
-      float* dp = reinterpret_cast<float*>(wb + wl.off_dp);
-      float* row_sum = reinterpret_cast<float*>(wb + wl.off_rowsum);
       float* dx2 = reinterpret_cast<float*>(wb + wl.off_dx2);
       float* dffn_act = reinterpret_cast<float*>(wb + wl.off_dffn_act);
       float* dffn_pre = reinterpret_cast<float*>(wb + wl.off_dffn_pre);
@@ -1007,14 +1112,15 @@ std::expected<CudaTrainResult, std::string> train_cuda_and_eval(
         const float* x_in =
             ckpt_base + static_cast<size_t>(l) * m *
                             static_cast<size_t>(layout.hidden);
-        rc = layer_forward_gpu(st, layout, l, x_in, mask, b.B, b.S, a, dx2);
+        rc = layer_forward_gpu(st, layout, l, x_in, mask, b.B, b.S, a, aw,
+                               dx2);
         if (rc != 0) {
           return std::unexpected("classify train cuda: recompute failed (" +
                                  std::to_string(rc) + ")");
         }
-        rc = layer_backward_gpu(st, layout, l, x_in, a, dcur, dp, row_sum,
-                                dx2, dffn_act, dffn_pre, dln1, dx1, dattn,
-                                dq, dk, dv, dt, b.B, b.S);
+        rc = layer_backward_gpu(st, layout, l, x_in, a, aw, dcur, dx2,
+                                dffn_act, dffn_pre, dln1, dx1, dattn, dq, dk,
+                                dv, dt, b.B, b.S);
         if (rc != 0) {
           return std::unexpected("classify train cuda: backward failed (" +
                                  std::to_string(rc) + ")");
@@ -1104,6 +1210,274 @@ std::expected<CudaTrainResult, std::string> train_cuda_and_eval(
   return result;
 }
 
+bool cuda_attention_parity_check(std::string* err) {
+  constexpr int B = 2;
+  constexpr int S = 37;
+  constexpr int heads = 3;
+  constexpr int Dh = 8;
+  constexpr int H = heads * Dh;
+  const size_t n_bh = static_cast<size_t>(B) * S * H;
+  const size_t n_scores = static_cast<size_t>(B) * heads * S * S;
+  CudaTrainState st;
+  xlmr::Config c;
+  c.hidden_size = H;
+  c.num_attention_heads = heads;
+  c.num_hidden_layers = 1;
+  c.intermediate_size = 0;
+  const cublasStatus_t cs = cublasCreate(&st.handle);
+  if (cs != CUBLAS_STATUS_SUCCESS) {
+    if (err) *err = "parity: cublasCreate failed";
+    return false;
+  }
+  std::string lerr;
+  if (detect_lowp_dtype(st, &lerr) != 0) {
+    if (err) *err = lerr;
+    return false;
+  }
+  struct FreeList {
+    std::vector<void*> p;
+    ~FreeList() {
+      for (void* q : p) {
+        if (q) cudaFree(q);
+      }
+    }
+  } fl;
+  auto alloc = [&](size_t bytes, const char* what) -> void* {
+    void* p = nullptr;
+    const cudaError_t ce = cudaMalloc(&p, bytes ? bytes : 1);
+    if (ce != cudaSuccess) {
+      if (err) {
+        *err = std::string("parity: cudaMalloc ") + what + ": " +
+               cudaGetErrorString(ce);
+      }
+      return nullptr;
+    }
+    fl.p.push_back(p);
+    return p;
+  };
+  auto alloc_f = [&](size_t n, const char* what) -> float* {
+    return static_cast<float*>(alloc(n * sizeof(float), what));
+  };
+  auto alloc_lp = [&](size_t n, const char* what) -> void* {
+    return alloc(n * st.lp_elem, what);
+  };
+  float* q_d = alloc_f(n_bh, "q");
+  float* k_d = alloc_f(n_bh, "k");
+  float* v_d = alloc_f(n_bh, "v");
+  float* dattn_d = alloc_f(n_bh, "dattn");
+  float* attn_d = alloc_f(n_bh, "attn");
+  float* dq_d = alloc_f(n_bh, "dq");
+  float* dk_d = alloc_f(n_bh, "dk");
+  float* dv_d = alloc_f(n_bh, "dv");
+  float* scores_d = alloc_f(n_scores, "scores");
+  float* dp_d = alloc_f(n_scores, "dp");
+  float* bhsd_d = alloc_f(n_bh, "bhsd");
+  uint8_t* mask_d = static_cast<uint8_t*>(alloc(B * S, "mask"));
+  void* q_lp = alloc_lp(n_bh, "q_lp");
+  void* k_lp = alloc_lp(n_bh, "k_lp");
+  void* v_lp = alloc_lp(n_bh, "v_lp");
+  void* do_lp = alloc_lp(n_bh, "do_lp");
+  void* probs_lp = alloc_lp(n_scores, "probs_lp");
+  void* ds_lp = alloc_lp(n_scores, "ds_lp");
+  if (!q_d || !k_d || !v_d || !dattn_d || !attn_d || !dq_d || !dk_d ||
+      !dv_d || !scores_d || !dp_d || !bhsd_d || !mask_d || !q_lp || !k_lp ||
+      !v_lp || !do_lp || !probs_lp || !ds_lp) {
+    return false;
+  }
+  std::vector<float> q_h(n_bh), k_h(n_bh), v_h(n_bh), dattn_h(n_bh);
+  auto fill_vec = [&](std::vector<float>& out, uint64_t seed) {
+    uint64_t s = seed;
+    auto next = [&]() {
+      s += 0x9e3779b97f4a7c15ULL;
+      uint64_t z = s;
+      z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+      return z ^ (z >> 31);
+    };
+    for (size_t i = 0; i < out.size(); ++i) {
+      const double u =
+          static_cast<double>(next() >> 11) * (1.0 / 9007199254740992.0);
+      out[i] = static_cast<float>(u * 2.0 - 1.0);
+    }
+  };
+  fill_vec(q_h, 0x1111ULL);
+  fill_vec(k_h, 0x2222ULL);
+  fill_vec(v_h, 0x3333ULL);
+  fill_vec(dattn_h, 0x4444ULL);
+  std::vector<uint8_t> mask_h(static_cast<size_t>(B) * S, 1);
+  for (int j = 23; j < S; ++j) mask_h[static_cast<size_t>(S) + j] = 0;
+  auto up = [](void* dst, const void* src, size_t bytes) {
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+  };
+  if (!up(q_d, q_h.data(), n_bh * 4) || !up(k_d, k_h.data(), n_bh * 4) ||
+      !up(v_d, v_h.data(), n_bh * 4) ||
+      !up(dattn_d, dattn_h.data(), n_bh * 4) ||
+      !up(mask_d, mask_h.data(), mask_h.size())) {
+    if (err) *err = "parity: upload failed";
+    return false;
+  }
+  Acts a{};
+  a.q = q_d;
+  a.k = k_d;
+  a.v = v_d;
+  a.attn = attn_d;
+  AttnWs aw{};
+  aw.q_lp = q_lp;
+  aw.k_lp = k_lp;
+  aw.v_lp = v_lp;
+  aw.do_lp = do_lp;
+  aw.probs_lp = probs_lp;
+  aw.ds_lp = ds_lp;
+  aw.scores = scores_d;
+  aw.dp = dp_d;
+  aw.bhsd = bhsd_d;
+  int rc = attention_forward_lp(st, c, a, mask_d, B, S, aw);
+  if (rc != 0) {
+    if (err) *err = "parity: forward rc=" + std::to_string(rc);
+    return false;
+  }
+  rc = attention_backward_lp(st, c, a, aw, dattn_d, dq_d, dk_d, dv_d, B, S);
+  if (rc != 0) {
+    if (err) *err = "parity: backward rc=" + std::to_string(rc);
+    return false;
+  }
+  std::vector<float> out_h(n_bh), dq_h(n_bh), dk_h(n_bh), dv_h(n_bh);
+  auto down = [](void* dst, const void* src, size_t bytes) {
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+  };
+  if (!down(out_h.data(), attn_d, n_bh * 4) ||
+      !down(dq_h.data(), dq_d, n_bh * 4) ||
+      !down(dk_h.data(), dk_d, n_bh * 4) ||
+      !down(dv_h.data(), dv_d, n_bh * 4)) {
+    if (err) *err = "parity: download failed";
+    return false;
+  }
+  std::vector<double> ref_out(n_bh, 0.0), ref_dq(n_bh, 0.0),
+      ref_dk(n_bh, 0.0), ref_dv(n_bh, 0.0);
+  const double scale = 1.0 / std::sqrt(static_cast<double>(Dh));
+  auto idx = [](int b, int s, int h, int d) -> size_t {
+    return (static_cast<size_t>(b) * S + s) * H +
+           static_cast<size_t>(h) * Dh + d;
+  };
+  for (int b = 0; b < B; ++b) {
+    for (int h = 0; h < heads; ++h) {
+      std::vector<double> P(static_cast<size_t>(S) * S, 0.0);
+      std::vector<double> dP(static_cast<size_t>(S) * S, 0.0);
+      std::vector<double> dS(static_cast<size_t>(S) * S, 0.0);
+      for (int i = 0; i < S; ++i) {
+        double mx = -INFINITY;
+        for (int j = 0; j < S; ++j) {
+          if (!mask_h[static_cast<size_t>(b) * S + j]) continue;
+          double dot = 0.0;
+          for (int d = 0; d < Dh; ++d) {
+            dot += static_cast<double>(q_h[idx(b, i, h, d)]) *
+                   static_cast<double>(k_h[idx(b, j, h, d)]);
+          }
+          const double sc = dot * scale;
+          P[static_cast<size_t>(i) * S + j] = sc;
+          if (sc > mx) mx = sc;
+        }
+        double sum = 0.0;
+        for (int j = 0; j < S; ++j) {
+          if (!mask_h[static_cast<size_t>(b) * S + j]) continue;
+          const double e = std::exp(P[static_cast<size_t>(i) * S + j] - mx);
+          P[static_cast<size_t>(i) * S + j] = e;
+          sum += e;
+        }
+        for (int j = 0; j < S; ++j) {
+          if (!mask_h[static_cast<size_t>(b) * S + j]) {
+            P[static_cast<size_t>(i) * S + j] = 0.0;
+          } else {
+            P[static_cast<size_t>(i) * S + j] /= sum;
+          }
+        }
+      }
+      for (int i = 0; i < S; ++i) {
+        for (int d = 0; d < Dh; ++d) {
+          double acc = 0.0;
+          for (int j = 0; j < S; ++j) {
+            acc += P[static_cast<size_t>(i) * S + j] *
+                   static_cast<double>(v_h[idx(b, j, h, d)]);
+          }
+          ref_out[idx(b, i, h, d)] = acc;
+        }
+      }
+      for (int i = 0; i < S; ++i) {
+        for (int j = 0; j < S; ++j) {
+          double acc = 0.0;
+          for (int d = 0; d < Dh; ++d) {
+            acc += static_cast<double>(dattn_h[idx(b, i, h, d)]) *
+                   static_cast<double>(v_h[idx(b, j, h, d)]);
+          }
+          dP[static_cast<size_t>(i) * S + j] = acc;
+        }
+      }
+      for (int i = 0; i < S; ++i) {
+        double rows = 0.0;
+        for (int j = 0; j < S; ++j) {
+          rows += P[static_cast<size_t>(i) * S + j] *
+                  dP[static_cast<size_t>(i) * S + j];
+        }
+        for (int j = 0; j < S; ++j) {
+          const double p = P[static_cast<size_t>(i) * S + j];
+          dS[static_cast<size_t>(i) * S + j] =
+              p * (dP[static_cast<size_t>(i) * S + j] - rows) * scale;
+        }
+      }
+      for (int i = 0; i < S; ++i) {
+        for (int d = 0; d < Dh; ++d) {
+          double aq = 0.0;
+          for (int j = 0; j < S; ++j) {
+            aq += dS[static_cast<size_t>(i) * S + j] *
+                  static_cast<double>(k_h[idx(b, j, h, d)]);
+          }
+          ref_dq[idx(b, i, h, d)] = aq;
+        }
+      }
+      for (int j = 0; j < S; ++j) {
+        for (int d = 0; d < Dh; ++d) {
+          double ak = 0.0;
+          double av = 0.0;
+          for (int i = 0; i < S; ++i) {
+            ak += dS[static_cast<size_t>(i) * S + j] *
+                  static_cast<double>(q_h[idx(b, i, h, d)]);
+            av += P[static_cast<size_t>(i) * S + j] *
+                  static_cast<double>(dattn_h[idx(b, i, h, d)]);
+          }
+          ref_dk[idx(b, j, h, d)] = ak;
+          ref_dv[idx(b, j, h, d)] = av;
+        }
+      }
+    }
+  }
+  auto cosine = [](const std::vector<float>& got,
+                   const std::vector<double>& ref) {
+    double dot = 0.0, ng = 0.0, nr = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      dot += static_cast<double>(got[i]) * ref[i];
+      ng += static_cast<double>(got[i]) * static_cast<double>(got[i]);
+      nr += ref[i] * ref[i];
+    }
+    if (ng <= 0.0 || nr <= 0.0) return 0.0;
+    return dot / std::sqrt(ng * nr);
+  };
+  const double co = cosine(out_h, ref_out);
+  const double cdq = cosine(dq_h, ref_dq);
+  const double cdk = cosine(dk_h, ref_dk);
+  const double cdv = cosine(dv_h, ref_dv);
+  constexpr double kMinCos = 0.999;
+  if (!(co >= kMinCos) || !(cdq >= kMinCos) || !(cdk >= kMinCos) ||
+      !(cdv >= kMinCos)) {
+    if (err) {
+      *err = "parity cosine low: out=" + std::to_string(co) +
+             " dq=" + std::to_string(cdq) + " dk=" + std::to_string(cdk) +
+             " dv=" + std::to_string(cdv);
+    }
+    return false;
+  }
+  return cudaGetLastError() == cudaSuccess;
+}
+
 }  // namespace sonicboom::classify::detail
 
 #else  // !SONICBOOM_USE_CUDA
@@ -1134,6 +1508,11 @@ std::expected<CudaTrainResult, std::string> train_cuda_and_eval(
   (void)log;
   return std::unexpected(
       "classify train cuda: SonicBoom was built without CUDA support");
+}
+
+bool cuda_attention_parity_check(std::string* err) {
+  if (err) *err = "classify train cuda: SonicBoom was built without CUDA";
+  return false;
 }
 
 }  // namespace sonicboom::classify::detail
