@@ -532,6 +532,9 @@ add_executable(test_classify_train test_classify_train.cpp)
 target_link_libraries(test_classify_train PRIVATE sonicboom)
 target_compile_definitions(test_classify_train PRIVATE
   SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+if(SONICBOOM_USE_CUDA)
+  target_compile_definitions(test_classify_train PRIVATE SONICBOOM_USE_CUDA=1)
+endif()
 boom_add_cpp_test(test_classify_train)
 set_tests_properties(test_classify_train PROPERTIES
   SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)

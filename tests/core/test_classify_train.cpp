@@ -430,6 +430,7 @@ void test_cuda_small(const fs::path& root, const fs::path& model,
     std::cout << "cuda small: skipped (no CUDA in build/device)\n";
     return;
   }
+#if defined(SONICBOOM_USE_CUDA)
   {
     std::string perr;
     const bool ok =
@@ -438,6 +439,7 @@ void test_cuda_small(const fs::path& root, const fs::path& model,
     CHECK(ok);
     std::cout << "cuda attention parity: PASS\n";
   }
+#endif
   const fs::path dir = root / "cuda";
   fs::remove_all(dir);
   fs::create_directories(dir);
