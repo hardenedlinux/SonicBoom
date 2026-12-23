@@ -6,7 +6,7 @@
 ;;; Inference over a self-contained classifier model directory produced by
 ;;; `boom train --task classify' (or its offline merge).  The model directory
 ;;; holds the XLM-R encoder (model.safetensors + config.json), tokenizer.json,
-;;; labels.scm and one classifier.<head>.weight/.bias pair per head.  This
+;;; labels.scm and one classifier.NAME.weight/.bias pair per head.  This
 ;;; module reaches only the C ABI (boom_classify_*) — no head or label name is
 ;;; baked in.
 

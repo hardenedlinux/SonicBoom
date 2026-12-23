@@ -685,7 +685,6 @@ bool write_merged_directory(const xlmr::detail::HostWeights& w,
   }
   const xlmr::Config& c = w.cfg;
   const int64_t H = c.hidden_size;
-  const int64_t I = c.intermediate_size;
   std::vector<OutTensor> list;
   add_tensor(list, "embeddings.word_embeddings.weight",
              {c.vocab_size, H}, w.word_emb);

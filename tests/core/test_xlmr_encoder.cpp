@@ -25,6 +25,7 @@
 #include <sonicboom/vocab/xlmr_tokenizer.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -43,12 +44,22 @@ namespace fs = std::filesystem;
   do {                                                                       \
     if (!(cond)) {                                                           \
       std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": " #cond      \
-                << std::endl;                                                \
+                << '\n';                                                \
       std::exit(1);                                                          \
     }                                                                        \
   } while (0)
 
 namespace {
+
+static bool same_bits(const std::vector<float>& a,
+                      const std::vector<float>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::bit_cast<uint32_t>(a[i]) != std::bit_cast<uint32_t>(b[i]))
+      return false;
+  }
+  return true;
+}
 
 struct RefCase {
   const char* name;
@@ -458,7 +469,7 @@ int main() {
   }
   if (!fs::exists(fs::path(model_dir) / "tokenizer.json") ||
       !fs::exists(fs::path(model_dir) / "config.json")) {
-    std::cerr << "skip: bge-m3 model not found at " << model_dir << std::endl;
+    std::cerr << "skip: bge-m3 model not found at " << model_dir << '\n';
     return 77;
   }
 
@@ -509,8 +520,7 @@ int main() {
   CHECK((*cpu)->forward(ids, mask, &cpu_out2, false).has_value());
   CHECK(cpu_out.size() == 2 && cpu_out[0].size() == 16);
   for (size_t b = 0; b < 2; ++b) {
-    CHECK(std::memcmp(cpu_out[b].data(), cpu_out2[b].data(),
-                      16 * sizeof(float)) == 0);
+    CHECK(same_bits(cpu_out[b], cpu_out2[b]));
   }
   CHECK(st.seconds > 0.0 && !st.cuda);
   for (size_t i = 0; i < cpu_out[0].size(); ++i) CHECK(std::isfinite(cpu_out[0][i]));
@@ -529,7 +539,7 @@ int main() {
       CHECK((*gpu)->forward(ids, mask, &g2, false).has_value());
       CHECK(gs.cuda && gs.peak_device_bytes > 0);
       for (size_t b = 0; b < 2; ++b) {
-        CHECK(std::memcmp(g1[b].data(), g2[b].data(), 16 * sizeof(float)) == 0);
+        CHECK(same_bits(g1[b], g2[b]));
         const double c = cosine(g1[b], cpu_out[b]);
         CHECK(c > min_cos[di]);
       }
@@ -558,7 +568,7 @@ int main() {
   CHECK((*real_cpu)->forward(rids, rmask, &rc2, false).has_value());
   for (size_t b = 0; b < 2; ++b) {
     CHECK(rc1[b].size() == 1024);
-    CHECK(std::memcmp(rc1[b].data(), rc2[b].data(), 1024 * sizeof(float)) == 0);
+    CHECK(same_bits(rc1[b], rc2[b]));
     const double c = cosine(rc1[b], refs[b], 1024);
     std::cout << "real bge-m3 cpu cos[" << b << "] = " << c << "\n";
     CHECK(c > 0.999);
@@ -575,7 +585,7 @@ int main() {
       CHECK((*gpu)->forward(rids, rmask, &g1, false, &gs).has_value());
       CHECK((*gpu)->forward(rids, rmask, &g2, false).has_value());
       for (size_t b = 0; b < 2; ++b) {
-        CHECK(std::memcmp(g1[b].data(), g2[b].data(), 1024 * sizeof(float)) == 0);
+        CHECK(same_bits(g1[b], g2[b]));
         const double c = cosine(g1[b], refs[b], 1024);
         const double cc = cosine(g1[b], rc1[b]);
         std::cout << "real bge-m3 cuda dtype=" << di << " cos_ref[" << b

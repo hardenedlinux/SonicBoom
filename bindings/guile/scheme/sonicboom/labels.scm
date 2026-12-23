@@ -23,13 +23,15 @@
   #:use-module (ice-9 format)
   #:use-module (ice-9 rdelim)
   #:use-module (srfi srfi-1)
-  #:export (head-spec make-head-spec head-spec-name head-spec-labels
+  #:export (head-spec? make-head-spec head-spec-name head-spec-labels
             head-spec-temperature
-            labels-spec make-labels-spec labels-spec-name labels-spec-schema
+            labels-spec? make-labels-spec labels-spec-name labels-spec-schema
             labels-spec-build labels-spec-max-tokens labels-spec-heads
             parse-labels-string read-labels-file write-labels-string
             write-labels-file! symbol->label-string))
 
+;; A classification head: name, ordered label names and calibration temperature.
+;; PyTorch: none
 (define-record-type <head-spec>
   (make-head-spec name labels temperature)
   head-spec?
@@ -37,6 +39,8 @@
   (labels head-spec-labels)
   (temperature head-spec-temperature))
 
+;; A parsed labels.scm document with name, schema, build, token limit and heads.
+;; PyTorch: none
 (define-record-type <labels-spec>
   (make-labels-spec name schema build max-tokens heads)
   labels-spec?
@@ -115,7 +119,7 @@ PyTorch: none"
 
 Args:
   text: the labels.scm document text.
-Returns: a <labels-spec> record.
+Returns: a labels-spec record.
 PyTorch: none"
   (let* ((port (open-input-string text))
          (form (catch #t
@@ -160,7 +164,7 @@ PyTorch: none"
 
 Args:
   path: path to labels.scm.
-Returns: a <labels-spec> record.
+Returns: a labels-spec record.
 PyTorch: none"
   (parse-labels-string
    (call-with-input-file path
@@ -172,10 +176,10 @@ PyTorch: none"
                (loop (cons c acc)))))))))
 
 (define (write-labels-string spec)
-  "Format a <labels-spec> as labels.scm text.
+  "Format a labels-spec as labels.scm text.
 
 Args:
-  spec: a <labels-spec> record.
+  spec: a labels-spec record.
 Returns: the formatted text.
 PyTorch: none"
   (let ((out (open-output-string)))
@@ -202,7 +206,7 @@ PyTorch: none"
 
 Args:
   path: destination path.
-  spec: a <labels-spec> record.
+  spec: a labels-spec record.
 Returns: unspecified.
 PyTorch: none"
   (call-with-output-file path

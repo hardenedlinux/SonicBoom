@@ -56,7 +56,7 @@ using sonicboom::classify::TrainReport;
   do {                                                                       \
     if (!(cond)) {                                                           \
       std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": " #cond      \
-                << std::endl;                                                \
+                << '\n';                                                \
       std::exit(1);                                                          \
     }                                                                        \
   } while (0)

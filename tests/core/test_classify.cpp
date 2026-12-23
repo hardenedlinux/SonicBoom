@@ -52,7 +52,7 @@ using sonicboom::classify::Item;
   do {                                                                       \
     if (!(cond)) {                                                           \
       std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": " #cond      \
-                << std::endl;                                                \
+                << '\n';                                                \
       std::exit(1);                                                          \
     }                                                                        \
   } while (0)
@@ -420,7 +420,7 @@ void test_capi_cpu(const fs::path& root, const fs::path& model) {
 void test_cuda(const fs::path& root, const fs::path& model) {
   auto free_b = sonicboom::classify::cuda_free_bytes();
   if (!free_b) {
-    const std::string msg = free_b.error();
+    const std::string& msg = free_b.error();
     if (msg.find("without CUDA") != std::string::npos) {
       int64_t bytes = 0;
       boom_error* err = nullptr;
@@ -553,20 +553,28 @@ void test_bge_smoke(const fs::path& root, const fs::path& base) {
 }  // namespace
 
 int main() {
-  const fs::path root = "/tmp/r46/classify";
-  fs::create_directories(root);
-  const fs::path model = root / "tiny1024";
-  write_tiny_1024_model(model);
-  write_input_jsonl(root / "input.jsonl");
+  try {
+    const fs::path root = "/tmp/r46/classify";
+    fs::create_directories(root);
+    const fs::path model = root / "tiny1024";
+    write_tiny_1024_model(model);
+    write_input_jsonl(root / "input.jsonl");
 
-  test_core_cpu(root, model);
-  test_capi_cpu(root, model);
-  test_cuda(root, model);
-  fs::path base;
-  if (const char* env = std::getenv("SONICBOOM_BGE_M3_DIR"))
-    base = env;
-  if (base.empty()) base = fs::path(SONICBOOM_SRC_DIR) / "models/bge-m3";
-  test_bge_smoke(root, base);
-  std::cout << "test_classify: PASS\n";
-  return 0;
+    test_core_cpu(root, model);
+    test_capi_cpu(root, model);
+    test_cuda(root, model);
+    fs::path base;
+    if (const char* env = std::getenv("SONICBOOM_BGE_M3_DIR"))
+      base = env;
+    if (base.empty()) base = fs::path(SONICBOOM_SRC_DIR) / "models/bge-m3";
+    test_bge_smoke(root, base);
+    std::cout << "test_classify: PASS\n";
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << "test_classify: exception: " << e.what() << "\n";
+    return 1;
+  } catch (...) {
+    std::cerr << "test_classify: unknown exception\n";
+    return 1;
+  }
 }
