@@ -41,5 +41,12 @@ int ct_mask_softmax_f32_to_lp(void* probs, const float* scores,
                               int dtype);
 int ct_softmax_bwd_to_lp(void* ds, const void* probs, const float* dp, int B,
                          int heads, int S, float scale, int dtype);
+int ct_scatter_cls_grad(float* dout, const float* dpooled, int B, int S,
+                        int H);
+int ct_lora_sumsq(const float* grads, int64_t n, double inv, double* partial,
+                  double* out, int blocks);
+int ct_adamw_lora(float* params, const float* grads, float* m, float* v,
+                  int64_t* steps, int64_t slice_elems, int n_slices,
+                  double inv, double clip_scale, double lr, double weight_decay);
 
 }  // namespace sonicboom::classify::detail

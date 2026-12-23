@@ -72,6 +72,7 @@ struct WsLayout {
   size_t off_x1 = 0, off_ln1 = 0, off_x2 = 0;
   size_t off_ffn_pre = 0, off_ffn_act = 0;
   size_t off_pooled = 0;
+  size_t off_dpooled = 0;
   size_t off_dout = 0, off_dx2 = 0, off_dffn_act = 0, off_dffn_pre = 0;
   size_t off_dln1 = 0, off_dx1 = 0, off_dattn = 0;
   size_t off_dq = 0, off_dk = 0, off_dv = 0, off_dt = 0;
@@ -89,7 +90,15 @@ struct CudaTrainState {
   size_t lp_elem = 4;
   float* lora_params = nullptr;
   float* lora_grads = nullptr;
+  float* lora_accum_grads = nullptr;
+  float* lora_adam_m = nullptr;
+  float* lora_adam_v = nullptr;
+  int64_t* lora_steps = nullptr;
+  double* reduce_partial = nullptr;
+  double* reduce_out = nullptr;
   int64_t lora_total = 0;
+  int64_t lora_slice_elems = 0;
+  int lora_n_slices = 0;
   size_t lora_bytes = 0;
   void* ws = nullptr;
   size_t ws_cap = 0;
@@ -115,6 +124,30 @@ struct CudaTrainState {
     if (lora_grads) {
       cudaFree(lora_grads);
       lora_grads = nullptr;
+    }
+    if (lora_accum_grads) {
+      cudaFree(lora_accum_grads);
+      lora_accum_grads = nullptr;
+    }
+    if (lora_adam_m) {
+      cudaFree(lora_adam_m);
+      lora_adam_m = nullptr;
+    }
+    if (lora_adam_v) {
+      cudaFree(lora_adam_v);
+      lora_adam_v = nullptr;
+    }
+    if (lora_steps) {
+      cudaFree(lora_steps);
+      lora_steps = nullptr;
+    }
+    if (reduce_partial) {
+      cudaFree(reduce_partial);
+      reduce_partial = nullptr;
+    }
+    if (reduce_out) {
+      cudaFree(reduce_out);
+      reduce_out = nullptr;
     }
     cudaDeviceSynchronize();
   }
@@ -261,6 +294,7 @@ WsLayout make_ws_layout(const xlmr::Config& c, const ParamLayout& layout,
   l.off_ffn_pre = take(mi);
   l.off_ffn_act = take(mi);
   l.off_pooled = take(static_cast<size_t>(B) * H * sizeof(float));
+  l.off_dpooled = take(static_cast<size_t>(B) * H * sizeof(float));
   l.off_dout = take(mh);
   l.off_dx2 = take(mh);
   l.off_dffn_act = take(mi);
@@ -419,6 +453,8 @@ int detect_lowp_dtype(CudaTrainState& st, std::string* err) {
   return 1;
 }
 
+constexpr int kLoraReduceBlocks = 128;
+
 bool build_device_base(CudaTrainState& st,
                        const xlmr::detail::HostWeights& host,
                        const ParamLayout& layout, std::string* err) {
@@ -512,26 +548,89 @@ bool build_device_base(CudaTrainState& st,
     }
   }
   st.lora_total = layout.lora_total;
-  st.lora_bytes = static_cast<size_t>(layout.lora_total) * 2 *
-                  sizeof(float);
-  ce = cudaMalloc(&st.lora_params,
-                  static_cast<size_t>(layout.lora_total) * sizeof(float));
+  int64_t slice_elems = 0;
+  int n_lora_slices = 0;
+  for (const ParamSlice& sl : layout.slices) {
+    if (sl.kind >= 2) continue;
+    if (slice_elems == 0) slice_elems = sl.count;
+    if (sl.count != slice_elems ||
+        sl.offset != static_cast<int64_t>(n_lora_slices) * slice_elems) {
+      if (err) *err = "classify train cuda: unsupported lora slice layout";
+      return false;
+    }
+    ++n_lora_slices;
+  }
+  if (slice_elems <= 0 || n_lora_slices <= 0 ||
+      static_cast<int64_t>(n_lora_slices) * slice_elems != layout.lora_total) {
+    if (err) *err = "classify train cuda: invalid lora slice layout";
+    return false;
+  }
+  st.lora_slice_elems = slice_elems;
+  st.lora_n_slices = n_lora_slices;
+  const size_t lora_f_bytes =
+      static_cast<size_t>(layout.lora_total) * sizeof(float);
+  auto alloc_lora_f = [&](float** out, const char* name) -> bool {
+    const cudaError_t e = cudaMalloc(out, lora_f_bytes);
+    if (e != cudaSuccess) {
+      if (err) {
+        *err = std::string("classify train cuda: ") + name +
+               " cudaMalloc: " + cudaGetErrorString(e);
+      }
+      return false;
+    }
+    return true;
+  };
+  if (!alloc_lora_f(&st.lora_params, "lora params") ||
+      !alloc_lora_f(&st.lora_grads, "lora grads") ||
+      !alloc_lora_f(&st.lora_accum_grads, "lora accum grads") ||
+      !alloc_lora_f(&st.lora_adam_m, "lora adam m") ||
+      !alloc_lora_f(&st.lora_adam_v, "lora adam v")) {
+    return false;
+  }
+  ce = cudaMalloc(&st.lora_steps,
+                  static_cast<size_t>(n_lora_slices) * sizeof(int64_t));
   if (ce != cudaSuccess) {
     if (err) {
-      *err = std::string("classify train cuda: lora params cudaMalloc: ") +
+      *err = std::string("classify train cuda: lora steps cudaMalloc: ") +
              cudaGetErrorString(ce);
     }
     return false;
   }
-  ce = cudaMalloc(&st.lora_grads,
-                  static_cast<size_t>(layout.lora_total) * sizeof(float));
+  ce = cudaMalloc(&st.reduce_partial,
+                  static_cast<size_t>(kLoraReduceBlocks) * sizeof(double));
   if (ce != cudaSuccess) {
     if (err) {
-      *err = std::string("classify train cuda: lora grads cudaMalloc: ") +
+      *err = std::string("classify train cuda: reduce partial cudaMalloc: ") +
              cudaGetErrorString(ce);
     }
     return false;
   }
+  ce = cudaMalloc(&st.reduce_out, sizeof(double));
+  if (ce != cudaSuccess) {
+    if (err) {
+      *err = std::string("classify train cuda: reduce out cudaMalloc: ") +
+             cudaGetErrorString(ce);
+    }
+    return false;
+  }
+  ce = cudaMemset(st.lora_accum_grads, 0, lora_f_bytes);
+  if (ce == cudaSuccess) ce = cudaMemset(st.lora_adam_m, 0, lora_f_bytes);
+  if (ce == cudaSuccess) ce = cudaMemset(st.lora_adam_v, 0, lora_f_bytes);
+  if (ce == cudaSuccess) {
+    ce = cudaMemset(st.lora_steps, 0,
+                    static_cast<size_t>(n_lora_slices) * sizeof(int64_t));
+  }
+  if (ce != cudaSuccess) {
+    if (err) {
+      *err = std::string("classify train cuda: lora state memset: ") +
+             cudaGetErrorString(ce);
+    }
+    return false;
+  }
+  st.lora_bytes = lora_f_bytes * 5 +
+                  static_cast<size_t>(n_lora_slices) * sizeof(int64_t) +
+                  static_cast<size_t>(kLoraReduceBlocks) * sizeof(double) +
+                  sizeof(double);
   st.peak_bytes = static_cast<int64_t>(st.base_bytes + st.lora_bytes);
   return true;
 }
@@ -1013,8 +1112,6 @@ std::expected<CudaTrainResult, std::string> train_cuda_and_eval(
   }
   AdamState adam = make_adam(layout);
   std::vector<float> grads(static_cast<size_t>(layout.total), 0.0f);
-  std::vector<float> lora_grads_host(
-      static_cast<size_t>(layout.lora_total), 0.0f);
   result.first_batch_head_grad_max.assign(layout.heads.size(), 0.0);
   result.head_update_steps.assign(layout.heads.size(), 0);
   const int64_t n = static_cast<int64_t>(train_data.size());
@@ -1075,24 +1172,24 @@ std::expected<CudaTrainResult, std::string> train_cuda_and_eval(
       std::vector<float> dpooled;
       const double loss = head_loss_backward(layout, result.params, grads,
                                              pooled, b.labels, b.B, &dpooled);
-      // Build the CLS-only output gradient.
-      std::vector<float> dout_host(
-          static_cast<size_t>(b.B * b.S * layout.hidden), 0.0f);
-      for (int64_t bi = 0; bi < b.B; ++bi) {
-        std::memcpy(
-            dout_host.data() +
-                static_cast<size_t>(bi * b.S * layout.hidden),
-            dpooled.data() + static_cast<size_t>(bi * layout.hidden),
-            static_cast<size_t>(layout.hidden) * sizeof(float));
-      }
-      float* dout_dev = reinterpret_cast<float*>(wb + wl.off_dout);
-      ce = cudaMemcpy(dout_dev, dout_host.data(),
-                      dout_host.size() * sizeof(float),
+      // Scatter the CLS gradient on the device instead of uploading a
+      // zero-filled [B,S,H] host buffer.
+      float* dpooled_dev = reinterpret_cast<float*>(wb + wl.off_dpooled);
+      ce = cudaMemcpy(dpooled_dev, dpooled.data(),
+                      dpooled.size() * sizeof(float),
                       cudaMemcpyHostToDevice);
       if (ce != cudaSuccess) {
         return std::unexpected(
-            std::string("classify train cuda: dout copy: ") +
+            std::string("classify train cuda: dpooled copy: ") +
             cudaGetErrorString(ce));
+      }
+      float* dout_dev = reinterpret_cast<float*>(wb + wl.off_dout);
+      rc = ct_scatter_cls_grad(dout_dev, dpooled_dev, static_cast<int>(b.B),
+                               static_cast<int>(b.S),
+                               static_cast<int>(layout.hidden));
+      if (rc != 0) {
+        return std::unexpected("classify train cuda: scatter cls grad (" +
+                               std::to_string(rc) + ")");
       }
       const Acts a = make_acts(st.ws, wl);
       const AttnWs aw = make_attn_ws(st.ws, wl);
@@ -1127,16 +1224,11 @@ std::expected<CudaTrainResult, std::string> train_cuda_and_eval(
         }
         std::swap(dcur, dx1);
       }
-      ce = cudaMemcpy(lora_grads_host.data(), st.lora_grads,
-                      static_cast<size_t>(layout.lora_total) * sizeof(float),
-                      cudaMemcpyDeviceToHost);
-      if (ce != cudaSuccess) {
-        return std::unexpected(
-            std::string("classify train cuda: lora grads copy: ") +
-            cudaGetErrorString(ce));
-      }
-      for (int64_t i = 0; i < layout.lora_total; ++i) {
-        grads[static_cast<size_t>(i)] += lora_grads_host[static_cast<size_t>(i)];
+      rc = ct_add_scaled(st.lora_accum_grads, st.lora_grads, 1.0f,
+                         layout.lora_total);
+      if (rc != 0) {
+        return std::unexpected("classify train cuda: accumulate lora grads (" +
+                               std::to_string(rc) + ")");
       }
       step_loss_sum += loss;
       ++result.micro_steps;
@@ -1161,20 +1253,100 @@ std::expected<CudaTrainResult, std::string> train_cuda_and_eval(
       }
       if (accum_count >= grad_accum || start + batch_size >= n) {
         const double inv = 1.0 / static_cast<double>(accum_count);
-        for (float& g : grads) {
-          g = static_cast<float>(static_cast<double>(g) * inv);
+        double sumsq = 0.0;
+        for (const ParamSlice& sl : layout.slices) {
+          if (sl.kind < 2) continue;
+          for (int64_t i = 0; i < sl.count; ++i) {
+            float& g = grads[static_cast<size_t>(sl.offset + i)];
+            g = static_cast<float>(static_cast<double>(g) * inv);
+            const double gd = static_cast<double>(g);
+            sumsq += gd * gd;
+          }
         }
-        const OptimizerStepInfo info = adamw_step(
-            layout, result.params, grads, adam, lr, weight_decay, grad_clip);
-        std::fill(grads.begin(), grads.end(), 0.0f);
-        for (size_t h = 0; h < layout.heads.size(); ++h) {
-          result.head_update_steps[h] += info.head_updates[h];
-        }
-        rc = upload_lora(st, result.params);
+        rc = ct_lora_sumsq(st.lora_accum_grads, layout.lora_total, inv,
+                           st.reduce_partial, st.reduce_out,
+                           kLoraReduceBlocks);
         if (rc != 0) {
-          return std::unexpected("classify train cuda: upload lora after step (" +
+          return std::unexpected("classify train cuda: lora grad norm (" +
                                  std::to_string(rc) + ")");
         }
+        double lora_ss = 0.0;
+        ce = cudaMemcpy(&lora_ss, st.reduce_out, sizeof(double),
+                        cudaMemcpyDeviceToHost);
+        if (ce != cudaSuccess) {
+          return std::unexpected(
+              std::string("classify train cuda: grad norm copy: ") +
+              cudaGetErrorString(ce));
+        }
+        sumsq += lora_ss;
+        const double grad_norm = std::sqrt(sumsq);
+        double clip_scale = 1.0;
+        if (grad_clip > 0.0 && grad_norm > grad_clip) {
+          clip_scale = grad_clip / (grad_norm + 1e-12);
+        }
+        if (clip_scale != 1.0) {
+          for (const ParamSlice& sl : layout.slices) {
+            if (sl.kind < 2) continue;
+            for (int64_t i = 0; i < sl.count; ++i) {
+              float& g = grads[static_cast<size_t>(sl.offset + i)];
+              g = static_cast<float>(static_cast<double>(g) * clip_scale);
+            }
+          }
+        }
+        constexpr double b1 = 0.9;
+        constexpr double b2 = 0.999;
+        constexpr double eps = 1e-8;
+        for (size_t si = 0; si < layout.slices.size(); ++si) {
+          const ParamSlice& sl = layout.slices[si];
+          if (sl.kind < 2) continue;
+          bool nonzero = false;
+          for (int64_t i = 0; i < sl.count; ++i) {
+            if (grads[static_cast<size_t>(sl.offset + i)] != 0.0f) {
+              nonzero = true;
+              break;
+            }
+          }
+          if (!nonzero) continue;
+          adam.step[si] += 1;
+          const double t = static_cast<double>(adam.step[si]);
+          const double bc1 = 1.0 - std::pow(b1, t);
+          const double bc2 = 1.0 - std::pow(b2, t);
+          for (int64_t i = 0; i < sl.count; ++i) {
+            const size_t idx = static_cast<size_t>(sl.offset + i);
+            const double gd = static_cast<double>(grads[idx]);
+            double m =
+                b1 * static_cast<double>(adam.m[idx]) + (1.0 - b1) * gd;
+            double v =
+                b2 * static_cast<double>(adam.v[idx]) + (1.0 - b2) * gd * gd;
+            adam.m[idx] = static_cast<float>(m);
+            adam.v[idx] = static_cast<float>(v);
+            const double mhat = m / bc1;
+            const double vhat = v / bc2;
+            const double p = static_cast<double>(result.params[idx]);
+            const double upd = mhat / (std::sqrt(vhat) + eps);
+            result.params[idx] =
+                static_cast<float>(p - lr * (upd + weight_decay * p));
+          }
+          if (sl.kind == 2 && sl.index >= 0 &&
+              static_cast<size_t>(sl.index) <
+                  result.head_update_steps.size()) {
+            result.head_update_steps[static_cast<size_t>(sl.index)] += 1;
+          }
+        }
+        rc = ct_adamw_lora(st.lora_params, st.lora_accum_grads,
+                           st.lora_adam_m, st.lora_adam_v, st.lora_steps,
+                           st.lora_slice_elems, st.lora_n_slices, inv,
+                           clip_scale, lr, weight_decay);
+        if (rc != 0) {
+          return std::unexpected("classify train cuda: lora adamw (" +
+                                 std::to_string(rc) + ")");
+        }
+        rc = ct_zero(st.lora_accum_grads, layout.lora_total);
+        if (rc != 0) {
+          return std::unexpected("classify train cuda: zero lora accum (" +
+                                 std::to_string(rc) + ")");
+        }
+        std::fill(grads.begin(), grads.end(), 0.0f);
         const double step_loss =
             step_loss_sum / static_cast<double>(accum_count);
         result.step_losses.push_back(step_loss);
@@ -1193,6 +1365,17 @@ std::expected<CudaTrainResult, std::string> train_cuda_and_eval(
         accum_count = 0;
         step_loss_sum = 0.0;
       }
+    }
+  }
+  {
+    const cudaError_t ce =
+        cudaMemcpy(result.params.data(), st.lora_params,
+                   static_cast<size_t>(layout.lora_total) * sizeof(float),
+                   cudaMemcpyDeviceToHost);
+    if (ce != cudaSuccess) {
+      return std::unexpected(
+          std::string("classify train cuda: lora params download: ") +
+          cudaGetErrorString(ce));
     }
   }
 

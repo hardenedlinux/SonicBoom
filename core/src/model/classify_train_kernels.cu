@@ -452,6 +452,145 @@ int ct_softmax_bwd_to_lp(void* ds, const void* probs, const float* dp, int B,
   return check_cuda();
 }
 
+__global__ void scatter_cls_grad_kernel(float* dout, const float* dpooled,
+                                        int B, int S, int H) {
+  const int64_t total = static_cast<int64_t>(B) * S * H;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x +
+                         threadIdx.x;
+       idx < total; idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const int d = static_cast<int>(idx % H);
+    const int64_t t = idx / H;
+    const int s = static_cast<int>(t % S);
+    const int b = static_cast<int>(t / S);
+    dout[idx] = (s == 0) ? dpooled[static_cast<int64_t>(b) * H + d] : 0.0f;
+  }
+}
+
+__global__ void lora_sumsq_kernel(const float* grads, int64_t n, double inv,
+                                  double* partial) {
+  __shared__ double sh[256];
+  const int tid = threadIdx.x;
+  double s = 0.0;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + tid;
+       i < n; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const float g =
+        static_cast<float>(static_cast<double>(grads[i]) * inv);
+    s += static_cast<double>(g) * static_cast<double>(g);
+  }
+  sh[tid] = s;
+  __syncthreads();
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (tid < stride) sh[tid] += sh[tid + stride];
+    __syncthreads();
+  }
+  if (tid == 0) partial[blockIdx.x] = sh[0];
+}
+
+__global__ void reduce_partials_kernel(const double* partial, int n,
+                                       double* out) {
+  __shared__ double sh[256];
+  const int tid = threadIdx.x;
+  sh[tid] = (tid < n) ? partial[tid] : 0.0;
+  __syncthreads();
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (tid < stride) sh[tid] += sh[tid + stride];
+    __syncthreads();
+  }
+  if (tid == 0) out[0] = sh[0];
+}
+
+__global__ void adamw_lora_kernel(float* params, const float* grads,
+                                  float* m_buf, float* v_buf, int64_t* steps,
+                                  int64_t slice_elems, int n_slices,
+                                  double inv, double clip_scale, double lr,
+                                  double weight_decay) {
+  const int si = blockIdx.x;
+  if (si >= n_slices) return;
+  const int tid = threadIdx.x;
+  __shared__ int any_flag;
+  __shared__ double s_bc1;
+  __shared__ double s_bc2;
+  const int64_t base = static_cast<int64_t>(si) * slice_elems;
+  if (tid == 0) any_flag = 0;
+  __syncthreads();
+  int local_any = 0;
+  for (int64_t i = tid; i < slice_elems; i += blockDim.x) {
+    float g =
+        static_cast<float>(static_cast<double>(grads[base + i]) * inv);
+    g = static_cast<float>(static_cast<double>(g) * clip_scale);
+    if (g != 0.0f) {
+      local_any = 1;
+      break;
+    }
+  }
+  if (local_any) atomicExch(&any_flag, 1);
+  __syncthreads();
+  if (!any_flag) return;
+  if (tid == 0) {
+    steps[si] += 1;
+    const double t = static_cast<double>(steps[si]);
+    constexpr double b1 = 0.9;
+    constexpr double b2 = 0.999;
+    s_bc1 = 1.0 - pow(b1, t);
+    s_bc2 = 1.0 - pow(b2, t);
+  }
+  __syncthreads();
+  const double bc1 = s_bc1;
+  const double bc2 = s_bc2;
+  constexpr double b1 = 0.9;
+  constexpr double b2 = 0.999;
+  constexpr double eps = 1e-8;
+  for (int64_t i = tid; i < slice_elems; i += blockDim.x) {
+    const int64_t idx = base + i;
+    float g =
+        static_cast<float>(static_cast<double>(grads[idx]) * inv);
+    g = static_cast<float>(static_cast<double>(g) * clip_scale);
+    const double gd = static_cast<double>(g);
+    const double m =
+        b1 * static_cast<double>(m_buf[idx]) + (1.0 - b1) * gd;
+    const double v =
+        b2 * static_cast<double>(v_buf[idx]) + (1.0 - b2) * gd * gd;
+    m_buf[idx] = static_cast<float>(m);
+    v_buf[idx] = static_cast<float>(v);
+    const double mhat = m / bc1;
+    const double vhat = v / bc2;
+    const double p = static_cast<double>(params[idx]);
+    const double upd = mhat / (sqrt(vhat) + eps);
+    params[idx] =
+        static_cast<float>(p - lr * (upd + weight_decay * p));
+  }
+}
+
+int ct_scatter_cls_grad(float* dout, const float* dpooled, int B, int S,
+                        int H) {
+  if (B <= 0 || S <= 0 || H <= 0) return 0;
+  const int64_t n = static_cast<int64_t>(B) * S * H;
+  scatter_cls_grad_kernel<<<blocks_for(n), 256>>>(dout, dpooled, B, S, H);
+  return check_cuda();
+}
+
+int ct_lora_sumsq(const float* grads, int64_t n, double inv, double* partial,
+                  double* out, int blocks) {
+  if (blocks <= 0 || blocks > 128) return -1;
+  if (n <= 0) {
+    return -1;
+  }
+  lora_sumsq_kernel<<<blocks, 256>>>(grads, n, inv, partial);
+  reduce_partials_kernel<<<1, 256>>>(partial, blocks, out);
+  return check_cuda();
+}
+
+int ct_adamw_lora(float* params, const float* grads, float* m, float* v,
+                  int64_t* steps, int64_t slice_elems, int n_slices,
+                  double inv, double clip_scale, double lr,
+                  double weight_decay) {
+  if (slice_elems <= 0 || n_slices <= 0) return -1;
+  adamw_lora_kernel<<<n_slices, 256>>>(
+      params, grads, m, v, steps, slice_elems, n_slices, inv, clip_scale, lr,
+      weight_decay);
+  return check_cuda();
+}
+
 }  // namespace sonicboom::classify::detail
 
 #endif  // SONICBOOM_USE_CUDA
