@@ -515,6 +515,17 @@ boom_add_cpp_test(test_foley)
 set_tests_properties(test_foley PROPERTIES
   SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 
+# Native XLM-R bidirectional encoder + Unigram tokenizer (BAAI/bge-m3):
+# tokenizer ids vs offline references, synthetic CPU/CUDA agreement, real
+# bge-m3 embeddings vs reference, repeat-run determinism.
+add_executable(test_xlmr_encoder test_xlmr_encoder.cpp)
+target_link_libraries(test_xlmr_encoder PRIVATE sonicboom)
+target_compile_definitions(test_xlmr_encoder PRIVATE
+  SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+boom_add_cpp_test(test_xlmr_encoder)
+set_tests_properties(test_xlmr_encoder PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
 add_executable(test_wan_vae test_wan_vae.cpp)
 target_link_libraries(test_wan_vae PRIVATE sonicboom)
 boom_add_cpp_test(test_wan_vae)

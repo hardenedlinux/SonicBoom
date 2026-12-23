@@ -119,6 +119,7 @@ file(GLOB_RECURSE SONICBOOM_MODEL_SOURCES CONFIGURE_DEPENDS
 # they are re-added in the CUDA block.
 list(REMOVE_ITEM SONICBOOM_MODEL_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_block.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/xlmr_cuda.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/moss_dit_cuda.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_cuda.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_vae_cuda.cpp
@@ -323,6 +324,11 @@ if(SONICBOOM_USE_CUDA)
     # Synchformer conditioning encoders, flow-matching DiT, 44 kHz VAE
     # decoder and BigVGAN v2 vocoder.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/mmaudio_kernels.cu
+    # Native XLM-R bidirectional encoder: host orchestration in xlmr.cpp
+    # (unconditional) + CUDA host .cpp (excluded from the model glob) and
+    # device kernels for the GPU forward.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/xlmr_cuda.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/xlmr_kernels.cu
     # The device-resident recurrent state: host orchestration over the CUDA scan
     # kernel (compiled by g++, C++23; only the kernel itself is a .cu).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/gdn_state_dev.cpp
