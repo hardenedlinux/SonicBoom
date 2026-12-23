@@ -232,6 +232,9 @@ void write_safetensors(const std::filesystem::path& path,
     }
   }
   header += "}";
+  // Pad the JSON header to an 8-byte boundary so the tensor data section is
+  // aligned (safetensors convention).
+  while (header.size() % 8 != 0) header += ' ';
   std::ofstream f(path, std::ios::binary);
   const uint64_t hlen = header.size();
   f.write(reinterpret_cast<const char*>(&hlen), 8);

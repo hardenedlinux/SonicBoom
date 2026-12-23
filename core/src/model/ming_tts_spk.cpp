@@ -241,6 +241,7 @@ bool ming_resample_16k(const float* in, size_t n, int orig_sr,
 
 bool ming_fbank80(const float* wav, size_t n, std::vector<float>* feats,
                   size_t* frames_out, std::string* error) {
+  (void)error;
   constexpr int kWin = 400, kShift = 160, kPad = 512, kBins = 80;
   if (n < kWin) {
     feats->clear();
@@ -860,7 +861,7 @@ float attr_f(const ONode& n, const char* k, float def) {
 }
 
 std::vector<int64_t> attr_is(const ONode& n, const char* k,
-                             std::vector<int64_t> def = {}) {
+                             const std::vector<int64_t>& def = {}) {
   const OAttr* a = attr_find(n, k);
   return a ? a->is : def;
 }

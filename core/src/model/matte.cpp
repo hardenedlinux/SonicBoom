@@ -621,7 +621,7 @@ std::vector<float> run_swin_block(const std::vector<float>& x, int H, int W,
                                   const BlockW& blk, const std::vector<int32_t>& rel_index) {
   const int C = blk.n1.dim;
   const int L = H * W;
-  const std::vector<float> residual = x;
+  const std::vector<float>& residual = x;
   std::vector<float> y = x;
   layernorm_tokens(y, L, blk.n1);
 
@@ -1095,7 +1095,6 @@ std::vector<float> preprocess_rgb(const uint8_t* rgb, int w, int h, int S) {
       const uint8_t* p01 = rgb + (size_t(y0) * w + x1) * 3;
       const uint8_t* p10 = rgb + (size_t(y1) * w + x0) * 3;
       const uint8_t* p11 = rgb + (size_t(y1) * w + x1) * 3;
-      const size_t dst = size_t(oy) * S + ox;
       for (int c = 0; c < 3; ++c) {
         const float top = float(p00[c]) + (float(p01[c]) - float(p00[c])) * fx;
         const float bot = float(p10[c]) + (float(p11[c]) - float(p10[c])) * fx;

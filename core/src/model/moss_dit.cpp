@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -84,6 +85,7 @@ struct DiffusionTransformer::Impl {
   // Optional runtime LoRA adapters merged lazily into BF16 weight bytes.
   std::vector<MossLoraAdapter> loras;
   std::map<std::string, std::vector<uint16_t>> lora_merged;
+  std::map<std::string, std::vector<uint16_t>> aligned_cache;
   bool lora_active = false;
 
   // Per-block norm vectors, f32 from bf16 (the weights are plain scales: the
@@ -169,8 +171,19 @@ struct DiffusionTransformer::Impl {
     }
     auto bytes = reader->tensor_data(name);
     if (!bytes) return std::unexpected("unreadable tensor " + std::string(name));
-    return std::span<const uint16_t>(
-        reinterpret_cast<const uint16_t*>(bytes->data()), t->info.n_elements);
+    if (reinterpret_cast<uintptr_t>(bytes->data()) % alignof(uint16_t) == 0) {
+      return std::span<const uint16_t>(
+          reinterpret_cast<const uint16_t*>(bytes->data()), t->info.n_elements);
+    }
+    // Unaligned shard data: stage an aligned copy.
+    const std::string key(name);
+    auto [pos, inserted] = aligned_cache.try_emplace(key);
+    if (inserted) {
+      pos->second.resize(t->info.n_elements);
+      std::memcpy(pos->second.data(), bytes->data(),
+                  pos->second.size() * sizeof(uint16_t));
+    }
+    return std::span<const uint16_t>(pos->second);
   }
 
   std::expected<std::span<const uint16_t>, std::string> bf16(

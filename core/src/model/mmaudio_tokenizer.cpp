@@ -183,7 +183,6 @@ std::string html_unescape_once(const std::string& in) {
       } else {
         repl.clear();
         repl = in.substr(i, semi - i + 1);
-        i = semi;
       }
     } else {
       out.push_back('&');
@@ -294,12 +293,12 @@ std::expected<ClipTokenizer, std::string> ClipTokenizer::load(
   // '</w>' variants: ids 256..511 in vocabulary (byte) order.
   for (size_t b = 0; b < 256; ++b) {
     const std::string s = tok.byte_encoder_[b] + "</w>";
-    tok.encoder_[s] = static_cast<int64_t>(256 + byte_pos[b]);
+    tok.encoder_[s] = static_cast<int64_t>(byte_pos[b]) + 256;
   }
   // Merges: lines[1:48895] -> ids 512..49405.
   constexpr int kNumMerges = 49408 - 512 - 2;
   for (int m = 0; m < kNumMerges; ++m) {
-    const std::string& line = lines[size_t(1 + m)];
+    const std::string& line = lines[static_cast<size_t>(m) + 1];
     const size_t sp = line.find(' ');
     if (sp == std::string::npos) {
       return std::unexpected(vocab_path.string() +
@@ -308,7 +307,7 @@ std::expected<ClipTokenizer, std::string> ClipTokenizer::load(
     const std::string a = line.substr(0, sp);
     const std::string b = line.substr(sp + 1);
     tok.ranks_[a + '\x01' + b] = m;
-    tok.encoder_[a + b] = static_cast<int64_t>(512 + m);
+    tok.encoder_[a + b] = static_cast<int64_t>(m) + 512;
   }
   tok.encoder_["<|startoftext|>"] = kSot;
   tok.encoder_["<|endoftext|>"] = kEot;
@@ -331,7 +330,7 @@ std::string ClipTokenizer::bpe(const std::string& token) const {
   };
   auto pairs = get_pairs(word);
   if (pairs.empty()) {
-    const std::string res = word[0];
+    const std::string& res = word[0];
     cache_[token] = res;
     return res;
   }

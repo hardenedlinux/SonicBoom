@@ -1390,6 +1390,9 @@ boom_status boom_tts_synthesize_segments_wav(
       [&]() -> boom_status {
         if (!model || !segments_json || !wav_path) return fail_arg(err_out);
 #if !BOOM_BUILD_CUDA_ENABLED
+        (void)seed;
+        (void)options;
+        (void)samples_out;
         return fail_unsupported(err_out);
 #else
         const char *instruct = nullptr;
