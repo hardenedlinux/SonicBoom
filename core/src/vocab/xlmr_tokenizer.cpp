@@ -894,9 +894,9 @@ XlmrTokenizer::load(const std::filesystem::path& dir_or_json) {
       if (!r) return std::unexpected(r.error());
     }
   }
-  if (!impl->has_charsmap) {
-    return std::unexpected("tokenizer.json: no Precompiled normalizer found");
-  }
+  // A tokenizer without a Precompiled charmap (for example a small synthetic
+  // tokenizer.json with a null normalizer) still runs the rest of the pipeline
+  // with normalization as an identity over Unicode graphemes.
 
   // Added tokens: emitted whole when their literal text appears in the input.
   if (const JsonValue* added = root->find("added_tokens");

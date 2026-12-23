@@ -526,6 +526,16 @@ boom_add_cpp_test(test_xlmr_encoder)
 set_tests_properties(test_xlmr_encoder PROPERTIES
   SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 
+# Multi-head XLM-R classification LoRA training: masked loss, calibration,
+# offline merge, determinism, CUDA small model and bge-m3 512-token smoke.
+add_executable(test_classify_train test_classify_train.cpp)
+target_link_libraries(test_classify_train PRIVATE sonicboom)
+target_compile_definitions(test_classify_train PRIVATE
+  SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
+boom_add_cpp_test(test_classify_train)
+set_tests_properties(test_classify_train PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
 add_executable(test_wan_vae test_wan_vae.cpp)
 target_link_libraries(test_wan_vae PRIVATE sonicboom)
 boom_add_cpp_test(test_wan_vae)

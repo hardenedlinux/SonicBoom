@@ -120,6 +120,7 @@ file(GLOB_RECURSE SONICBOOM_MODEL_SOURCES CONFIGURE_DEPENDS
 list(REMOVE_ITEM SONICBOOM_MODEL_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_block.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/xlmr_cuda.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/classify_train_cuda.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/moss_dit_cuda.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_cuda.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_vae_cuda.cpp
@@ -329,6 +330,10 @@ if(SONICBOOM_USE_CUDA)
     # device kernels for the GPU forward.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/xlmr_cuda.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/xlmr_kernels.cu
+    # XLM-R multi-head classification LoRA training: host orchestration .cpp
+    # (excluded from the model glob) + backward/elementwise kernels.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/classify_train_cuda.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/classify_train_kernels.cu
     # The device-resident recurrent state: host orchestration over the CUDA scan
     # kernel (compiled by g++, C++23; only the kernel itself is a .cu).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/gdn_state_dev.cpp
