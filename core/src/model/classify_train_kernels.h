@@ -26,14 +26,31 @@ namespace sonicboom::classify::detail {
 int ct_copy(float* dst, const float* src, int64_t n);
 int ct_zero(float* dst, int64_t n);
 int ct_add_scaled(float* dst, const float* src, float scale, int64_t n);
+int ct_add2(float* dst, const float* a, const float* b, int64_t n);
+int ct_add2_bias(float* dst, const float* a, const float* b, const float* bias,
+                 int64_t M, int64_t N);
 int ct_copy_scaled(float* dst, const float* src, float scale, int64_t n);
 int ct_cast_f32_to_lp(void* dst, const float* src, int64_t n, int dtype);
+int ct_gelu_to_lp(void* dst, const float* pre, int64_t n, int dtype);
+int ct_bias_gelu_to_lp(float* pre, const float* bias, void* dst, int64_t M,
+                       int64_t N, int dtype);
 int ct_add_bias(float* y, const float* bias, int64_t M, int64_t N);
 int ct_gelu_bwd(float* dx, const float* dy, const float* pre, int64_t n);
 int ct_layernorm_bwd(const float* dy, const float* x, const float* g,
                      int rows, int dim, float eps, float* dx);
 int ct_transpose_bsh_to_bhsd_lp(void* dst, const float* src, int B, int S,
                                 int heads, int Dh, int dtype);
+int ct_transpose_bsh_to_bhsd_lp_bias(void* dst, const float* src,
+                                     const float* bias, int B, int S, int heads,
+                                     int Dh, int dtype);
+int ct_transpose_bsh_to_bhsd_lp_strided(void* dst, const float* src,
+                                        int src_stride, int src_offset,
+                                        const float* bias, int B, int S,
+                                        int heads, int Dh, int dtype);
+int ct_transpose_bhsd_to_bsh_f32_pack_lp(float* dst, void* dst_lp,
+                                         int pack_stride, int pack_offset,
+                                         const float* src, int B, int S,
+                                         int heads, int Dh, int dtype);
 int ct_transpose_bhsd_to_bsh_f32(float* dst, const float* src, int B, int S,
                                  int heads, int Dh);
 int ct_mask_softmax_f32_to_lp(void* probs, const float* scores,

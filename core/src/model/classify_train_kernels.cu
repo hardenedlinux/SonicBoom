@@ -89,8 +89,9 @@ __global__ void add_bias_kernel(float* y, const float* bias, int64_t M,
 
 template <typename T>
 __global__ void transpose_bsh_to_bhsd_lp_kernel(void* dst, const float* src,
-                                                int B, int S, int heads,
-                                                int Dh) {
+                                                int src_stride, int src_offset,
+                                                const float* bias, int B, int S,
+                                                int heads, int Dh) {
   const int H = heads * Dh;
   const int64_t total = static_cast<int64_t>(B) * S * H;
   T* out = static_cast<T*>(dst);
@@ -102,9 +103,13 @@ __global__ void transpose_bsh_to_bhsd_lp_kernel(void* dst, const float* src,
     t /= S;
     const int h = static_cast<int>(t % heads);
     const int b = static_cast<int>(t / heads);
-    const int64_t src_idx =
-        (static_cast<int64_t>(b) * S + s) * H + h * Dh + d;
-    out[idx] = lp_from_float<T>(src[src_idx]);
+    const int col = h * Dh + d;
+    const int64_t src_idx = (static_cast<int64_t>(b) * S + s) *
+                                src_stride +
+                            src_offset + col;
+    float v = src[src_idx];
+    if (bias != nullptr) v += bias[col];
+    out[idx] = lp_from_float<T>(v);
   }
 }
 
@@ -124,6 +129,30 @@ __global__ void transpose_bhsd_to_bsh_f32_kernel(float* dst, const float* src,
     const int64_t src_idx =
         ((static_cast<int64_t>(b) * heads + h) * S + s) * Dh + dd;
     dst[idx] = src[src_idx];
+  }
+}
+
+template <typename T>
+__global__ void transpose_bhsd_to_bsh_f32_pack_lp_kernel(
+    float* dst, void* dst_lp, int pack_stride, int pack_offset,
+    const float* src, int B, int S, int heads, int Dh) {
+  const int H = heads * Dh;
+  const int64_t total = static_cast<int64_t>(B) * S * H;
+  T* pack = static_cast<T*>(dst_lp);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const int d = static_cast<int>(idx % H);
+    const int h = d / Dh;
+    const int dd = d % Dh;
+    const int64_t t = idx / H;
+    const int s = static_cast<int>(t % S);
+    const int b = static_cast<int>(t / S);
+    const int64_t src_idx =
+        ((static_cast<int64_t>(b) * heads + h) * S + s) * Dh + dd;
+    const float v = src[src_idx];
+    dst[idx] = v;
+    pack[(static_cast<int64_t>(b) * S + s) * pack_stride + pack_offset + d] =
+        lp_from_float<T>(v);
   }
 }
 
@@ -219,6 +248,50 @@ __global__ void add_scaled_kernel(float* dst, const float* src, float scale,
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < n; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
     dst[i] += scale * src[i];
+  }
+}
+
+__global__ void add2_kernel(float* dst, const float* a, const float* b,
+                            int64_t n) {
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < n; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    dst[i] = a[i] + b[i];
+  }
+}
+
+__global__ void add2_bias_kernel(float* dst, const float* a, const float* b,
+                                 const float* bias, int64_t M, int64_t N) {
+  const int64_t total = M * N;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < total; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    dst[i] = a[i] + b[i] + bias[i % N];
+  }
+}
+
+template <typename T>
+__global__ void gelu_to_lp_kernel(void* dst, const float* pre, int64_t n) {
+  constexpr float kInvSqrt2 = 0.70710678118654752440f;
+  T* o = static_cast<T*>(dst);
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < n; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const float v = pre[i];
+    const float g = 0.5f * v * (1.0f + erff(v * kInvSqrt2));
+    o[i] = lp_from_float<T>(g);
+  }
+}
+
+template <typename T>
+__global__ void bias_gelu_to_lp_kernel(float* pre, const float* bias, void* dst,
+                                       int64_t M, int64_t N) {
+  constexpr float kInvSqrt2 = 0.70710678118654752440f;
+  const int64_t total = M * N;
+  T* o = static_cast<T*>(dst);
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < total; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const float v = pre[i] + bias[i % N];
+    pre[i] = v;
+    const float g = 0.5f * v * (1.0f + erff(v * kInvSqrt2));
+    o[i] = lp_from_float<T>(g);
   }
 }
 
@@ -332,6 +405,60 @@ int ct_copy_scaled(float* dst, const float* src, float scale, int64_t n) {
   return check_cuda();
 }
 
+int ct_add2(float* dst, const float* a, const float* b, int64_t n) {
+  if (n <= 0) return 0;
+  add2_kernel<<<blocks_for(n), 256>>>(dst, a, b, n);
+  return check_cuda();
+}
+
+int ct_add2_bias(float* dst, const float* a, const float* b, const float* bias,
+                 int64_t M, int64_t N) {
+  if (M <= 0 || N <= 0) return 0;
+  add2_bias_kernel<<<blocks_for(M * N), 256>>>(dst, a, b, bias, M, N);
+  return check_cuda();
+}
+
+int ct_gelu_to_lp(void* dst, const float* pre, int64_t n, int dtype) {
+  if (n <= 0) return 0;
+  switch (dtype) {
+    case 0:
+      gelu_to_lp_kernel<float><<<blocks_for(n), 256>>>(dst, pre, n);
+      break;
+    case 1:
+      gelu_to_lp_kernel<__half><<<blocks_for(n), 256>>>(dst, pre, n);
+      break;
+    case 2:
+      gelu_to_lp_kernel<__nv_bfloat16><<<blocks_for(n), 256>>>(dst, pre, n);
+      break;
+    default:
+      return -1;
+  }
+  return check_cuda();
+}
+
+int ct_bias_gelu_to_lp(float* pre, const float* bias, void* dst, int64_t M,
+                       int64_t N, int dtype) {
+  if (M <= 0 || N <= 0) return 0;
+  const int blocks = blocks_for(M * N);
+  switch (dtype) {
+    case 0:
+      bias_gelu_to_lp_kernel<float>
+          <<<blocks, 256>>>(pre, bias, dst, M, N);
+      break;
+    case 1:
+      bias_gelu_to_lp_kernel<__half>
+          <<<blocks, 256>>>(pre, bias, dst, M, N);
+      break;
+    case 2:
+      bias_gelu_to_lp_kernel<__nv_bfloat16>
+          <<<blocks, 256>>>(pre, bias, dst, M, N);
+      break;
+    default:
+      return -1;
+  }
+  return check_cuda();
+}
+
 int ct_cast_f32_to_lp(void* dst, const float* src, int64_t n, int dtype) {
   if (n <= 0) return 0;
   switch (dtype) {
@@ -370,23 +497,70 @@ int ct_layernorm_bwd(const float* dy, const float* x, const float* g,
   return check_cuda();
 }
 
-int ct_transpose_bsh_to_bhsd_lp(void* dst, const float* src, int B, int S,
-                                int heads, int Dh, int dtype) {
+int ct_transpose_bsh_to_bhsd_lp_strided(void* dst, const float* src,
+                                        int src_stride, int src_offset,
+                                        const float* bias, int B, int S,
+                                        int heads, int Dh, int dtype) {
   const int64_t n = static_cast<int64_t>(B) * S * heads * Dh;
   if (n <= 0) return 0;
   const int blocks = blocks_for(n);
   switch (dtype) {
     case 0:
       transpose_bsh_to_bhsd_lp_kernel<float>
-          <<<blocks, 256>>>(dst, src, B, S, heads, Dh);
+          <<<blocks, 256>>>(dst, src, src_stride, src_offset, bias, B, S, heads,
+                            Dh);
       break;
     case 1:
       transpose_bsh_to_bhsd_lp_kernel<__half>
-          <<<blocks, 256>>>(dst, src, B, S, heads, Dh);
+          <<<blocks, 256>>>(dst, src, src_stride, src_offset, bias, B, S, heads,
+                            Dh);
       break;
     case 2:
       transpose_bsh_to_bhsd_lp_kernel<__nv_bfloat16>
-          <<<blocks, 256>>>(dst, src, B, S, heads, Dh);
+          <<<blocks, 256>>>(dst, src, src_stride, src_offset, bias, B, S, heads,
+                            Dh);
+      break;
+    default:
+      return -1;
+  }
+  return check_cuda();
+}
+
+int ct_transpose_bsh_to_bhsd_lp_bias(void* dst, const float* src,
+                                     const float* bias, int B, int S, int heads,
+                                     int Dh, int dtype) {
+  return ct_transpose_bsh_to_bhsd_lp_strided(dst, src, heads * Dh, 0, bias, B,
+                                             S, heads, Dh, dtype);
+}
+
+int ct_transpose_bsh_to_bhsd_lp(void* dst, const float* src, int B, int S,
+                                int heads, int Dh, int dtype) {
+  return ct_transpose_bsh_to_bhsd_lp_bias(dst, src, nullptr, B, S, heads, Dh,
+                                          dtype);
+}
+
+int ct_transpose_bhsd_to_bsh_f32_pack_lp(float* dst, void* dst_lp,
+                                         int pack_stride, int pack_offset,
+                                         const float* src, int B, int S,
+                                         int heads, int Dh, int dtype) {
+  const int64_t n = static_cast<int64_t>(B) * S * heads * Dh;
+  if (n <= 0) return 0;
+  const int blocks = blocks_for(n);
+  switch (dtype) {
+    case 0:
+      transpose_bhsd_to_bsh_f32_pack_lp_kernel<float>
+          <<<blocks, 256>>>(dst, dst_lp, pack_stride, pack_offset, src, B, S,
+                            heads, Dh);
+      break;
+    case 1:
+      transpose_bhsd_to_bsh_f32_pack_lp_kernel<__half>
+          <<<blocks, 256>>>(dst, dst_lp, pack_stride, pack_offset, src, B, S,
+                            heads, Dh);
+      break;
+    case 2:
+      transpose_bhsd_to_bsh_f32_pack_lp_kernel<__nv_bfloat16>
+          <<<blocks, 256>>>(dst, dst_lp, pack_stride, pack_offset, src, B, S,
+                            heads, Dh);
       break;
     default:
       return -1;
@@ -508,16 +682,16 @@ __global__ void adamw_lora_kernel(float* params, const float* grads,
   if (si >= n_slices) return;
   const int tid = threadIdx.x;
   __shared__ int any_flag;
-  __shared__ double s_bc1;
-  __shared__ double s_bc2;
+  __shared__ float s_bc1;
+  __shared__ float s_bc2;
   const int64_t base = static_cast<int64_t>(si) * slice_elems;
   if (tid == 0) any_flag = 0;
   __syncthreads();
+  const float inv_f = static_cast<float>(inv);
+  const float clip_f = static_cast<float>(clip_scale);
   int local_any = 0;
   for (int64_t i = tid; i < slice_elems; i += blockDim.x) {
-    float g =
-        static_cast<float>(static_cast<double>(grads[base + i]) * inv);
-    g = static_cast<float>(static_cast<double>(g) * clip_scale);
+    const float g = grads[base + i] * inv_f * clip_f;
     if (g != 0.0f) {
       local_any = 1;
       break;
@@ -531,33 +705,29 @@ __global__ void adamw_lora_kernel(float* params, const float* grads,
     const double t = static_cast<double>(steps[si]);
     constexpr double b1 = 0.9;
     constexpr double b2 = 0.999;
-    s_bc1 = 1.0 - pow(b1, t);
-    s_bc2 = 1.0 - pow(b2, t);
+    s_bc1 = static_cast<float>(1.0 - pow(b1, t));
+    s_bc2 = static_cast<float>(1.0 - pow(b2, t));
   }
   __syncthreads();
-  const double bc1 = s_bc1;
-  const double bc2 = s_bc2;
-  constexpr double b1 = 0.9;
-  constexpr double b2 = 0.999;
-  constexpr double eps = 1e-8;
+  const float bc1 = s_bc1;
+  const float bc2 = s_bc2;
+  const float b1 = 0.9f;
+  const float b2 = 0.999f;
+  const float eps = 1e-8f;
+  const float lr_f = static_cast<float>(lr);
+  const float wd_f = static_cast<float>(weight_decay);
   for (int64_t i = tid; i < slice_elems; i += blockDim.x) {
     const int64_t idx = base + i;
-    float g =
-        static_cast<float>(static_cast<double>(grads[idx]) * inv);
-    g = static_cast<float>(static_cast<double>(g) * clip_scale);
-    const double gd = static_cast<double>(g);
-    const double m =
-        b1 * static_cast<double>(m_buf[idx]) + (1.0 - b1) * gd;
-    const double v =
-        b2 * static_cast<double>(v_buf[idx]) + (1.0 - b2) * gd * gd;
-    m_buf[idx] = static_cast<float>(m);
-    v_buf[idx] = static_cast<float>(v);
-    const double mhat = m / bc1;
-    const double vhat = v / bc2;
-    const double p = static_cast<double>(params[idx]);
-    const double upd = mhat / (sqrt(vhat) + eps);
-    params[idx] =
-        static_cast<float>(p - lr * (upd + weight_decay * p));
+    const float g = grads[idx] * inv_f * clip_f;
+    const float m = b1 * m_buf[idx] + (1.0f - b1) * g;
+    const float v = b2 * v_buf[idx] + (1.0f - b2) * g * g;
+    m_buf[idx] = m;
+    v_buf[idx] = v;
+    const float mhat = m / bc1;
+    const float vhat = v / bc2;
+    const float p = params[idx];
+    const float upd = mhat / (sqrtf(vhat) + eps);
+    params[idx] = p - lr_f * (upd + wd_f * p);
   }
 }
 
