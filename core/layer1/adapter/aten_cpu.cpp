@@ -113,7 +113,6 @@ bool aten_cpu_max_pool2d(float* out, std::int64_t* indices, const float* x,
     return false;
   const std::int64_t ohw = OH * OW;
   for (std::int64_t nc = 0; nc < N * C; ++nc) {
-    const float* src = x + nc * H * W;
     float* dst = out + nc * ohw;
     std::int64_t* idx = indices + nc * ohw;
     for (std::int64_t oy = 0; oy < OH; ++oy) {

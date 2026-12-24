@@ -1994,7 +1994,6 @@ bool Engine::gemma_block_fwd(uint32_t layer, const float* x_in, float* out,
     return false;
   }
   const uint64_t T = T_;
-  const uint64_t qw = uint64_t(nq_) * hd;
   const uint64_t kvw = uint64_t(nkv_) * hd;
   const uint64_t td = T * d_;
   const uint64_t tff = T * ff_;
