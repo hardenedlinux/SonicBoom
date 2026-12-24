@@ -16,7 +16,10 @@
 
 #include "adapter.h"
 
-#include <ATen/ops/empty.h>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
 
 #ifdef SONICBOOM_USE_CUDA
 #include <cuda_runtime_api.h>
@@ -24,48 +27,104 @@
 
 namespace nt {
 
+namespace {
+
+void cpu_free(void* p) { std::free(p); }
+
+#ifdef SONICBOOM_USE_CUDA
+void cuda_free(void* p) { (void)cudaFree(p); }
+#endif
+
+std::size_t checked_numel(const std::vector<int64_t>& sizes) {
+  std::size_t numel = 1;
+  for (int64_t s : sizes) {
+    if (s < 0)
+      throw std::runtime_error("nt::empty: negative tensor dimension");
+    if (s != 0 && numel > SIZE_MAX / static_cast<std::size_t>(s))
+      throw std::runtime_error("nt::empty: tensor element count overflow");
+    numel *= static_cast<std::size_t>(s);
+  }
+  return numel;
+}
+
+} // namespace
+
 Tensor::Tensor() = default;
 Tensor::Tensor(std::shared_ptr<detail::TensorImpl> impl) : impl_(std::move(impl)) {}
 
-bool Tensor::defined() const { return impl_ && impl_->t.defined(); }
+bool Tensor::defined() const { return impl_ && impl_->defined; }
 
-ScalarType Tensor::dtype() const { return detail::from_aten(impl_->t.scalar_type()); }
-Device Tensor::device() const { return detail::from_aten(impl_->t.device()); }
-Layout Tensor::layout() const { return detail::from_aten(impl_->t.layout()); }
-
-int64_t Tensor::dim() const { return impl_->t.dim(); }
-int64_t Tensor::size(int64_t d) const { return impl_->t.size(d); }
-std::vector<int64_t> Tensor::sizes() const {
-  auto s = impl_->t.sizes();
-  return std::vector<int64_t>(s.begin(), s.end());
+ScalarType Tensor::dtype() const {
+  return detail::impl_or_throw(*this, "Tensor::dtype").dtype;
 }
-int64_t Tensor::numel() const { return impl_->t.numel(); }
-void* Tensor::data_ptr() const { return impl_->t.data_ptr(); }
+
+Device Tensor::device() const {
+  return detail::impl_or_throw(*this, "Tensor::device").device;
+}
+
+Layout Tensor::layout() const {
+  return detail::impl_or_throw(*this, "Tensor::layout").layout;
+}
+
+int64_t Tensor::dim() const {
+  return static_cast<int64_t>(
+      detail::impl_or_throw(*this, "Tensor::dim").sizes.size());
+}
+
+int64_t Tensor::size(int64_t d) const {
+  const auto& impl = detail::impl_or_throw(*this, "Tensor::size");
+  const int64_t rank = static_cast<int64_t>(impl.sizes.size());
+  if (d < 0) d += rank;
+  if (d < 0 || d >= rank)
+    throw std::runtime_error("Tensor::size: dimension out of range");
+  return impl.sizes[static_cast<std::size_t>(d)];
+}
+
+std::vector<int64_t> Tensor::sizes() const {
+  return detail::impl_or_throw(*this, "Tensor::sizes").sizes;
+}
+
+int64_t Tensor::numel() const {
+  const auto& impl = detail::impl_or_throw(*this, "Tensor::numel");
+  int64_t n = 1;
+  for (int64_t s : impl.sizes) n *= s;
+  return n;
+}
+
+void* Tensor::data_ptr() const {
+  const auto& impl = detail::impl_or_throw(*this, "Tensor::data_ptr");
+  return impl.storage ? impl.storage->data : nullptr;
+}
 
 Tensor empty(const std::vector<int64_t>& sizes, ScalarType dtype) {
-  return detail::make_cpu_tensor(sizes, dtype);
+  return detail::make_tensor(sizes, dtype, Device::cpu());
 }
 
 Tensor empty(const std::vector<int64_t>& sizes, ScalarType dtype, Device device) {
-  if (device.type == DeviceType::CPU) {
-    return detail::make_cpu_tensor(sizes, dtype);
-  }
-  // CUDA: allocate through at::empty, which dispatches empty.memory_format to
-  // the CUDA kernel and backs the tensor with the CUDA caching allocator. We
-  // deliberately do not hand-build a CUDA storage here (mirrors the plan's
-  // "don't hand-build storage" note).
-  at::Tensor t = at::empty(
-      at::IntArrayRef(sizes),
-      at::TensorOptions().dtype(detail::to_aten(dtype))
-                         .device(detail::to_aten(device)));
-  return detail::from_aten(std::move(t));
+  return detail::make_tensor(sizes, dtype, device);
 }
 
 Tensor to_device(const Tensor& t, Device device) {
-  at::Tensor native = detail::to_aten(t);
-  at::Tensor moved = native.to(detail::to_aten(device), native.scalar_type(),
-                               /*non_blocking=*/false, /*copy=*/false);
-  return detail::from_aten(std::move(moved));
+  const auto& impl = detail::impl_or_throw(t, "nt::to_device");
+  const bool same = impl.device.type == device.type &&
+                    (device.type == DeviceType::CPU ||
+                     impl.device.index == device.index);
+  if (same) return t;
+  Tensor out = detail::make_tensor(impl.sizes, impl.dtype, device);
+  const std::size_t nbytes =
+      static_cast<std::size_t>(t.numel()) * detail::scalar_itemsize(impl.dtype);
+  if (nbytes > 0) {
+#ifdef SONICBOOM_USE_CUDA
+    cudaError_t err = cudaMemcpy(out.data_ptr(), t.data_ptr(), nbytes,
+                                 cudaMemcpyDefault);
+    if (err != cudaSuccess)
+      throw std::runtime_error(std::string("nt::to_device: copy failed: ") +
+                               cudaGetErrorString(err));
+#else
+    std::memcpy(out.data_ptr(), t.data_ptr(), nbytes);
+#endif
+  }
+  return out;
 }
 
 bool cuda_available() {
@@ -77,36 +136,80 @@ bool cuda_available() {
 #endif
 }
 
-} // namespace nt
-
-namespace nt {
 namespace detail {
 
-at::Tensor to_aten(const Tensor& t) {
-  return Adapter::impl_of(t)->t;
-}
-
-Tensor from_aten(at::Tensor t) {
-  return Adapter::from_impl(
-      std::make_shared<TensorImpl>(TensorImpl{std::move(t)}));
-}
-
-Tensor make_cpu_tensor(const std::vector<int64_t>& sizes, ScalarType dtype) {
-  int64_t numel = 1;
-  for (auto s : sizes) {
-    numel *= s;
+std::size_t scalar_itemsize(ScalarType t) {
+  switch (t) {
+    case ScalarType::Byte:
+    case ScalarType::Char:
+    case ScalarType::Bool:
+      return 1;
+    case ScalarType::Short:
+    case ScalarType::Half:
+    case ScalarType::BFloat16:
+      return 2;
+    case ScalarType::Int:
+    case ScalarType::Float:
+      return 4;
+    case ScalarType::Long:
+    case ScalarType::Double:
+    case ScalarType::ComplexFloat:
+      return 8;
+    case ScalarType::ComplexDouble:
+      return 16;
   }
-  auto meta = c10::scalarTypeToTypeMeta(to_aten(dtype));
-  size_t nbytes = static_cast<size_t>(numel) * meta.itemsize();
+  throw std::runtime_error("unsupported nt::ScalarType");
+}
 
-  auto* allocator = c10::GetCPUAllocator();
-  c10::Storage storage(c10::Storage::use_byte_size_t{},
-                       c10::SymInt(static_cast<int64_t>(nbytes)), allocator,
-                       /*resizable=*/false);
-  auto impl = c10::make_intrusive<c10::TensorImpl>(
-      std::move(storage), c10::DispatchKeySet(c10::DispatchKey::CPU), meta);
-  impl->set_sizes_contiguous(c10::IntArrayRef(sizes.data(), sizes.size()));
-  return from_aten(at::Tensor(std::move(impl)));
+Tensor make_tensor(const std::vector<int64_t>& sizes, ScalarType dtype,
+                   Device device) {
+  const std::size_t numel = checked_numel(sizes);
+  const std::size_t nbytes = numel * scalar_itemsize(dtype);
+  // Always allocate at least one byte so data_ptr() is non-null even for a
+  // zero-element tensor.
+  const std::size_t alloc_bytes = nbytes == 0 ? 1 : nbytes;
+  void* data = nullptr;
+  void (*deleter)(void*) = nullptr;
+  if (device.type == DeviceType::CPU) {
+    data = std::malloc(alloc_bytes);
+    if (data == nullptr) throw std::runtime_error("nt::empty: out of memory");
+    deleter = &cpu_free;
+  } else {
+#ifdef SONICBOOM_USE_CUDA
+    if (device.index < 0)
+      throw std::runtime_error("nt::empty: invalid CUDA device index");
+    cudaError_t err = cudaMalloc(&data, alloc_bytes);
+    if (err != cudaSuccess)
+      throw std::runtime_error(std::string("nt::empty: cudaMalloc failed: ") +
+                               cudaGetErrorString(err));
+    deleter = &cuda_free;
+#else
+    throw std::runtime_error(
+        "nt::empty: CUDA device requested in a CPU-only build");
+#endif
+  }
+  auto impl = std::make_shared<TensorImpl>();
+  impl->storage = std::shared_ptr<StorageImpl>(
+      new StorageImpl(data, nbytes, device.type, deleter));
+  impl->dtype = dtype;
+  impl->device = device;
+  impl->layout = Layout::Strided;
+  impl->sizes = sizes;
+  impl->defined = true;
+  return Adapter::from_impl(std::move(impl));
+}
+
+const TensorImpl& impl_or_throw(const Tensor& t, const char* what) {
+  if (!t.defined())
+    throw std::runtime_error(std::string(what) + ": undefined tensor");
+  const auto& impl = Adapter::impl_of(t);
+  if (!impl)
+    throw std::runtime_error(std::string(what) + ": undefined tensor");
+  return *impl;
+}
+
+TensorImpl& mutable_impl_or_throw(const Tensor& t, const char* what) {
+  return const_cast<TensorImpl&>(impl_or_throw(t, what));
 }
 
 } // namespace detail
