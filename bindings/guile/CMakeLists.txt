@@ -590,8 +590,11 @@ if(GUILE_EXECUTABLE)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/docs/test-docs-site.scm)
 
   set_tests_properties(
-    test-docs-coverage test-docs-examples test-docs-map test-docs-site
+    test-docs-coverage test-docs-examples test-docs-map
     PROPERTIES LABELS "quick;docs" TIMEOUT 900)
+  # The docs-site build is heavier than the other docs checks and is kept out
+  # of the quick label; run it explicitly with `ctest -L docs` or by name.
+  set_tests_properties(test-docs-site PROPERTIES LABELS "docs" TIMEOUT 900)
 
   # Cost labels, one per test (docs/testing.md): quick = no large model,
   # model = loads a real GGUF / image model, long = over five minutes. The
