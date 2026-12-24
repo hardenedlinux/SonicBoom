@@ -24,6 +24,7 @@
 // at load time.
 
 #include <sonicboom/model/moss_dit_cuda.h>
+#include <sonicboom/model/liteca.h>
 
 #include <sonicboom/dtype.h>
 #include <sonicboom/quant/quantized_matmul_cuda.h>
@@ -51,6 +52,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -213,21 +215,34 @@ bool cfg_batch_enabled() {
 }
 
 // Cross-step residual cache (Round 34 Part 2c). SONICBOOM_MOSS_STEP_CACHE =
-// off (default) | balanced | fast. Middle steps whose cumulative relative L1
-// input change stays under the tier threshold reuse the last full step's
-// 42-layer residual delta and run only the final head (norm + modulate +
-// final_linear).
-enum class StepCacheTier { Off, Balanced, Fast };
+// off (default) | balanced | fast | liteca | liteca-fast. Middle steps whose
+// cumulative relative L1 input change stays under the tier threshold reuse the
+// last full step's 42-layer residual delta and run only the final head (norm +
+// modulate + final_linear).
+//
+// liteca / liteca-fast add the LiteCa cache: one residual map plus K (default
+// 4) AdaLN gate-weighted aggregate feature maps per anchor. Full-compute
+// anchor steps accumulate the KxK ridge-regularized least-squares system (TTC)
+// of the residual innovation against the gate-scaled cached features; skipped
+// steps reconstruct the block-stack residual from the cached residual plus the
+// TTC-weighted gate-scaled features. liteca-fast uses a looser threshold and a
+// longer maximum skip age.
+enum class StepCacheTier { Off, Balanced, Fast, Liteca, LitecaFast };
+
+constexpr int kLitecaMaxK = 8;
+constexpr double kLitecaRidgeRel = 1e-3;
 
 StepCacheTier step_cache_tier() {
   const char* env = std::getenv("SONICBOOM_MOSS_STEP_CACHE");
   if (env == nullptr || *env == '\0') return StepCacheTier::Off;
   if (std::strcmp(env, "balanced") == 0) return StepCacheTier::Balanced;
   if (std::strcmp(env, "fast") == 0) return StepCacheTier::Fast;
+  if (std::strcmp(env, "liteca") == 0) return StepCacheTier::Liteca;
+  if (std::strcmp(env, "liteca-fast") == 0) return StepCacheTier::LitecaFast;
   if (std::strcmp(env, "off") != 0 && std::strcmp(env, "0") != 0)
     std::fprintf(stderr,
                  "sonicboom: SONICBOOM_MOSS_STEP_CACHE=%s is not "
-                 "off|balanced|fast; using off\n",
+                 "off|balanced|fast|liteca|liteca-fast; using off\n",
                  env);
   return StepCacheTier::Off;
 }
@@ -236,8 +251,32 @@ double step_cache_threshold(StepCacheTier t) {
   switch (t) {
     case StepCacheTier::Balanced: return 0.04;
     case StepCacheTier::Fast: return 0.07;
+    case StepCacheTier::Liteca: return 0.05;
+    case StepCacheTier::LitecaFast: return 0.10;
     default: return 0.0;
   }
+}
+
+int64_t step_cache_max_age(StepCacheTier t) {
+  switch (t) {
+    case StepCacheTier::Liteca: return 2;
+    case StepCacheTier::LitecaFast: return 4;
+    default: return 1;
+  }
+}
+
+bool step_cache_is_liteca(StepCacheTier t) {
+  return t == StepCacheTier::Liteca || t == StepCacheTier::LitecaFast;
+}
+
+int64_t liteca_k_from_env() {
+  const char* env = std::getenv("SONICBOOM_MOSS_LITECA_K");
+  if (env == nullptr || *env == '\0') return 4;
+  char* end = nullptr;
+  const long v = std::strtol(env, &end, 10);
+  if (end == env || (end != nullptr && *end != '\0'))
+    return 4;
+  return std::clamp<long>(v, 1, kLitecaMaxK);
 }
 
 bool node_attr_int(const planner::GraphNodeDesc& n, const char* name,
@@ -391,6 +430,7 @@ struct CudaDiffusionTransformer::Impl {
   };
   DevBuf d_x, d_y, d_qkv, d_q, d_k, d_v, d_attn, d_proj, d_ug, d_act, d_tx,
       d_textin, d_hidden, d_out, d_mod, d_headmod, d_rcos, d_rsin;
+  DevBuf d_liteca_tmp, d_liteca_w;
   const void* active_rcos = nullptr;
   const void* active_rsin = nullptr;
 
@@ -525,6 +565,14 @@ struct CudaDiffusionTransformer::Impl {
     bool have_prev = false;
     bool have_delta = false;
     double acc = 0.0;  // cumulative relative L1 input change since last full
+    // LiteCa state: host anchor cache plus the device mirror used by the
+    // skipped-step residual reconstruction.
+    LitecaAnchor liteca;
+    void* d_liteca_residual = nullptr;
+    void* d_liteca_feat[kLitecaMaxK] = {};
+    size_t d_liteca_bytes = 0;
+    int64_t d_liteca_k = 0;
+    bool d_liteca_ready = false;
   };
   static constexpr int kStepSlots = 4;
   StepSlot step_slots[kStepSlots];
@@ -534,9 +582,38 @@ struct CudaDiffusionTransformer::Impl {
   // index < 0 disables the cache (secondary passes such as SLG skip layers).
   int64_t step_index = -1;
   int64_t step_total = 0;
+  void release_liteca_device(StepSlot& s) {
+    if (s.d_liteca_residual != nullptr)
+      cdit::device_free(s.d_liteca_residual);
+    s.d_liteca_residual = nullptr;
+    for (int j = 0; j < kLitecaMaxK; ++j) {
+      if (s.d_liteca_feat[j] != nullptr)
+        cdit::device_free(s.d_liteca_feat[j]);
+      s.d_liteca_feat[j] = nullptr;
+    }
+    s.d_liteca_bytes = 0;
+    s.d_liteca_k = 0;
+    s.d_liteca_ready = false;
+  }
+  void release_step_slot(StepSlot& s) {
+    release_liteca_device(s);
+    s = StepSlot{};
+  }
   void reset_step_slots() {
-    for (StepSlot& s : step_slots) s = StepSlot{};
+    for (StepSlot& s : step_slots) release_step_slot(s);
     step_next = 0;
+  }
+  int64_t liteca_cache_bytes() const {
+    int64_t total = 0;
+    for (const StepSlot& s : step_slots) {
+      if (s.d_liteca_ready && s.d_liteca_residual != nullptr) {
+        int64_t maps = 1;
+        for (int j = 0; j < s.d_liteca_k && j < kLitecaMaxK; ++j)
+          if (s.d_liteca_feat[j] != nullptr) ++maps;
+        total += int64_t(s.d_liteca_bytes) * maps;
+      }
+    }
+    return total;
   }
   StepSlot* find_step_slot(bool cfg_batch, int64_t h, int64_t w, int64_t text_len,
                            int64_t text_len2, uint64_t text_key, int64_t dim,
@@ -551,7 +628,7 @@ struct CudaDiffusionTransformer::Impl {
     }
     StepSlot& s = step_slots[step_next];
     step_next = (step_next + 1) % kStepSlots;
-    s = StepSlot{};
+    release_step_slot(s);
     s.valid = true;
     s.cfg_batch = cfg_batch;
     s.h = h;
@@ -1012,11 +1089,19 @@ struct CudaDiffusionTransformer::Impl {
     return nullptr;
   }
 
+  struct LitecaCapture {
+    std::vector<int> node_indices;
+    std::vector<std::vector<float>> snaps;
+    int next = 0;
+  };
+
   // Run the compiled node range [begin, end). The step cache runs the block
   // phase [0, final_begin) and the final head [final_begin, end) separately.
-  std::expected<void, std::string> clo_forward_range(CloState& clo,
-                                                     size_t begin, size_t end,
-                                                     int64_t tokens) {
+  // When `capture` is set, the residual stream is downloaded after each of
+  // its scheduled anchor layers.
+  std::expected<void, std::string> clo_forward_range(
+      CloState& clo, size_t begin, size_t end, int64_t tokens,
+      LitecaCapture* capture = nullptr) {
     using planner::OpKind;
     using namespace planner::device_glue;
     if (end > clo.nodes.size()) end = clo.nodes.size();
@@ -1214,6 +1299,17 @@ struct CudaDiffusionTransformer::Impl {
       if (!ok)
         return fail(("MOSS CLO op " + std::string(planner::op_kind_name(node.op)) +
                      " failed").c_str());
+      if (capture != nullptr &&
+          capture->next < int(capture->node_indices.size()) &&
+          ni == size_t(capture->node_indices[size_t(capture->next)])) {
+        if (out[0] == nullptr || node.out_meta.empty())
+          return std::unexpected("MOSS CLO liteca capture: missing output");
+        auto& dst = capture->snaps[size_t(capture->next)];
+        dst.resize(size_t(node.out_meta[0].elements));
+        if (!cdit::download(dst.data(), out[0], dst.size() * 4))
+          return fail("MOSS CLO liteca capture download");
+        ++capture->next;
+      }
     }
     return {};
   }
@@ -1241,6 +1337,190 @@ struct CudaDiffusionTransformer::Impl {
     step_total = total;
   }
 
+  // ---- LiteCa step-cache helpers ------------------------------------------
+  void liteca_gate_vector(const std::vector<float>& mod_host,
+                          std::vector<float>& gate) const {
+    const int64_t dim = cfg.dim;
+    gate.resize(size_t(dim));
+    const float* g1 = mod_host.data() + 2 * dim;
+    const float* g2 = mod_host.data() + 5 * dim;
+    for (int64_t d = 0; d < dim; ++d)
+      gate[size_t(d)] = 0.5f * (g1[d] + g2[d]);
+  }
+
+  std::expected<void, std::string> prepare_liteca_capture(
+      const CloState& clo, uint64_t residual_elements, int64_t k,
+      LitecaCapture& cap) const {
+    cap = LitecaCapture{};
+    if (clo.final_begin <= 0 || residual_elements == 0 || k <= 0)
+      return std::unexpected("liteca capture: no block residual split");
+    std::vector<int> residual_nodes;
+    for (int i = 0; i < clo.final_begin; ++i) {
+      const CloNode& n = clo.nodes[size_t(i)];
+      if (n.layer < 0 || n.op != planner::OpKind::FusedRegion) continue;
+      const bool is_residual =
+          n.region == planner::device_glue::kMossGatedAdd ||
+          n.region == planner::device_glue::kMossMergeRows;
+      if (!is_residual || n.out_meta.empty() || n.outs.empty()) continue;
+      if (n.out_meta[0].elements != residual_elements) continue;
+      residual_nodes.push_back(i);
+    }
+    if (int64_t(residual_nodes.size()) < k)
+      return std::unexpected("liteca capture: too few block residual nodes");
+    const int64_t n = int64_t(residual_nodes.size());
+    cap.node_indices.resize(size_t(k));
+    cap.snaps.resize(size_t(k));
+    for (int64_t j = 0; j < k; ++j) {
+      int64_t idx = ((j + 1) * n) / k - 1;
+      idx = std::clamp<int64_t>(idx, 0, n - 1);
+      cap.node_indices[size_t(j)] = residual_nodes[size_t(idx)];
+    }
+    return {};
+  }
+
+  bool ensure_liteca_device(StepSlot& s, int64_t k, size_t elems) {
+    if (k <= 0 || k > kLitecaMaxK || elems == 0) return false;
+    const size_t bytes = elems * sizeof(float);
+    if (s.d_liteca_residual != nullptr && s.d_liteca_bytes == bytes &&
+        s.d_liteca_k == k)
+      return true;
+    release_liteca_device(s);
+    s.d_liteca_residual = cdit::device_alloc(bytes);
+    if (s.d_liteca_residual == nullptr) return false;
+    for (int64_t j = 0; j < k; ++j) {
+      s.d_liteca_feat[size_t(j)] = cdit::device_alloc(bytes);
+      if (s.d_liteca_feat[size_t(j)] == nullptr) {
+        release_liteca_device(s);
+        return false;
+      }
+    }
+    s.d_liteca_bytes = bytes;
+    s.d_liteca_k = k;
+    s.d_liteca_ready = false;
+    return true;
+  }
+
+  bool upload_liteca_device(StepSlot& s, const LitecaAnchor& a, size_t elems) {
+    if (s.d_liteca_residual == nullptr || s.d_liteca_k <= 0 ||
+        a.residual.size() != elems || a.feature.size() != size_t(s.d_liteca_k))
+      return false;
+    if (!cdit::upload(s.d_liteca_residual, a.residual.data(),
+                      elems * sizeof(float)))
+      return false;
+    for (int64_t j = 0; j < s.d_liteca_k; ++j) {
+      if (s.d_liteca_feat[size_t(j)] == nullptr ||
+          a.feature[size_t(j)].size() != elems)
+        return false;
+      if (!cdit::upload(s.d_liteca_feat[size_t(j)],
+                        a.feature[size_t(j)].data(), elems * sizeof(float)))
+        return false;
+    }
+    return true;
+  }
+
+  bool commit_liteca_anchor(StepSlot& slot, const LitecaCapture& cap,
+                            int64_t cap_offset, const float* xin,
+                            int64_t elems, int64_t dim, const float* gate_cur,
+                            int64_t k, const char* branch) {
+    if (cap.snaps.size() != size_t(k) || xin == nullptr || elems <= 0 ||
+        dim <= 0 || cap_offset < 0)
+      return false;
+    const size_t n_elems = size_t(elems);
+    const size_t off = size_t(cap_offset);
+    for (const auto& snap : cap.snaps)
+      if (snap.size() < off + n_elems) return false;
+    std::vector<float> residual(n_elems);
+    const float* last = cap.snaps.back().data() + off;
+    for (size_t i = 0; i < n_elems; ++i)
+      residual[i] = last[i] - xin[i];
+    std::vector<std::vector<float>> feats(
+        static_cast<size_t>(k), std::vector<float>(n_elems));
+    const float* prev = xin;
+    for (int64_t j = 0; j < k; ++j) {
+      const float* cur = cap.snaps[size_t(j)].data() + off;
+      auto& f = feats[size_t(j)];
+      for (size_t t = 0; t < n_elems; ++t)
+        f[t] = gate_cur[t % size_t(dim)] * (cur[t] - prev[t]);
+      prev = cur;
+    }
+    std::vector<const float*> ptrs;
+    ptrs.reserve(size_t(k));
+    for (int64_t j = 0; j < k; ++j)
+      ptrs.push_back(feats[size_t(j)].data());
+    if (slot.liteca.k != k) slot.liteca.reset(k);
+    if (!slot.liteca.anchor_update(residual.data(), ptrs.data(), elems, dim,
+                                   gate_cur, kLitecaRidgeRel)) {
+      std::fprintf(stderr,
+                   "sonicboom: moss.liteca anchor update rejected step=%lld "
+                   "branch=%s\n",
+                   (long long)step_index, branch);
+      release_liteca_device(slot);
+      return false;
+    }
+    if (!ensure_liteca_device(slot, k, n_elems) ||
+        !upload_liteca_device(slot, slot.liteca, n_elems)) {
+      std::fprintf(stderr,
+                   "sonicboom: moss.liteca device cache upload failed "
+                   "step=%lld branch=%s; cache disabled for this slot\n",
+                   (long long)step_index, branch);
+      release_liteca_device(slot);
+      return false;
+    }
+    slot.d_liteca_ready = true;
+    std::string alphas;
+    for (int64_t j = 0; j < k; ++j) {
+      if (j) alphas += ",";
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "%.6f",
+                    slot.liteca.ttc.alpha[size_t(j)]);
+      alphas += buf;
+    }
+    std::fprintf(stderr,
+                 "[moss.liteca] step=%lld/%lld branch=%s action=anchor "
+                 "k=%lld samples=%lld age=%lld cache_mib=%.2f alpha=[%s]\n",
+                 (long long)step_index, (long long)step_total, branch,
+                 (long long)k, (long long)slot.liteca.ttc.observations,
+                 (long long)slot.liteca.age,
+                 double(liteca_cache_bytes()) / (1024.0 * 1024.0),
+                 alphas.c_str());
+    return true;
+  }
+
+  bool reconstruct_liteca_device(StepSlot& s, const float* gate_cur,
+                                 int64_t dim, void* residual_out,
+                                 int64_t elems) {
+    if (!s.d_liteca_ready || s.d_liteca_residual == nullptr ||
+        s.d_liteca_k <= 0 || elems <= 0 || dim <= 0)
+      return false;
+    std::vector<float> weights(static_cast<size_t>(s.d_liteca_k * dim), 0.0f);
+    if (!s.liteca.reconstruction_weights(gate_cur, dim, weights.data()))
+      return false;
+    if (!d_liteca_tmp.ensure(size_t(elems) * sizeof(float)) ||
+        !d_liteca_w.ensure(size_t(dim) * sizeof(float)))
+      return false;
+    if (!cdit::copy_d2d(residual_out, s.d_liteca_residual,
+                        size_t(elems) * sizeof(float)))
+      return false;
+    for (int64_t j = 0; j < s.d_liteca_k; ++j) {
+      if (s.d_liteca_feat[size_t(j)] == nullptr) return false;
+      if (!cdit::upload(d_liteca_w.p,
+                        weights.data() + size_t(j * dim),
+                        size_t(dim) * sizeof(float)))
+        return false;
+      if (!cdit::mul_broadcast(
+              static_cast<const float*>(s.d_liteca_feat[size_t(j)]),
+              static_cast<const float*>(d_liteca_w.p),
+              static_cast<float*>(d_liteca_tmp.p), int(dim), long(elems)))
+        return false;
+      if (!cdit::add_broadcast(static_cast<const float*>(residual_out),
+                               static_cast<const float*>(d_liteca_tmp.p),
+                               static_cast<float*>(residual_out), int(elems),
+                               long(elems)))
+        return false;
+    }
+    return true;
+  }
+
   void release_device() {
     reset_step_slots();
     step_index = -1;
@@ -1255,7 +1535,8 @@ struct CudaDiffusionTransformer::Impl {
     }
     for (DevBuf* b : {&d_x, &d_y, &d_qkv, &d_q, &d_k, &d_v, &d_attn,
                       &d_proj, &d_ug, &d_act, &d_tx, &d_textin, &d_hidden,
-                      &d_out, &d_mod, &d_headmod, &d_rcos, &d_rsin})
+                      &d_out, &d_mod, &d_headmod, &d_rcos, &d_rsin,
+                      &d_liteca_tmp, &d_liteca_w})
       b->release();
     cdit::sdpa_release_scratch();
     clear_text_cache();
@@ -2343,11 +2624,15 @@ struct CudaDiffusionTransformer::Impl {
       CloState& clo = clo_slots[slot];
       if (auto r = ensure_workspace(); !r) return std::unexpected(r.error());
       const StepCacheTier tier = step_cache_tier();
+      const bool liteca_mode = step_cache_is_liteca(tier);
+      const int64_t lk = liteca_k_from_env();
       const size_t residual_elements = size_t(clo.residual_elements);
       const bool cache_ctx =
           tier != StepCacheTier::Off && step_index >= 0 && step_total >= 1 &&
           clo.final_begin > 0 && clo.residual_class >= 0 &&
           residual_elements == size_t(tokens) * size_t(dim);
+      std::vector<float> gate_cur;
+      if (cache_ctx && liteca_mode) liteca_gate_vector(mod_host, gate_cur);
       bool step_skip = false;
       StepSlot* slotp = nullptr;
       if (cache_ctx) {
@@ -2365,22 +2650,105 @@ struct CudaDiffusionTransformer::Impl {
         const double cand = slotp->acc + rel;
         const bool middle = step_index >= 2 && step_index < step_total - 2;
         const double thr = step_cache_threshold(tier);
-        if (middle && slotp->have_delta &&
-            slotp->delta.size() == residual_elements && cand < thr) {
+        double rel_gate = 1.0;
+        if (liteca_mode && slotp->liteca.have_anchor &&
+            slotp->liteca.gate.size() == size_t(dim))
+          rel_gate = rel_l1(gate_cur.data(), slotp->liteca.gate.data(),
+                            size_t(dim));
+        const int64_t max_age = step_cache_max_age(tier);
+        const bool ready =
+            liteca_mode
+                ? (slotp->liteca.have_anchor && slotp->d_liteca_ready &&
+                   slotp->d_liteca_k == lk)
+                : (slotp->have_delta &&
+                   slotp->delta.size() == residual_elements);
+        const bool skip_ok =
+            middle && ready && cand < thr &&
+            (!liteca_mode ||
+             (rel_gate < thr && slotp->liteca.age < max_age));
+        if (skip_ok) {
           step_skip = true;
           slotp->acc = cand;
+          if (liteca_mode) slotp->liteca.age += 1;
         } else {
           slotp->acc = 0.0;
         }
         std::fprintf(stderr,
                      "[moss.step_cache] step=%lld/%lld branch=cond "
-                     "rel=%.6f acc=%.6f threshold=%.4f action=%s\n",
+                     "rel=%.6f acc=%.6f threshold=%.4f action=%s "
+                     "rel_gate=%.6f age=%lld\n",
                      (long long)step_index, (long long)step_total, rel, cand,
-                     thr, step_skip ? "skip" : "full");
+                     thr, step_skip ? "skip" : "full", rel_gate,
+                     liteca_mode ? (long long)slotp->liteca.age
+                                 : (long long)0);
         slotp->xin_prev.swap(step_scratch_xin);
         slotp->have_prev = true;
       }
-      if (step_skip) {
+      if (liteca_mode && step_skip) {
+        void* residual = clo_buf_ptr(clo, clo.residual_class);
+        if (residual == nullptr)
+          return std::unexpected("MOSS liteca: residual buffer missing");
+        if (reconstruct_liteca_device(*slotp, gate_cur.data(), dim, residual,
+                                      int64_t(residual_elements))) {
+          if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                         clo.nodes.size(), tokens);
+              !r)
+            return std::unexpected(r.error());
+        } else {
+          std::fprintf(stderr,
+                       "sonicboom: moss.liteca reconstruction failed step=%lld "
+                       "branch=cond; running the full block stack\n",
+                       (long long)step_index);
+          LitecaCapture cap;
+          auto cr = prepare_liteca_capture(clo, clo.residual_elements, lk, cap);
+          if (cr) {
+            if (auto r = clo_forward_range(clo, 0, size_t(clo.final_begin),
+                                           tokens, &cap);
+                !r)
+              return std::unexpected(r.error());
+            if (cap.next == int(lk))
+              commit_liteca_anchor(*slotp, cap, 0, slotp->xin_prev.data(),
+                                   int64_t(residual_elements), dim,
+                                   gate_cur.data(), lk, "cond");
+          } else {
+            release_liteca_device(*slotp);
+            slotp->liteca.reset(lk);
+            if (auto r = clo_forward_range(clo, 0, size_t(clo.final_begin),
+                                           tokens);
+                !r)
+              return std::unexpected(r.error());
+          }
+          if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                         clo.nodes.size(), tokens);
+              !r)
+            return std::unexpected(r.error());
+        }
+      } else if (liteca_mode && slotp != nullptr) {
+        LitecaCapture cap;
+        auto cr = prepare_liteca_capture(clo, clo.residual_elements, lk, cap);
+        if (!cr) {
+          std::fprintf(stderr,
+                       "sonicboom: moss.liteca %s; step cache disabled\n",
+                       cr.error().c_str());
+          release_liteca_device(*slotp);
+          slotp->liteca.reset(lk);
+          if (auto r = clo_forward(clo, tokens); !r)
+            return std::unexpected(r.error());
+        } else {
+          if (auto r = clo_forward_range(clo, 0, size_t(clo.final_begin),
+                                         tokens, &cap);
+              !r)
+            return std::unexpected(r.error());
+          if (cap.next == int(lk))
+            commit_liteca_anchor(*slotp, cap, 0, slotp->xin_prev.data(),
+                                 int64_t(residual_elements), dim,
+                                 gate_cur.data(), lk, "cond");
+          if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                         clo.nodes.size(), tokens);
+              !r)
+            return std::unexpected(r.error());
+        }
+      } else if (step_skip) {
         step_scratch_xafter.resize(residual_elements);
         for (size_t i = 0; i < residual_elements; ++i)
           step_scratch_xafter[i] = slotp->xin_prev[i] + slotp->delta[i];
@@ -2584,6 +2952,8 @@ struct CudaDiffusionTransformer::Impl {
     CloState& clo = clo_slots[slot];
     if (auto r = ensure_workspace(); !r) return std::unexpected(r.error());
     const StepCacheTier tier = step_cache_tier();
+    const bool liteca_mode = step_cache_is_liteca(tier);
+    const int64_t lk = liteca_k_from_env();
     const size_t total_elements = size_t(total_tokens) * size_t(dim);
     const size_t cond_elems = size_t(cond_tokens) * size_t(dim);
     const size_t uncond_elems = size_t(uncond_tokens) * size_t(dim);
@@ -2591,6 +2961,8 @@ struct CudaDiffusionTransformer::Impl {
         tier != StepCacheTier::Off && step_index >= 0 && step_total >= 1 &&
         clo.final_begin > 0 && clo.residual_class >= 0 &&
         clo.residual_elements == uint64_t(total_elements);
+    std::vector<float> gate_cur;
+    if (cache_ctx && liteca_mode) liteca_gate_vector(mod_host, gate_cur);
     bool step_skip = false;
     StepSlot* cond_slot = nullptr;
     StepSlot* uncond_slot = nullptr;
@@ -2615,13 +2987,35 @@ struct CudaDiffusionTransformer::Impl {
       const double cand_u = uncond_slot->acc + rel_u;
       const bool middle = step_index >= 2 && step_index < step_total - 2;
       const double thr = step_cache_threshold(tier);
-      if (middle && cond_slot->have_delta &&
-          cond_slot->delta.size() == cond_elems && uncond_slot->have_delta &&
-          uncond_slot->delta.size() == uncond_elems && cand_c < thr &&
-          cand_u < thr) {
+      double rel_gate = 1.0;
+      if (liteca_mode && cond_slot->liteca.have_anchor &&
+          cond_slot->liteca.gate.size() == size_t(dim))
+        rel_gate = rel_l1(gate_cur.data(), cond_slot->liteca.gate.data(),
+                          size_t(dim));
+      const int64_t max_age = step_cache_max_age(tier);
+      const bool ready =
+          liteca_mode
+              ? (cond_slot->liteca.have_anchor && cond_slot->d_liteca_ready &&
+                 cond_slot->d_liteca_k == lk &&
+                 uncond_slot->liteca.have_anchor &&
+                 uncond_slot->d_liteca_ready && uncond_slot->d_liteca_k == lk)
+              : (cond_slot->have_delta &&
+                 cond_slot->delta.size() == cond_elems &&
+                 uncond_slot->have_delta &&
+                 uncond_slot->delta.size() == uncond_elems);
+      const bool skip_ok =
+          middle && ready && cand_c < thr && cand_u < thr &&
+          (!liteca_mode ||
+           (rel_gate < thr && cond_slot->liteca.age < max_age &&
+            uncond_slot->liteca.age < max_age));
+      if (skip_ok) {
         step_skip = true;
         cond_slot->acc = cand_c;
         uncond_slot->acc = cand_u;
+        if (liteca_mode) {
+          cond_slot->liteca.age += 1;
+          uncond_slot->liteca.age += 1;
+        }
       } else {
         cond_slot->acc = 0.0;
         uncond_slot->acc = 0.0;
@@ -2629,9 +3023,11 @@ struct CudaDiffusionTransformer::Impl {
       std::fprintf(stderr,
                    "[moss.step_cache] step=%lld/%lld branch=cfg "
                    "rel_cond=%.6f rel_uncond=%.6f acc_cond=%.6f "
-                   "acc_uncond=%.6f threshold=%.4f action=%s\n",
+                   "acc_uncond=%.6f threshold=%.4f action=%s "
+                   "rel_gate=%.6f age=%lld\n",
                    (long long)step_index, (long long)step_total, rel_c, rel_u,
-                   cand_c, cand_u, thr, step_skip ? "skip" : "full");
+                   cand_c, cand_u, thr, step_skip ? "skip" : "full", rel_gate,
+                   liteca_mode ? (long long)cond_slot->liteca.age : (long long)0);
       cond_slot->xin_prev.assign(step_scratch_xin.begin(),
                                  step_scratch_xin.begin() + cond_elems);
       uncond_slot->xin_prev.assign(step_scratch_xin.begin() + cond_elems,
@@ -2639,7 +3035,71 @@ struct CudaDiffusionTransformer::Impl {
       cond_slot->have_prev = true;
       uncond_slot->have_prev = true;
     }
-    if (step_skip) {
+    bool liteca_skip_done = false;
+    if (liteca_mode && step_skip) {
+      void* residual = clo_buf_ptr(clo, clo.residual_class);
+      if (residual == nullptr)
+        return std::unexpected("MOSS liteca: residual buffer missing");
+      const bool ok =
+          reconstruct_liteca_device(*cond_slot, gate_cur.data(), dim, residual,
+                                    int64_t(cond_elems)) &&
+          reconstruct_liteca_device(*uncond_slot, gate_cur.data(), dim,
+                                    static_cast<float*>(residual) + cond_elems,
+                                    int64_t(uncond_elems));
+      if (ok) {
+        if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                       clo.nodes.size(), total_tokens);
+            !r)
+          return std::unexpected(r.error());
+        liteca_skip_done = true;
+      } else {
+        std::fprintf(stderr,
+                     "sonicboom: moss.liteca reconstruction failed step=%lld "
+                     "branch=cfg; running the full block stack\n",
+                     (long long)step_index);
+      }
+    }
+    if (liteca_mode) {
+      if (!liteca_skip_done) {
+        if (cond_slot != nullptr) {
+          LitecaCapture cap;
+          auto cr = prepare_liteca_capture(clo, clo.residual_elements, lk, cap);
+          if (!cr) {
+            std::fprintf(stderr,
+                         "sonicboom: moss.liteca %s; step cache disabled\n",
+                         cr.error().c_str());
+            release_liteca_device(*cond_slot);
+            release_liteca_device(*uncond_slot);
+            cond_slot->liteca.reset(lk);
+            uncond_slot->liteca.reset(lk);
+            if (auto r = clo_forward(clo, total_tokens); !r)
+              return std::unexpected(r.error());
+          } else {
+            if (auto r = clo_forward_range(clo, 0, size_t(clo.final_begin),
+                                           total_tokens, &cap);
+                !r)
+              return std::unexpected(r.error());
+            if (cap.next == int(lk)) {
+              commit_liteca_anchor(*cond_slot, cap, 0,
+                                   cond_slot->xin_prev.data(),
+                                   int64_t(cond_elems), dim, gate_cur.data(),
+                                   lk, "cond");
+              commit_liteca_anchor(*uncond_slot, cap, int64_t(cond_elems),
+                                   uncond_slot->xin_prev.data(),
+                                   int64_t(uncond_elems), dim,
+                                   gate_cur.data(), lk, "uncond");
+            }
+            if (auto r = clo_forward_range(clo, size_t(clo.final_begin),
+                                           clo.nodes.size(), total_tokens);
+                !r)
+              return std::unexpected(r.error());
+          }
+        } else {
+          if (auto r = clo_forward(clo, total_tokens); !r)
+            return std::unexpected(r.error());
+        }
+      }
+    } else if (step_skip) {
       step_scratch_xafter.resize(total_elements);
       for (size_t i = 0; i < cond_elems; ++i)
         step_scratch_xafter[i] = cond_slot->xin_prev[i] + cond_slot->delta[i];
@@ -2713,6 +3173,7 @@ struct CudaDiffusionTransformer::Impl {
   }
 
   ~Impl() {
+    reset_step_slots();
     clo_release();
     clear_text_cache();
     clear_rope_cache();

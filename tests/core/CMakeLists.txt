@@ -562,6 +562,9 @@ set_tests_properties(test_classify_train PROPERTIES
 add_executable(test_qlora test_qlora.cpp)
 target_link_libraries(test_qlora PRIVATE sonicboom)
 boom_add_cpp_test(test_qlora)
+add_executable(test_liteca test_liteca.cpp)
+target_link_libraries(test_liteca PRIVATE sonicboom)
+boom_add_cpp_test(test_liteca)
 
 # Generic multi-head XLM-R classification inference: CPU/CUDA tiny model
 # format/top-k/embed/determinism and bge-m3 batch-32 smoke.
