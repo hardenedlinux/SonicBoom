@@ -1238,25 +1238,29 @@
             (if mock?
                 (wav-bytes 0.2 #:rate 24000
                            #:seed (assoc-ref request "seed"))
-                (let ((out (new-temp-path "wav")))
-                  (dynamic-wind
-                    (lambda () #t)
-                    (lambda ()
-                      (run-job
+                ;; Temp-file lifetime stays inside the runner: call-with-runner
+                ;; suspends the Ragnarok task, which would run an outer
+                ;; dynamic-wind's after thunk while the runner still needs it.
+                (run-job
+                 (lambda ()
+                   (residency-ensure! residency id)
+                   (let ((out (new-temp-path "wav"))
+                         (handle (residency-model residency id)))
+                     (dynamic-wind
+                       (lambda () #t)
                        (lambda ()
-                         (residency-ensure! residency id)
-                         (let ((handle (residency-model residency id)))
-                           (synthesize-wav handle
-                                           (assoc-ref request "input") out
-                                           #:seed (assoc-ref request "seed")
-                                           #:instruct (assoc-ref request "instruct")
-                                           #:prompt-dir (assoc-ref request "prompt_dir")
-                                           #:speaker (assoc-ref request "speaker")
-                                           #:language (assoc-ref request "language")
-                                           #:prompt-wav (assoc-ref request "prompt_wav")))))
-                      (read-file-bytes out))
-                    (lambda ()
-                      (catch #t (lambda () (delete-file out)) (lambda _ #f)))))))
+                         (synthesize-wav handle
+                                         (assoc-ref request "input") out
+                                         #:seed (assoc-ref request "seed")
+                                         #:instruct (assoc-ref request "instruct")
+                                         #:prompt-dir (assoc-ref request "prompt_dir")
+                                         #:speaker (assoc-ref request "speaker")
+                                         #:language (assoc-ref request "language")
+                                         #:prompt-wav (assoc-ref request "prompt_wav"))
+                         (read-file-bytes out))
+                       (lambda ()
+                         (catch #t (lambda () (delete-file out))
+                                (lambda _ #f)))))))))
            (fmt (assoc-ref request "response_format")))
       (if (equal? fmt "wav")
           (response-emit wav #:headers '((content-type . (audio/wav))))
@@ -1342,26 +1346,23 @@
                         (cons 'seconds d)
                         (cons 'peak_device_bytes 0)
                         (cons 'cuda #f))))
-        (let ((out (new-temp-path "wav")))
-          (dynamic-wind
-            (lambda () #t)
-            (lambda ()
-              (let ((stats
-                     (run-job
-                      (lambda ()
-                        (residency-ensure! residency id)
-                        (let* ((handle (residency-model residency id))
-                               (prompt (assoc-ref request "prompt"))
-                               (neg (assoc-ref request "negative_prompt"))
-                               (video-path (assoc-ref request "video_path"))
-                               (prompt-ptr (string->pointer prompt))
-                               (neg-ptr (string->pointer neg))
-                               (opt-bv (make-bytevector 48 0))
-                               (stats-bv (make-bytevector 40 0))
-                               (err-slot (make-slot))
-                               (video-bv #f)
-                               (times-bv #f)
-                               (rgb-bv #f))
+        (let* ((job
+                (run-job
+                 (lambda ()
+                   (residency-ensure! residency id)
+                   (let* ((out (new-temp-path "wav"))
+                          (handle (residency-model residency id))
+                          (prompt (assoc-ref request "prompt"))
+                          (neg (assoc-ref request "negative_prompt"))
+                          (video-path (assoc-ref request "video_path"))
+                          (prompt-ptr (string->pointer prompt))
+                          (neg-ptr (string->pointer neg))
+                          (opt-bv (make-bytevector 48 0))
+                          (stats-bv (make-bytevector 40 0))
+                          (err-slot (make-slot))
+                          (video-bv #f)
+                          (times-bv #f)
+                          (rgb-bv #f))
                           (bytevector-u64-native-set! opt-bv 0 48)
                           (bytevector-u64-native-set! opt-bv 8
                                                       (pointer-address prompt-ptr))
@@ -1394,28 +1395,34 @@
                                 (bytevector-u64-native-set!
                                  video-bv 32
                                  (pointer-address (bytevector->pointer times-bv))))))
-                          (sb-check!
-                           ((proc 'boom_foley_generate_wav)
-                            handle
-                            (if video-bv (bytevector->pointer video-bv) %null-pointer)
-                            (bytevector->pointer opt-bv)
-                            (string->pointer out)
-                            (bytevector->pointer stats-bv)
-                            (slot-ptr err-slot))
-                           err-slot "boom foley generate")
-                          (list (cons 'samples (bytevector-u64-native-ref stats-bv 32))
-                                (cons 'sample_rate (bytevector-u32-native-ref stats-bv 24))
-                                (cons 'seconds
-                                      (bytevector-ieee-double-native-ref stats-bv 8))
-                                (cons 'peak_device_bytes
-                                      (bytevector-u64-native-ref stats-bv 16))
-                                (cons 'cuda
-                                      (not (zero?
-                                            (bytevector-u32-native-ref
-                                             stats-bv 28))))))))))
-                (values (read-file-bytes out) stats)))
-            (lambda ()
-              (catch #t (lambda () (delete-file out)) (lambda _ #f))))))))
+                          (dynamic-wind
+                            (lambda () #t)
+                            (lambda ()
+                              (sb-check!
+                               ((proc 'boom_foley_generate_wav)
+                                handle
+                                (if video-bv (bytevector->pointer video-bv) %null-pointer)
+                                (bytevector->pointer opt-bv)
+                                (string->pointer out)
+                                (bytevector->pointer stats-bv)
+                                (slot-ptr err-slot))
+                               err-slot "boom foley generate")
+                              (cons
+                               (read-file-bytes out)
+                               (list (cons 'samples (bytevector-u64-native-ref stats-bv 32))
+                                     (cons 'sample_rate (bytevector-u32-native-ref stats-bv 24))
+                                     (cons 'seconds
+                                           (bytevector-ieee-double-native-ref stats-bv 8))
+                                     (cons 'peak_device_bytes
+                                           (bytevector-u64-native-ref stats-bv 16))
+                                     (cons 'cuda
+                                           (not (zero?
+                                                 (bytevector-u32-native-ref
+                                                  stats-bv 28)))))))
+                            (lambda ()
+                              (catch #t (lambda () (delete-file out))
+                                     (lambda _ #f)))))))))
+          (values (car job) (cdr job))))))
 
 (define (render-video-frames request)
   (let* ((id (resolve-model-id (assoc-ref request "model")))
@@ -1545,61 +1552,70 @@
             ("results" . ,results)
             ("raw" . ,(list->vector '()))
             ("stats" . (("items" . ,(length items)) ("cuda" . #f)))))
-        (let* ((in-path (new-temp-path "jsonl"))
-               (out-path (new-temp-path "sexp")))
-          (call-with-output-file in-path
-            (lambda (port)
-              (for-each
-               (lambda (item)
-                 (let ((idv (assoc-ref item 'id))
-                       (text (assoc-ref item 'text))
-                       (ctx (assoc-ref item 'context)))
-                   (display (scm->json-string
-                             `(("id" . ,idv) ("text" . ,text)
-                               ,@(if (and (string? ctx)
-                                          (not (string-null? ctx)))
-                                     `(("context" . ,ctx)) '())))
-                            port)
-                   (newline port)))
-               items)))
-          (dynamic-wind
-            (lambda () #t)
-            (lambda ()
-              (let* ((stats
-                      (run-job
+        ;; The temp files live and die inside the runner: call-with-runner
+        ;; suspends the Ragnarok task, which would run an outer dynamic-wind's
+        ;; after thunk before the runner opens its input.
+        (let* ((job
+                (run-job
+                 (lambda ()
+                   (residency-ensure! residency id)
+                   (let* ((in-path (new-temp-path "jsonl"))
+                          (out-path (new-temp-path "sexp")))
+                     (dynamic-wind
+                       (lambda () #t)
                        (lambda ()
-                         (residency-ensure! residency id)
-                         (classify-run (residency-model residency id)
-                                       in-path out-path
-                                       #:batch (assoc-ref request "batch")
-                                       #:top-k (assoc-ref request "top_k")
-                                       #:max-tokens (assoc-ref request "max_tokens")))))
-                     (lines
-                      (call-with-input-file out-path
-                        (lambda (port)
-                          (let loop ((acc '()))
-                            (let ((l (read-line port)))
-                              (if (eof-object? l)
-                                  (reverse (remove string-null?
-                                                   (map string-trim-both acc)))
-                                  (loop (cons l acc))))))))
-                     (results
-                      (list->vector
-                       (map (lambda (l)
-                              (catch #t
-                                (lambda () (parse-classify-line l))
-                                (lambda _ `(("id" . "") ("model" . #f)
-                                            ("heads" . #())))))
-                            lines))))
-                `(("object" . "classify.list")
-                  ("model" . ,id)
-                  ("results" . ,results)
-                  ("raw" . ,(list->vector lines))
-                  ("stats" . ,(alist->json stats)))))
-            (lambda ()
-              (for-each (lambda (p)
-                          (catch #t (lambda () (delete-file p)) (lambda _ #f)))
-                        (list in-path out-path))))))))
+                         (call-with-output-file in-path
+                           (lambda (port)
+                             (for-each
+                              (lambda (item)
+                                (let ((idv (assoc-ref item 'id))
+                                      (text (assoc-ref item 'text))
+                                      (ctx (assoc-ref item 'context)))
+                                  (display (scm->json-string
+                                            `(("id" . ,idv) ("text" . ,text)
+                                              ,@(if (and (string? ctx)
+                                                         (not (string-null? ctx)))
+                                                    `(("context" . ,ctx)) '())))
+                                           port)
+                                  (newline port)))
+                              items)))
+                         (let* ((stats
+                                 (classify-run (residency-model residency id)
+                                               in-path out-path
+                                               #:batch (assoc-ref request "batch")
+                                               #:top-k (assoc-ref request "top_k")
+                                               #:max-tokens (assoc-ref request "max_tokens")))
+                                (lines
+                                 (call-with-input-file out-path
+                                   (lambda (port)
+                                     (let loop ((acc '()))
+                                       (let ((l (read-line port)))
+                                         (if (eof-object? l)
+                                             (reverse
+                                              (remove string-null?
+                                                      (map string-trim-both acc)))
+                                             (loop (cons l acc)))))))))
+                           (cons stats lines)))
+                       (lambda ()
+                         (for-each (lambda (p)
+                                     (catch #t (lambda () (delete-file p))
+                                            (lambda _ #f)))
+                                   (list in-path out-path))))))))
+               (stats (car job))
+               (lines (cdr job))
+               (results
+                (list->vector
+                 (map (lambda (l)
+                        (catch #t
+                          (lambda () (parse-classify-line l))
+                          (lambda _ `(("id" . "") ("model" . #f)
+                                      ("heads" . #())))))
+                      lines))))
+          `(("object" . "classify.list")
+            ("model" . ,id)
+            ("results" . ,results)
+            ("raw" . ,(list->vector lines))
+            ("stats" . ,(alist->json stats)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Routes
