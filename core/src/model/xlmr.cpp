@@ -16,6 +16,8 @@
 
 #include <sonicboom/model/xlmr.h>
 
+#include <sonicboom/quant/dequant.h>
+#include <sonicboom/quant/quantized_matmul.h>
 #include <sonicboom/thread_pool.h>
 
 #include "xlmr_internal.h"
@@ -93,11 +95,32 @@ bool load_vec(const WeightSource& src, const std::string& name,
   return true;
 }
 
+bool copy_matrix(const WeightSource& src, const std::string& name, int64_t rows,
+                 int64_t cols, std::vector<float>* f32, QuantMat* q,
+                 std::string* err) {
+  auto mr = src.matrix(name, rows, cols);
+  if (!mr) {
+    if (err) *err = mr.error();
+    return false;
+  }
+  if (mr->quantized) {
+    q->qtype = mr->qtype;
+    q->rows = rows;
+    q->cols = cols;
+    q->bytes.assign(mr->packed.begin(), mr->packed.end());
+    f32->clear();
+  } else {
+    f32->assign(mr->f32, mr->f32 + static_cast<size_t>(rows * cols));
+    q->bytes.clear();
+  }
+  return true;
+}
+
 bool load_dense(const WeightSource& src, const std::string& base, int64_t out,
                 int64_t in, DenseW* w, std::string* err) {
   w->out = out;
   w->in = in;
-  return load_vec(src, base + ".weight", {out, in}, &w->w, err) &&
+  return copy_matrix(src, base + ".weight", out, in, &w->w, &w->q, err) &&
          load_vec(src, base + ".bias", {out}, &w->b, err);
 }
 
@@ -112,22 +135,50 @@ bool load_norm(const WeightSource& src, const std::string& base, int64_t dim,
 // CPU primitives (deterministic fixed accumulation order)
 // ---------------------------------------------------------------------------
 
-void linear_cpu(const float* x, int64_t m, int64_t k, const DenseW& w,
-                float* y) {
+// Quantized projection: x is position-major [m][k] and y is [m][n], which is
+// the layout the quantized matmul reads/writes directly (each position's row
+// contiguous); add the F32 bias in place afterwards. The CPU path uses the
+// q8_K (legacy: q8_0) activation-quantized kernels, matching the project's
+// llama.cpp-CPU semantics and staying deterministic for any worker count.
+bool linear_quant_cpu(const float* x, int64_t m, int64_t k, const DenseW& w,
+                      float* y, std::vector<float>* /*xt*/,
+                      std::vector<float>* /*yt*/) {
   const int64_t n = w.out;
-  ThreadPool::instance().parallel_for(0, static_cast<uint64_t>(m),
-                                     [&](uint64_t begin, uint64_t end) {
-    for (uint64_t row = begin; row < end; ++row) {
-      const float* xr = x + row * static_cast<uint64_t>(k);
-      float* yr = y + row * static_cast<uint64_t>(n);
-      for (int64_t j = 0; j < n; ++j) {
-        const float* wr = w.w.data() + j * k;
-        float sum = w.b[static_cast<size_t>(j)];
-        for (int64_t i = 0; i < k; ++i) sum += xr[i] * wr[i];
-        yr[j] = sum;
-      }
-    }
-  });
+  const auto view = w.q.view();
+  const bool ok = quant::matmul_f32_q8_K(
+      view, std::span<const float>(x, static_cast<size_t>(m * k)),
+      std::span<float>(y, static_cast<size_t>(m * n)),
+      static_cast<uint64_t>(m));
+  if (!ok) return false;
+  ThreadPool::instance().parallel_for(
+      0, static_cast<uint64_t>(m), [&](uint64_t begin, uint64_t end) {
+        for (uint64_t row = begin; row < end; ++row) {
+          float* yr = y + row * static_cast<uint64_t>(n);
+          for (int64_t j = 0; j < n; ++j)
+            yr[j] += w.b[static_cast<size_t>(j)];
+        }
+      });
+  return true;
+}
+
+bool linear_cpu(const float* x, int64_t m, int64_t k, const DenseW& w,
+                float* y, std::vector<float>* xt, std::vector<float>* yt) {
+  const int64_t n = w.out;
+  if (w.q.present()) return linear_quant_cpu(x, m, k, w, y, xt, yt);
+  ThreadPool::instance().parallel_for(
+      0, static_cast<uint64_t>(m), [&](uint64_t begin, uint64_t end) {
+        for (uint64_t row = begin; row < end; ++row) {
+          const float* xr = x + row * static_cast<uint64_t>(k);
+          float* yr = y + row * static_cast<uint64_t>(n);
+          for (int64_t j = 0; j < n; ++j) {
+            const float* wr = w.w.data() + j * k;
+            float sum = w.b[static_cast<size_t>(j)];
+            for (int64_t i = 0; i < k; ++i) sum += xr[i] * wr[i];
+            yr[j] = sum;
+          }
+        }
+      });
+  return true;
 }
 
 void layer_norm_cpu(const float* x, int64_t rows, int64_t dim,
@@ -173,9 +224,10 @@ void add_inplace_cpu(float* x, const float* y, int64_t n) {
   });
 }
 
-void attention_cpu(const float* x, const uint8_t* mask, int64_t B, int64_t S,
+bool attention_cpu(const float* x, const uint8_t* mask, int64_t B, int64_t S,
                    const Config& cfg, const LayerW& lw, std::vector<float>* out,
-                   std::vector<float>* qkv_scratch) {
+                   std::vector<float>* qkv_scratch, std::vector<float>* xt,
+                   std::vector<float>* yt) {
   const int64_t H = cfg.hidden_size;
   const int64_t heads = cfg.num_attention_heads;
   const int64_t Dh = cfg.head_dim();
@@ -185,9 +237,11 @@ void attention_cpu(const float* x, const uint8_t* mask, int64_t B, int64_t S,
   float* q = qkv_scratch->data();
   float* k = q + M * H;
   float* v = k + M * H;
-  linear_cpu(x, M, H, lw.q, q);
-  linear_cpu(x, M, H, lw.k, k);
-  linear_cpu(x, M, H, lw.v, v);
+  if (!linear_cpu(x, M, H, lw.q, q, xt, yt) ||
+      !linear_cpu(x, M, H, lw.k, k, xt, yt) ||
+      !linear_cpu(x, M, H, lw.v, v, xt, yt)) {
+    return false;
+  }
   out->assign(static_cast<size_t>(M * H), 0.0f);
 
   const float scale = 1.0f / std::sqrt(static_cast<float>(Dh));
@@ -232,6 +286,7 @@ void attention_cpu(const float* x, const uint8_t* mask, int64_t B, int64_t S,
           }
         }
       });
+  return true;
 }
 
 }  // namespace
@@ -243,9 +298,19 @@ void attention_cpu(const float* x, const uint8_t* mask, int64_t B, int64_t S,
 std::expected<WeightSource, std::string> WeightSource::open(
     const std::filesystem::path& dir) {
   WeightSource src;
+  const auto gguf_path = dir / "model.gguf";
   const auto st_path = dir / "model.safetensors";
   const auto pth_path = dir / "pytorch_model.bin";
   std::error_code ec;
+  if (std::filesystem::exists(gguf_path, ec)) {
+    auto r = gguf::Reader::map(gguf_path);
+    if (!r) {
+      return std::unexpected("xlmr: " + gguf_path.string() + ": " +
+                             r.error().message);
+    }
+    src.gg_.emplace(std::move(*r));
+    return src;
+  }
   if (std::filesystem::exists(st_path, ec)) {
     auto r = safetensors::Reader::load(st_path);
     if (!r) return std::unexpected("xlmr: " + st_path.string() + ": " + r.error().message);
@@ -258,13 +323,48 @@ std::expected<WeightSource, std::string> WeightSource::open(
     src.pth_ = std::move(*r);
     return src;
   }
-  return std::unexpected("xlmr: no model.safetensors or pytorch_model.bin in " +
-                         dir.string());
+  return std::unexpected(
+      "xlmr: no model.gguf, model.safetensors or pytorch_model.bin in " +
+      dir.string());
 }
 
 const float* WeightSource::tensor(const std::string& name,
                                   const std::vector<int64_t>& shape,
                                   std::string* err) const {
+  if (gg_) {
+    const gguf::TensorInfo* t = gg_->tensor(name);
+    if (!t) {
+      if (err) *err = "xlmr: missing tensor " + name;
+      return nullptr;
+    }
+    if (t->type != 0) {
+      if (err) *err = "xlmr: tensor " + name + " is not F32";
+      return nullptr;
+    }
+    if (t->dims.size() != shape.size()) {
+      if (err) {
+        *err = "xlmr: tensor " + name + " has unexpected shape (expected " +
+               std::to_string(product(shape)) + " elements)";
+      }
+      return nullptr;
+    }
+    for (size_t i = 0; i < shape.size(); ++i) {
+      if (t->dims[i] != static_cast<uint64_t>(shape[shape.size() - 1 - i])) {
+        if (err) {
+          *err = "xlmr: tensor " + name + " has unexpected shape (expected " +
+                 std::to_string(product(shape)) + " elements)";
+        }
+        return nullptr;
+      }
+    }
+    auto data = gg_->tensor_data(*t);
+    if (!data ||
+        data->size() != static_cast<size_t>(product(shape)) * sizeof(float)) {
+      if (err) *err = "xlmr: bad data range for " + name;
+      return nullptr;
+    }
+    return reinterpret_cast<const float*>(data->data());
+  }
   if (st_) {
     const safetensors::TensorInfo* t = st_->tensor(name);
     if (!t) {
@@ -314,7 +414,9 @@ const float* WeightSource::tensor(const std::string& name,
 
 std::expected<const float*, std::string> WeightSource::optional_tensor(
     const std::string& name, const std::vector<int64_t>& shape) const {
-  if (st_) {
+  if (gg_) {
+    if (!gg_->tensor(name)) return static_cast<const float*>(nullptr);
+  } else if (st_) {
     if (!st_->tensor(name)) return static_cast<const float*>(nullptr);
   } else if (pth_) {
     if (!pth_->find(name)) return static_cast<const float*>(nullptr);
@@ -323,6 +425,58 @@ std::expected<const float*, std::string> WeightSource::optional_tensor(
   const float* p = tensor(name, shape, &err);
   if (!p) return std::unexpected(err);
   return p;
+}
+
+std::expected<MatrixRef, std::string> WeightSource::matrix(
+    const std::string& name, int64_t rows, int64_t cols) const {
+  MatrixRef ref;
+  ref.rows = rows;
+  ref.cols = cols;
+  if (gg_) {
+    const gguf::TensorInfo* t = gg_->tensor(name);
+    if (!t) return std::unexpected("xlmr: missing tensor " + name);
+    if (!t->dims.empty() && t->dims.size() == 2 &&
+        t->dims[0] == static_cast<uint64_t>(cols) &&
+        t->dims[1] == static_cast<uint64_t>(rows)) {
+      auto data = gg_->tensor_data(*t);
+      if (!data) return std::unexpected("xlmr: bad data range for " + name);
+      if (t->type == 0) {
+        if (data->size() !=
+            static_cast<size_t>(rows * cols) * sizeof(float)) {
+          return std::unexpected("xlmr: bad data range for " + name);
+        }
+        ref.f32 = reinterpret_cast<const float*>(data->data());
+        return ref;
+      }
+      const auto qtype = quant::quant_type_from_ggml(t->type);
+      if (!qtype) {
+        return std::unexpected("xlmr: tensor " + name +
+                               " uses unsupported quantized type " +
+                               std::to_string(t->type));
+      }
+      const quant::QuantizedTensor view(
+          *qtype, {static_cast<uint64_t>(cols), static_cast<uint64_t>(rows)},
+          *data);
+      if (!view.valid()) {
+        return std::unexpected("xlmr: tensor " + name +
+                               " is not valid for its quantized type");
+      }
+      ref.quantized = true;
+      ref.qtype = *qtype;
+      ref.packed = *data;
+      return ref;
+    }
+    std::string err;
+    const float* p = tensor(name, {rows, cols}, &err);
+    if (!p) return std::unexpected(err);
+    ref.f32 = p;
+    return ref;
+  }
+  std::string err;
+  const float* p = tensor(name, {rows, cols}, &err);
+  if (!p) return std::unexpected(err);
+  ref.f32 = p;
+  return ref;
 }
 
 int64_t weight_float_count(const Config& c) {
@@ -350,8 +504,8 @@ std::expected<HostWeights, std::string> load_host_weights(
   const int64_t H = c.hidden_size;
   const int64_t I = c.intermediate_size;
   std::string err;
-  if (!load_vec(*src, "embeddings.word_embeddings.weight",
-                {c.vocab_size, H}, &w.word_emb, &err) ||
+  if (!copy_matrix(*src, "embeddings.word_embeddings.weight", c.vocab_size, H,
+                   &w.word_emb, &w.word_emb_q, &err) ||
       !load_vec(*src, "embeddings.position_embeddings.weight",
                 {c.max_position_embeddings, H}, &w.pos_emb, &err) ||
       !load_vec(*src, "embeddings.token_type_embeddings.weight",
@@ -425,6 +579,14 @@ std::expected<void, std::string> forward_cpu_hidden(
   const int64_t M = B * S;
   if (M <= 0 || H <= 0) return std::unexpected("xlmr: empty forward input");
   std::vector<float> x(static_cast<size_t>(M * H));
+  std::vector<float> emb_row;
+  const bool quant_emb = w.word_emb_q.present();
+  if (quant_emb) {
+    const auto view = w.word_emb_q.view();
+    if (!view.valid()) {
+      return std::unexpected("xlmr: invalid quantized word embedding tensor");
+    }
+  }
   // Embedding lookup + LayerNorm.
   for (int64_t b = 0; b < B; ++b) {
     int64_t running = 0;
@@ -442,11 +604,21 @@ std::expected<void, std::string> forward_cpu_hidden(
       if (id < 0 || id >= c.vocab_size) {
         return std::unexpected("xlmr: token id out of range");
       }
-      const float* we = w.word_emb.data() + static_cast<size_t>(id) * H;
       const float* pe = w.pos_emb.data() + static_cast<size_t>(pos) * H;
       const float* te = w.type_emb.data();
       float* xr = x.data() + idx * H;
-      for (int64_t d = 0; d < H; ++d) xr[d] = we[d] + pe[d] + te[d];
+      if (quant_emb) {
+        emb_row.resize(static_cast<size_t>(H));
+        if (!quant::dequantize_row_f32(w.word_emb_q.view(),
+                                       static_cast<uint64_t>(id),
+                                       emb_row.data(), static_cast<uint64_t>(H))) {
+          return std::unexpected("xlmr: quantized embedding lookup failed");
+        }
+        for (int64_t d = 0; d < H; ++d) xr[d] = emb_row[static_cast<size_t>(d)] + pe[d] + te[d];
+      } else {
+        const float* we = w.word_emb.data() + static_cast<size_t>(id) * H;
+        for (int64_t d = 0; d < H; ++d) xr[d] = we[d] + pe[d] + te[d];
+      }
     }
   }
   std::vector<float> tmp(static_cast<size_t>(M * H));
@@ -457,17 +629,27 @@ std::expected<void, std::string> forward_cpu_hidden(
   std::vector<float> qkv;
   std::vector<float> ffn(static_cast<size_t>(M * I));
   std::vector<float> proj(static_cast<size_t>(M * H));
+  std::vector<float> xt, yt;
   for (int64_t l = 0; l < c.num_hidden_layers; ++l) {
     const LayerW& lw = w.layers[static_cast<size_t>(l)];
-    attention_cpu(x.data(), mask, B, S, c, lw, &attn_out, &qkv);
-    linear_cpu(attn_out.data(), M, H, lw.o, proj.data());
+    if (!attention_cpu(x.data(), mask, B, S, c, lw, &attn_out, &qkv, &xt,
+                       &yt)) {
+      return std::unexpected("xlmr: quantized attention projection failed");
+    }
+    if (!linear_cpu(attn_out.data(), M, H, lw.o, proj.data(), &xt, &yt)) {
+      return std::unexpected("xlmr: quantized attention output projection failed");
+    }
     add_inplace_cpu(x.data(), proj.data(), M * H);
     layer_norm_cpu(x.data(), M, H, lw.attn_ln, c.layer_norm_eps, tmp.data());
     x.swap(tmp);
 
-    linear_cpu(x.data(), M, H, lw.fc1, ffn.data());
+    if (!linear_cpu(x.data(), M, H, lw.fc1, ffn.data(), &xt, &yt)) {
+      return std::unexpected("xlmr: quantized fc1 projection failed");
+    }
     gelu_cpu(ffn.data(), M * I);
-    linear_cpu(ffn.data(), M, I, lw.fc2, proj.data());
+    if (!linear_cpu(ffn.data(), M, I, lw.fc2, proj.data(), &xt, &yt)) {
+      return std::unexpected("xlmr: quantized fc2 projection failed");
+    }
     add_inplace_cpu(x.data(), proj.data(), M * H);
     layer_norm_cpu(x.data(), M, H, lw.out_ln, c.layer_norm_eps, tmp.data());
     x.swap(tmp);

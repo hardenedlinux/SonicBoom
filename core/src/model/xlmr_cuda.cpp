@@ -26,11 +26,15 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
+#include <sonicboom/quant/quantized_matmul_cuda.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,10 +51,30 @@ struct TensorSpec {
   int64_t offset = 0;
 };
 
+// A packed block-quantized encoder weight resident on the device. `host`
+// borrows the GGUF mapping kept alive by CudaState::src_keep; only its
+// type/shape/byte count is needed to build the QuantizedTensor view.
+struct QuantWeight {
+  quant::QuantType qtype = quant::QuantType::Q4_K;
+  int64_t rows = 0;
+  int64_t cols = 0;
+  const std::byte* host = nullptr;
+  size_t host_bytes = 0;
+  void* dev = nullptr;
+
+  bool present() const noexcept { return dev != nullptr; }
+  quant::QuantizedTensor view() const {
+    return quant::QuantizedTensor(
+        qtype, {static_cast<uint64_t>(cols), static_cast<uint64_t>(rows)},
+        std::span<const std::byte>(host, host_bytes));
+  }
+};
+
 struct LayerOffsets {
   int64_t qw = 0, qb = 0, kw = 0, kb = 0, vw = 0, vb = 0;
   int64_t ow = 0, ob = 0, alng = 0, alnb = 0;
   int64_t f1w = 0, f1b = 0, f2w = 0, f2b = 0, olng = 0, olnb = 0;
+  QuantWeight qwq, kwq, vwq, owq, f1wq, f2wq;
 };
 
 struct CudaState {
@@ -66,7 +90,12 @@ struct CudaState {
   int64_t peak_bytes = 0;
   int64_t word_emb = 0, pos_emb = 0, type_emb = 0;
   int64_t emb_lng = 0, emb_lnb = 0;
+  QuantWeight word_emb_q;
+  size_t quant_bytes = 0;
+  bool used_quant = false;
   std::vector<LayerOffsets> layers;
+  // Keeps the GGUF mapping alive so QuantWeight::host spans stay valid.
+  std::unique_ptr<WeightSource> src_keep;
 
   void* wptr(int64_t offset) const {
     return static_cast<char*>(weights) +
@@ -113,13 +142,68 @@ uint16_t f32_to_bf16_bits(float v) {
   return static_cast<uint16_t>(rounded >> 16);
 }
 
-bool upload_weights(CudaState* st, const std::filesystem::path& dir,
-                    std::string* err) {
-  auto src = WeightSource::open(dir);
-  if (!src) {
-    if (err) *err = src.error();
+bool upload_quant_weight(QuantWeight* qw, const std::string& name,
+                         int64_t rows, int64_t cols, const MatrixRef& m,
+                         size_t* quant_bytes, std::string* err) {
+  if (!m.quantized || m.packed.empty()) {
+    if (err) *err = "xlmr cuda: invalid quantized weight " + name;
     return false;
   }
+  constexpr size_t kTail = 256;
+  if (m.packed.size() > std::numeric_limits<size_t>::max() - kTail) {
+    if (err) *err = "xlmr cuda: quantized weight too large: " + name;
+    return false;
+  }
+  const size_t alloc = m.packed.size() + kTail;
+  void* dev = nullptr;
+  cudaError_t ce = cudaMalloc(&dev, alloc);
+  if (ce != cudaSuccess) {
+    if (err) {
+      *err = "xlmr cuda: quantized weight cudaMalloc failed for " + name +
+             ": " + cudaGetErrorString(ce);
+    }
+    return false;
+  }
+  ce = cudaMemcpy(dev, m.packed.data(), m.packed.size(),
+                  cudaMemcpyHostToDevice);
+  if (ce != cudaSuccess) {
+    cudaFree(dev);
+    if (err) {
+      *err = "xlmr cuda: quantized weight copy failed for " + name + ": " +
+             cudaGetErrorString(ce);
+    }
+    return false;
+  }
+  ce = cudaMemset(static_cast<char*>(dev) + m.packed.size(), 0, kTail);
+  if (ce != cudaSuccess) {
+    cudaFree(dev);
+    if (err) {
+      *err = "xlmr cuda: quantized weight tail memset failed for " + name +
+             ": " + cudaGetErrorString(ce);
+    }
+    return false;
+  }
+  qw->qtype = m.qtype;
+  qw->rows = rows;
+  qw->cols = cols;
+  qw->host = m.packed.data();
+  qw->host_bytes = m.packed.size();
+  qw->dev = dev;
+  *quant_bytes += alloc;
+  return true;
+}
+
+bool upload_weights(CudaState* st, const std::filesystem::path& dir,
+                    std::string* err) {
+  auto src_res = WeightSource::open(dir);
+  if (!src_res) {
+    if (err) *err = src_res.error();
+    return false;
+  }
+  if (src_res->from_gguf()) {
+    st->src_keep = std::make_unique<WeightSource>(std::move(*src_res));
+  }
+  const WeightSource* src = st->src_keep ? st->src_keep.get() : &*src_res;
   const Config& c = st->cfg;
   const int64_t H = c.hidden_size;
   const int64_t I = c.intermediate_size;
@@ -135,8 +219,43 @@ bool upload_weights(CudaState* st, const std::filesystem::path& dir,
     specs.push_back(TensorSpec{name, std::move(shape), n, off});
     return off;
   };
+  // Places a weight matrix: packed quantized GGUF matrices go to their own
+  // device buffer, everything else into the F32/low-precision slab.
+  auto place = [&](const std::string& name, int64_t rows, int64_t cols,
+                   QuantWeight* qw, std::vector<int64_t> shape,
+                   int64_t* off) -> bool {
+    if (!src->from_gguf()) {
+      *off = add(name, std::move(shape));
+      return true;
+    }
+    auto mr = src->matrix(name, rows, cols);
+    if (!mr) {
+      if (err) *err = mr.error();
+      return false;
+    }
+    if (!mr->quantized) {
+      *off = add(name, std::move(shape));
+      return true;
+    }
+    if (st->dtype != DType::F32) {
+      if (err) {
+        *err = "xlmr cuda: quantized tensor " + name +
+               " requires F32 activation dtype";
+      }
+      return false;
+    }
+    if (!upload_quant_weight(qw, name, rows, cols, *mr, &st->quant_bytes,
+                             err)) {
+      return false;
+    }
+    st->used_quant = true;
+    *off = -1;
+    return true;
+  };
 
-  st->word_emb = add("embeddings.word_embeddings.weight", {c.vocab_size, H});
+  if (!place("embeddings.word_embeddings.weight", c.vocab_size, H,
+             &st->word_emb_q, {c.vocab_size, H}, &st->word_emb))
+    return false;
   st->pos_emb =
       add("embeddings.position_embeddings.weight",
           {c.max_position_embeddings, H});
@@ -148,19 +267,26 @@ bool upload_weights(CudaState* st, const std::filesystem::path& dir,
   for (int64_t l = 0; l < c.num_hidden_layers; ++l) {
     const std::string p = layer_prefix(l);
     LayerOffsets& lo = st->layers[static_cast<size_t>(l)];
-    lo.qw = add(p + "attention.self.query.weight", {H, H});
+    if (!place(p + "attention.self.query.weight", H, H, &lo.qwq, {H, H},
+               &lo.qw) ||
+        !place(p + "attention.self.key.weight", H, H, &lo.kwq, {H, H},
+               &lo.kw) ||
+        !place(p + "attention.self.value.weight", H, H, &lo.vwq, {H, H},
+               &lo.vw) ||
+        !place(p + "attention.output.dense.weight", H, H, &lo.owq, {H, H},
+               &lo.ow) ||
+        !place(p + "intermediate.dense.weight", I, H, &lo.f1wq, {I, H},
+               &lo.f1w) ||
+        !place(p + "output.dense.weight", H, I, &lo.f2wq, {H, I}, &lo.f2w)) {
+      return false;
+    }
     lo.qb = add(p + "attention.self.query.bias", {H});
-    lo.kw = add(p + "attention.self.key.weight", {H, H});
     lo.kb = add(p + "attention.self.key.bias", {H});
-    lo.vw = add(p + "attention.self.value.weight", {H, H});
     lo.vb = add(p + "attention.self.value.bias", {H});
-    lo.ow = add(p + "attention.output.dense.weight", {H, H});
     lo.ob = add(p + "attention.output.dense.bias", {H});
     lo.alng = add(p + "attention.output.LayerNorm.weight", {H});
     lo.alnb = add(p + "attention.output.LayerNorm.bias", {H});
-    lo.f1w = add(p + "intermediate.dense.weight", {I, H});
     lo.f1b = add(p + "intermediate.dense.bias", {I});
-    lo.f2w = add(p + "output.dense.weight", {H, I});
     lo.f2b = add(p + "output.dense.bias", {H});
     lo.olng = add(p + "output.LayerNorm.weight", {H});
     lo.olnb = add(p + "output.LayerNorm.bias", {H});
@@ -175,7 +301,8 @@ bool upload_weights(CudaState* st, const std::filesystem::path& dir,
     }
     return false;
   }
-  st->peak_bytes = static_cast<int64_t>(st->weights_bytes);
+  st->peak_bytes =
+      static_cast<int64_t>(st->weights_bytes + st->quant_bytes);
 
   constexpr int64_t kChunk = int64_t(1) << 20;
   std::vector<uint16_t> conv;
@@ -242,8 +369,8 @@ bool ensure_workspace(CudaState* st, size_t bytes, std::string* err) {
     return false;
   }
   st->ws_cap = bytes;
-  const int64_t total =
-      static_cast<int64_t>(st->weights_bytes + st->ws_cap);
+  const int64_t total = static_cast<int64_t>(
+      st->weights_bytes + st->quant_bytes + st->ws_cap);
   if (total > st->peak_bytes) st->peak_bytes = total;
   return true;
 }
@@ -298,6 +425,21 @@ void* xlmr_cuda_state_create(const std::filesystem::path& model_dir,
 void xlmr_cuda_state_destroy(void* state) {
   auto* st = static_cast<CudaState*>(state);
   if (!st) return;
+  auto free_qw = [](QuantWeight& q) {
+    if (q.dev) {
+      cudaFree(q.dev);
+      q.dev = nullptr;
+    }
+  };
+  free_qw(st->word_emb_q);
+  for (LayerOffsets& lo : st->layers) {
+    free_qw(lo.qwq);
+    free_qw(lo.kwq);
+    free_qw(lo.vwq);
+    free_qw(lo.owq);
+    free_qw(lo.f1wq);
+    free_qw(lo.f2wq);
+  }
   if (st->handle) {
     cublasDestroy(st->handle);
     st->handle = nullptr;
@@ -311,6 +453,11 @@ void xlmr_cuda_state_destroy(void* state) {
     st->weights = nullptr;
   }
   cudaDeviceSynchronize();
+  if (st->used_quant) {
+    quant::cuda::clear_scratch();
+    quant::cuda::mmq_release_scratch();
+  }
+  st->src_keep.reset();
   delete st;
 }
 
@@ -416,12 +563,44 @@ bool xlmr_cuda_forward(void* state, const int32_t* ids, const uint8_t* mask,
   int r = k_positions(mask_dev, static_cast<int>(B), static_cast<int>(S),
                       static_cast<int>(c.pad_token_id), pos_dev);
   if (r != 0) return fail(r, "positions");
-  r = k_embed(st->dtype_code, ids_dev, pos_dev, st->wptr(st->word_emb),
-              st->wptr(st->pos_emb), st->wptr(st->type_emb),
-              static_cast<int>(B), static_cast<int>(S), static_cast<int>(H),
-              f32p(off_x));
-  if (r != 0) return fail(r, "embed");
+  if (st->word_emb_q.present()) {
+    r = k_embed_quant(
+        ids_dev, pos_dev, st->word_emb_q.dev,
+        static_cast<int>(st->word_emb_q.qtype), st->wptr(st->pos_emb),
+        st->wptr(st->type_emb), static_cast<int>(B), static_cast<int>(S),
+        static_cast<int>(H), static_cast<int>(st->word_emb_q.cols),
+        static_cast<int>(st->word_emb_q.rows), f32p(off_x));
+    if (r != 0) return fail(r, "embed");
+  } else {
+    r = k_embed(st->dtype_code, ids_dev, pos_dev, st->wptr(st->word_emb),
+                st->wptr(st->pos_emb), st->wptr(st->type_emb),
+                static_cast<int>(B), static_cast<int>(S), static_cast<int>(H),
+                f32p(off_x));
+    if (r != 0) return fail(r, "embed");
+  }
   const int rows = static_cast<int>(M);
+  auto linear = [&](const QuantWeight& qw, int64_t woff, int64_t boff,
+                    const float* x, int K, int N, float* y,
+                    const char* what) -> bool {
+    if (qw.present()) {
+      if (!quant::cuda::matmul_f32_dev_device_weight(qw.view(), qw.dev, x, y,
+                                                     rows)) {
+        if (err) {
+          *err = std::string("xlmr cuda: ") + what +
+                 " quantized matmul failed";
+        }
+        return false;
+      }
+      const int rr = k_add_bias_f32(
+          y, static_cast<const float*>(st->wptr(boff)), rows, N);
+      if (rr != 0) return fail(rr, what);
+      return true;
+    }
+    const int rr = k_linear(st->handle, st->dtype_code, x, st->wptr(woff),
+                            st->wptr(boff), cast_dev, rows, K, N, y);
+    if (rr != 0) return fail(rr, what);
+    return true;
+  };
   r = k_layernorm(st->dtype_code, f32p(off_x), st->wptr(st->emb_lng),
                   st->wptr(st->emb_lnb), rows, static_cast<int>(H),
                   static_cast<float>(c.layer_norm_eps), f32p(off_y));
@@ -431,27 +610,23 @@ bool xlmr_cuda_forward(void* state, const int32_t* ids, const uint8_t* mask,
   float* nxt = f32p(off_x);
   for (int64_t l = 0; l < c.num_hidden_layers; ++l) {
     const LayerOffsets& lo = st->layers[static_cast<size_t>(l)];
-    r = k_linear(st->handle, st->dtype_code, cur, st->wptr(lo.qw),
-                 st->wptr(lo.qb), cast_dev, rows, static_cast<int>(H),
-                 static_cast<int>(H), f32p(off_q));
-    if (r != 0) return fail(r, "query linear");
-    r = k_linear(st->handle, st->dtype_code, cur, st->wptr(lo.kw),
-                 st->wptr(lo.kb), cast_dev, rows, static_cast<int>(H),
-                 static_cast<int>(H), f32p(off_k));
-    if (r != 0) return fail(r, "key linear");
-    r = k_linear(st->handle, st->dtype_code, cur, st->wptr(lo.vw),
-                 st->wptr(lo.vb), cast_dev, rows, static_cast<int>(H),
-                 static_cast<int>(H), f32p(off_v));
-    if (r != 0) return fail(r, "value linear");
+    if (!linear(lo.qwq, lo.qw, lo.qb, cur, static_cast<int>(H),
+                static_cast<int>(H), f32p(off_q), "query linear"))
+      return false;
+    if (!linear(lo.kwq, lo.kw, lo.kb, cur, static_cast<int>(H),
+                static_cast<int>(H), f32p(off_k), "key linear"))
+      return false;
+    if (!linear(lo.vwq, lo.vw, lo.vb, cur, static_cast<int>(H),
+                static_cast<int>(H), f32p(off_v), "value linear"))
+      return false;
     r = k_attention(f32p(off_q), f32p(off_k), f32p(off_v), mask_dev,
                     static_cast<int>(B), static_cast<int>(S),
                     static_cast<int>(heads), static_cast<int>(Dh),
                     f32p(off_scores), f32p(off_ao));
     if (r != 0) return fail(r, "attention");
-    r = k_linear(st->handle, st->dtype_code, f32p(off_ao), st->wptr(lo.ow),
-                 st->wptr(lo.ob), cast_dev, rows, static_cast<int>(H),
-                 static_cast<int>(H), f32p(off_proj));
-    if (r != 0) return fail(r, "attn output linear");
+    if (!linear(lo.owq, lo.ow, lo.ob, f32p(off_ao), static_cast<int>(H),
+                static_cast<int>(H), f32p(off_proj), "attn output linear"))
+      return false;
     r = k_add(cur, f32p(off_proj), static_cast<int64_t>(mh));
     if (r != 0) return fail(r, "attn residual");
     r = k_layernorm(st->dtype_code, cur, st->wptr(lo.alng), st->wptr(lo.alnb),
@@ -459,16 +634,14 @@ bool xlmr_cuda_forward(void* state, const int32_t* ids, const uint8_t* mask,
                     static_cast<float>(c.layer_norm_eps), nxt);
     if (r != 0) return fail(r, "attn layernorm");
     std::swap(cur, nxt);
-    r = k_linear(st->handle, st->dtype_code, cur, st->wptr(lo.f1w),
-                 st->wptr(lo.f1b), cast_dev, rows, static_cast<int>(H),
-                 static_cast<int>(I), f32p(off_ffn));
-    if (r != 0) return fail(r, "fc1 linear");
+    if (!linear(lo.f1wq, lo.f1w, lo.f1b, cur, static_cast<int>(H),
+                static_cast<int>(I), f32p(off_ffn), "fc1 linear"))
+      return false;
     r = k_gelu(f32p(off_ffn), static_cast<int64_t>(mi));
     if (r != 0) return fail(r, "gelu");
-    r = k_linear(st->handle, st->dtype_code, f32p(off_ffn), st->wptr(lo.f2w),
-                 st->wptr(lo.f2b), cast_dev, rows, static_cast<int>(I),
-                 static_cast<int>(H), f32p(off_proj));
-    if (r != 0) return fail(r, "fc2 linear");
+    if (!linear(lo.f2wq, lo.f2w, lo.f2b, f32p(off_ffn), static_cast<int>(I),
+                static_cast<int>(H), f32p(off_proj), "fc2 linear"))
+      return false;
     r = k_add(cur, f32p(off_proj), static_cast<int64_t>(mh));
     if (r != 0) return fail(r, "ffn residual");
     r = k_layernorm(st->dtype_code, cur, st->wptr(lo.olng), st->wptr(lo.olnb),

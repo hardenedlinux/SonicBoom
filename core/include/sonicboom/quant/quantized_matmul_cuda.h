@@ -92,11 +92,11 @@ MmqDecomp mmq_class_decomp(uint64_t rows, uint64_t cols,
 bool matvec_f32(const QuantizedTensor& W, std::span<const float> x,
                 std::span<float> y);
 
-// Y = W @ X (batched, the prefill shape). X is a host row-major [cols, n]
-// matrix (n innermost, X[k*n + c] = element (k, c)); Y is a host row-major
-// [rows, n] matrix (Y[r*n + c]). n == 1 falls back to matvec_f32. Uploads X,
-// runs one gemv per column (each gathered from the strided activation), and
-// copies Y back. Same contracts and failure semantics as matvec_f32.
+// Y = W @ X (batched, the prefill shape). X is a host position-major
+// [n, cols] matrix (X[c*cols + k] = element (c, k)); Y is a host
+// position-major [n, rows] matrix (Y[c*rows + r]). n == 1 falls back to
+// matvec_f32. Uploads X, runs the batched kernel, and copies Y back. Same
+// contracts and failure semantics as matvec_f32.
 bool matmul_f32(const QuantizedTensor& W, std::span<const float> X,
                 std::span<float> Y, uint64_t n);
 

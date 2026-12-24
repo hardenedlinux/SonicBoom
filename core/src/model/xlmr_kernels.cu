@@ -25,6 +25,8 @@
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 
+#include <sonicboom/quant/quantized_tensor.h>
+
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
@@ -89,6 +91,180 @@ __global__ void embed_kernel(const int32_t* ids, const int32_t* pos,
   for (int d = threadIdx.x; d < H; d += blockDim.x) {
     o[d] = wload<T>(word, wbase + d) + wload<T>(posw, pbase + d) +
            wload<T>(typew, d);
+  }
+}
+
+// ---- quantized embedding lookup (formulas mirror dequant.cpp) ----
+
+__device__ __forceinline__ uint16_t q_ld_u16(const uint8_t* p) {
+  return static_cast<uint16_t>(
+      static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+__device__ __forceinline__ float q_half_to_float(uint16_t h) {
+  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+  uint32_t exp = static_cast<uint32_t>(h >> 10) & 0x1Fu;
+  uint32_t mant = static_cast<uint32_t>(h) & 0x3FFu;
+  uint32_t bits;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      exp = 127 - 15 + 1;
+      while ((mant & 0x400u) == 0) {
+        mant <<= 1;
+        --exp;
+      }
+      mant &= 0x3FFu;
+      bits = sign | (exp << 23) | (mant << 13);
+    }
+  } else if (exp == 0x1Fu) {
+    bits = sign | 0x7F800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+  }
+  return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ void q_get_scale_min_k4(int j, const uint8_t* scales,
+                                                   uint8_t& d, uint8_t& m) {
+  if (j < 4) {
+    d = scales[j] & 63;
+    m = scales[j + 4] & 63;
+  } else {
+    d = (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4);
+    m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+  }
+}
+
+__device__ __forceinline__ float q4_K_value(const uint8_t* blk, int l) {
+  const float d = q_half_to_float(q_ld_u16(blk + 0));
+  const float dmin = q_half_to_float(q_ld_u16(blk + 2));
+  const uint8_t* scales = blk + 4;
+  const uint8_t* q = blk + 16;
+  const int j = l >> 6;
+  const int r = l & 63;
+  const bool low = r < 32;
+  const int l2 = r & 31;
+  const uint8_t qb = q[j * 32 + l2];
+  uint8_t sc = 0, mi = 0;
+  q_get_scale_min_k4((j << 1) + (low ? 0 : 1), scales, sc, mi);
+  const float d1 = d * static_cast<float>(sc);
+  const float m1 = dmin * static_cast<float>(mi);
+  const int v = low ? static_cast<int>(qb & 0xF)
+                    : static_cast<int>(qb >> 4);
+  return d1 * static_cast<float>(v) - m1;
+}
+
+__device__ __forceinline__ float q5_K_value(const uint8_t* blk, int l) {
+  const float d = q_half_to_float(q_ld_u16(blk + 0));
+  const float dmin = q_half_to_float(q_ld_u16(blk + 2));
+  const uint8_t* scales = blk + 4;
+  const uint8_t* qh = blk + 16;
+  const uint8_t* ql = blk + 48;
+  const int j = l >> 6;
+  const int r = l & 63;
+  const bool low = r < 32;
+  const int l2 = r & 31;
+  uint8_t sc = 0, mi = 0;
+  q_get_scale_min_k4((j << 1) + (low ? 0 : 1), scales, sc, mi);
+  const float d1 = d * static_cast<float>(sc);
+  const float m1 = dmin * static_cast<float>(mi);
+  const uint8_t qlb = ql[j * 32 + l2];
+  int v = low ? static_cast<int>(qlb & 0xF)
+              : static_cast<int>(qlb >> 4);
+  const int bit = (j << 1) + (low ? 0 : 1);
+  if ((qh[l2] >> bit) & 1) v += 16;
+  return d1 * static_cast<float>(v) - m1;
+}
+
+__device__ __forceinline__ float q6_K_value(const uint8_t* blk, int l) {
+  const uint8_t* ql = blk;
+  const uint8_t* qh = blk + 128;
+  const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192);
+  const float d = q_half_to_float(q_ld_u16(blk + 208));
+  const int n = l >> 7;
+  const int r = l & 127;
+  const int group = r >> 5;
+  const int lane = r & 31;
+  const int qlo = (n << 6) + ((group & 1) ? 32 : 0) + lane;
+  const uint8_t qbyte = ql[qlo];
+  const bool low = group < 2;
+  const int qv = (low ? static_cast<int>(qbyte & 0x0F)
+                      : static_cast<int>(qbyte >> 4)) |
+                 (((static_cast<int>(qh[(n << 5) + lane]) >> (2 * group)) & 3)
+                  << 4);
+  return d * static_cast<float>(scales[n * 8 + group * 2 + (lane >> 4)]) *
+         static_cast<float>(qv - 32);
+}
+
+__device__ __forceinline__ float q5_0_value(const uint8_t* blk, int l) {
+  const float d = q_half_to_float(q_ld_u16(blk + 0));
+  const uint32_t xh = static_cast<uint32_t>(blk[2]) |
+                      (static_cast<uint32_t>(blk[3]) << 8) |
+                      (static_cast<uint32_t>(blk[4]) << 16) |
+                      (static_cast<uint32_t>(blk[5]) << 24);
+  const uint8_t qs = blk[6 + (l & 15)];
+  const int nib = (l < 16) ? static_cast<int>(qs & 0x0F)
+                           : static_cast<int>(qs >> 4);
+  const int q = nib | (static_cast<int>((xh >> l) & 1u) << 4);
+  return d * static_cast<float>(q - 16);
+}
+
+__device__ __forceinline__ float q8_0_value(const uint8_t* blk, int l) {
+  const float d = q_half_to_float(q_ld_u16(blk + 0));
+  const int8_t q = static_cast<int8_t>(blk[2 + l]);
+  return d * static_cast<float>(q);
+}
+
+__device__ __forceinline__ float q4_0_value(const uint8_t* blk, int l) {
+  const float d = q_half_to_float(q_ld_u16(blk + 0));
+  const uint8_t qs = blk[2 + (l & 15)];
+  const int nib = (l < 16) ? static_cast<int>(qs & 0x0F)
+                           : static_cast<int>(qs >> 4);
+  return d * static_cast<float>(nib - 8);
+}
+
+__device__ __forceinline__ float q_word_value(int qtype, const uint8_t* blk,
+                                              int l) {
+  switch (qtype) {
+    case static_cast<int>(sonicboom::quant::QuantType::Q4_K):
+      return q4_K_value(blk, l);
+    case static_cast<int>(sonicboom::quant::QuantType::Q5_K):
+      return q5_K_value(blk, l);
+    case static_cast<int>(sonicboom::quant::QuantType::Q6_K):
+      return q6_K_value(blk, l);
+    case static_cast<int>(sonicboom::quant::QuantType::Q5_0):
+      return q5_0_value(blk, l);
+    case static_cast<int>(sonicboom::quant::QuantType::Q8_0):
+      return q8_0_value(blk, l);
+    case static_cast<int>(sonicboom::quant::QuantType::Q4_0):
+      return q4_0_value(blk, l);
+    default:
+      return 0.0f;
+  }
+}
+
+__global__ void embed_quant_kernel(const int32_t* ids, const int32_t* pos,
+                                   const uint8_t* word, int qtype, int block_size,
+                                   int bytes_per_block, int blocks_per_row,
+                                   const float* posw, const float* typew, int H,
+                                   int rows, float* out) {
+  const int row = blockIdx.x;
+  const int id = ids[row];
+  if (id < 0 || id >= rows) return;
+  const int p = pos[row];
+  const uint8_t* wrow = word +
+                        static_cast<size_t>(id) * blocks_per_row *
+                            static_cast<size_t>(bytes_per_block);
+  const float* pw = posw + static_cast<int64_t>(p) * H;
+  float* o = out + static_cast<int64_t>(row) * H;
+  for (int d = threadIdx.x; d < H; d += blockDim.x) {
+    const int b = d / block_size;
+    const int l = d - b * block_size;
+    const uint8_t* blk = wrow + static_cast<size_t>(b) * bytes_per_block;
+    const float wv = q_word_value(qtype, blk, l);
+    o[d] = (wv + pw[d]) + typew[d];
   }
 }
 
@@ -389,6 +565,62 @@ int k_attention(const float* q, const float* k, const float* v,
 
 int k_pool(const float* hidden, int B, int S, int H, float* pooled) {
   pool_kernel<<<B, 256>>>(hidden, S, H, pooled);
+  return check_cuda();
+}
+
+int k_embed_quant(const int32_t* ids, const int32_t* pos, const void* word_q,
+                  int qtype, const void* posw, const void* typew, int B, int S,
+                  int H, int cols, int rows, float* out) {
+  if (!ids || !pos || !word_q || !posw || !typew || !out || B <= 0 || S <= 0 ||
+      H <= 0 || cols != H || rows <= 0) {
+    return -1;
+  }
+  int block_size = 0;
+  int bytes_per_block = 0;
+  switch (static_cast<sonicboom::quant::QuantType>(qtype)) {
+    case sonicboom::quant::QuantType::Q4_K:
+      block_size = 256;
+      bytes_per_block = 144;
+      break;
+    case sonicboom::quant::QuantType::Q5_K:
+      block_size = 256;
+      bytes_per_block = 176;
+      break;
+    case sonicboom::quant::QuantType::Q6_K:
+      block_size = 256;
+      bytes_per_block = 210;
+      break;
+    case sonicboom::quant::QuantType::Q5_0:
+      block_size = 32;
+      bytes_per_block = 22;
+      break;
+    case sonicboom::quant::QuantType::Q8_0:
+      block_size = 32;
+      bytes_per_block = 34;
+      break;
+    case sonicboom::quant::QuantType::Q4_0:
+      block_size = 32;
+      bytes_per_block = 18;
+      break;
+    default:
+      return -1;
+  }
+  if (H % block_size != 0) return -1;
+  const int rows_total = B * S;
+  const int blocks_per_row = H / block_size;
+  embed_quant_kernel<<<rows_total, 256>>>(
+      ids, pos, static_cast<const uint8_t*>(word_q), qtype, block_size,
+      bytes_per_block, blocks_per_row, static_cast<const float*>(posw),
+      static_cast<const float*>(typew), H, rows, out);
+  return check_cuda();
+}
+
+int k_add_bias_f32(float* y, const float* bias, int M, int N) {
+  if (!y || !bias || M < 0 || N < 0) return -1;
+  const int64_t total = static_cast<int64_t>(M) * N;
+  if (total == 0) return 0;
+  const int blocks = static_cast<int>((total + 255) / 256);
+  add_bias_kernel<float><<<blocks, 256>>>(y, bias, M, N);
   return check_cuda();
 }
 

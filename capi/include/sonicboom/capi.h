@@ -1697,6 +1697,18 @@ boom_status boom_gguf_quantize_remap(const char *safetensors_path,
                                      const char *vocab_remap_json,
                                      boom_error **err_out);
 
+/* Export a merged XLM-R multi-head classifier directory as a quantized GGUF
+ * directory without a template. `classifier_dir` holds config.json,
+ * labels.scm and model.safetensors; `quant_type` is q4_k_m or q5_k_m;
+ * `quant_embed` (nonzero = true) quantizes the word embedding table (when
+ * zero it stays F32); `out_dir` receives model.gguf and the companion files.
+ * Deterministic: the same inputs produce the same model.gguf bytes. */
+boom_status boom_gguf_quantize_classifier(const char *classifier_dir,
+                                          const char *quant_type,
+                                          int quant_embed,
+                                          const char *out_dir,
+                                          boom_error **err_out);
+
 
 /* --- Text-to-speech (CosyVoice3) -------------------------------------------
  *

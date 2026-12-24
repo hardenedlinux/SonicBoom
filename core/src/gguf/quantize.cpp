@@ -675,6 +675,242 @@ std::expected<void, Error> quantize_impl(
 
 } // namespace
 
+namespace {
+
+// --- XLM-R classifier export ------------------------------------------------
+
+bool is_word_embeddings_weight(std::string_view name) {
+  return name == "embeddings.word_embeddings.weight" ||
+         name == "roberta.embeddings.word_embeddings.weight";
+}
+
+bool is_encoder_linear_weight(std::string_view name) {
+  static constexpr std::string_view kSuffixes[] = {
+      ".attention.self.query.weight",
+      ".attention.self.key.weight",
+      ".attention.self.value.weight",
+      ".attention.output.dense.weight",
+      ".intermediate.dense.weight",
+      ".output.dense.weight"};
+  if (name.find("encoder.layer.") == std::string_view::npos) return false;
+  for (std::string_view suffix : kSuffixes)
+    if (ends_with(name, suffix)) return true;
+  return false;
+}
+
+// Output type for one classifier tensor. Only the encoder linear weights and
+// the word embedding are candidates for quantization; everything else
+// (classifier heads, LayerNorm, pooler, position/token-type embeddings,
+// biases, unknown tensors) stays F32.
+std::expected<uint32_t, std::string> classifier_pick_type(
+    Recipe recipe, const std::string& name, const std::vector<uint64_t>& dims,
+    bool quant_embed) {
+  const auto rank_error = [&]() -> std::expected<uint32_t, std::string> {
+    return std::unexpected("tensor '" + name + "' has rank " +
+                           std::to_string(dims.size()) + " (expected 2)");
+  };
+  const auto too_narrow = [&]() -> std::expected<uint32_t, std::string> {
+    return std::unexpected("tensor '" + name + "' has row width " +
+                           std::to_string(dims.empty() ? 0 : dims[0]) +
+                           ", not a multiple of 32");
+  };
+
+  if (is_word_embeddings_weight(name)) {
+    if (!quant_embed) return kF32;
+    if (dims.size() != 2) return rank_error();
+    const uint64_t width = dims[0];
+    if (width % 32 != 0) return too_narrow();
+    if (recipe == Recipe::Q4_K_M && width % 256 == 0) return kQ6_K;
+    return kQ8_0;
+  }
+  if (!is_encoder_linear_weight(name)) return kF32;
+  if (dims.size() != 2) return rank_error();
+  const uint64_t width = dims[0];
+  const bool block32 = width % 32 == 0;
+  const bool block256 = width % 256 == 0;
+  if (recipe == Recipe::Q4_K_M) {
+    const bool low = ends_with(name, ".attention.self.value.weight") ||
+                     ends_with(name, ".output.dense.weight");
+    if (block256) return low ? kQ6_K : kQ4_K;
+    if (!block32) return too_narrow();
+    return low ? kQ8_0 : kQ5_0;
+  }
+  // Q5_K_M: every encoder linear is Q5_K (Q5_0 for widths that are a
+  // multiple of 32 but not of 256).
+  if (block256) return kQ5_K;
+  if (!block32) return too_narrow();
+  return kQ5_0;
+}
+
+std::expected<Entry, Error> make_classifier_entry(const st::Reader& src,
+                                                  const st::TensorInfo& info,
+                                                  Recipe recipe,
+                                                  bool quant_embed) {
+  if (info.shape.empty() || info.shape.size() > 2)
+    return std::unexpected(Error{
+        ErrorCategory::Format,
+        "tensor '" + info.name + "' has rank " +
+            std::to_string(info.shape.size()) + " (expected 1 or 2)",
+        std::nullopt});
+  if (info.dtype != st::DType::F32 && info.dtype != st::DType::F16 &&
+      info.dtype != st::DType::BF16)
+    return std::unexpected(Error{
+        ErrorCategory::Format,
+        "tensor '" + info.name + "' has unsupported dtype " +
+            std::string(st::dtype_name(info.dtype)),
+        std::nullopt});
+
+  std::vector<uint64_t> dims(info.shape.rbegin(), info.shape.rend());
+  auto type = classifier_pick_type(recipe, info.name, dims, quant_embed);
+  if (!type)
+    return std::unexpected(Error{ErrorCategory::Format, type.error(),
+                                 std::nullopt});
+
+  auto bytes = ggml_type_size(*type, info.n_elements);
+  if (!bytes)
+    return std::unexpected(Error{ErrorCategory::Format,
+                                 "tensor '" + info.name + "': unknown ggml type",
+                                 std::nullopt});
+
+  auto data = src.tensor_data(info);
+  if (!data)
+    return std::unexpected(Error{ErrorCategory::Format,
+                                 "tensor '" + info.name + "': data out of range",
+                                 std::nullopt});
+
+  const auto elem_size = st::dtype_size(info.dtype);
+  if (!elem_size)
+    return std::unexpected(Error{ErrorCategory::Format,
+                                 "tensor '" + info.name + "': no element size",
+                                 std::nullopt});
+
+  Entry e;
+  e.spec = TensorSpec{info.name, dims, *type, *bytes};
+  e.src = *data;
+  e.dtype = info.dtype;
+  e.elem_size = *elem_size;
+  e.width = dims[0];
+  e.rows = info.n_elements / e.width;
+  return e;
+}
+
+std::expected<void, Error> quantize_classifier_impl(
+    const std::filesystem::path& model_dir, std::string_view recipe_name,
+    bool quant_embed, const std::filesystem::path& out_dir) {
+  const auto recipe = parse_recipe(recipe_name);
+  if (!recipe || (*recipe != Recipe::Q4_K_M && *recipe != Recipe::Q5_K_M))
+    return std::unexpected(Error{
+        ErrorCategory::Format,
+        "classifier export supports quantization type q4_k_m or q5_k_m (got '" +
+            std::string(recipe_name) + "')",
+        std::nullopt});
+
+  std::error_code ec;
+  if (!std::filesystem::is_directory(model_dir, ec))
+    return std::unexpected(Error{ErrorCategory::Io,
+                                 "classifier model directory '" +
+                                     model_dir.string() + "' does not exist",
+                                 std::nullopt});
+  for (const char* required :
+       {"config.json", "labels.scm", "model.safetensors"}) {
+    if (!std::filesystem::is_regular_file(model_dir / required, ec))
+      return std::unexpected(Error{ErrorCategory::Io,
+                                   "classifier model directory '" +
+                                       model_dir.string() + "' is missing " +
+                                       required,
+                                   std::nullopt});
+  }
+
+  auto src = st::Reader::load(model_dir / "model.safetensors");
+  if (!src)
+    return std::unexpected(Error{
+        ErrorCategory::Io,
+        "cannot read safetensors: " + src.error().message, std::nullopt});
+
+  std::vector<Entry> entries;
+  entries.reserve(src->tensors().size());
+  for (const st::TensorInfo& t : src->tensors()) {
+    auto e = make_classifier_entry(*src, t, *recipe, quant_embed);
+    if (!e) return std::unexpected(e.error());
+    entries.push_back(std::move(*e));
+  }
+  if (entries.empty())
+    return std::unexpected(Error{ErrorCategory::Format,
+                                 "model.safetensors contains no tensors",
+                                 std::nullopt});
+  std::sort(entries.begin(), entries.end(),
+            [](const Entry& a, const Entry& b) {
+              return a.spec.name < b.spec.name;
+            });
+
+  std::vector<TensorSpec> specs;
+  specs.reserve(entries.size());
+  for (const Entry& e : entries) specs.push_back(e.spec);
+
+  std::vector<std::pair<std::string, Value>> metadata;
+  {
+    Value v;
+    v.type = ValueType::String;
+    v.s = "xlm-roberta";
+    metadata.emplace_back("general.architecture", std::move(v));
+  }
+  {
+    Value v;
+    v.type = ValueType::String;
+    v.s = std::string(recipe_name);
+    metadata.emplace_back("quant.recipe", std::move(v));
+  }
+  {
+    Value v;
+    v.type = ValueType::Bool;
+    v.b = quant_embed;
+    metadata.emplace_back("quant.embed_quantized", std::move(v));
+  }
+
+  std::filesystem::create_directories(out_dir, ec);
+  if (ec)
+    return std::unexpected(Error{ErrorCategory::Io,
+                                 "cannot create output directory '" +
+                                     out_dir.string() + "': " + ec.message(),
+                                 std::nullopt});
+
+  auto produce = [&](size_t index)
+      -> std::expected<std::vector<std::byte>, std::string> {
+    return quantize_tensor(entries[index]);
+  };
+  auto written = write_file(out_dir / "model.gguf", 3, 32, metadata, specs,
+                            produce);
+  if (!written) return written;
+
+  // Companion files travel beside model.gguf so the exported directory is a
+  // drop-in replacement for the classifier directory. Required files were
+  // checked above; the rest are copied when present.
+  for (const char* name :
+       {"config.json", "labels.scm", "tokenizer.json",
+        "sentencepiece.bpe.model", "special_tokens_map.json"}) {
+    const auto src_path = model_dir / name;
+    const auto dst_path = out_dir / name;
+    if (!std::filesystem::is_regular_file(src_path, ec)) continue;
+    std::error_code eq_ec;
+    if (std::filesystem::exists(dst_path, eq_ec) &&
+        std::filesystem::equivalent(src_path, dst_path, eq_ec) && !eq_ec)
+      continue;
+    std::error_code copy_ec;
+    std::filesystem::copy_file(src_path, dst_path,
+                               std::filesystem::copy_options::overwrite_existing,
+                               copy_ec);
+    if (copy_ec)
+      return std::unexpected(Error{ErrorCategory::Io,
+                                   "cannot copy " + std::string(name) +
+                                       " to '" + out_dir.string() +
+                                       "': " + copy_ec.message(),
+                                   std::nullopt});
+  }
+  return {};
+}
+
+} // namespace
+
 std::expected<void, Error> quantize_model(const std::filesystem::path& safetensors,
                                           const std::filesystem::path& template_gguf,
                                           std::string_view recipe,
@@ -689,6 +925,12 @@ std::expected<void, Error> quantize_model(
     const std::filesystem::path& vocab_remap_json) {
   return quantize_impl(safetensors, template_gguf, recipe, out_path,
                        &vocab_remap_json);
+}
+
+std::expected<void, Error> quantize_classifier(
+    const std::filesystem::path& model_dir, std::string_view recipe,
+    bool quant_embed, const std::filesystem::path& out_dir) {
+  return quantize_classifier_impl(model_dir, recipe, quant_embed, out_dir);
 }
 
 } // namespace sonicboom::gguf

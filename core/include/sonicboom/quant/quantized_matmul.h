@@ -62,10 +62,10 @@ bool cuda_available();
 bool matvec(const QuantizedTensor& W, std::span<const float> x,
             std::span<float> y, MatmulBackend backend);
 
-// Backend-dispatching batched matmul: Y = W @ X ([cols, n] activation). Cuda
-// routes to cuda::matmul_f32 (per-column gemv) and falls back to the f32 CPU
-// reference when CUDA is unavailable. Same contracts as matmul_f32 /
-// matmul_f32_q8_K.
+// Backend-dispatching batched matmul: Y = W @ X with position-major
+// X [n, cols] and Y [n, rows]. Cuda routes to cuda::matmul_f32 (per-column
+// gemv) and falls back to the f32 CPU reference when CUDA is unavailable.
+// Same contracts as matmul_f32 / matmul_f32_q8_K.
 bool matmul(const QuantizedTensor& W, std::span<const float> X,
             std::span<float> Y, uint64_t n, MatmulBackend backend);
 
@@ -81,8 +81,9 @@ bool matvec_f32(const QuantizedTensor& W, std::span<const float> x,
                 std::span<float> y);
 
 // Y = W @ X (batched, the prefill shape). W is [cols, rows] as above; X is a
-// row-major [cols, n] matrix (X[k*n + c] = element (k, c)), Y is a row-major
-// [rows, n] matrix (Y[r*n + c]). `n >= 1` is the batch column count.
+// position-major [n, cols] matrix (X[c*cols + k] = element (c, k)), Y is a
+// position-major [n, rows] matrix (Y[c*rows + r]). `n >= 1` is the batch
+// column count.
 //
 // Returns false (writing nothing) when W is invalid, is not 2-D, `n == 0`, or
 // X/Y are too short. Never reads past W.data() or X/Y.

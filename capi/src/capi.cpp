@@ -4597,3 +4597,29 @@ boom_status boom_gguf_quantize_remap(const char *safetensors_path,
       },
       err_out);
 }
+
+boom_status boom_gguf_quantize_classifier(const char *classifier_dir,
+                                          const char *quant_type,
+                                          int quant_embed,
+                                          const char *out_dir,
+                                          boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!classifier_dir || !quant_type || !out_dir)
+          return fail_arg(err_out);
+        auto res = gguf::quantize_classifier(classifier_dir, quant_type,
+                                             quant_embed != 0, out_dir);
+        if (!res) {
+          set_error(err_out,
+                    res.error().category == gguf::ErrorCategory::Io
+                        ? BOOM_ERRKIND_WEIGHT
+                        : BOOM_ERRKIND_BINDING,
+                    res.error().message.c_str());
+          return res.error().category == gguf::ErrorCategory::Io
+                     ? BOOM_ERR_WEIGHT
+                     : BOOM_ERR_BINDING;
+        }
+        return BOOM_OK;
+      },
+      err_out);
+}

@@ -32,6 +32,7 @@
 #include <sonicboom/model/xlmr.h>
 
 #include "../../core/src/model/classify_train_cuda.h"
+#include "../../core/src/model/classify_train_internal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -608,9 +609,54 @@ void test_bge_smoke(const fs::path& root, const fs::path& model_dir) {
             << r->temperatures[1] << "\")\n";
 }
 
+void test_temperature_clamp() {
+  using sonicboom::classify::detail::fit_temperature;
+  sonicboom::classify::LabelsSpec spec;
+  sonicboom::classify::HeadSpec head;
+  head.name = "topic";
+  head.labels = {"alpha", "beta"};
+  spec.heads.push_back(head);
+
+  // High-separation head: every sample is classified correctly but with a
+  // modest margin, so the unconstrained NLL optimum collapses toward 0.
+  std::vector<sonicboom::classify::Sample> samples;
+  sonicboom::classify::detail::Logits logits;
+  for (int i = 0; i < 32; ++i) {
+    const int32_t y = i % 2;
+    sonicboom::classify::Sample s;
+    s.labels = {y};
+    samples.push_back(s);
+    const double z_correct = 0.7;
+    const double z_wrong = 0.0;
+    logits.push_back({y == 0 ? std::vector<double>{z_correct, z_wrong}
+                             : std::vector<double>{z_wrong, z_correct}});
+  }
+  const double T = fit_temperature(logits, samples, spec, 0);
+  CHECK(std::isfinite(T));
+  CHECK(T >= 0.25 - 1e-12);
+  CHECK(T <= 5.0 + 1e-12);
+  CHECK(T < 0.5);  // clamped at the lower bound rather than 0.01
+  CHECK(std::fabs(T - 0.25) < 1e-9);
+
+  // Flat logits: calibration must not improve NLL, so T stays 1.0.
+  sonicboom::classify::detail::Logits flat;
+  std::vector<sonicboom::classify::Sample> flat_samples;
+  for (int i = 0; i < 8; ++i) {
+    sonicboom::classify::Sample s;
+    s.labels = {i % 2};
+    flat_samples.push_back(s);
+    flat.push_back({{0.0, 0.0}});
+  }
+  const double T_flat = fit_temperature(flat, flat_samples, spec, 0);
+  CHECK(std::isfinite(T_flat));
+  CHECK(T_flat >= 0.25 && T_flat <= 5.0);
+  CHECK(std::fabs(T_flat - 1.0) < 1e-9);
+}
+
 }  // namespace
 
 int main() {
+  test_temperature_clamp();
   fs::path model_dir;
   if (const char* env = std::getenv("SONICBOOM_BGE_M3_DIR"))
     model_dir = env;
