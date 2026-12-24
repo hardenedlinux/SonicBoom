@@ -504,8 +504,10 @@ double fit_temperature(const Logits& logits,
     return sum / static_cast<double>(rows.size());
   };
   const double base = eval(1.0);
-  const double lo = std::log(0.01);
-  const double hi = std::log(100.0);
+  constexpr double kMinTemperature = 0.25;
+  constexpr double kMaxTemperature = 5.0;
+  const double lo = std::log(kMinTemperature);
+  const double hi = std::log(kMaxTemperature);
   constexpr int kGrid = 200;
   double best_x = 0.0;
   double best_v = base;
@@ -543,7 +545,9 @@ double fit_temperature(const Logits& logits,
   const double x = 0.5 * (a + b);
   const double v = eval(std::exp(x));
   if (!(v < base)) return 1.0;
-  return std::exp(x);
+  const double T = std::exp(x);
+  if (!std::isfinite(T)) return 1.0;
+  return std::min(kMaxTemperature, std::max(kMinTemperature, T));
 }
 
 std::string read_text_file_or_empty(const std::filesystem::path& path) {
