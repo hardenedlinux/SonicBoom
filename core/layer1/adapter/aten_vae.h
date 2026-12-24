@@ -16,19 +16,16 @@
 
 #pragma once
 
-// Direct native-torch CUDA kernel calls for the MOSS-Image VAE decoder.
+// Direct SonicBoom CUDA kernel calls for the MOSS-Image VAE decoder.
 //
 // The decoder owns device buffers and passes raw pointers plus dimensions. The
-// adapter wraps them as non-owning float32 CUDA tensors (at::from_blob) and
-// calls the native kernel directly — no dispatcher entry and no host/device
-// copy. There is no cuDNN in the native-torch build, so convolution is the
-// im2col + GEMM kernel (`slow_conv2d_forward_out_cuda`).
+// kernels (im2col + cuBLAS GEMM convolution, elementwise/reduction kernels)
+// live in core/layer1/adapter/aten_vae_kernels.cu.
 //
 // This header is ATen-free: core/src/model/moss_vae.cpp includes it. Only
-// core/layer1/adapter/aten_vae.cpp sees native-torch types.
+// core/layer1/adapter/aten_vae.cpp sees the kernel entry points.
 //
-// All functions run on the current native-torch CUDA stream (the default
-// stream unless the caller installed another guard) and return false on a
+// All functions run on the default CUDA stream and return false on a
 // shape/dtype error instead of throwing.
 
 #include <cstdint>
@@ -109,11 +106,10 @@ bool aten_vae_bmm_nt_f16(void* out, void* a, void* b, std::int64_t B,
 bool aten_vae_softmax(VaeDevBuf out, VaeDevBuf x, std::int64_t rows,
                       std::int64_t cols);
 
-// Returns the caching allocator's unused device blocks to the driver. The
-// pipeline alternates between the ATen-based VAE and the raw-cudaMalloc Q8_0
-// DiT, and a decode leaves ~2 GiB of temporaries cached that the DiT's next
-// upload cannot use; on an 8 GiB device a second generation therefore needs
-// this after each decode. No-op without CUDA.
+// Releases the reusable convolution band workspace back to the driver. The
+// pipeline alternates between the VAE and the raw-cudaMalloc Q8_0 DiT; freeing
+// the workspace after a decode keeps an 8 GiB device from carrying the
+// transient buffer into the next stage. No-op without CUDA.
 void aten_vae_release_cached_memory();
 
 } // namespace sonicboom::vae::detail

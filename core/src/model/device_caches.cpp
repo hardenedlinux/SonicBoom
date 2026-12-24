@@ -30,7 +30,7 @@
 #include "../planner/device_pool.h"
 
 #ifdef SONICBOOM_USE_CUDA
-#include <c10/cuda/CUDACachingAllocator.h>
+#include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -98,10 +98,15 @@ void release_device_owner(uint64_t owner) {
   nn::cuda::clear_scratch();
   quant::cuda::clear_cache();
   nn::cuda::clear_cache();
-  // Native-torch's caching allocator keeps freed blocks for its own reuse; they
-  // are as much "held for reuse" as the pool's free list, and a released model
-  // must not leave them behind. Safe with live tensors: only unused blocks go.
-  c10::cuda::CUDACachingAllocator::emptyCache();
+  // Trim the CUDA default memory pool too, so any cached async allocations
+  // return to the driver alongside the pool's own free list. Safe with live
+  // allocations: only unused blocks are trimmed.
+  int device = 0;
+  if (cudaGetDevice(&device) == cudaSuccess) {
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess && pool)
+      cudaMemPoolTrimTo(pool, 0);
+  }
 #else
   (void)owner;
 #endif
@@ -117,46 +122,29 @@ void device_trim() {
 void device_ledger_report(const char *phase) {
 #ifdef SONICBOOM_USE_CUDA
   planner::device::ledger_report(phase);
-  // The pool's ledger sees only what the pool allocates. This second line is
-  // what the vendored allocator holds: allocated_bytes is live native-torch
-  // tensors (the GGUF weights and the workspaces the executor takes through
-  // it), reserved_bytes - allocated_bytes is its free-list slack, and the
-  // private pools are the CUDA graphs' allocator arenas. A report, not a knob:
-  // it only runs while SONICBOOM_MEM_LEDGER is on.
+  // The pool's ledger sees only what SonicBoom's own pool allocates. This
+  // second line reports the CUDA default memory pool (cudaMallocAsync /
+  // stream-ordered allocations and anything cached by the runtime): reserved
+  // bytes are what the driver holds for the process, used bytes are live.
+  // A report, not a knob: it only runs while SONICBOOM_MEM_LEDGER is on.
   const char *e = std::getenv("SONICBOOM_MEM_LEDGER");
   if (!e || !*e || std::strcmp(e, "0") == 0) return;
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess) return;
-  // The allocator only holds statistics for devices it has initialized, and a
-  // process that never allocated through it (SonicBoom's model memory all goes
-  // through the planner's device pool) has none: asking is a fatal error, so
-  // the line says so instead. Catching here keeps a report from ending a run.
-  c10::CachingDeviceAllocator::DeviceStats st;
-  bool have_stats = false;
-  try {
-    st = c10::cuda::CUDACachingAllocator::getDeviceStats(device);
-    have_stats = true;
-  } catch (const c10::Error &) {
-  }
-  if (!have_stats) {
+  cudaMemPool_t pool = nullptr;
+  if (cudaDeviceGetDefaultMemPool(&pool, device) != cudaSuccess || !pool) {
     std::fprintf(stderr,
-                 "[mem-ledger] allocator unavailable (not initialized for "
-                 "device %d)\n",
-                 device);
+                 "[mem-ledger] cuda_pool unavailable (device %d)\n", device);
     return;
   }
-  int64_t graph_reserved = 0;
-  for (const auto &kv : st.reserved_bytes_by_private_pools)
-    graph_reserved += kv.second[0].current;
+  size_t reserved = 0, used = 0;
+  cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved);
+  cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used);
   std::fprintf(stderr,
-               "[mem-ledger] allocator allocated_bytes=%lld reserved_bytes=%lld "
-               "active_bytes=%lld inactive_split_bytes=%lld "
-               "graph_pools_reserved=%lld\n",
-               static_cast<long long>(st.allocated_bytes[0].current),
-               static_cast<long long>(st.reserved_bytes[0].current),
-               static_cast<long long>(st.active_bytes[0].current),
-               static_cast<long long>(st.inactive_split_bytes[0].current),
-               static_cast<long long>(graph_reserved));
+               "[mem-ledger] cuda_pool device=%d reserved_bytes=%lld "
+               "used_bytes=%lld\n",
+               device, static_cast<long long>(reserved),
+               static_cast<long long>(used));
 #else
   (void)phase;
 #endif

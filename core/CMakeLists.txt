@@ -259,6 +259,9 @@ if(SONICBOOM_USE_CUDA)
   # set in the root CMakeLists), statically linked into libsonicboom.so like the
   # other core sources. Its public header exposes only Layer 2 types.
   target_sources(sonicboom PRIVATE
+    # VAE decoder/encoder CUDA kernels and the cuBLAS conv/bmm wrappers
+    # (shared by MOSS-Image VAE and Wan2.2 VAE attention).
+    ${CMAKE_CURRENT_SOURCE_DIR}/layer1/adapter/aten_vae_kernels.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/src/quant/cuda_quant_matmul.cu
     # New, currently-unused entry point that instantiates the imported upstream
     # MMQ kernels (ggml_derived/mmq_upstream/). It is not wired into any
