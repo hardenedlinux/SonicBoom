@@ -524,6 +524,18 @@ target_link_libraries(test_gguf_classifier_quant PRIVATE sonicboom)
 boom_add_cpp_test(test_gguf_classifier_quant)
 
 # bge-m3 embeddings vs reference, repeat-run determinism.
+# Quantized GGUF XLM-R classifier loading and native CPU/CUDA inference:
+# q4_k_m/q5_k_m parity vs F32, repeat determinism, --no-quant-embed, VRAM
+# release, and device-weight quantized matmul parity.
+add_executable(test_xlmr_quant test_xlmr_quant.cpp)
+target_link_libraries(test_xlmr_quant PRIVATE sonicboom)
+if(SONICBOOM_USE_CUDA)
+  target_compile_definitions(test_xlmr_quant PRIVATE SONICBOOM_USE_CUDA=1)
+endif()
+boom_add_cpp_test(test_xlmr_quant)
+set_tests_properties(test_xlmr_quant PROPERTIES
+  SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
+
 add_executable(test_xlmr_encoder test_xlmr_encoder.cpp)
 target_link_libraries(test_xlmr_encoder PRIVATE sonicboom)
 target_compile_definitions(test_xlmr_encoder PRIVATE

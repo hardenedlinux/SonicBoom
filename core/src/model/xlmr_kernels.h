@@ -45,4 +45,16 @@ int k_attention(const float* q, const float* k, const float* v,
                 float* scores, float* out);
 int k_pool(const float* hidden, int B, int S, int H, float* pooled);
 
+// Quantized word-embedding lookup: `word_q` points at a packed quantized
+// matrix of type `qtype` (sonicboom::quant::QuantType value) with GGUF dims
+// [cols, rows] (rows = vocabulary, cols = hidden). Each token's embedding row
+// is dequantized on the fly; posw/typew are F32. Returns non-zero on an
+// unsupported type or an invalid shape.
+int k_embed_quant(const int32_t* ids, const int32_t* pos, const void* word_q,
+                  int qtype, const void* posw, const void* typew, int B, int S,
+                  int H, int cols, int rows, float* out);
+
+// Add an F32 bias vector to every row of an [M, N] row-major matrix.
+int k_add_bias_f32(float* y, const float* bias, int M, int N);
+
 }  // namespace sonicboom::xlmr::detail
