@@ -28,6 +28,7 @@
 #include <sonicboom/gguf/quantize.h>
 #include <sonicboom/gguf/reader.h>
 #include <sonicboom/model/classify.h>
+#include <sonicboom/quant/dequant.h>
 #include <sonicboom/quant/quantized_matmul.h>
 #include <sonicboom/quant/quantized_tensor.h>
 #if defined(SONICBOOM_USE_CUDA)
@@ -227,9 +228,10 @@ void write_classifier_dir(const fs::path& dir, int64_t H, int64_t I) {
       } else if (spec.name.find("embeddings.") != std::string::npos) {
         w = float(0.1 * std::sin(0.05 * double(col) + 0.8 * double(row)));
       } else {
-        // Small encoder projections: the residual stream dominates, keeping
-        // the synthetic fixture well-conditioned across quantization formats.
-        w = float(0.005 * std::cos(phase));
+        // Encoder projections: large enough that a wrong quantized matmul
+        // layout or kernel changes the output materially, small enough that
+        // the residual stream keeps quantization parity well-conditioned.
+        w = float(0.05 * std::cos(phase));
       }
       write_f32_le(f, w);
     }
@@ -355,15 +357,46 @@ void test_cuda_matmul_parity(const fs::path& model_dir) {
   CHECK(W.valid());
 
   const int n = 5;
+  // Position-major: X[c*cols + k], Y[c*rows + r].
   std::vector<float> X(static_cast<size_t>(cols) * n);
-  for (size_t k = 0; k < cols; ++k) {
-    for (int c = 0; c < n; ++c) {
-      X[k * n + c] = float(0.3 * std::sin(0.017 * double(k) + 0.7 * c) +
-                           0.1 * std::cos(0.005 * double(k * 7 + c)));
+  for (int c = 0; c < n; ++c) {
+    for (size_t k = 0; k < cols; ++k) {
+      X[static_cast<size_t>(c) * cols + k] =
+          float(0.3 * std::sin(0.017 * double(k) + 0.7 * c) +
+                0.1 * std::cos(0.005 * double(k * 7 + c)));
     }
   }
   std::vector<float> y_cpu(static_cast<size_t>(rows) * n, 0.0f);
   CHECK(sonicboom::quant::matmul_f32(W, X, y_cpu, static_cast<uint64_t>(n)));
+  std::vector<float> y_q8(static_cast<size_t>(rows) * n, 0.0f);
+  CHECK(sonicboom::quant::matmul_f32_q8_K(W, X, y_q8,
+                                          static_cast<uint64_t>(n)));
+  std::vector<float> wf(static_cast<size_t>(cols * rows), 0.0f);
+  CHECK(sonicboom::quant::dequantize_f32(W, wf.data(), wf.size()));
+  auto manual_cos = [&](const std::vector<float>& y) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int c = 0; c < n; ++c) {
+      for (size_t r = 0; r < rows; ++r) {
+        double s = 0.0;
+        for (size_t k = 0; k < cols; ++k) {
+          s += double(wf[r * cols + k]) *
+               double(X[static_cast<size_t>(c) * cols + k]);
+        }
+        const double q = y[static_cast<size_t>(c) * rows + r];
+        dot += s * q;
+        na += s * s;
+        nb += q * q;
+      }
+    }
+    return dot / std::sqrt(std::max(1e-30, na * nb));
+  };
+  const double cos_f32 = manual_cos(y_cpu);
+  const double cos_q8 = manual_cos(y_q8);
+  std::cout << "cpu quantized matmul vs dequant reference: f32-act cos="
+            << cos_f32 << " q8_K-act cos=" << cos_q8 << "\n";
+  CHECK(cos_f32 > 0.99999);
+  CHECK(cos_q8 > 0.999);
+
   std::vector<float> y_cuda(static_cast<size_t>(rows) * n, 0.0f);
   CHECK(sonicboom::quant::cuda::available());
   CHECK(sonicboom::quant::cuda::matmul_f32(W, X, y_cuda,

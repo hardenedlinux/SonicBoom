@@ -135,33 +135,29 @@ bool load_norm(const WeightSource& src, const std::string& base, int64_t dim,
 // CPU primitives (deterministic fixed accumulation order)
 // ---------------------------------------------------------------------------
 
-// Quantized-projection scratch: transpose x [m][k] to [k][m], run the
-// quantized matmul (which owns its thread parallelism), transpose back to
-// [m][n] and add the F32 bias.
+// Quantized projection: x is position-major [m][k] and y is [m][n], which is
+// the layout the quantized matmul reads/writes directly (each position's row
+// contiguous); add the F32 bias in place afterwards. The CPU path uses the
+// q8_K (legacy: q8_0) activation-quantized kernels, matching the project's
+// llama.cpp-CPU semantics and staying deterministic for any worker count.
 bool linear_quant_cpu(const float* x, int64_t m, int64_t k, const DenseW& w,
-                      float* y, std::vector<float>* xt,
-                      std::vector<float>* yt) {
+                      float* y, std::vector<float>* /*xt*/,
+                      std::vector<float>* /*yt*/) {
   const int64_t n = w.out;
   const auto view = w.q.view();
-  xt->resize(static_cast<size_t>(m * k));
-  yt->resize(static_cast<size_t>(m * n));
-  for (int64_t row = 0; row < m; ++row) {
-    const float* xr = x + row * k;
-    for (int64_t i = 0; i < k; ++i)
-      (*xt)[static_cast<size_t>(i * m + row)] = xr[i];
-  }
-  const bool ok = quant::matmul_f32(
-      view, std::span<const float>(xt->data(), static_cast<size_t>(m * k)),
-      std::span<float>(yt->data(), static_cast<size_t>(m * n)),
+  const bool ok = quant::matmul_f32_q8_K(
+      view, std::span<const float>(x, static_cast<size_t>(m * k)),
+      std::span<float>(y, static_cast<size_t>(m * n)),
       static_cast<uint64_t>(m));
   if (!ok) return false;
-  for (int64_t row = 0; row < m; ++row) {
-    float* yr = y + row * n;
-    for (int64_t j = 0; j < n; ++j) {
-      yr[j] = (*yt)[static_cast<size_t>(j * m + row)] +
-              w.b[static_cast<size_t>(j)];
-    }
-  }
+  ThreadPool::instance().parallel_for(
+      0, static_cast<uint64_t>(m), [&](uint64_t begin, uint64_t end) {
+        for (uint64_t row = begin; row < end; ++row) {
+          float* yr = y + row * static_cast<uint64_t>(n);
+          for (int64_t j = 0; j < n; ++j)
+            yr[j] += w.b[static_cast<size_t>(j)];
+        }
+      });
   return true;
 }
 
