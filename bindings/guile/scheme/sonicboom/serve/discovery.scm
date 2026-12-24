@@ -25,6 +25,13 @@
             discover-models discover-models-in
             discovery-slug valid-model-path?))
 
+;; A model entry found under a served models directory.
+;;
+;; Its fields are the canonical id, the model kind symbol, the filesystem path,
+;; the architecture name and the list of alias names. The constructor is
+;; internal to discovery; discover-models returns records of this type.
+;;
+;; PyTorch: none
 (define-record-type <discovered-model>
   (make-discovered-model id kind path arch aliases)
   discovered-model?
@@ -93,7 +100,14 @@
     (let ((s (list->string out)))
       (if (string-null? s) "model" s))))
 
-(define (discovery-slug s) (slugify s))
+(define (discovery-slug s)
+  "Normalize a name into a lowercase identifier for discovery.
+
+Args:
+  s: the input name string.
+Returns: a lowercase string with unsupported characters replaced by hyphens.
+PyTorch: none"
+  (slugify s))
 
 ;; Model directory kinds. Each predicate is metadata/component based; the
 ;; basename fallbacks cover the documented model layouts without ever trusting
@@ -314,12 +328,25 @@ PyTorch: none"
                 (lambda (a b) (string<? (discovered-model-id a)
                                         (discovered-model-id b))))))))
 
-(define (discover-models-in dir) (discover-models dir))
+(define (discover-models-in dir)
+  "Discover every supported model file or directory under DIR.
+
+Args:
+  dir: the models directory.
+Returns: a list of <discovered-model> records in deterministic id order.
+PyTorch: none"
+  (discover-models dir))
 
 ;; Guard an input path accepted from an HTTP request: no NUL/newline/control
 ;; characters and no path traversal components. Absolute paths are refused so
 ;; a client cannot select arbitrary host files through the gateway.
 (define (valid-model-path? path)
+  "Return #t when PATH is a safe relative path accepted from an HTTP request.
+
+Args:
+  path: the candidate path string.
+Returns: #t for a safe relative path, #f otherwise.
+PyTorch: none"
   (and (string? path)
        (> (string-length path) 0)
        (<= (string-length path) 4096)

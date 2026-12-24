@@ -50,7 +50,11 @@ Common options:
 ")
   (newline))
 
-(define (help) (remote-help))
+(define (help)
+  "Print the usage text for the remote client.
+Returns: unspecified.
+PyTorch: none"
+  (remote-help))
 
 (define (normalize-url url)
   (if (string-contains url "://") url (string-append "http://" url)))
@@ -443,6 +447,13 @@ Common options:
                   (print-json obj)))))))))
 
 (define (run-remote url argv)
+  "Dispatch a `--remote' subcommand against the HTTP server at URL.
+
+Args:
+  url: the base URL of a running `boom serve' server.
+  argv: the subcommand and its arguments as a list of strings.
+Returns: unspecified; output goes to standard output.
+PyTorch: none"
   (set! current-command "remote")
   (cond
    ((or (null? argv) (member (car argv) '("-h" "--help" "help")))

@@ -32,6 +32,13 @@
          (#f #f))))
 
 (define (model-ref body default)
+  "Return the requested model id or the endpoint default.
+
+Args:
+  body: the decoded JSON request alist.
+  default: the id to use when the request omits or clears model.
+Returns: the model id string; raises an OpenAI error when none is available.
+PyTorch: none"
   (let ((m (ref body "model")))
     (cond ((and (string? m) (not (string-null? m))) m)
           ((string? default) default)
@@ -79,6 +86,13 @@
           (else (invalid (format #f "~a must be a base64 string" key) key)))))
 
 (define (parse-tts-request body default-model)
+  "Validate a /v1/audio/speech request and return its normalized fields.
+
+Args:
+  body: the decoded JSON request alist.
+  default-model: the model id used when the request omits model.
+Returns: an alist of validated speech parameters.
+PyTorch: none"
   (let* ((model (model-ref body default-model))
          (text (or (string-field body "input" #f "input")
                    (string-field body "text" #f "text")))
@@ -98,6 +112,13 @@
 
 ;; Wan2.2 frames are 1 mod 4; accept any positive 1 mod 4 value.
 (define (parse-video-request body default-model)
+  "Validate a /v1/videos/generations request and return its normalized fields.
+
+Args:
+  body: the decoded JSON request alist.
+  default-model: the model id used when the request omits model.
+Returns: an alist of validated video parameters.
+PyTorch: none"
   (let* ((model (model-ref body default-model))
          (prompt (string-field body "prompt" "" "prompt"))
          (image-b64 (safe-base64 body "image_b64"))
@@ -160,6 +181,13 @@
       ("async" . ,(eq? #t (ref body "async"))))))
 
 (define (parse-matte-request body default-model)
+  "Validate a /v1/images/matte request and return its normalized fields.
+
+Args:
+  body: the decoded JSON request alist.
+  default-model: the model id used when the request omits model.
+Returns: an alist of validated matte parameters.
+PyTorch: none"
   (let* ((model (model-ref body default-model))
          (b64 (or (safe-base64 body "image_b64")
                   (safe-base64 body "image")))
@@ -172,6 +200,13 @@
       ("threshold" . ,threshold))))
 
 (define (parse-foley-request body default-model)
+  "Validate a /v1/audio/foley request and return its normalized fields.
+
+Args:
+  body: the decoded JSON request alist.
+  default-model: the model id used when the request omits model.
+Returns: an alist of validated foley parameters.
+PyTorch: none"
   (let* ((model (model-ref body default-model))
          (video (optional-path body "video_path" "video_path"))
          (video (or video (optional-path body "video" "video")))
@@ -238,6 +273,13 @@
      (else (invalid "text, input or items is required" "text")))))
 
 (define (parse-classify-request body default-model)
+  "Validate a /v1/classify request and return its normalized fields.
+
+Args:
+  body: the decoded JSON request alist.
+  default-model: the model id used when the request omits model.
+Returns: an alist of validated classification parameters.
+PyTorch: none"
   (let* ((model (model-ref body default-model))
          (items (classify-items body))
          (batch (integer-field body "batch" 32 1 4096 "batch"))
@@ -253,6 +295,12 @@
 
 ;; Legacy /v1/completions: prompt (string or string array) -> chat messages.
 (define (parse-completion-request body)
+  "Validate a legacy /v1/completions request and return its normalized fields.
+
+Args:
+  body: the decoded JSON request alist.
+Returns: an alist of validated completion parameters.
+PyTorch: none"
   (let* ((prompt (ref body "prompt"))
          (prompt-text
           (cond ((string? prompt) prompt)
@@ -283,6 +331,14 @@
 ;; Mono 16-bit PCM WAV of DURATION seconds at RATE Hz. A fixed low-amplitude
 ;; square wave makes the mock output non-empty and deterministic for a seed.
 (define* (wav-bytes duration #:key (rate 24000) (seed 0))
+  "Build a deterministic mono 16-bit PCM WAV bytevector.
+
+Args:
+  duration: the duration in seconds.
+  rate: the sample rate in hertz.
+  seed: the seed selecting the square-wave period.
+Returns: a bytevector holding a complete WAV file.
+PyTorch: none"
   (let* ((nsamples (max 1 (inexact->exact (round (* duration rate)))))
          (nbytes (* nsamples 2))
          (bv (make-bytevector (+ 44 nbytes) 0))
@@ -309,6 +365,13 @@
     bv))
 
 (define (mock-audio-bytes duration . args)
+  "Build deterministic mock audio bytes for a duration.
+
+Args:
+  duration: the duration in seconds.
+  args: optional keyword arguments forwarded to wav-bytes.
+Returns: a bytevector holding a complete WAV file.
+PyTorch: none"
   (apply wav-bytes duration args))
 
 ;;; --- S-expression reader for classify output -------------------------------
@@ -407,6 +470,12 @@
 
 ;; Parse one `(item "id" (model ...) (head ...) ...)' line into a JSON alist.
 (define (parse-classify-line line)
+  "Parse one S-expression classifier output line into a JSON alist.
+
+Args:
+  line: the output line in (item ID (model ...) (head ...)) form.
+Returns: an alist with id, model and heads entries.
+PyTorch: none"
   (let* ((tokens (tokenize-sexpr line))
          (tree (call-with-values (lambda () (parse-sexpr-at tokens 0))
                  (lambda (v _) v))))
