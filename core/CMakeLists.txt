@@ -222,6 +222,9 @@ if(SONICBOOM_USE_CUDA)
     # VAE decoder/encoder CUDA kernels and the cuBLAS conv/bmm wrappers
     # (shared by MOSS-Image VAE and Wan2.2 VAE attention).
     ${CMAKE_CURRENT_SOURCE_DIR}/layer1/adapter/aten_vae_kernels.cu
+    # Dense CUDA elementwise kernels behind the Layer 1 built-in aten::add/sub/
+    # mul operators (aten::add.Tensor etc. dispatch to them on CUDA tensors).
+    ${CMAKE_CURRENT_SOURCE_DIR}/layer1/adapter/ops_aten_cuda.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/src/quant/cuda_quant_matmul.cu
     # New, currently-unused entry point that instantiates the imported upstream
     # MMQ kernels (ggml_derived/mmq_upstream/). It is not wired into any

@@ -20,6 +20,11 @@
 
 #include "adapter.h"
 
+#ifdef SONICBOOM_USE_CUDA
+#include "ops_aten_cuda.cuh"
+#include <cuda_runtime.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -312,6 +317,56 @@ ResultList binary_elementwise(const ArgumentList& args, const char* op,
   Tensor out = make_tensor(out_sizes, a.dtype, a.device);
   const TensorImpl& oi = impl_or_throw(out, op);
   const int64_t n = numel_of(out_sizes);
+  if (n == 0) return single_tensor_result(std::move(out));
+#ifdef SONICBOOM_USE_CUDA
+  if (a.device.type == DeviceType::CUDA) {
+    if (a.sizes == out_sizes && b.sizes == out_sizes) {
+      const int rc = cuda_dense_binary(
+          static_cast<int>(kind), n, a.dtype, alpha, a.storage->data,
+          b.storage->data, oi.storage->data);
+      if (rc != static_cast<int>(cudaSuccess))
+        fail(op, "CUDA elementwise kernel failed");
+      return single_tensor_result(std::move(out));
+    }
+    // Broadcast shapes: stage through host buffers and reuse the scalar loop.
+    const size_t abytes = static_cast<size_t>(numel_of(a.sizes)) *
+                          scalar_itemsize(a.dtype);
+    const size_t bbytes = static_cast<size_t>(numel_of(b.sizes)) *
+                          scalar_itemsize(b.dtype);
+    const size_t obytes = static_cast<size_t>(n) * scalar_itemsize(oi.dtype);
+    std::vector<unsigned char> ha(abytes), hb(bbytes), ho(obytes);
+    if (cudaMemcpy(ha.data(), a.storage->data, abytes,
+                   cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(hb.data(), b.storage->data, bbytes,
+                   cudaMemcpyDeviceToHost) != cudaSuccess)
+      fail(op, "CUDA elementwise staging failed");
+    std::vector<int64_t> coords;
+    for (int64_t i = 0; i < n; ++i) {
+      linear_to_coords(i, out_sizes, coords);
+      const double av = load_scalar(
+          ha.data(), a.dtype, broadcast_offset(a.sizes, coords));
+      const double bv = load_scalar(
+          hb.data(), b.dtype, broadcast_offset(b.sizes, coords));
+      double v = 0.0;
+      switch (kind) {
+        case BinaryKind::Add:
+          v = av + alpha * bv;
+          break;
+        case BinaryKind::Sub:
+          v = av - alpha * bv;
+          break;
+        case BinaryKind::Mul:
+          v = av * bv;
+          break;
+      }
+      store_scalar(ho.data(), oi.dtype, i, v);
+    }
+    if (cudaMemcpy(oi.storage->data, ho.data(), obytes,
+                   cudaMemcpyHostToDevice) != cudaSuccess)
+      fail(op, "CUDA elementwise staging failed");
+    return single_tensor_result(std::move(out));
+  }
+#endif
   std::vector<int64_t> coords;
   for (int64_t i = 0; i < n; ++i) {
     linear_to_coords(i, out_sizes, coords);
@@ -702,7 +757,8 @@ ResultList mean_kernel(const ArgumentList& args) {
 
 void register_builtin_operators(OperatorRegistry& reg) {
   auto add = [&](const std::string& name, const std::string& overload,
-                 std::vector<Argument> args, KernelFn fn) {
+                 std::vector<Argument> args, KernelFn fn,
+                 [[maybe_unused]] bool cuda_kernel = false) {
     const std::string key = operator_key(name, overload);
     std::shared_ptr<OperatorEntry> entry;
     auto it = reg.entries.find(key);
@@ -715,9 +771,15 @@ void register_builtin_operators(OperatorRegistry& reg) {
     entry->schema = OperatorSchema(name, overload, std::move(args),
                                    {Argument("0", ArgKind::Tensor)});
     entry->has_schema = true;
-    if (fn != nullptr)
+    if (fn != nullptr) {
       entry->kernels.push_back(
           KernelEntry{BackendId::cpu(), Functionality::Dense, fn});
+#ifdef SONICBOOM_USE_CUDA
+      if (cuda_kernel)
+        entry->kernels.push_back(
+            KernelEntry{BackendId::cuda(), Functionality::Dense, fn});
+#endif
+    }
   };
 
   add("aten::mm", "",
@@ -756,14 +818,14 @@ void register_builtin_operators(OperatorRegistry& reg) {
   add("aten::add", "Tensor",
       {Argument("self", ArgKind::Tensor), Argument("other", ArgKind::Tensor),
        Argument("alpha", ArgKind::Scalar)},
-      &add_tensor_kernel);
+      &add_tensor_kernel, true);
   add("aten::sub", "Tensor",
       {Argument("self", ArgKind::Tensor), Argument("other", ArgKind::Tensor),
        Argument("alpha", ArgKind::Scalar)},
-      &sub_tensor_kernel);
+      &sub_tensor_kernel, true);
   add("aten::mul", "Tensor",
       {Argument("self", ArgKind::Tensor), Argument("other", ArgKind::Tensor)},
-      &mul_tensor_kernel);
+      &mul_tensor_kernel, true);
   add("aten::mul", "Scalar",
       {Argument("self", ArgKind::Tensor), Argument("other", ArgKind::Scalar)},
       &mul_scalar_kernel);
