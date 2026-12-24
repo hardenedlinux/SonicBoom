@@ -37,6 +37,8 @@ identified from the model's metadata.
 Options:
   --model PATH     GGUF model file or image model directory
   --image-model DIR  image model directory served alongside a chat model
+  --models-dir DIR auto-discover chat, image, video, TTS, matte, Foley and
+                   classifier models under DIR and serve them together
   --host ADDR      bind address (default 127.0.0.1)
   --port N         port (default 8000)
   --n-ctx N        context length in tokens (default 16384)
@@ -45,13 +47,14 @@ Options:
   -h, --help       show this help
 
 Endpoints: /v1/chat/completions, /v1/completions, /v1/images/generations,
-/v1/models and the rest of the server's OpenAI-compatible surface.
+/v1/audio/speech, /v1/videos/generations, /v1/jobs/:id, /v1/images/matte,
+/v1/audio/foley, /v1/classify, /v1/models and the built-in Web UI at /.
 ")
   (newline))
 
 (define %spec
-  '(("model" #t) ("image-model" #t) ("host" #t) ("port" #t) ("n-ctx" #t)
-    ("model-id" #t) ("backend" #t)))
+  '(("model" #t) ("image-model" #t) ("models-dir" #t) ("host" #t)
+    ("port" #t) ("n-ctx" #t) ("model-id" #t) ("backend" #t)))
 
 (define (find-load-path-file rel)
   (let ((hits (filter (lambda (d)
@@ -74,6 +77,7 @@ PyTorch: none"
         (die "unexpected argument: ~a" (car pos)))
       (let* ((model-arg (opt-string opts "model" #f))
              (image-arg (opt-string opts "image-model" #f))
+             (models-dir (opt-string opts "models-dir" #f))
              (host (opt-string opts "host" "127.0.0.1"))
              (port (opt-integer opts "port" 8000))
              (n-ctx (opt-integer opts "n-ctx" 16384))
@@ -89,35 +93,45 @@ PyTorch: none"
           (when (and model-arg (eq? kind 'llm-weights))
             (die "~a is a safetensors model directory; serve needs a GGUF chat \
 model or an image model directory" model-arg))
-          (unless (or model-arg image-arg)
+          (when (and models-dir
+                     (not (and (file-exists? models-dir)
+                               (file-is-directory? models-dir))))
+            (die "--models-dir is not a directory: ~a" models-dir))
+          (unless (or model-arg image-arg models-dir)
             (die "missing required option --model (GGUF model file or image \
-model directory)"))
-          (let ((image-kind (and image-arg (not (eq? kind 'image))
+model directory), --image-model or --models-dir"))
+          (let* ((image-kind (and image-arg (not (eq? kind 'image))
                                  (detect-model-kind image-arg)))
                 (image-only? (or (eq? kind 'image)
-                                 (and (not model-arg) image-arg))))
+                                 (and (not model-arg) image-arg
+                                      (not models-dir)))))
             (when (and image-kind (not (eq? image-kind 'image)))
               (die "~a is not an image model" image-arg))
-            (if image-only?
-              (execlp "guile" "guile" "--no-auto-compile" script
-                      "--host" host
-                      "--port" (number->string port)
-                      "--backend" backend
-                      "--image-only" "1"
-                      "--image-model" (or image-arg model-arg))
-              (let ((model-id (opt-string opts "model-id"
-                                          (let ((base (path-basename model-arg)))
-                                            (if (ends-with? base ".gguf")
-                                                (substring base 0
-                                                           (- (string-length base) 5))
-                                                base)))))
-                (apply execlp "guile" "guile" "--no-auto-compile" script
-                       "--host" host
-                       "--port" (number->string port)
-                       "--backend" backend
-                       "--model" model-arg
-                       "--model-id" model-id
-                       "--context-length" (number->string n-ctx)
-                       (append (if image-arg
-                                   (list "--image-model" image-arg)
-                                   '())))))))))))
+            (let* ((base (and model-arg (path-basename model-arg)))
+                   (model-id (and model-arg
+                                  (opt-string opts "model-id"
+                                              (if (ends-with? base ".gguf")
+                                                  (substring base 0
+                                                             (- (string-length base) 5))
+                                                  base))))
+                   (mode-args
+                    (if image-only?
+                        (list "--image-only" "1"
+                              "--image-model" (or image-arg model-arg))
+                        (append
+                         (if model-arg
+                             (list "--model" model-arg
+                                   "--model-id" model-id
+                                   "--context-length" (number->string n-ctx))
+                             '())
+                         (if image-arg
+                             (list "--image-model" image-arg)
+                             '()))))
+                   (args (append (list "--host" host
+                                       "--port" (number->string port)
+                                       "--backend" backend)
+                                 mode-args
+                                 (if models-dir
+                                     (list "--models-dir" models-dir)
+                                     '()))))
+              (apply execlp "guile" "guile" "--no-auto-compile" script args))))))))

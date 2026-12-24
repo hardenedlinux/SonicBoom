@@ -43,6 +43,7 @@
             make-residency residency? residency-entries residency-entry
             residency-ids residency-known? residency-kind
             residency-loaded? residency-active residency-model residency-family
+            residency-config residency-arch
             residency-ensure! residency-load! residency-unload! residency-info
             residency-switch-count residency-last-switch-ms
             residency-free-vram-mib))
@@ -111,6 +112,7 @@ PyTorch: none"
 (define-record-type <residency>
   (make-residency* engine backend entries max-sessions token-budget
                    image-loader image-unloader image-arch trim
+                   loaders unloaders arches
                    switches recent-switch-ms)
   residency?
   (engine residency-engine)
@@ -122,6 +124,9 @@ PyTorch: none"
   (image-unloader residency-image-unloader)
   (image-arch residency-image-arch)
   (trim residency-trim)
+  (loaders residency-loaders)
+  (unloaders residency-unloaders)
+  (arches residency-arches)
   (switches residency-switches set-residency-switches!)
   (recent-switch-ms residency-recent-switch-ms
                     set-residency-recent-switch-ms!))
@@ -130,6 +135,7 @@ PyTorch: none"
                          #:key backend (max-sessions 4) (token-budget 32768)
                          image-loader image-unloader
                          (image-arch (lambda (handle) "moss-image"))
+                         (loaders '()) (unloaders '()) (arches '())
                          (trim (lambda () #f)))
   "Create the residency manager of ENGINE over ENTRIES.
 
@@ -160,7 +166,8 @@ Example:
   => #t
 PyTorch: none"
   (make-residency* engine backend entries max-sessions token-budget
-                   image-loader image-unloader image-arch trim 0 #f))
+                   image-loader image-unloader image-arch trim
+                   loaders unloaders arches 0 #f))
 
 (define (residency-switch-count resid)
   "How many model switches RESID has made since it was created.
@@ -271,6 +278,26 @@ Returns: the handle, or #f when the model is not loaded.
 PyTorch: none"
   (match (residency-entry resid id) (#f #f) (e (residency-entry-model e))))
 
+(define (residency-config resid id)
+  "The load config of model ID, or #f.
+
+Args:
+  resid: a residency manager.
+  id: a model id string.
+Returns: the config value the entry was created with.
+PyTorch: none"
+  (match (residency-entry resid id) (#f #f) (e (residency-entry-config e))))
+
+(define (residency-arch resid id)
+  "The architecture string of model ID, or #f when not known.
+
+Args:
+  resid: a residency manager.
+  id: a model id string.
+Returns: an architecture string or #f.
+PyTorch: none"
+  (match (residency-entry resid id) (#f #f) (e (residency-entry-arch e))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Loading and switching
 
@@ -327,7 +354,18 @@ enabled. Nothing on the normal request path calls it."
          (set-residency-entry-model! e handle)
          (set-residency-entry-arch! e (or ((residency-image-arch resid) handle)
                                           (residency-entry-arch e)))))
-      (else (error "unknown model kind" (residency-entry-kind e))))
+      (else
+       (let* ((kind (residency-entry-kind e))
+              (loader (assoc-ref (residency-loaders resid) kind)))
+         (unless loader
+           (error "no loader for model kind" kind))
+         (let* ((handle (loader (residency-entry-config e)))
+                (arch-spec (assoc-ref (residency-arches resid) kind))
+                (arch (cond ((procedure? arch-spec) (arch-spec handle))
+                            ((string? arch-spec) arch-spec)
+                            (else #f))))
+           (set-residency-entry-model! e handle)
+           (set-residency-entry-arch! e (or arch (residency-entry-arch e)))))))
     (set-residency-entry-load-ms! e (- (now-ms) t0))
     (set-residency-entry-vram-mib! e (vram-delta free0 (free-vram-mib)))
     (set-residency-entry-loaded?! e #t)
@@ -345,7 +383,12 @@ enabled. Nothing on the normal request path calls it."
        (engine-model-clear! (residency-engine resid) (residency-entry-id e))))
     ((image)
      (let ((handle (residency-entry-model e)))
-       (when handle ((residency-image-unloader resid) handle)))))
+       (when handle ((residency-image-unloader resid) handle))))
+    (else
+     (let ((handle (residency-entry-model e))
+           (unloader (assoc-ref (residency-unloaders resid)
+                                (residency-entry-kind e))))
+       (when (and handle unloader) (unloader handle)))))
   (set-residency-entry-loaded?! e #f)
   (set-residency-entry-model! e #f)
   (set-residency-entry-pool! e #f)
