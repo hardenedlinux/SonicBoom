@@ -1223,20 +1223,20 @@ bool Engine::lora_fwd(int layer, int slot, const QuantizedTensor& W,
   const uint64_t orows = W.dims()[1];
   if (!base_fwd(W, X, rows, Y, err)) return false;
   add_bias_rows(Y, rows, orows, bias);
-  const int ai = layer_factor_[size_t(layer)][size_t(slot)];
+  const int ai = layer_factor_[static_cast<size_t>(layer)][static_cast<size_t>(slot)];
   if (ai < 0) return true;
-  if (size_t(ai + 1) >= factors_.size()) {
+  if (static_cast<size_t>(ai) + 1 >= factors_.size()) {
     err = "qlora: internal factor index out of range";
     return false;
   }
-  Factor& A = factors_[size_t(ai)];
-  Factor& B = factors_[size_t(ai + 1)];
+  Factor& A = factors_[static_cast<size_t>(ai)];
+  Factor& B = factors_[static_cast<size_t>(ai) + 1];
   if (A.in != cols || A.out != orows || B.out != orows ||
       A.rank != rank_ || B.rank != rank_ || A.is_b || !B.is_b) {
     err = "qlora: factor shape mismatch";
     return false;
   }
-  std::vector<float>& H = cache_.lh[size_t(slot)];
+  std::vector<float>& H = cache_.lh[static_cast<size_t>(slot)];
   if (H.size() < size_t(rows) * rank_) H.assign(size_t(rows) * rank_, 0.0f);
   ThreadPool::instance().parallel_for(0, rows, [&](uint64_t b, uint64_t e) {
     for (uint64_t t = b; t < e; ++t) {
@@ -1275,20 +1275,20 @@ bool Engine::lora_bwd(int layer, int slot, const QuantizedTensor& W,
   const uint64_t in = W.dims()[0];
   const uint64_t out = W.dims()[1];
   if (!base_bwd(W, dY, rows, dX, err)) return false;
-  const int ai = layer_factor_[size_t(layer)][size_t(slot)];
+  const int ai = layer_factor_[static_cast<size_t>(layer)][static_cast<size_t>(slot)];
   if (ai < 0) return true;
-  if (size_t(ai + 1) >= factors_.size()) {
+  if (static_cast<size_t>(ai) + 1 >= factors_.size()) {
     err = "qlora: internal factor index out of range";
     return false;
   }
-  Factor& A = factors_[size_t(ai)];
-  Factor& B = factors_[size_t(ai + 1)];
+  Factor& A = factors_[static_cast<size_t>(ai)];
+  Factor& B = factors_[static_cast<size_t>(ai) + 1];
   if (A.in != in || A.out != out || B.out != out || A.rank != rank_ ||
       B.rank != rank_) {
     err = "qlora: factor shape mismatch";
     return false;
   }
-  const std::vector<float>& H = cache_.lh[size_t(slot)];
+  const std::vector<float>& H = cache_.lh[static_cast<size_t>(slot)];
   if (H.size() < size_t(rows) * rank_) {
     err = "qlora: missing LoRA forward cache";
     return false;
@@ -2772,10 +2772,12 @@ std::expected<QloraReport, std::string> run_qlora_train(
       {
         char b[256];
         std::snprintf(b, sizeof b,
-                      "macro %lld/%lld  epoch %lld  loss %.6f  lr %.3e  "
+                      "macro %s/%s  epoch %s  loss %.6f  lr %.3e  "
                       "%.1f ms",
-                      (long long)k, (long long)plan.total, (long long)(e + 1),
-                      macro_loss, lr_value, step_ms);
+                      std::to_string(k).c_str(),
+                      std::to_string(plan.total).c_str(),
+                      std::to_string(e + 1).c_str(), macro_loss, lr_value,
+                      step_ms);
         log(b);
       }
       rep.step_losses.push_back(macro_loss);
@@ -2816,8 +2818,9 @@ std::expected<QloraReport, std::string> run_qlora_train(
         {
           char b[256];
           std::snprintf(b, sizeof b,
-                        "epoch %lld val loss %.6f over %lld labelled tokens",
-                        (long long)(e + 1), vl, (long long)vn);
+                        "epoch %s val loss %.6f over %s labelled tokens",
+                        std::to_string(e + 1).c_str(), vl,
+                        std::to_string(vn).c_str());
           log(b);
         }
         if (vl < best) {

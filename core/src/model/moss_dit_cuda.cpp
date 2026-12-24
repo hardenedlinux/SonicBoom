@@ -1100,7 +1100,7 @@ struct CudaDiffusionTransformer::Impl {
   // When `capture` is set, the residual stream is downloaded after each of
   // its scheduled anchor layers.
   std::expected<void, std::string> clo_forward_range(
-      CloState& clo, size_t begin, size_t end, int64_t tokens,
+      CloState& clo, size_t begin, size_t end, int64_t /*tokens*/,
       LitecaCapture* capture = nullptr) {
     using planner::OpKind;
     using namespace planner::device_glue;
@@ -2042,12 +2042,15 @@ struct CudaDiffusionTransformer::Impl {
   // Fallback: read through the reader's mapping, dropping pages as we go.
   std::expected<void, std::string> load_weights_mmap(void* up) {
     const long page = ::sysconf(_SC_PAGESIZE);
+    const uintptr_t upage = uintptr_t(page);
     for (size_t i = 0; i < tasks.size(); ++i) {
       Task& task = tasks[i];
       if (i + 1 < tasks.size()) {
         if (auto next = reader->tensor_data(tasks[i + 1].name)) {
-          const uintptr_t nb = reinterpret_cast<uintptr_t>(next->data());
-          void* na = reinterpret_cast<void*>(nb & ~uintptr_t(page - 1));
+          const char* np = reinterpret_cast<const char*>(next->data());
+          const uintptr_t noff =
+              reinterpret_cast<uintptr_t>(np) % upage;
+          void* na = const_cast<char*>(np - noff);
           ::madvise(na, next->size(), MADV_WILLNEED);
         }
       }
@@ -2058,11 +2061,12 @@ struct CudaDiffusionTransformer::Impl {
       const auto* src = reinterpret_cast<const uint16_t*>(data->data());
       if (auto r = ingest_tensor(src, data->size() / 2, task, up); !r)
         return std::unexpected(r.error());
-      const uintptr_t base = reinterpret_cast<uintptr_t>(data->data());
-      void* aligned = reinterpret_cast<void*>(base & ~uintptr_t(page - 1));
-      size_t span = size_t(((base + data->size() + page - 1) &
-                            ~uintptr_t(page - 1)) -
-                           uintptr_t(aligned));
+      const char* dp = reinterpret_cast<const char*>(data->data());
+      const uintptr_t doff = reinterpret_cast<uintptr_t>(dp) % upage;
+      void* aligned = const_cast<char*>(dp - doff);
+      const size_t span =
+          ((size_t(doff) + data->size() + size_t(page) - 1) / size_t(page)) *
+          size_t(page);
       ::madvise(aligned, span, MADV_DONTNEED);
     }
     if (!cdit::stream_sync(up)) return std::unexpected("weight upload stream failed");
@@ -2482,7 +2486,6 @@ struct CudaDiffusionTransformer::Impl {
         e.w = width;
         e.text_len = text_len;
         e.text_len2 = text_len2;
-        rope_hit = &e;
       }
       active_rcos = rp;
       active_rsin = sp;

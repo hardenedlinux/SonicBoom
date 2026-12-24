@@ -8,7 +8,6 @@
 
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <vector>
 
 namespace {
@@ -62,9 +61,11 @@ void test_ridge_solver() {
   check(sonicboom::moss::liteca_solve_ridge(k, gram.data(), rhs.data(), 1e-9,
                                             alpha2.data()),
         "ridge solve repeat succeeds");
-  check(std::memcmp(alpha.data(), alpha2.data(), static_cast<size_t>(k) * sizeof(double)) ==
-            0,
-        "ridge solve is bit-identical");
+  bool bit_same = true;
+  for (int64_t j = 0; j < k; ++j)
+    bit_same = bit_same &&
+               (alpha[static_cast<size_t>(j)] == alpha2[static_cast<size_t>(j)]);
+  check(bit_same, "ridge solve is bit-identical");
 
   // Ridge regularization shrinks the solution norm.
   std::vector<double> alpha_big(static_cast<size_t>(k), 0.0);
@@ -98,8 +99,11 @@ void test_ridge_solver() {
   ttc.rhs = rhs;
   auto s1 = ttc.solve(1e-9);
   auto s2 = ttc.solve(1e-9);
-  check(std::memcmp(s1.data(), s2.data(), static_cast<size_t>(k) * sizeof(double)) == 0,
-        "ttc solve deterministic");
+  bool ttc_same = true;
+  for (int64_t j = 0; j < k; ++j)
+    ttc_same = ttc_same &&
+               (s1[static_cast<size_t>(j)] == s2[static_cast<size_t>(j)]);
+  check(ttc_same, "ttc solve deterministic");
   for (int64_t j = 0; j < k; ++j)
     check(close(s1[static_cast<size_t>(j)], alpha_true[static_cast<size_t>(j)], 1e-4),
           "ttc solve recovers alpha");
