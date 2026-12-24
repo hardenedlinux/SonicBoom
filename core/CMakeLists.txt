@@ -1,39 +1,29 @@
 # SonicBoom core — Layer 2 (nt::) public API + Layer 1 adapter.
 #
-# Layer boundaries (manifest M2):
-#   - core/include/sonicboom/  — the public nt:: API. MUST NOT include
-#     native-torch headers. This is the only include dir exposed PUBLICly.
-#   - core/layer1/             — the adapter: the only SonicBoom-owned code that
-#     uses c10/ATen headers (PRIVATE include dirs below).
-#
-# The adapter compiles against the M1 native-torch targets (aten_core + c10),
-# which are built by third_party/native-torch/CMakeLists.txt (added first in the
-# root CMakeLists.txt).
-
-# Native-torch include roots, mirroring third_party/native-torch/CMakeLists.txt.
-# (Its binary dir is ${CMAKE_BINARY_DIR}/third_party/native-torch, so the
-# generated headers land under .../generated.)
-set(SONICBOOM_NATIVE_TORCH_ROOT ${CMAKE_SOURCE_DIR}/third_party/native-torch)
+# Layer boundaries:
+#   - core/include/sonicboom/  — the public nt:: API. Contains no implementation
+#     headers. This is the only include dir exposed PUBLICly.
+#   - core/layer1/             — the pure C++23 adapter behind Layer 2.
 
 file(GLOB_RECURSE SONICBOOM_ADAPTER_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/layer1/*.cpp)
 
-# S-Expr v0.1 parser + IR (core/src/sx/). Pure SonicBoom C++: no native-torch,
-# no MLIR, no Guile. It sits above Layer 2 and feeds the future MLIR lowering.
+# S-Expr v0.1 parser + IR (core/src/sx/). Pure SonicBoom C++: no MLIR, no
+# Guile. It sits above Layer 2 and feeds the future MLIR lowering.
 file(GLOB_RECURSE SONICBOOM_SX_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/sx/*.cpp)
 
 # CPU Boom executor (core/src/exec/): the CPU peer of the device training graph
 # executor. Blade -> Boom IR -> BufferReusePass -> planner::Graph, then host
-# buffers and CPU kernels (SonicBoom nn::/training::, native-torch CPU kernels
-# through the Layer 1 direct-call adapter, and inline data movement). It backs
+# buffers and CPU kernels (SonicBoom nn::/training:: and inline data movement).
+# It backs
 # the MLIR-free sx::Executable facade in <sonicboom/sx/exec.h>.
 file(GLOB_RECURSE SONICBOOM_EXEC_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/exec/*.cpp)
 
 # Static execution planner (core/src/planner/). Pure SonicBoom C++ that
-# consumes the sx IR and the sx::Executable facade; no MLIR/LLVM/ATen/c10
-# headers (the public facade in <sonicboom/sx/exec.h> is MLIR-free).
+# consumes the sx IR and the sx::Executable facade; no MLIR/LLVM/ATen headers
+# (the public facade in <sonicboom/sx/exec.h> is MLIR-free).
 file(GLOB_RECURSE SONICBOOM_PLANNER_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/*.cpp)
 # sonic_cuda_backend.cpp is host-only orchestration that depends on the CUDA
@@ -55,8 +45,8 @@ list(REMOVE_ITEM SONICBOOM_PLANNER_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/vulkan_backend.cpp)
 
 # Minimal autograd (core/src/autograd/). Layer 2 only: it dispatches through
-# the nt:: adapter (no direct c10/ATen use), so it belongs to the same public
-# library surface as the planner/sx code above.
+# the nt:: adapter, so it belongs to the same public library surface as the
+# planner/sx code above.
 file(GLOB_RECURSE SONICBOOM_AUTOGRAD_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/autograd/*.cpp)
 
@@ -147,7 +137,7 @@ file(GLOB_RECURSE SONICBOOM_DEVICE_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/device/*.cpp)
 
 # libsonicboom.so is SonicBoom's final published core library (SHARED).
-# Native-torch and MLIR are statically linked into it. The stable C ABI
+# MLIR is statically linked into it. The stable C ABI
 # (sonicboom_capi object library) is folded in so its `extern "C"` symbols are
 # exported from the one published library that FFI consumers load.
 add_library(sonicboom SHARED
@@ -168,9 +158,8 @@ add_library(sonicboom SHARED
   ${CMAKE_CURRENT_SOURCE_DIR}/src/mlir/smoke.cpp
   $<TARGET_OBJECTS:sonicboom_capi>)
 
-# SONICBOOM_SANITIZE: instrument SonicBoom's own runtime code. The native-torch
-# and MLIR static libraries linked below stay uninstrumented (root
-# CMakeLists.txt explains why).
+# SONICBOOM_SANITIZE: instrument SonicBoom's own runtime code. The MLIR static
+# libraries linked below stay uninstrumented (root CMakeLists.txt explains why).
 sonicboom_sanitize(sonicboom)
 
 # Drop the static symbol table (and its string table) from the published
@@ -178,52 +167,23 @@ sonicboom_sanitize(sonicboom)
 # the C ABI is exported there; the static table is a quarter of the file and
 # nothing in the runtime reads it. A non-Release build keeps every symbol.
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
-  # -s drops the static symbol table. --exclude-libs localizes the symbols of
-  # the implementation archives (native-torch, cpuinfo) so .dynsym/.dynstr do
-  # not carry them. The compiler and MLIR/LLVM archives are deliberately left
-  # exported: the C++ test executables link those same archives alongside
-  # libsonicboom.so, and their calls must bind to the library's single copy of
-  # MLIR's address-keyed type identity, not to a second copy inside the test.
-  target_link_options(sonicboom PRIVATE -Wl,-s
-    -Wl,--exclude-libs,libaten_core.a
-    -Wl,--exclude-libs,libc10.a
-    -Wl,--exclude-libs,libcpuinfo.a)
+  # -s drops the static symbol table. The compiler and MLIR/LLVM archives are
+  # deliberately left exported: the C++ test executables link those same
+  # archives alongside libsonicboom.so, and their calls must bind to the
+  # library's single copy of MLIR's address-keyed type identity, not to a
+  # second copy inside the test.
+  target_link_options(sonicboom PRIVATE -Wl,-s)
 endif()
 
 target_include_directories(sonicboom
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-         ${CMAKE_SOURCE_DIR}/capi/include
-  PRIVATE
-    ${SONICBOOM_NATIVE_TORCH_ROOT}
-    ${SONICBOOM_NATIVE_TORCH_ROOT}/aten/src
-    ${CMAKE_BINARY_DIR}/third_party/native-torch/generated)
-
-# SonicBoom-owned code targets C++23 (global default); the native-torch targets
-# carry their own C++17 constraint. Linking aten_core is PRIVATE so the
-# native-torch dependency does not leak into Layer 2 consumers.
-#
-# aten_core is a STATIC library whose generated Register{Schema,CPU,...}*.cpp
-# register kernels via static initializers (TORCH_LIBRARY / TORCH_LIBRARY_IMPL).
-# Without --whole-archive the linker drops those objects (no symbol is referenced
-# from libsonicboom.so's own objects), so the dispatcher would find no operators
-# at runtime. c10 is whole-archived alongside aten_core for the same reason:
-# c10/cuda/impl/CUDAGuardImpl.cpp is a static-initializer-ONLY object
-# (C10_REGISTER_GUARD_IMPL(CUDA, ...) — all CUDAGuardImpl methods are inline),
-# so no symbol references it and the normal link drops it, leaving
-# getDeviceGuardImpl(CUDA) unregistered ("not linked with support for cuda
-# devices"). The --no-whole-archive immediately after closes the scope so the
-# later MLIR/LLVM deps stay normally-linked.
-target_link_libraries(sonicboom PRIVATE
-  "-Wl,--whole-archive" aten_core c10 "-Wl,--no-whole-archive")
+         ${CMAKE_SOURCE_DIR}/capi/include)
 # Standard image codecs used by capi_image_io.cpp (PNG, JPEG, WebP).
 target_link_libraries(sonicboom PRIVATE PNG::PNG JPEG::JPEG PkgConfig::WEBP)
 
 # CUDA: define the adapter's build-time switch (guards cuda_available() and the
-# CUDA tensor factory in core/layer1/adapter/tensor.cpp) and link cudart for
-# cudaGetDeviceCount. The heavier CUDA libs (cublas/cusolver/cusparse/cufft/
-# nvrtc) flow through from aten_core's PRIVATE links (static lib → $<LINK_ONLY:>),
-# and cudart is already PUBLIC on c10; this explicit link keeps the adapter's
-# direct cudart use self-documenting.
+# CUDA tensor factory in core/layer1/adapter/tensor.cpp) and link the CUDA
+# runtime, cuBLAS, cuFFT, and driver libraries directly.
 if(SONICBOOM_USE_CUDA)
   target_compile_definitions(sonicboom PRIVATE SONICBOOM_USE_CUDA=1)
   # cuda_driver: the glue JIT (src/planner/glue_jit.cpp) loads compiler-generated

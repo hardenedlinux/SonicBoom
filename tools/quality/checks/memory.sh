@@ -2,7 +2,7 @@
 # Optional Valgrind Memcheck pass over selected native CPU suites.
 #
 # Valgrind is a complementary check: it observes the uninstrumented trees
-# (native-torch, MLIR/LLVM, libguile) that ASan cannot instrument, at the cost
+# (MLIR/LLVM, libguile) that ASan cannot instrument, at the cost
 # of a large slowdown. Only a focused set of lifetime/execution suites runs
 # here; the complete suite runs under ASan/UBSan in checks/sanitizers.sh.
 

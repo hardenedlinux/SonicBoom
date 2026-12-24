@@ -4,7 +4,6 @@
 # quality-gate build trees, logs, and CI caches (tools/quality/)
 /.quality/
 /.ccache/
-/.soniccross/
 # SONICBOOM_SANITIZE builds (root CMakeLists.txt)
 /build-asan/
 /build-tsan/
@@ -61,7 +60,6 @@ tests/tokenizer_cases.bin
 .DS_Store
 
 models
-third_party/native-torch/generated/
 
 # personal course modes (e.g. CS336 assignments) live here, not in the repo
 modes/

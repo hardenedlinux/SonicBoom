@@ -5,16 +5,16 @@ Four layers, with dependencies pointing strictly downward:
 ```
 Layer 3    C ABI / Guile / other bindings
 Layer 2    SonicBoom stable runtime interface
-Layer 1    native-torch implementation + adapter
+Layer 1    native C++23 runtime + adapter
 Layer 0    CPU / CUDA
 ```
 
-`libsonicboom.so` is the published core library. native-torch and MLIR are
-statically linked into it. native-torch's operator sources are generated at
-build time by SonicCross, a torchgen written in Guile. The stable
-binary-compatibility boundary is the C ABI (`capi/`); the C++ Layer 2 interface
-is source-level only. Layer 2 public headers expose no ATen/c10/native-torch
-type, and generated code and the JIT live behind Layer 2.
+`libsonicboom.so` is the published core library. MLIR is statically linked
+into it; Layer 1 is a self-contained pure C++23 implementation. The stable
+binary-compatibility boundary is the C ABI (`capi/`); the C++ Layer 2
+interface is source-level only. Layer 2 public headers expose no
+implementation-specific tensor type, and generated code and the JIT live
+behind Layer 2.
 
 Two routes share this core:
 
@@ -24,7 +24,7 @@ Two routes share this core:
   decode step is captured as CUDA Graphs. The host language loads weights and
   drives sessions.
 - **Research and training:** `(sonicboom nn)`, `(sonicboom model)` and
-  `(sonicboom train)` give a minimal PyTorch/Keras-like API with native-torch
+  `(sonicboom train)` give a minimal PyTorch/Keras-like API with native
   reverse-mode autograd. Models can be exported as an S-Expr graph plus
   weights (`model-export!`) and run by the standalone C++ loader through the
   S-Expr → MLIR path, with no Guile or Python involved.
@@ -34,9 +34,8 @@ Two routes share this core:
 **For people who need to know what they are running.** The core is
 hand-written C++/CUDA. It is GPL-3.0-or-later, and the boundary is a plain C
 ABI that you can audit, pin and link against. It has no Python dependency chain
-to vet, and nothing is downloaded at run time. Python is not needed to build it
-either: PyTorch's Python code generator, torchgen, is replaced by
-[SonicCross](https://github.com/hardenedlinux/SonicCross), written in Guile.
+to vet, and nothing is downloaded at run time. Python is not needed to build
+it either.
 
 **Fast because of the runtime, not only the kernels.** Each decode step runs
 as a single CUDA Graph replay. The KV cache stays on the device. Planner passes
@@ -98,7 +97,7 @@ always be checked against the hand-written one it replaces.
 | **4. Beyond LLM glue** | Whole-model lowering for the research route's traced graphs | not started |
 
 Ground rules that hold at every stage: generated code and the JIT live **behind**
-Layer 2 (no MLIR, LLVM, CUDA or native-torch type crosses the C ABI); the
+Layer 2 (no MLIR, LLVM or CUDA type crosses the C ABI); the
 hand-written kernel remains the numerical and performance reference; and the
 gate is the canonical benchmark plus the existing test suite, because "it
 compiles" and "it is faster" are not the same claim. The pinned LLVM is 23 —
@@ -129,7 +128,7 @@ backends as the production route; the binding never links the core directly.
   LoRA fine-tune of a 0.5B decoder runs this way on an 8 GB card (see
   [Training and fine-tuning](training.md)).
 - **PyTorch-compatible at the op level.** Every emitted node carries its Core
-  ATen name, so graphs map directly onto native-torch's kernels.
+  ATen name, so graphs map directly onto the Layer 1 kernels.
 - **Portable by construction.** It uses only R7RS `syntax-rules` and delimited
   continuations, with no Guile compiler internals, so other Scheme
   implementations can adopt it.

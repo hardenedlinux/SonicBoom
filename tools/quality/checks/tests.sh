@@ -16,11 +16,6 @@ if ! boom_require_mlir; then
   boom_record FAIL "$CHECK/mlir" "MLIR prefix unavailable"
   exit 1
 fi
-if [ -z "${BOOM_GUILD:-}" ]; then
-  boom_record FAIL "$CHECK/soniccross" "guild not found (required build-time dependency)"
-  exit 1
-fi
-
 echo "configuring $BOOM_BASE_BUILD (CPU-only, $BOOM_BUILD_TYPE)"
 if ! boom_configure "$BOOM_BASE_BUILD" "" "$BOOM_BUILD_TYPE" \
      > "$BOOM_LOG_DIR/tests-configure.log" 2>&1; then

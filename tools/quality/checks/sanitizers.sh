@@ -3,9 +3,9 @@
 # the native C++ suites.
 #
 # Scope and limits:
-#   * SONICBOOM_SANITIZE instruments SonicBoom-owned targets only. native-torch,
-#     the installed MLIR/LLVM, and the Guile runtime are not instrumented; the
-#     ASan runtime still intercepts the process-wide heap.
+#   * SONICBOOM_SANITIZE instruments SonicBoom-owned targets only. The installed
+#     MLIR/LLVM and the Guile runtime are not instrumented; the ASan runtime
+#     still intercepts the process-wide heap.
 #   * Guile tests are run with leak detection off: libguile is uninstrumented
 #     and Guile guardians are not guaranteed to run at process exit, so their
 #     reports would mix runtime shutdown behavior with SonicBoom ownership.

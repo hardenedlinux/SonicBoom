@@ -66,10 +66,6 @@ BOOM_CUDA_BUILD="${SONICBOOM_QUALITY_CUDA_BUILD:-}"
 # Optional private suites are opt-in through the normal project variable.
 BOOM_PRIVATE_TESTS_DIR="${SONICBOOM_PRIVATE_TESTS_DIR:-}"
 
-# SonicCross (`guild`) is a required build-time dependency. Accept the same
-# override the project's CMake does.
-BOOM_GUILD="${SONICCROSS_GUILD:-$(command -v guild 2>/dev/null || true)}"
-BOOM_SONICCROSS_VERSION="${SONICBOOM_QUALITY_SONICCROSS_VERSION:-v0.0.2}"
 
 # --- Tool discovery ---------------------------------------------------------
 
@@ -182,9 +178,6 @@ boom_configure() {
     -DMLIR_INSTALL_PREFIX="$BOOM_MLIR_PREFIX"
     -DSONICBOOM_PRIVATE_TESTS_DIR="$BOOM_PRIVATE_TESTS_DIR"
   )
-  if [ -n "${BOOM_GUILD:-}" ]; then
-    cmd+=(-DSONICCROSS_GUILD="$BOOM_GUILD")
-  fi
   if [ "${SONICBOOM_QUALITY_CCACHE:-1}" != "0" ] && command -v ccache >/dev/null 2>&1; then
     cmd+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
@@ -240,7 +233,6 @@ boom_write_environment() {
     echo "ninja: $(ninja --version 2>/dev/null || true)"
     echo "ccache: $(ccache --version 2>/dev/null | head -1 || true)"
     echo "guile: $(guile --version 2>/dev/null | head -1 || true)"
-    echo "guild: ${BOOM_GUILD:-missing}"
     echo "compute-sanitizer: ${BOOM_COMPUTE_SANITIZER:-missing}"
     echo
     echo "SONICBOOM_SANITIZE base: (none)"

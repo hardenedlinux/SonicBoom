@@ -46,7 +46,7 @@ SonicBoom-owned code. It does not skip tests to obtain a green result.
 
 | Mode | Tool | Notes |
 |---|---|---|
-| `concurrency` | ThreadSanitizer | Private TSan build. `native-torch`, MLIR/LLVM, and libguile are uninstrumented; see limits below. |
+| `concurrency` | ThreadSanitizer | Private TSan build. MLIR/LLVM and libguile are uninstrumented; see limits below. |
 | `memory` | Valgrind Memcheck | Focused native suites; complementary to ASan. |
 | `cuda` | CUDA Compute Sanitizer | Requires a GPU, `compute-sanitizer`, and an existing CUDA-enabled build supplied with `SONICBOOM_QUALITY_CUDA_BUILD`. It is never part of `ci`. |
 
@@ -113,19 +113,6 @@ sudo apt-get install -y \
   tools/mlir/build-mlir.sh
   ```
 
-  The four native-torch submodules are also needed:
-
-  ```sh
-  git submodule update --init --depth 1 --jobs 4 -- \
-    third_party/native-torch/third_party/cpuinfo \
-    third_party/native-torch/third_party/sleef \
-    third_party/native-torch/third_party/FP16 \
-    third_party/native-torch/third_party/fmt
-  ```
-
-- **SonicCross (`guild`)** is a required build-time dependency. Install
-  v0.0.2 as described in the top-level `README.md`, or set
-  `SONICCROSS_GUILD=/path/to/guild`.
 
 ## Environment variables
 
@@ -138,7 +125,6 @@ sudo apt-get install -y \
 | `SONICBOOM_QUALITY_ANALYZER_JOBS` | `min(nproc, 2)` | Parallel analyzer jobs (GCC `-fanalyzer` is memory-hungry). |
 | `SONICBOOM_QUALITY_CC`, `..._CXX` | `gcc-13`, `g++-13` | Compilers. |
 | `SONICBOOM_MLIR_PREFIX` | `build/llvm-mlir-install` | MLIR install prefix. |
-| `SONICCROSS_GUILD` | `guild` on PATH | SonicCross executable. |
 | `SONICBOOM_PRIVATE_TESTS_DIR` | empty | Optional private test suites. |
 | `SONICBOOM_QUALITY_CUDA_BUILD` | empty | Existing CUDA build for `cuda` mode. |
 | `SONICBOOM_QUALITY_CCACHE` | `1` | Set to `0` to disable ccache. |
@@ -152,7 +138,6 @@ GitHub-hosted runners have no GPU, and GPU checks are not faked.
 - MLIR is built from the in-tree `third_party/llvm-project` submodule when the
   cache misses; the install is cached by the pinned submodule revision.
 - All submodule checkouts use `--depth 1`.
-- SonicCross v0.0.2 is cached after its first build.
 - ccache is cached with a bounded 1 GiB budget.
 - Logs are uploaded as an artifact when the gate fails.
 - The static check currently fails on the pre-existing baseline recorded below.
@@ -170,8 +155,8 @@ than relying on a number in this file:
 ## Scope and known limitations
 
 - Sanitizer instrumentation covers SonicBoom-owned targets only
-  (`core`, `core/compiler`, `capi`, tests). `third_party/native-torch`,
-  MLIR/LLVM, and libguile are not instrumented. ASan's allocator interceptors
+  (`core`, `core/compiler`, `capi`, tests). MLIR/LLVM and libguile are not
+  instrumented. ASan's allocator interceptors
   still see the whole process heap; TSan does not see accesses entirely inside
   uninstrumented code.
 - LeakSanitizer is run over native C++ suites only. Guile tests run under
@@ -188,8 +173,8 @@ than relying on a number in this file:
   parameters one TU still needs several GiB and several minutes, so the pass
   is serialized by default.
 - Static analysis covers SonicBoom-owned translation units (`core`, `capi`,
-  and, for the warnings pass, `tests`). Diagnostics in native-torch or MLIR
-  headers are logged but are not SonicBoom's to triage.
+  and, for the warnings pass, `tests`). Diagnostics in MLIR headers are logged
+  but are not SonicBoom's to triage.
 - The CUDA mode uses an existing CUDA build tree; it does not build one and is
   not part of the default or CI gate.
 - No performance benchmark is run by this gate.

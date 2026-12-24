@@ -1,8 +1,8 @@
 # Building SonicBoom
 
 SonicBoom builds out of tree with CMake. The published artifact is
-`libsonicboom.so`: native-torch and MLIR are statically linked into it, and
-nothing else is needed at run time.
+`libsonicboom.so`: MLIR is statically linked into it, and nothing else is
+needed at run time.
 
 ## Requirements
 
@@ -24,30 +24,13 @@ nothing else is needed at run time.
   Install Guile with `apt install guile-3.0` on Debian/Ubuntu; build guile-json
   from its upstream source and do **not** install the distribution's
   `guile-json` package.
-- [SonicCross](https://github.com/hardenedlinux/SonicCross), a required
-  build-time dependency (see below)
 - LLVM/MLIR 23, either built by the in-tree script or installed elsewhere
 
 ## Build
 
-SonicBoom's operator library, native-torch, is generated at build time from
-PyTorch's `native_functions.yaml`, as PyTorch itself does with torchgen.
-SonicBoom uses **SonicCross**, a torchgen written in Guile, which turns the YAML
-into native-torch's C++ declaration, registration and dispatch sources (more
-than 7,000 per-operator headers). SonicCross runs only at build time and is
-not linked into `libsonicboom.so`. Install SonicCross **v0.0.2** first, the
-version pinned in [`tools/generation/SONICCROSS.lock`](../tools/generation/SONICCROSS.lock):
-
-```sh
-git clone https://github.com/hardenedlinux/SonicCross
-cd SonicCross
-git checkout v0.0.2
-./bootstrap && ./configure && make && sudo make install
-cd ..
-```
-
-This installs `guild torchgen`. If `guild` is not on your `PATH`, pass
-`-DSONICCROSS_GUILD=/path/to/guild` to CMake. Then build SonicBoom:
+SonicBoom's Layer 1 operator implementation is a self-contained pure C++23
+component; no external tensor library or code generator is required. Build
+SonicBoom:
 
 ```sh
 git clone --recursive https://github.com/hardenedlinux/SonicBoom
