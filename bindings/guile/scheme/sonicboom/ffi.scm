@@ -581,6 +581,9 @@ PyTorch: none"
                ;; Multi-head XLM-R classification training — capi.h
                (boom_classify_train_run . ,(foreign-proc "boom_classify_train_run" int
                                                          (list '* '* '*)))
+               ;; QLoRA fine-tuning over a quantized GGUF base — capi.h
+               (boom_qlora_train_run . ,(foreign-proc "boom_qlora_train_run" int
+                                                      (list '* '* '*)))
                ;; Multi-head XLM-R classification inference — capi.h
                (boom_classify_free_vram . ,(foreign-proc "boom_classify_free_vram" int
                                                          (list '* '*)))

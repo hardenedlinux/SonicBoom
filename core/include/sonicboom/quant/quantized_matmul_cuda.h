@@ -186,4 +186,14 @@ void clear_scratch();
 // capture had their pointers baked in. No-op while a capture is live.
 void mmq_release_scratch();
 
+// Dequantize a slice of `W`'s packed rows on the device into an fp16 buffer.
+// `d_w` is a device copy of W's packed bytes (at least W.byte_size()); rows
+// [row_begin, row_begin + n_rows) are written row-major [n_rows, cols] as
+// __half, the layout a cuBLAS f16/f32 Tensor Core GEMM consumes. `n_rows == 0`
+// selects every remaining row. Returns false for an invalid/unsupported tensor
+// or an out-of-range slice; the launch is asynchronous on the current stream.
+bool dequant_to_f16_device(const QuantizedTensor& W, const void* d_w,
+                           void* out_f16, uint64_t row_begin = 0,
+                           uint64_t n_rows = 0);
+
 } // namespace sonicboom::quant::cuda

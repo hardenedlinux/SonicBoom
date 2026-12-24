@@ -557,6 +557,12 @@ boom_add_cpp_test(test_classify_train)
 set_tests_properties(test_classify_train PROPERTIES
   SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram LABELS model)
 
+# QLoRA fine-tuning of a quantized GGUF base model: tiny Q8_0 Qwen2 GGUF,
+# forward/backward, loss trend, checkpoint determinism, resume and PEFT export.
+add_executable(test_qlora test_qlora.cpp)
+target_link_libraries(test_qlora PRIVATE sonicboom)
+boom_add_cpp_test(test_qlora)
+
 # Generic multi-head XLM-R classification inference: CPU/CUDA tiny model
 # format/top-k/embed/determinism and bge-m3 batch-32 smoke.
 add_executable(test_classify test_classify.cpp)

@@ -2052,6 +2052,71 @@ boom_status boom_classify_run(boom_classify_model *model,
                               boom_classify_stats *stats,
                               boom_error **err_out);
 
+/* QLoRA fine-tuning of a quantized GGUF base model (Gemma 4 / Qwen2). The
+ * frozen base projections stay packed in their GGUF quant format (in VRAM on
+ * CUDA); only the low-rank LoRA factors, gradients and AdamW states are
+ * float32. Per-block recomputation bounds activation memory.
+ *
+ * `use_cuda` non-zero selects the CUDA backend; zero selects the CPU backend.
+ * `checkpoint_mode` accepts "auto" or "all" (NULL/empty selects "auto");
+ * "none" is rejected because backward always recomputes blocks. Zero numeric
+ * fields select defaults: lora_rank 8, lora_alpha 16, epochs 3, grad_accum 8,
+ * lr 2e-4, min_lr 1e-5, warmup_fraction 0.05, weight_decay 0.01,
+ * grad_clip 1.0, seed 20261209, save_path "boom-final.ckpt", max_steps and
+ * save_every_steps 0 (disabled). Fields beyond `struct_size` take defaults.
+ * Training log lines are written to stdout; `export_adapter` writes a PEFT
+ * adapter directory and `export_merged` writes that adapter plus a note (the
+ * packed GGUF base cannot be merged in place without re-quantization). */
+typedef struct boom_qlora_train_config {
+  size_t struct_size;
+  const char *model_path;
+  const char *shards_dir;
+  const char *save_path;
+  const char *save_every_epoch;
+  const char *resume_path;
+  const char *export_merged;
+  const char *export_adapter;
+  const char *checkpoint_mode;
+  int64_t lora_rank;
+  double lora_alpha;
+  int64_t epochs;
+  int64_t max_steps;
+  int64_t grad_accum;
+  double lr;
+  double min_lr;
+  double warmup_fraction;
+  double weight_decay;
+  double grad_clip;
+  int64_t seed;
+  int64_t save_every_steps;
+  int32_t use_cuda;
+  int32_t reserved;
+} boom_qlora_train_config;
+
+/* Training statistics written when stats is non-NULL; the caller sets
+ * struct_size = sizeof(boom_qlora_train_stats). `steps` is the number of
+ * macro-steps executed in this invocation; `peak_device_bytes` is the peak
+ * device allocation (packed base weights + scratch + LoRA state), with
+ * `total_device_bytes` the device total. */
+typedef struct boom_qlora_train_stats {
+  size_t struct_size;
+  int64_t steps;
+  int64_t micro_steps;
+  int64_t labelled_tokens;
+  double first_loss;
+  double final_loss;
+  double seconds;
+  int64_t peak_device_bytes;
+  int64_t total_device_bytes;
+  int64_t final_step;
+  int32_t cuda;
+  int32_t reserved;
+} boom_qlora_train_stats;
+
+boom_status boom_qlora_train_run(const boom_qlora_train_config *config,
+                                 boom_qlora_train_stats *stats,
+                                 boom_error **err_out);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

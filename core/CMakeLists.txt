@@ -260,6 +260,9 @@ if(SONICBOOM_USE_CUDA)
     # The training graph executor's forward + AdamW kernels (device_graph.cpp
     # dispatches them; the fused adjoints are backward_ops.cu above).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/training/device_graph_kernels.cu
+    # QLoRA packed-weight device context: streams row chunks of a frozen
+    # quantized GGUF weight through one fp16 scratch buffer into cuBLAS.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/training/qlora_cuda.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_block.cpp
     # MOSS-Image DiT: Q8_0 weights + a device-resident forward (M2). The host
     # orchestration is a .cpp (excluded from the unconditional model glob);
