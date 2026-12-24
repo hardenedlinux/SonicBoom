@@ -38,9 +38,12 @@
 
 (define (print-help)
   (display "\
-Usage: boom COMMAND [OPTIONS]
+Usage: boom [--remote URL] COMMAND [OPTIONS]
 
 SonicBoom native runtime command line.
+
+  --remote URL   send the command to a running `boom serve' server
+                 (chat, image, tts, matte, foley, classify, video, models)
 
 Commands:
 ")
@@ -112,8 +115,34 @@ platform.
           (format (current-error-port) "Run `boom --help' for the command list.~%")
           (exit 1)))))
 
+(define (remote-option argv)
+  ;; --remote URL COMMAND ... or --remote=URL COMMAND ...
+  (and (pair? argv)
+       (let ((first (car argv)))
+         (cond
+          ((string=? first "--remote")
+           (if (and (pair? (cdr argv)) (not (string-null? (cadr argv))))
+               (cons (cadr argv) (cddr argv))
+               (begin
+                 (format (current-error-port)
+                         "boom: --remote needs a URL (try --help)~%")
+                 (exit 1))))
+          ((string-prefix? "--remote=" first)
+           (let ((url (substring first (string-length "--remote="))))
+             (if (string-null? url)
+                 (begin
+                   (format (current-error-port)
+                           "boom: --remote needs a URL (try --help)~%")
+                   (exit 1))
+                 (cons url (cdr argv)))))
+          (else #f)))))
+
 (define (main argv)
   (cond
+   ((remote-option argv)
+    => (lambda (r)
+         (let ((iface (resolve-interface '(sonicboom cli remote))))
+           ((module-ref iface 'run-remote) (car r) (cdr r)))))
    ((null? argv) (print-help))
    ((member (car argv) '("-h" "--help" "help"))
     (if (and (string=? (car argv) "help") (pair? (cdr argv)))
