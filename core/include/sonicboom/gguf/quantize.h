@@ -63,4 +63,25 @@ std::expected<void, Error> quantize_model(
     const std::filesystem::path& out_path,
     const std::filesystem::path& vocab_remap_json);
 
+// Export a merged XLM-R multi-head classifier directory as a quantized GGUF
+// directory. `model_dir` must be a directory holding config.json, labels.scm
+// and model.safetensors; `recipe` is "q4_k_m" or "q5_k_m". Writes
+// `<out_dir>/model.gguf` (deterministic ascending-name order, 32-byte
+// alignment, canonical HF tensor names) and copies the companion files
+// (config.json, labels.scm, tokenizer.json, plus sentencepiece.bpe.model and
+// special_tokens_map.json when present).
+//
+// Precision policy:
+//   q4_k_m — encoder linears Q4_K; attn value and FFN output.dense Q6_K;
+//            word_embeddings Q6_K (--quant_embed false leaves it F32); widths
+//            that are not a multiple of 256 fall back to Q5_0 (Q8_0 for the
+//            Q6_K/Q6_K-embedding tensors).
+//   q5_k_m — encoder linears Q5_K; word_embeddings Q8_0; odd widths (multiple
+//            of 32) fall back to Q5_0.
+// Classifier heads, LayerNorm weights/biases, pooler, position and token-type
+// embeddings, and every 1D bias tensor stay F32 in both recipes.
+std::expected<void, Error> quantize_classifier(
+    const std::filesystem::path& model_dir, std::string_view recipe,
+    bool quant_embed, const std::filesystem::path& out_dir);
+
 } // namespace sonicboom::gguf

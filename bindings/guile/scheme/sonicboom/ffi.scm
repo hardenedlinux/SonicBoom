@@ -238,6 +238,10 @@ PyTorch: none"
                (boom_gguf_quantize_remap
                 . ,(foreign-proc "boom_gguf_quantize_remap" int
                                  (list '* '* '* '* '* '*)))
+               ;; merged XLM-R classifier directory -> quantized GGUF directory
+               (boom_gguf_quantize_classifier
+                . ,(foreign-proc "boom_gguf_quantize_classifier" int
+                                 (list '* '* int '* '*)))
                ;; float32 -> bfloat16 rounding (see capi.h)
                (boom_f32_to_bf16
                 . ,(foreign-proc "boom_f32_to_bf16" int
