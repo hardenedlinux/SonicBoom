@@ -456,8 +456,6 @@ constexpr KnobRow kKnobRows[] = {
      "same recurrent state at the start of the suffix in both modes", 0, 0},
     {"train.graph", "SONICBOOM_TRAIN_GRAPH", "on", "on|off",
      "capture the training step", "bit-identical launches", 0, 0},
-    {"train.aten", "SONICBOOM_TRAIN_ATEN", "off", "off|on",
-     "native-torch kernels directly in training", "same kernels, different glue", 0, 0},
     {"train.adamw-lr-attr", "SONICBOOM_ADAMW_LR_ATTR", "off", "off|on",
      "lr from the node attribute (ablation)", "same arithmetic", 0, 0},
     {"async.prefetch", "SONICBOOM_ASYNC_PREFETCH", "off", "on|off",

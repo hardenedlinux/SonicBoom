@@ -16,16 +16,14 @@
 
 #pragma once
 
-// Direct calls into the native-torch CPU kernels from the CPU Boom executor.
+// Native C++ CPU kernels for the CPU Boom executor.
 //
-// The executor owns host buffers and passes raw pointers plus dimensions. The
-// adapter wraps them as non-owning CPU tensors (at::from_blob) and calls the
-// native-torch `_out` kernel directly — no dispatcher entry, no allocation, no
-// copy. Every op here is one native-torch has a CPU kernel for; the executor
-// uses its own kernels (or the existing SonicBoom CPU kernels) everywhere else.
+// The executor owns host buffers and passes raw pointers plus dimensions; the
+// kernels work in place on those buffers with no allocation or copy. Every op
+// here is one the executor uses where no other SonicBoom CPU kernel fits
+// (dense matmul/bmm, NCHW convolution, max pooling).
 //
-// This header is ATen-free: the executor (core/src/exec) includes it. Only
-// core/layer1/adapter/aten_cpu.cpp sees native-torch types.
+// This header is ATen-free: the executor (core/src/exec) includes it.
 
 #include <cstdint>
 
