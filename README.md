@@ -214,17 +214,28 @@ Details: [docs/reproducibility.md](docs/reproducibility.md).
 
 Linux x86-64 packages are published with every release; no build step and no
 environment variables are needed. Pick the build for your GPU from
-[v0.1.4](https://github.com/hardenedlinux/SonicBoom/releases/tag/v0.1.4) —
+[v0.1.5](https://github.com/hardenedlinux/SonicBoom/releases/tag/v0.1.5) —
 `sm86` (RTX 30-series), `sm89`, `sm120`, or `all`.
 
 ```sh
 # tarball: bin/, lib/, include/, share/guile/, INSTALL.md
-tar xzf sonicboom-0.1.4-linux-x86_64-cuda13-sm86.tar.gz
-sonicboom-0.1.4-linux-x86_64-cuda13-sm86/bin/boom version
+tar xzf sonicboom-0.1.5-linux-x86_64-cuda13-sm86.tar.gz
+sonicboom-0.1.5-linux-x86_64-cuda13-sm86/bin/boom version
 
 # Debian package: /usr/bin/boom, /usr/lib/x86_64-linux-gnu/libsonicboom.so
-sudo apt install ./sonicboom-sm86_0.1.4-1_amd64.deb
+sudo apt install ./sonicboom-sm86_0.1.5-1_amd64.deb
 ```
+
+### Docker (GHCR)
+
+```sh
+docker run --rm --gpus all -p 8000:8000 \
+  -v /path/to/models:/models \
+  ghcr.io/hardenedlinux/sonicboom:v0.1.5-cuda13-all
+```
+
+Starts `boom serve --host 0.0.0.0 --port 8000 --models-dir /models` with the
+Web UI at http://localhost:8000/. `:latest` tracks the current release.
 
 The CUDA 13.0 runtime is not bundled. NVIDIA's apt packages under
 `/usr/local/cuda-13.0` are found without configuration; the `.deb` depends on

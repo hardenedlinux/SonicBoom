@@ -4,6 +4,32 @@ All notable changes to SonicBoom are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] — 2026-12-25
+
+### Added
+
+- **Pure C++23 Layer 1.** Removed `third_party/native-torch/` (817K+ lines,
+  409 MB `libaten_core.a`, 4 submodules) and SonicCross; objects `1200 → 470`
+  (`.cu.o`: `258 → 25`).
+- **Seven modalities in one engine:** LLM; `MOSS-Image-SFT` (native
+  PNG/JPEG/WebP, multi-LoRA, LiteCa `step_cache`); `Wan2.2-I2V-A14B`
+  (pixel-space Lanczos-3 `--refine-video`); TTS (`Ming-3.0-tts-0.5B`,
+  `Qwen3-TTS-12Hz-1.7B-CustomVoice`, `CosyVoice3`); `BiRefNet_lite`
+  (`boom matte`); `MMAudio` (`boom foley`); `BAAI/bge-m3` XLM-R
+  (`boom classify`, BF16/FP16 Tensor Core training, template-free
+  `Q4_K_M`/`Q5_K_M` export).
+- **QLoRA 7B–9B on 8 GB VRAM:** `Gemma-4-E4B Q5_K_M` (`3640.6 MiB` peak),
+  `Qwen2.5-7B Q4_K_M` (`4774.6 MiB` peak), `--resume`,
+  `--export-adapter`.
+- **Unified multimodal gateway:** `boom serve --models-dir /models`
+  (auto-discovery, `/v1/audio/speech`, `/v1/videos/generations` +
+  `/v1/jobs/<id>`, `/v1/images/matte`, `/v1/audio/foley`, `/v1/classify`),
+  embedded Web UI at `/`, and `boom --remote`.
+- **Docker image:** `ghcr.io/hardenedlinux/sonicboom:v0.1.5-cuda13-all`
+  / `:latest` (GNU Artanis, `guile-json 4.7.3`, `ffmpeg`,
+  `VOLUME /models`, default port `8000`).
+- **Docs site refreshed;** stale references scrubbed.
+
 ## [0.1.4] — 2026-12-21
 
 ### Added
