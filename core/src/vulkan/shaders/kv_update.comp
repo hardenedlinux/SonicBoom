@@ -19,7 +19,43 @@ layout(push_constant) uniform PC {
   uint pad1;
 } pc;
 float fp16_round(float x) {
-  return unpackHalf2x16(packHalf2x16(vec2(x, 0.0))).x;
+  // Exact IEEE binary16 round-to-nearest-even, written in integer bit math.
+  // (Some drivers fold packHalf2x16/unpackHalf2x16 pairs to a no-op, so the
+  // conversion must not rely on that round-trip.)
+  uint u = floatBitsToUint(x);
+  uint sign = (u >> 16) & 0x8000u;
+  uint absb = u & 0x7fffffffu;
+  if (absb >= 0x7f800000u) return x;  // inf / NaN
+  if (absb < 0x00800000u) return uintBitsToFloat(sign << 16);
+  int e = int(absb >> 23) - 127;
+  uint mant = absb & 0x7fffffu;
+  if (e >= -14) {
+    if (e > 15) return uintBitsToFloat((sign << 16) | 0x7f800000u);
+    uint sig = 0x800000u | mant;
+    uint lsb = (sig >> 13) & 1u;
+    uint rounded = sig + 0x0fffu + lsb;
+    int he = e + 15;
+    uint mant10;
+    if (rounded >= 0x1000000u) {
+      he += 1;
+      mant10 = 0u;
+    } else {
+      mant10 = (rounded >> 13) & 0x3ffu;
+    }
+    if (he >= 31) return uintBitsToFloat((sign << 16) | 0x7f800000u);
+    return uintBitsToFloat((sign << 16) | (uint(he + 112) << 23) |
+                           (mant10 << 13));
+  }
+  if (e < -25) return uintBitsToFloat(sign << 16);
+  int shift = -(e + 1);
+  uint sig = 0x800000u | mant;
+  uint q = sig >> shift;
+  uint rem = sig & ((1u << shift) - 1u);
+  uint mid = 1u << (shift - 1);
+  if (rem > mid || (rem == mid && (q & 1u) != 0u)) q += 1u;
+  if (q == 0u) return uintBitsToFloat(sign << 16);
+  float v = float(q) * (1.0 / 16777216.0);
+  return (sign != 0u) ? -v : v;
 }
 void main() {
   uint total = pc.n_new * pc.n_heads * pc.head_dim;

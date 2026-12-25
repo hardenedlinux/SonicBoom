@@ -684,6 +684,26 @@ set_tests_properties(test_boom_conversion_smoke PROPERTIES
 # touching the device (test_gguf, test_dequant, test_gemma4, test_qwen2_config,
 # test_vocab), and everything else in the suite.
 
+# Vulkan compute shader parity and determinism tests (SONICBOOM_USE_VULKAN=ON).
+# The suite links the static Vulkan runtime directly so it can drive each
+# internally embedded shader, while CPU references come from libsonicboom.so.
+# It skips (exit 77) when no Vulkan device is available.
+if(SONICBOOM_USE_VULKAN)
+  find_package(Vulkan REQUIRED)
+  add_executable(test_vulkan_ops ${CMAKE_SOURCE_DIR}/tests/test_vulkan_ops.cpp)
+  target_include_directories(test_vulkan_ops PRIVATE
+    ${CMAKE_SOURCE_DIR}/core/src/vulkan
+    ${CMAKE_SOURCE_DIR}/core/src
+    ${CMAKE_BINARY_DIR}/core/generated)
+  target_link_libraries(test_vulkan_ops PRIVATE sonicboom sonicboom_vulkan
+                                                   Vulkan::Vulkan)
+  boom_add_cpp_test(test_vulkan_ops)
+  set_tests_properties(test_vulkan_ops PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "quick;gpu;vulkan"
+    RESOURCE_LOCK gpu_vram)
+endif()
+
 # Out-of-tree suites (optional): engine-internal regression suites. The public
 # build references no path outside this repository; when a developer sets
 # SONICBOOM_PRIVATE_TESTS_DIR, that directory's CMakeLists.txt is added here,

@@ -26,6 +26,9 @@ uint rd8(uint byte_off) {
 uint rd16(uint byte_off) {
   return rd8(byte_off) | (rd8(byte_off + 1u) << 8);
 }
+uint rd32(uint byte_off) {
+  return rd16(byte_off) | (rd16(byte_off + 2u) << 16);
+}
 float rd_f16(uint byte_off) {
   uint word = w[byte_off >> 2];
   uint sh = (byte_off & 3u) << 3;
@@ -82,7 +85,7 @@ float dq_q5_k(uint idx) {
   uint sc, mn;
   get_scale_min_k4(base + 4u, scale_idx, sc, mn);
   uint qb = rd8(base + 48u + (g << 5) + (r & 31u));
-  uint qh = rd8(base + 16u + (g << 5) + (r & 31u));
+  uint qh = rd8(base + 16u + (r & 31u));
   uint bitpos = is + ((r >= 32u) ? 1u : 0u);
   uint nib = (r < 32u) ? (qb & 0x0Fu) : (qb >> 4u);
   float q = float(nib) + (((qh >> bitpos) & 1u) != 0u ? 16.0 : 0.0);
@@ -139,7 +142,7 @@ float dq_q5_0(uint idx) {
   uint sub = idx & 31u;
   uint base = blk * 22u;
   float d = rd_f16(base);
-  uint qh = rd16(base + 2u);
+  uint qh = rd32(base + 2u);
   uint j = sub & 15u;
   uint qb = rd8(base + 6u + j);
   uint nib = (sub < 16u) ? (qb & 0x0Fu) : (qb >> 4u);

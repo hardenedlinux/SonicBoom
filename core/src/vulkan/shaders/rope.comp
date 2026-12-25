@@ -7,7 +7,7 @@ layout(local_size_x_id = 0) in;
 layout(set = 0, binding = 0) readonly buffer In { float inbuf[]; };
 layout(set = 0, binding = 1) writeonly buffer Out { float outbuf[]; };
 layout(set = 0, binding = 2) readonly buffer Freqs { float freqs[]; };
-layout(set = 0, binding = 3) readonly buffer Pos { uint pos[]; };
+layout(set = 0, binding = 3) readonly buffer Pos { uint posv[]; };
 layout(push_constant) uniform PC {
   uint n_tokens;
   uint n_heads;
@@ -31,12 +31,12 @@ void main() {
   uint dims = pc.rotary_dim == 0u ? pc.head_dim : pc.rotary_dim;
   uint half_rot = dims >> 1;
   uint base = (tok * pc.n_heads + head) * pc.head_dim;
-  float pos = float(pos[tok]);
+  float position = float(posv[tok]);
   float log_base = log(pc.base);
   bool has_freqs = (pc.flags & 1u) != 0u;
   bool interleaved = (pc.flags & 2u) != 0u;
   for (uint i = tid; i < half_rot; i += lsize) {
-    float theta = pc.freq_scale * pos *
+    float theta = pc.freq_scale * position *
                   exp(-2.0 * float(i) / float(dims) * log_base);
     if (has_freqs) theta /= freqs[pc.freqs_offset + i];
     float c = cos(theta) * pc.mscale;
