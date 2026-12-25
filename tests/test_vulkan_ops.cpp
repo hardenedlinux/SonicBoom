@@ -10,6 +10,8 @@
 
 #include <sonicboom/nn/activation.h>
 #include <sonicboom/nn/attention.h>
+#include <sonicboom/nn/gdn.h>
+#include <sonicboom/nn/moe.h>
 #include <sonicboom/nn/norm.h>
 #include <sonicboom/nn/rope.h>
 #include <sonicboom/quant/dequant.h>
@@ -802,6 +804,697 @@ void test_argmax() {
   check(out == r1, "argmax determinism");
 }
 
+// --- Gated DeltaNet shaders ------------------------------------------------
+
+struct GdnConvPC {
+  uint32_t n_rows, channels, kernel, pad0;
+};
+struct GdnL2PC {
+  uint32_t n_rows, heads_k, heads_v, dim;
+  float eps;
+  uint32_t pad0, pad1, pad2;
+};
+struct GdnScanPC {
+  uint32_t n_rows, heads_k, heads_v, dim;
+  uint32_t pad0, pad1, pad2, pad3;
+};
+struct GdnNormGatePC {
+  uint32_t n_rows, n_heads, dim, pad0;
+  float eps;
+  uint32_t pad1, pad2, pad3;
+};
+
+void cpu_gdn_conv(uint32_t n_rows, uint32_t channels, uint32_t kernel,
+                  std::vector<float> hist, const std::vector<float>& qkv,
+                  const std::vector<float>& conv, std::vector<float>& out,
+                  std::vector<float>& hist_out) {
+  out.assign(size_t(n_rows) * channels, 0.0f);
+  for (uint32_t t = 0; t < n_rows; ++t) {
+    for (uint32_t c = 0; c < channels; ++c) {
+      float sum = 0.0f;
+      for (uint32_t i = 0; i < kernel; ++i) {
+        const float x = (i + 1u < kernel)
+                            ? hist[size_t(i) * channels + c]
+                            : qkv[size_t(t) * channels + c];
+        sum += x * conv[size_t(c) * kernel + i];
+      }
+      out[size_t(t) * channels + c] = sum / (1.0f + std::exp(-sum));
+    }
+    if (kernel > 1u) {
+      for (uint32_t j = 0; j + 2u < kernel; ++j)
+        for (uint32_t c = 0; c < channels; ++c)
+          hist[size_t(j) * channels + c] =
+              hist[size_t(j + 1u) * channels + c];
+      for (uint32_t c = 0; c < channels; ++c)
+        hist[size_t(kernel - 2u) * channels + c] =
+            qkv[size_t(t) * channels + c];
+    }
+  }
+  hist_out = std::move(hist);
+}
+
+void cpu_gdn_l2_norm(uint32_t n_rows, uint32_t hk, uint32_t hv, uint32_t S,
+                     float eps, const std::vector<float>& x,
+                     std::vector<float>& out) {
+  const uint32_t segs = 2u * hk + hv;
+  const uint32_t C = segs * S;
+  const float inv_sqrt_S = 1.0f / std::sqrt(float(S));
+  out.assign(x.size(), 0.0f);
+  for (uint32_t r = 0; r < n_rows; ++r) {
+    for (uint32_t gh = 0; gh < segs; ++gh) {
+      const size_t off = size_t(r) * C + size_t(gh) * S;
+      if (gh < 2u * hk) {
+        double sumsq = 0.0;
+        for (uint32_t i = 0; i < S; ++i) {
+          const double v = double(x[off + i]);
+          sumsq += v * v;
+        }
+        const double mean = sumsq / double(S);
+        const float inv = static_cast<float>(
+            1.0 / std::sqrt(mean + double(eps) / double(S)));
+        for (uint32_t i = 0; i < S; ++i) {
+          float v = x[off + i] * inv;
+          out[off + i] = v * inv_sqrt_S;
+        }
+      } else {
+        for (uint32_t i = 0; i < S; ++i) out[off + i] = x[off + i];
+      }
+    }
+  }
+}
+
+void test_gdn_gdn() {
+  const uint32_t hk = 2, hv = 4, S = 16, K = 4;
+  const uint32_t C = (2u * hk + hv) * S;
+  const uint32_t n_rows = 5;
+  const float eps = 1e-6f;
+  std::mt19937 rng(5301);
+  std::uniform_real_distribution<float> dsmall(-0.4f, 0.4f);
+  std::uniform_real_distribution<float> dmem(-0.2f, 0.2f);
+  std::uniform_real_distribution<float> dmid(-1.0f, 1.0f);
+  std::uniform_real_distribution<float> dbeta(-2.0f, 2.0f);
+  std::uniform_real_distribution<float> dalpha(-1.0f, 1.0f);
+  std::uniform_real_distribution<float> ddecay(-1.0f, -0.05f);
+
+  std::vector<float> conv(size_t(C) * K), dt(hv), a(hv);
+  for (float& v : conv) v = dsmall(rng);
+  for (float& v : dt) v = dsmall(rng);
+  for (float& v : a) v = ddecay(rng);
+  std::vector<float> hist0(size_t(K - 1u) * C), mem0(size_t(hv) * S * S);
+  for (float& v : hist0) v = dmem(rng);
+  for (float& v : mem0) v = dmem(rng);
+  std::vector<float> qkv(size_t(n_rows) * C), beta(size_t(n_rows) * hv),
+      alpha(size_t(n_rows) * hv);
+  for (float& v : qkv) v = dmid(rng);
+  for (float& v : beta) v = dbeta(rng);
+  for (float& v : alpha) v = dalpha(rng);
+
+  // CPU stage references and the full nn::gdn_scan reference.
+  std::vector<float> conv_ref, hist_ref;
+  cpu_gdn_conv(n_rows, C, K, hist0, qkv, conv, conv_ref, hist_ref);
+  std::vector<float> norm_ref;
+  cpu_gdn_l2_norm(n_rows, hk, hv, S, eps, conv_ref, norm_ref);
+  std::vector<float> scan_hist = hist0, scan_mem = mem0;
+  std::vector<float> scan_ref(size_t(n_rows) * hv * S);
+  nn::GdnDims gdims{hk, hv, S, K, eps};
+  nn::GdnWeights gweights{conv, dt, a};
+  check(nn::gdn_scan(gdims, gweights, qkv, beta, alpha, scan_hist, scan_mem,
+                     scan_ref),
+        "gdn_scan cpu ref");
+
+  vk::VkDeviceBuffer Hist, Qkv, Conv, Oconv, Onorm, Beta, Alpha, Dt, A, Mem,
+      Out;
+  check(upload(Hist, hist0), "gdn upload hist");
+  check(upload(Qkv, qkv), "gdn upload qkv");
+  check(upload(Conv, conv), "gdn upload conv");
+  std::vector<float> tconv(size_t(n_rows) * C, 0.0f);
+  check(upload(Oconv, tconv), "gdn upload Oconv");
+  std::vector<float> tnorm(size_t(n_rows) * C, 0.0f);
+  check(upload(Onorm, tnorm), "gdn upload Onorm");
+  check(upload(Beta, beta), "gdn upload beta");
+  check(upload(Alpha, alpha), "gdn upload alpha");
+  check(upload(Dt, dt), "gdn upload dt");
+  check(upload(A, a), "gdn upload a");
+  check(upload(Mem, mem0), "gdn upload mem");
+  std::vector<float> tout(size_t(n_rows) * hv * S, 0.0f);
+  check(upload(Out, tout), "gdn upload out");
+
+  auto chain = [&](uint32_t rows) -> bool {
+    GdnConvPC pcc{rows, C, K, 0};
+    GdnL2PC pcl{rows, hk, hv, S, eps, 0, 0, 0};
+    GdnScanPC pcs{rows, hk, hv, S, 0, 0, 0, 0};
+    auto b = ctx().begin_batch();
+    b->dispatch("gdn_conv_silu", {&Hist, &Qkv, &Conv, &Oconv}, &pcc,
+                sizeof(pcc), (C + 63u) / 64u, 1, 1, 64);
+    b->dispatch("gdn_l2_norm", {&Oconv, &Onorm}, &pcl, sizeof(pcl),
+                (rows * (2u * hk + hv) + 63u) / 64u, 1, 1, 64);
+    b->dispatch("gdn_scan", {&Onorm, &Beta, &Alpha, &Dt, &A, &Mem, &Out},
+                &pcs, sizeof(pcs), hv, 1, 1, 64);
+    return b->submit();
+  };
+  auto read_out = [&](uint32_t rows, std::vector<float>& o) {
+    o.resize(size_t(rows) * hv * S);
+    return Out.download(o.data(), o.size() * sizeof(float));
+  };
+
+  // n = n_rows in one batch.
+  check(chain(n_rows), "gdn prefill n=5 submit");
+  std::vector<float> got_conv, got_norm, got_out, got_hist, got_mem;
+  got_conv.resize(tconv.size());
+  got_norm.resize(tnorm.size());
+  check(Oconv.download(got_conv.data(), got_conv.size() * sizeof(float)),
+        "gdn download conv");
+  check(Onorm.download(got_norm.data(), got_norm.size() * sizeof(float)),
+        "gdn download norm");
+  check(read_out(n_rows, got_out), "gdn download out n=5");
+  got_hist.resize(hist0.size());
+  got_mem.resize(mem0.size());
+  check(Hist.download(got_hist.data(), got_hist.size() * sizeof(float)),
+        "gdn download hist");
+  check(Mem.download(got_mem.data(), got_mem.size() * sizeof(float)),
+        "gdn download mem");
+  compare_f32("gdn_conv_silu", "n=5 out", got_conv, conv_ref, 3e-4, 3e-4);
+  compare_f32("gdn_conv_silu", "n=5 hist", got_hist, hist_ref, 3e-4, 3e-4);
+  compare_f32("gdn_l2_norm", "n=5", got_norm, norm_ref, 3e-4, 3e-4);
+  compare_f32("gdn_scan", "n=5 out", got_out, scan_ref, 3e-4, 3e-4);
+  compare_f32("gdn_scan", "n=5 mem", got_mem, scan_mem, 3e-4, 3e-4);
+  auto pre_conv1 = got_conv, pre_norm1 = got_norm, pre_out1 = got_out,
+       pre_hist1 = got_hist, pre_mem1 = got_mem;
+
+  // Repeat from the same initial state: identical bits.
+  check(upload(Hist, hist0), "gdn re-upload hist");
+  check(upload(Mem, mem0), "gdn re-upload mem");
+  check(chain(n_rows), "gdn prefill n=5 submit 2");
+  check(Oconv.download(got_conv.data(), got_conv.size() * sizeof(float)),
+        "gdn download conv 2");
+  check(Onorm.download(got_norm.data(), got_norm.size() * sizeof(float)),
+        "gdn download norm 2");
+  check(read_out(n_rows, got_out), "gdn download out 2");
+  check(Hist.download(got_hist.data(), got_hist.size() * sizeof(float)),
+        "gdn download hist 2");
+  check(Mem.download(got_mem.data(), got_mem.size() * sizeof(float)),
+        "gdn download mem 2");
+  check(bits_equal(pre_conv1, got_conv) && bits_equal(pre_norm1, got_norm) &&
+            bits_equal(pre_out1, got_out) && bits_equal(pre_hist1, got_hist) &&
+            bits_equal(pre_mem1, got_mem),
+        "gdn prefill determinism");
+
+  // Multi-step n = 1 decode: five sequential rows on the persistent state.
+  auto decode_run = [&](std::vector<float>& out_all) {
+    check(upload(Hist, hist0), "gdn decode upload hist");
+    check(upload(Mem, mem0), "gdn decode upload mem");
+    out_all.assign(size_t(n_rows) * hv * S, 0.0f);
+    std::vector<float> step_out;
+    std::vector<float> qrow(size_t(n_rows) * C, 0.0f);
+    std::vector<float> brow(size_t(n_rows) * hv, 0.0f);
+    std::vector<float> arow(size_t(n_rows) * hv, 0.0f);
+    for (uint32_t t = 0; t < n_rows; ++t) {
+      std::copy(qkv.begin() + size_t(t) * C,
+                qkv.begin() + size_t(t + 1u) * C, qrow.begin());
+      std::copy(beta.begin() + size_t(t) * hv,
+                beta.begin() + size_t(t + 1u) * hv, brow.begin());
+      std::copy(alpha.begin() + size_t(t) * hv,
+                alpha.begin() + size_t(t + 1u) * hv, arow.begin());
+      check(upload(Qkv, qrow), "gdn decode upload qkv");
+      check(upload(Beta, brow), "gdn decode upload beta");
+      check(upload(Alpha, arow), "gdn decode upload alpha");
+      check(chain(1), "gdn decode submit");
+      check(read_out(1, step_out), "gdn decode download");
+      std::copy(step_out.begin(), step_out.end(),
+                out_all.begin() + size_t(t) * hv * S);
+    }
+    check(Hist.download(got_hist.data(), got_hist.size() * sizeof(float)),
+          "gdn decode download hist");
+    check(Mem.download(got_mem.data(), got_mem.size() * sizeof(float)),
+          "gdn decode download mem");
+  };
+  std::vector<float> dec_out;
+  decode_run(dec_out);
+  compare_f32("gdn_scan", "decode n=1x5 out", dec_out, scan_ref, 3e-4, 3e-4);
+  compare_f32("gdn_scan", "decode n=1x5 mem", got_mem, scan_mem, 3e-4, 3e-4);
+  compare_f32("gdn_conv_silu", "decode n=1x5 hist", got_hist, hist_ref, 3e-4,
+              3e-4);
+  std::vector<float> dec_out2;
+  decode_run(dec_out2);
+  check(bits_equal(dec_out, dec_out2), "gdn decode determinism");
+}
+
+void test_gdn_norm_gate() {
+  const uint32_t M = 3, hv = 4, S = 16;
+  const size_t n = size_t(M) * hv * S;
+  const float eps = 1e-6f;
+  std::mt19937 rng(5302);
+  std::uniform_real_distribution<float> dx(-1.5f, 1.5f);
+  std::uniform_real_distribution<float> dg(-3.0f, 3.0f);
+  std::uniform_real_distribution<float> dw(0.5f, 1.5f);
+  std::vector<float> x(n), gate(n), weight(S), ref(n), tmp(S);
+  for (float& v : x) v = dx(rng);
+  for (float& v : gate) v = dg(rng);
+  for (float& v : weight) v = dw(rng);
+  for (uint32_t r = 0; r < M; ++r) {
+    for (uint32_t h = 0; h < hv; ++h) {
+      const size_t off = (size_t(r) * hv + h) * S;
+      check(nn::rms_norm(std::span<const float>(x.data() + off, S), weight, eps,
+                         tmp),
+            "gdn_norm_gate cpu ref");
+      for (uint32_t i = 0; i < S; ++i) {
+        const float g = gate[off + i];
+        const float sg = g / (1.0f + std::exp(-g));
+        ref[off + i] = tmp[i] * sg;
+      }
+    }
+  }
+  vk::VkDeviceBuffer X, G, W, O;
+  check(upload(X, x), "gdn_norm_gate upload X");
+  check(upload(G, gate), "gdn_norm_gate upload gate");
+  check(upload(W, weight), "gdn_norm_gate upload W");
+  std::vector<float> out(n, 0.0f);
+  check(upload(O, out), "gdn_norm_gate upload O");
+  GdnNormGatePC pc{M, hv, S, 0, eps, 0, 0, 0};
+  auto run = [&]() {
+    auto b = ctx().begin_batch();
+    b->dispatch("gdn_norm_gate", {&X, &G, &W, &O}, &pc, sizeof(pc),
+                (uint32_t(M * hv) + 63u) / 64u, 1, 1, 64);
+    return b->submit();
+  };
+  check(run(), "gdn_norm_gate submit");
+  check(download(O, out), "gdn_norm_gate download");
+  auto r1 = out;
+  check(run(), "gdn_norm_gate submit 2");
+  check(download(O, out), "gdn_norm_gate download 2");
+  compare_f32("gdn_norm_gate", "M=3 hv=4 S=16", r1, ref, 1e-4, 1e-4);
+  check(bits_equal(r1, out), "gdn_norm_gate determinism");
+}
+
+// --- Qwen3.5 full-attention shaders ----------------------------------------
+
+void test_attn_gate_split() {
+  const uint32_t tokens = 3, heads = 4, hd = 8;
+  const uint32_t n = tokens * heads * hd;
+  std::mt19937 rng(5303);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<float> raw(size_t(tokens) * heads * 2u * hd);
+  for (float& v : raw) v = dist(rng);
+  std::vector<float> qref(n), gref(n);
+  for (uint32_t tok = 0; tok < tokens; ++tok) {
+    for (uint32_t h = 0; h < heads; ++h) {
+      const size_t rbase = (size_t(tok) * heads + h) * 2u * hd;
+      const size_t obase = (size_t(tok) * heads + h) * hd;
+      for (uint32_t d = 0; d < hd; ++d) {
+        qref[obase + d] = raw[rbase + d];
+        gref[obase + d] = raw[rbase + hd + d];
+      }
+    }
+  }
+  vk::VkDeviceBuffer Raw, Q, G;
+  check(upload(Raw, raw), "attn_q_split upload raw");
+  std::vector<float> qout(n, 0.0f), gout(n, 0.0f);
+  check(upload(Q, qout), "attn_q_split upload Q");
+  check(upload(G, gout), "attn_q_split upload Gate");
+  struct AttnSplitPC { uint32_t n_tokens, n_heads, head_dim, pad0; };
+  AttnSplitPC spc{tokens, heads, hd, 0};
+  auto run_split = [&]() {
+    auto b = ctx().begin_batch();
+    b->dispatch("attn_q_split", {&Raw, &Q, &G}, &spc, sizeof(spc),
+                (n + 63u) / 64u, 1, 1, 64);
+    return b->submit();
+  };
+  check(run_split(), "attn_q_split submit");
+  check(download(Q, qout), "attn_q_split download Q");
+  check(download(G, gout), "attn_q_split download Gate");
+  auto q1 = qout, g1 = gout;
+  check(run_split(), "attn_q_split submit 2");
+  check(download(Q, qout), "attn_q_split download Q 2");
+  check(download(G, gout), "attn_q_split download Gate 2");
+  compare_f32("attn_q_split", "tokens=3 heads=4 hd=8 Q", q1, qref, 0.0, 0.0);
+  compare_f32("attn_q_split", "tokens=3 heads=4 hd=8 Gate", g1, gref, 0.0,
+              0.0);
+  check(bits_equal(q1, qout) && bits_equal(g1, gout),
+        "attn_q_split determinism");
+
+  // attn_q_gate: attn * sigmoid(gate)
+  std::vector<float> attn(n), gate(n), ref(n);
+  for (float& v : attn) v = dist(rng);
+  for (float& v : gate) v = dist(rng);
+  for (uint32_t i = 0; i < n; ++i)
+    ref[i] = attn[i] / (1.0f + std::exp(-gate[i]));
+  vk::VkDeviceBuffer A, Gt, O;
+  check(upload(A, attn), "attn_q_gate upload A");
+  check(upload(Gt, gate), "attn_q_gate upload Gate");
+  std::vector<float> out(n, 0.0f);
+  check(upload(O, out), "attn_q_gate upload O");
+  struct AttnGatePC { uint32_t n, pad0, pad1, pad2; };
+  AttnGatePC gpc{n, 0, 0, 0};
+  auto run_gate = [&]() {
+    auto b = ctx().begin_batch();
+    b->dispatch("attn_q_gate", {&A, &Gt, &O}, &gpc, sizeof(gpc),
+                (n + 63u) / 64u, 1, 1, 64);
+    return b->submit();
+  };
+  check(run_gate(), "attn_q_gate submit");
+  check(download(O, out), "attn_q_gate download");
+  auto a1 = out;
+  check(run_gate(), "attn_q_gate submit 2");
+  check(download(O, out), "attn_q_gate download 2");
+  compare_f32("attn_q_gate", "n=96", a1, ref, 2e-5, 2e-5);
+  check(bits_equal(a1, out), "attn_q_gate determinism");
+}
+
+// --- MoE shaders -----------------------------------------------------------
+
+struct MoeRoutePC {
+  uint32_t n_tokens, n_experts, n_used, pad0;
+  float weight_scale;
+  uint32_t pad1, pad2, pad3;
+};
+
+void test_moe_route_case(const std::string& label, uint32_t M,
+                         uint32_t experts, uint32_t used,
+                         const std::vector<float>& logits, float scale) {
+  std::vector<int64_t> ids_ref(size_t(M) * used);
+  std::vector<float> w_ref(size_t(M) * used);
+  for (uint32_t t = 0; t < M; ++t) {
+    std::vector<float> x(1, 1.0f);
+    std::vector<float> router(experts);
+    for (uint32_t e = 0; e < experts; ++e)
+      router[e] = logits[size_t(t) * experts + e];
+    check(nn::moe_route(x, nullptr, router, experts, used, scale,
+                        std::span<int64_t>(ids_ref.data() + size_t(t) * used,
+                                           used),
+                        std::span<float>(w_ref.data() + size_t(t) * used,
+                                         used)),
+          "moe_route cpu ref " + label);
+  }
+  vk::VkDeviceBuffer L, I, W;
+  check(upload(L, logits), "moe_route upload logits " + label);
+  std::vector<uint32_t> ids(size_t(M) * used, 0xDEADBEEFu);
+  check(upload(I, ids), "moe_route upload ids " + label);
+  std::vector<float> w(size_t(M) * used, -1.0f);
+  check(upload(W, w), "moe_route upload weights " + label);
+  MoeRoutePC pc{M, experts, used, 0, scale, 0, 0, 0};
+  auto run = [&]() {
+    auto b = ctx().begin_batch();
+    b->dispatch("moe_route", {&L, &I, &W}, &pc, sizeof(pc), M, 1, 1, 32);
+    return b->submit();
+  };
+  check(run(), "moe_route submit " + label);
+  check(download(I, ids), "moe_route download ids " + label);
+  check(download(W, w), "moe_route download weights " + label);
+  std::vector<uint32_t> ids1 = ids;
+  std::vector<float> w1 = w;
+  bool ids_ok = ids.size() == ids_ref.size();
+  std::string ids_msg = "moe_route ids " + label;
+  for (size_t i = 0; ids_ok && i < ids_ref.size(); ++i) {
+    const uint32_t ref = uint32_t(ids_ref[i]);
+    if (ids[i] != ref) {
+      ids_ok = false;
+      ids_msg += " idx=" + std::to_string(i) + " expected=" +
+                 std::to_string(ref) + " got=" + std::to_string(ids[i]);
+    }
+  }
+  check(ids_ok, ids_msg);
+  compare_f32("moe_route", label, w1, w_ref, 2e-5, 2e-5);
+  check(run(), "moe_route submit 2 " + label);
+  check(download(I, ids), "moe_route download ids 2 " + label);
+  check(download(W, w), "moe_route download weights 2 " + label);
+  check(ids1 == ids && bits_equal(w1, w), "moe_route determinism " + label);
+}
+
+void test_moe_route() {
+  std::mt19937 rng(5310);
+  std::uniform_real_distribution<float> dlog(-3.0f, 3.0f);
+  {
+    const uint32_t M = 3, experts = 8, used = 2;
+    std::vector<float> logits(size_t(M) * experts);
+    for (float& v : logits) v = dlog(rng);
+    test_moe_route_case("general", M, experts, used, logits, 1.25f);
+  }
+  {
+    // Exact ties at the top select the lower expert indices.
+    const uint32_t M = 2, experts = 8, used = 3;
+    std::vector<float> logits = {
+        1.0f, 4.0f, 4.0f, 2.0f, 4.0f, 0.0f, -1.0f, 3.0f,
+        -2.0f, 0.0f, 0.0f, 0.0f, 5.0f, 0.0f, 5.0f, 1.0f};
+    test_moe_route_case("tie_break", M, experts, used, logits, 1.0f);
+  }
+  {
+    // Largest expert count the routing workgroup supports, all equal logits:
+    // the selected ids ascend from zero and the weights renormalize to scale/k.
+    const uint32_t M = 1, experts = 256, used = 8;
+    std::vector<float> logits(experts, 0.0f);
+    test_moe_route_case("equal256", M, experts, used, logits, 0.75f);
+  }
+}
+
+struct MoeGemvPC {
+  uint32_t n_out, n_in, M, bytes_per_expert;
+  uint32_t pad0, pad1, pad2, pad3;
+};
+struct MoeGateUpPC {
+  uint32_t n_out, n_in, M, n_used;
+  uint32_t format_g, format_u, bytes_g, bytes_u;
+};
+struct MoeDownAccPC {
+  uint32_t n_out, n_in, M, n_used;
+  uint32_t format, bytes_per_expert, pad0, pad1;
+};
+
+uint32_t shader_format_code(const std::string& fmt) {
+  if (fmt == "q8_0") return 3;
+  if (fmt == "q4_k") return 6;
+  if (fmt == "q5_k") return 7;
+  return 8;
+}
+
+std::vector<uint8_t> gen_expert_stack(const std::string& fmt, size_t experts,
+                                      size_t n_out, size_t n_in,
+                                      std::mt19937& rng, size_t& bytes_per_expert) {
+  std::vector<uint8_t> all;
+  bytes_per_expert = 0;
+  for (size_t e = 0; e < experts; ++e) {
+    auto one = gen_quant_bytes(fmt, n_out, n_in, rng);
+    if (e == 0) bytes_per_expert = one.size();
+    all.insert(all.end(), one.begin(), one.end());
+  }
+  return all;
+}
+
+std::vector<float> ref_dequant_expert(const std::string& fmt,
+                                      const std::vector<uint8_t>& all,
+                                      size_t offset, size_t bytes,
+                                      size_t elems) {
+  std::vector<uint8_t> slice(all.begin() + offset,
+                             all.begin() + offset + bytes);
+  return ref_dequant(fmt, slice, elems);
+}
+
+void test_moe_gemv_indexed(const std::string& fmt) {
+  const uint32_t experts = 4, n_out = 8, n_in = 256, M = 3;
+  std::mt19937 rng(5400u + shader_format_code(fmt) * 13u);
+  size_t bpe = 0;
+  auto bytes = gen_expert_stack(fmt, experts, n_out, n_in, rng, bpe);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<float> x(size_t(M) * n_in);
+  for (float& v : x) v = dist(rng);
+  std::vector<uint32_t> ids = {3, 0, 2};
+  std::vector<float> ref(size_t(M) * n_out, 0.0f);
+  for (uint32_t m = 0; m < M; ++m) {
+    auto w = ref_dequant_expert(fmt, bytes, size_t(ids[m]) * bpe, bpe,
+                                size_t(n_out) * n_in);
+    for (uint32_t o = 0; o < n_out; ++o) {
+      double acc = 0.0;
+      for (uint32_t k = 0; k < n_in; ++k)
+        acc += double(w[size_t(o) * n_in + k]) *
+               double(x[size_t(m) * n_in + k]);
+      ref[size_t(m) * n_out + o] = float(acc);
+    }
+  }
+  vk::VkDeviceBuffer W, X, I, O;
+  check(upload(W, bytes), "moe_gemv " + fmt + " upload W");
+  check(upload(X, x), "moe_gemv " + fmt + " upload X");
+  check(upload(I, ids), "moe_gemv " + fmt + " upload ids");
+  std::vector<float> out(size_t(M) * n_out, 0.0f);
+  check(upload(O, out), "moe_gemv " + fmt + " upload O");
+  MoeGemvPC pc{n_out, n_in, M, uint32_t(bpe), 0, 0, 0, 0};
+  std::string shader = "moe_gemv_" + fmt;
+  auto run = [&]() {
+    auto b = ctx().begin_batch();
+    b->dispatch(shader.c_str(), {&W, &X, &I, &O}, &pc, sizeof(pc), n_out,
+                (M + 3u) / 4u, 1, 64);
+    return b->submit();
+  };
+  check(run(), "moe_gemv " + fmt + " submit");
+  check(download(O, out), "moe_gemv " + fmt + " download");
+  auto r1 = out;
+  std::fill(out.begin(), out.end(), 0.0f);
+  check(upload(O, out), "moe_gemv " + fmt + " re-upload O");
+  check(run(), "moe_gemv " + fmt + " submit 2");
+  check(download(O, out), "moe_gemv " + fmt + " download 2");
+  compare_f32("moe_gemv_" + fmt, "M=3 ids=3,0,2", r1, ref, 2e-4, 2e-4);
+  check(bits_equal(r1, out), "moe_gemv " + fmt + " determinism");
+}
+
+void test_moe_gate_up() {
+  const std::string fg = "q5_k", fu = "q6_k";
+  const uint32_t experts = 4, n_out = 8, n_in = 256, M = 3, used = 2;
+  std::mt19937 rng(5501);
+  size_t bg = 0, bu = 0;
+  auto wg = gen_expert_stack(fg, experts, n_out, n_in, rng, bg);
+  auto wu = gen_expert_stack(fu, experts, n_out, n_in, rng, bu);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<float> x(size_t(M) * n_in);
+  for (float& v : x) v = dist(rng);
+  std::vector<uint32_t> ids(size_t(M) * used);
+  for (auto& v : ids) v = uint32_t(rng() % experts);
+  std::vector<float> ref(size_t(M) * used * n_out, 0.0f);
+  for (uint32_t t = 0; t < M; ++t) {
+    for (uint32_t s = 0; s < used; ++s) {
+      const uint32_t slot = t * used + s;
+      const uint32_t e = ids[slot];
+      auto g = ref_dequant_expert(fg, wg, size_t(e) * bg, bg,
+                                  size_t(n_out) * n_in);
+      auto u = ref_dequant_expert(fu, wu, size_t(e) * bu, bu,
+                                  size_t(n_out) * n_in);
+      for (uint32_t o = 0; o < n_out; ++o) {
+        double ga = 0.0, ua = 0.0;
+        for (uint32_t k = 0; k < n_in; ++k) {
+          ga += double(g[size_t(o) * n_in + k]) *
+                double(x[size_t(t) * n_in + k]);
+          ua += double(u[size_t(o) * n_in + k]) *
+                double(x[size_t(t) * n_in + k]);
+        }
+        const float gv = float(ga);
+        const float uv = float(ua);
+        ref[size_t(slot) * n_out + o] = (gv / (1.0f + std::exp(-gv))) * uv;
+      }
+    }
+  }
+  vk::VkDeviceBuffer Wg, Wu, X, I, O;
+  check(upload(Wg, wg), "moe_gate_up upload Wg");
+  check(upload(Wu, wu), "moe_gate_up upload Wu");
+  check(upload(X, x), "moe_gate_up upload X");
+  check(upload(I, ids), "moe_gate_up upload ids");
+  std::vector<float> out(size_t(M) * used * n_out, 0.0f);
+  check(upload(O, out), "moe_gate_up upload O");
+  MoeGateUpPC pc{n_out, n_in, M, used, shader_format_code(fg),
+                 shader_format_code(fu), uint32_t(bg), uint32_t(bu)};
+  auto run = [&]() {
+    auto b = ctx().begin_batch();
+    b->dispatch("moe_gemv_gate_up", {&Wg, &Wu, &X, &I, &O}, &pc, sizeof(pc),
+                n_out, (M * used + 3u) / 4u, 1, 64);
+    return b->submit();
+  };
+  check(run(), "moe_gate_up submit");
+  check(download(O, out), "moe_gate_up download");
+  auto r1 = out;
+  std::fill(out.begin(), out.end(), 0.0f);
+  check(upload(O, out), "moe_gate_up re-upload O");
+  check(run(), "moe_gate_up submit 2");
+  check(download(O, out), "moe_gate_up download 2");
+  compare_f32("moe_gemv_gate_up", "q5_k/q6_k M=3 used=2", r1, ref, 2e-4, 2e-4);
+  check(bits_equal(r1, out), "moe_gate_up determinism");
+}
+
+void test_moe_down_acc(const std::string& fmt) {
+  const uint32_t experts = 4, n_out = 8, n_in = 256, M = 3, used = 2;
+  std::mt19937 rng(5600u + shader_format_code(fmt) * 11u);
+  size_t bpe = 0;
+  auto wbytes = gen_expert_stack(fmt, experts, n_out, n_in, rng, bpe);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::uniform_real_distribution<float> dw(0.05f, 0.95f);
+  std::vector<float> h(size_t(M) * used * n_in);
+  for (float& v : h) v = dist(rng);
+  std::vector<float> weights(size_t(M) * used);
+  for (float& v : weights) v = dw(rng);
+  std::vector<uint32_t> ids(size_t(M) * used);
+  for (auto& v : ids) v = uint32_t(rng() % experts);
+  std::vector<float> ref(size_t(M) * n_out, 0.0f);
+  for (uint32_t t = 0; t < M; ++t) {
+    for (uint32_t sl = 0; sl < used; ++sl) {
+      const uint32_t slot = t * used + sl;
+      const uint32_t e = ids[slot];
+      auto w = ref_dequant_expert(fmt, wbytes, size_t(e) * bpe, bpe,
+                                  size_t(n_out) * n_in);
+      for (uint32_t o = 0; o < n_out; ++o) {
+        double acc = 0.0;
+        for (uint32_t k = 0; k < n_in; ++k)
+          acc += double(w[size_t(o) * n_in + k]) *
+                 double(h[size_t(slot) * n_in + k]);
+        ref[size_t(t) * n_out + o] += weights[slot] * float(acc);
+      }
+    }
+  }
+  vk::VkDeviceBuffer W, H, Wt, I, O;
+  check(upload(W, wbytes), "moe_down_acc " + fmt + " upload W");
+  check(upload(H, h), "moe_down_acc " + fmt + " upload H");
+  check(upload(Wt, weights), "moe_down_acc " + fmt + " upload weights");
+  check(upload(I, ids), "moe_down_acc " + fmt + " upload ids");
+  std::vector<float> out(size_t(M) * n_out, 0.0f);
+  check(upload(O, out), "moe_down_acc " + fmt + " upload O");
+  MoeDownAccPC pc{n_out, n_in, M, used, shader_format_code(fmt),
+                  uint32_t(bpe), 0, 0};
+  auto run = [&]() {
+    auto b = ctx().begin_batch();
+    b->dispatch("moe_gemv_down_acc", {&W, &H, &Wt, &I, &O}, &pc, sizeof(pc),
+                n_out, M, 1, 64);
+    return b->submit();
+  };
+  check(run(), "moe_down_acc " + fmt + " submit");
+  check(download(O, out), "moe_down_acc " + fmt + " download");
+  auto r1 = out;
+  std::fill(out.begin(), out.end(), 0.0f);
+  check(upload(O, out), "moe_down_acc " + fmt + " re-upload O");
+  check(run(), "moe_down_acc " + fmt + " submit 2");
+  check(download(O, out), "moe_down_acc " + fmt + " download 2");
+  compare_f32("moe_gemv_down_acc", fmt + " M=3 used=2", r1, ref, 2e-4, 2e-4);
+  check(bits_equal(r1, out), "moe_down_acc " + fmt + " determinism");
+}
+
+void test_shared_expert_gate() {
+  const uint32_t M = 4, dim = 37;
+  std::mt19937 rng(5701);
+  std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+  std::vector<float> x(size_t(M) * dim), gate_in(dim), shared(size_t(M) * dim),
+      routed(size_t(M) * dim), ref(size_t(M) * dim);
+  for (float& v : x) v = dist(rng);
+  for (float& v : gate_in) v = dist(rng);
+  for (float& v : shared) v = dist(rng);
+  for (float& v : routed) v = dist(rng);
+  for (uint32_t t = 0; t < M; ++t) {
+    double dot = 0.0;
+    for (uint32_t i = 0; i < dim; ++i)
+      dot += double(x[size_t(t) * dim + i]) * double(gate_in[i]);
+    const float sig = 1.0f / (1.0f + std::exp(-float(dot)));
+    for (uint32_t i = 0; i < dim; ++i) {
+      const size_t o = size_t(t) * dim + i;
+      ref[o] = routed[o] + sig * shared[o];
+    }
+  }
+  vk::VkDeviceBuffer X, G, S, R, O;
+  check(upload(X, x), "shared_expert_gate upload X");
+  check(upload(G, gate_in), "shared_expert_gate upload gate_in");
+  check(upload(S, shared), "shared_expert_gate upload shared");
+  check(upload(R, routed), "shared_expert_gate upload routed");
+  std::vector<float> out(size_t(M) * dim, 0.0f);
+  check(upload(O, out), "shared_expert_gate upload O");
+  struct SharedPC { uint32_t n_tokens, dim, pad0, pad1; };
+  SharedPC pc{M, dim, 0, 0};
+  auto run = [&]() {
+    auto b = ctx().begin_batch();
+    b->dispatch("shared_expert_gate", {&X, &G, &S, &R, &O}, &pc, sizeof(pc),
+                M, 1, 1, 64);
+    return b->submit();
+  };
+  check(run(), "shared_expert_gate submit");
+  check(download(O, out), "shared_expert_gate download");
+  auto r1 = out;
+  check(run(), "shared_expert_gate submit 2");
+  check(download(O, out), "shared_expert_gate download 2");
+  compare_f32("shared_expert_gate", "M=4 dim=37", r1, ref, 2e-5, 2e-5);
+  check(bits_equal(r1, out), "shared_expert_gate determinism");
+}
+
+
 }  // namespace
 
 int main() {
@@ -833,6 +1526,16 @@ int main() {
   test_kv_update();
   test_attention();
   test_argmax();
+  test_gdn_gdn();
+  test_gdn_norm_gate();
+  test_attn_gate_split();
+  test_moe_route();
+  for (const char* fmt : {"q4_k", "q5_k", "q6_k", "q8_0"})
+    test_moe_gemv_indexed(fmt);
+  test_moe_gate_up();
+  for (const char* fmt : {"q4_k", "q5_k", "q6_k", "q8_0"})
+    test_moe_down_acc(fmt);
+  test_shared_expert_gate();
 
   for (const auto& s : g_stats) {
     std::cout << "[vulkan-test] op=" << s.name << " checks=" << s.checks
