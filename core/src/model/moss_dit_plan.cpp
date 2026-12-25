@@ -149,7 +149,7 @@ std::expected<planner::Graph, std::string> build_plan_impl(
   const int64_t half = hd / 2;
 
   mlir::MLIRContext context;
-  context.getOrLoadDialect<compiler::boom::BoomDialect>();
+  compiler::boom::loadBoomDialect(context);
   compiler::BoomBuilder b(&context, "moss_dit", 0);
 
   const std::vector<int64_t> vec_dim = {dim};

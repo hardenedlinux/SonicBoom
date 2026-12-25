@@ -91,7 +91,11 @@ add_library(sonicboom_compiler STATIC
   lib/GlueCodegen.cpp
   lib/AttentionCodegen.cpp
   lib/GemmCodegen.cpp
-  lib/MmqTcCodegen.cpp)
+  lib/MmqTcCodegen.cpp
+  # The recipe emitter (core/src/model/emit.cpp) lives here because it emits
+  # Boom IR. Keeping it in the compiler archive lets suites that link
+  # sonicboom_compiler build and pass the IR with their own MLIR context.
+  ${CMAKE_SOURCE_DIR}/core/src/model/emit.cpp)
 
 # Statically linked into libsonicboom.so once the runtime consumes Boom IR, and
 # already read from the tests next to it, so PIC now rather than as a later fix.
@@ -107,7 +111,24 @@ sonicboom_sanitize(sonicboom_compiler)
 # dialect uses dynamic_cast or typeid.
 target_compile_options(sonicboom_compiler PRIVATE -fno-rtti)
 
+# Release/RelWithDebInfo slimming: section per function/data so --gc-sections
+# can drop unused dialect/pass code paths when linked into libsonicboom.so.
+if((CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+   AND NOT SONICBOOM_SANITIZE)
+  target_compile_options(sonicboom_compiler PRIVATE
+    -ffunction-sections -fdata-sections)
+endif()
+
 add_dependencies(sonicboom_compiler boom_incgen)
+
+# The emitter has the runtime's CUDA-only scheduling decisions (mmq family
+# detection, split-KV plan chunk) noted in its IR, so its TU sees the same
+# SONICBOOM_USE_CUDA definition as the shared library. The CUDA helpers it
+# calls are part of the runtime and resolve from libsonicboom.so.
+if(SONICBOOM_USE_CUDA)
+  set_source_files_properties(${CMAKE_SOURCE_DIR}/core/src/model/emit.cpp
+    PROPERTIES COMPILE_DEFINITIONS SONICBOOM_USE_CUDA=1)
+endif()
 
 # PUBLIC: the dialect's public headers (BoomDialect.h, BoomTypes.h, BoomOps.h)
 # include the .inc files by name, and the generated classes include real MLIR

@@ -92,6 +92,10 @@ mlir::LogicalResult parseDimList(mlir::AsmParser &parser,
                                         });
 }
 
+void loadBoomDialect(mlir::MLIRContext &context) {
+  context.getOrLoadDialect<BoomDialect>();
+}
+
 void printDimList(mlir::AsmPrinter &printer, llvm::ArrayRef<int64_t> dims) {
   printer << '[';
   llvm::interleaveComma(dims, printer, [&](int64_t dim) {

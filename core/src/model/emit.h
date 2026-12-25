@@ -33,6 +33,17 @@
 
 namespace sonicboom::model {
 
+// The emitter defines and returns MLIR objects (a context and module). It is
+// internal to the model layer and hidden from libsonicboom.so's dynamic symbol
+// table so that a test linking sonicboom_compiler builds and consumes the IR
+// with one MLIRContext/TypeID identity instead of crossing the library's
+// hidden static MLIR copy. The library links the same archive member itself.
+#if defined(__GNUC__) || defined(__clang__)
+#define SONICBOOM_EMIT_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define SONICBOOM_EMIT_HIDDEN
+#endif
+
 // An emitted module with the context that owns it. The context is declared
 // first so it is destroyed last.
 struct GraphIr {
@@ -45,13 +56,13 @@ struct GraphIr {
 // `verify`). The graph ends at the model's logits and declares `spec.consumer`
 // as what reads them; which graph that consumer needs is the compiler's
 // derivation (compiler/BoomPasses.h resolveConsumer), not the emitter's.
-GraphIr emit_decode_ir(const Recipe& recipe, const DecodeGraphSpec& spec);
+SONICBOOM_EMIT_HIDDEN GraphIr emit_decode_ir(const Recipe& recipe, const DecodeGraphSpec& spec);
 
 // The list capacity a decode graph for `spec` carries: the grammar gather's
 // cap when it reads a runtime list, 0 otherwise. The graph's consumer_list
 // declaration and the program's reader take it from here, so the two cannot
 // disagree.
-int64_t decode_list_capacity(const DecodeGraphSpec& spec);
+SONICBOOM_EMIT_HIDDEN int64_t decode_list_capacity(const DecodeGraphSpec& spec);
 
 // One prefill segment of `n` positions; over a dynamic extent when
 // `dynamic_extent`, with `n` the extent the graph is built at. The graph ends
@@ -62,7 +73,7 @@ int64_t decode_list_capacity(const DecodeGraphSpec& spec);
 // block (style steering); `stop_layer` >= 0 ends the graph at that block's
 // output instead of after the last one, which is the residual capture. Both -1
 // is the plain prefill graph.
-GraphIr emit_prefill_ir(const Recipe& recipe, uint64_t n,
+SONICBOOM_EMIT_HIDDEN GraphIr emit_prefill_ir(const Recipe& recipe, uint64_t n,
                         bool dynamic_extent = false, int64_t steer_layer = -1,
                         int64_t stop_layer = -1,
                         bool capture_hidden = false);
@@ -74,7 +85,7 @@ GraphIr emit_prefill_ir(const Recipe& recipe, uint64_t n,
 // its `residual` input ([n, width] f32) and returns that block's output. A
 // sweep of these graphs, one block at a time, computes exactly the stream the
 // chunk-major segments compute.
-GraphIr emit_prefill_layer_ir(const Recipe& recipe, uint64_t n,
+SONICBOOM_EMIT_HIDDEN GraphIr emit_prefill_layer_ir(const Recipe& recipe, uint64_t n,
                               bool dynamic_extent, uint32_t layer);
 
 // One MTP draft step: the token's embedding through the MTP prelude (conjoint
@@ -82,19 +93,19 @@ GraphIr emit_prefill_layer_ir(const Recipe& recipe, uint64_t n,
 // residual into the MTP hidden buffer (hin), and the shared LM head reduced to
 // its argmax. Inputs are `token_id` and `pos` (int64 scalars); the graph reads
 // the MTP layer's cache and QSA state and ends at the drafted token index.
-GraphIr emit_mtp_draft_ir(const Recipe& recipe);
+SONICBOOM_EMIT_HIDDEN GraphIr emit_mtp_draft_ir(const Recipe& recipe);
 
 // The MTP batch pass: `n` positions (dynamic extent when `dynamic_extent`) of
 // token embeddings through the MTP prelude into the MTP block over the MTP
 // layer's cache and QSA state; outputs the block residual ([n, streams*width]).
 // The consumer is the effectful side (cache/state append); this is the pass
 // that advances MTP KV/QSA for the accepted tokens.
-GraphIr emit_mtp_batch_ir(const Recipe& recipe, uint64_t n,
+SONICBOOM_EMIT_HIDDEN GraphIr emit_mtp_batch_ir(const Recipe& recipe, uint64_t n,
                           bool dynamic_extent);
 
 // Whether a decode or verify matmul can take the mmq lowering in this process:
 // the q8_1 dispatcher and the mmq kernel are both available. Which projections
 // do is the per-shape family measured at load.
-bool decode_mmq_available();
+SONICBOOM_EMIT_HIDDEN bool decode_mmq_available();
 
 } // namespace sonicboom::model

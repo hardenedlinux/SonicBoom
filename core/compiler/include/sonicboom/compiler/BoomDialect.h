@@ -70,4 +70,11 @@ mlir::LogicalResult parseDimList(mlir::AsmParser &parser,
                                  llvm::SmallVector<int64_t> &dims);
 void printDimList(mlir::AsmPrinter &printer, llvm::ArrayRef<int64_t> dims);
 
+// Load the Boom dialect into `context`. A non-inline call so runtime TUs do
+// not instantiate MLIRContext::getOrLoadDialect<BoomDialect> themselves: that
+// weak template symbol would be exported from libsonicboom.so and could
+// interpose a test executable's own MLIR copy when the archive is linked
+// directly alongside the library.
+void loadBoomDialect(mlir::MLIRContext &context);
+
 } // namespace sonicboom::compiler::boom

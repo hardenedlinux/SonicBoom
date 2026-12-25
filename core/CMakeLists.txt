@@ -107,7 +107,12 @@ file(GLOB_RECURSE SONICBOOM_MODEL_SOURCES CONFIGURE_DEPENDS
 # are compiled by g++ (C++23) instead of nvcc (C++20) and only built when
 # SONICBOOM_USE_CUDA is ON. Exclude them from the unconditional model glob;
 # they are re-added in the CUDA block.
+# emit.cpp (the recipe -> Boom IR emitter) is compiled in sonicboom_compiler
+# instead: tests that link the compiler archive alongside libsonicboom.so must
+# emit and pass IR with the test's one MLIRContext/TypeID identity. The shared
+# library still contains it through its private link of sonicboom_compiler.
 list(REMOVE_ITEM SONICBOOM_MODEL_SOURCES
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/emit.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_block.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/xlmr_cuda.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/classify_train_cuda.cpp
@@ -167,12 +172,22 @@ sonicboom_sanitize(sonicboom)
 # the C ABI is exported there; the static table is a quarter of the file and
 # nothing in the runtime reads it. A non-Release build keeps every symbol.
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
-  # -s drops the static symbol table. The compiler and MLIR/LLVM archives are
-  # deliberately left exported: the C++ test executables link those same
-  # archives alongside libsonicboom.so, and their calls must bind to the
-  # library's single copy of MLIR's address-keyed type identity, not to a
-  # second copy inside the test.
+  # -s drops the static symbol table.
   target_link_options(sonicboom PRIVATE -Wl,-s)
+endif()
+
+# Release/RelWithDebInfo slimming: one section per function/data so the linker
+# can discard unreferenced LLVM/MLIR backend code, and hide every static
+# archive's symbols from the dynamic table. Boom's own objects (the C ABI and
+# Layer 2 sonicboom::* surfaces) are unaffected; tests that need the compiler or
+# MLIR link those archives directly. Debug and sanitizer builds keep the simple
+# flags for clean debugging.
+if((CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+   AND NOT SONICBOOM_SANITIZE)
+  target_compile_options(sonicboom PRIVATE -ffunction-sections -fdata-sections)
+  if(UNIX AND NOT APPLE)
+    target_link_options(sonicboom PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL)
+  endif()
 endif()
 
 target_include_directories(sonicboom

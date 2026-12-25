@@ -125,7 +125,7 @@ std::expected<planner::Graph, std::string> build_wan_dit_plan(
   const double attn_scale = double(1.0f / std::sqrt(float(hd)));
 
   mlir::MLIRContext context;
-  context.getOrLoadDialect<compiler::boom::BoomDialect>();
+  compiler::boom::loadBoomDialect(context);
   compiler::BoomBuilder b(&context, "wan_dit", 0);
 
   const std::vector<int64_t> vec_dim = {dim};
