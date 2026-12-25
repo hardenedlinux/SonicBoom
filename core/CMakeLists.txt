@@ -199,6 +199,10 @@ target_link_libraries(sonicboom PRIVATE PNG::PNG JPEG::JPEG PkgConfig::WEBP)
 # CUDA: define the adapter's build-time switch (guards cuda_available() and the
 # CUDA tensor factory in core/layer1/adapter/tensor.cpp) and link the CUDA
 # runtime, cuBLAS, cuFFT, and driver libraries directly.
+if(SONICBOOM_USE_VULKAN)
+  target_compile_definitions(sonicboom PRIVATE SONICBOOM_USE_VULKAN=1)
+endif()
+
 if(SONICBOOM_USE_CUDA)
   target_compile_definitions(sonicboom PRIVATE SONICBOOM_USE_CUDA=1)
   # cuda_driver: the glue JIT (src/planner/glue_jit.cpp) loads compiler-generated
@@ -398,8 +402,49 @@ endif()
 # building with SONICBOOM_USE_VULKAN=ON compiles the zero-kernel scaffold that
 # backend authors use as a template (see docs/backend-author-guide.md).
 if(SONICBOOM_USE_VULKAN)
-  target_sources(sonicboom PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/vulkan_backend.cpp)
+  find_package(Vulkan REQUIRED)
+  find_program(GLSLC_EXE glslc REQUIRED)
+
+  set(SONICBOOM_VK_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders)
+  file(GLOB SONICBOOM_VK_SHADERS CONFIGURE_DEPENDS
+    ${SONICBOOM_VK_SHADER_DIR}/*.comp)
+  set(SONICBOOM_VK_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+  set(SONICBOOM_VK_SHADERS_HEADER
+    ${SONICBOOM_VK_GEN_DIR}/vk_shaders_gen.h)
+  set(SONICBOOM_VK_EMBED_SCRIPT
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_vulkan_shaders.cmake)
+
+  add_custom_command(
+    OUTPUT ${SONICBOOM_VK_SHADERS_HEADER}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${SONICBOOM_VK_GEN_DIR}
+    COMMAND ${CMAKE_COMMAND}
+      -DGLSLC_EXE=${GLSLC_EXE}
+      -DSHADER_DIR=${SONICBOOM_VK_SHADER_DIR}
+      -DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/vk_shaders
+      -DOUTPUT_HEADER=${SONICBOOM_VK_SHADERS_HEADER}
+      -P ${SONICBOOM_VK_EMBED_SCRIPT}
+    DEPENDS ${SONICBOOM_VK_SHADERS} ${SONICBOOM_VK_EMBED_SCRIPT}
+    COMMENT "Compiling and embedding Vulkan GLSL compute shaders"
+    VERBATIM)
+  add_custom_target(sonicboom_vk_shaders DEPENDS ${SONICBOOM_VK_SHADERS_HEADER})
+
+  file(GLOB SONICBOOM_VK_SOURCES CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/*.cpp)
+  add_library(sonicboom_vulkan STATIC
+    ${SONICBOOM_VK_SOURCES}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/vulkan_backend.cpp
+    ${SONICBOOM_VK_SHADERS_HEADER})
+  add_dependencies(sonicboom_vulkan sonicboom_vk_shaders)
+  set_target_properties(sonicboom_vulkan PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  sonicboom_sanitize(sonicboom_vulkan)
+  target_compile_definitions(sonicboom_vulkan PRIVATE SONICBOOM_USE_VULKAN=1)
+  target_include_directories(sonicboom_vulkan PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan
+    ${SONICBOOM_VK_GEN_DIR})
+  target_link_libraries(sonicboom_vulkan PRIVATE Vulkan::Vulkan)
+  target_link_libraries(sonicboom PRIVATE sonicboom_vulkan)
 endif()
 
 # The core itself now only touches MLIR through MLIRContext (the Blade → Boom

@@ -39,11 +39,10 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # compiling the CUDA sources into libsonicboom.so and linking the CUDA runtime.
 option(SONICBOOM_USE_CUDA "Enable CUDA support" OFF)
 
-# Vulkan is a community target. This option only builds the Vulkan *stub*
-# (VulkanBackend: a Backend subclass with zero kernels — no real Vulkan compute,
-# no Vulkan loader linked). It is OFF by default and exercises only the backend
-# authoring scaffold; the real Vulkan plugin is future community work.
-option(SONICBOOM_USE_VULKAN "Enable the Vulkan backend stub (community scaffold)" OFF)
+# Vulkan 1.2+ compute backend for the dense LLM path (portable GLSL compute
+# shaders embedded as SPIR-V, no runtime shader files). OFF by default; the
+# OFF build requires neither the Vulkan loader nor glslc.
+option(SONICBOOM_USE_VULKAN "Enable the Vulkan 1.2+ compute backend" OFF)
 
 # Optional out-of-tree test suites. Empty by default: the public build and its
 # tests reference no path outside this repository. When a developer points this

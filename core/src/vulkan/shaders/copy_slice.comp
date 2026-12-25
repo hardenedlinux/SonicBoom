@@ -1,0 +1,14 @@
+#version 450
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Src { float src[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst { float dst[]; };
+layout(push_constant) uniform PC {
+  uint n;
+  uint src_off;
+  uint dst_off;
+  uint pad;
+} pc;
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i < pc.n) dst[pc.dst_off + i] = src[pc.src_off + i];
+}
