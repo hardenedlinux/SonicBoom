@@ -197,6 +197,122 @@ struct AttentionPrefillPc {
 };
 static_assert(sizeof(AttentionPrefillPc) == 48);
 
+struct MoeRoutePc {
+  uint32_t n_tokens;
+  uint32_t n_experts;
+  uint32_t n_used;
+  uint32_t pad0;
+  float weight_scale;
+  uint32_t pad1;
+  uint32_t pad2;
+  uint32_t pad3;
+};
+static_assert(sizeof(MoeRoutePc) == 32);
+
+struct MoeGemvPc {
+  uint32_t n_out;
+  uint32_t n_in;
+  uint32_t M;
+  uint32_t bytes_per_expert;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+  uint32_t pad3;
+};
+static_assert(sizeof(MoeGemvPc) == 32);
+
+struct MoeGateUpPc {
+  uint32_t n_out;
+  uint32_t n_in;
+  uint32_t M;
+  uint32_t n_used;
+  uint32_t format_g;
+  uint32_t format_u;
+  uint32_t bytes_g;
+  uint32_t bytes_u;
+};
+static_assert(sizeof(MoeGateUpPc) == 32);
+
+struct MoeDownAccPc {
+  uint32_t n_out;
+  uint32_t n_in;
+  uint32_t M;
+  uint32_t n_used;
+  uint32_t format;
+  uint32_t bytes_per_expert;
+  uint32_t pad0;
+  uint32_t pad1;
+};
+static_assert(sizeof(MoeDownAccPc) == 32);
+
+struct SharedExpertGatePc {
+  uint32_t n_tokens;
+  uint32_t dim;
+  uint32_t pad0;
+  uint32_t pad1;
+};
+static_assert(sizeof(SharedExpertGatePc) == 16);
+
+struct GdnConvPc {
+  uint32_t n_rows;
+  uint32_t channels;
+  uint32_t kernel;
+  uint32_t pad0;
+};
+static_assert(sizeof(GdnConvPc) == 16);
+
+struct GdnL2NormPc {
+  uint32_t n_rows;
+  uint32_t heads_k;
+  uint32_t heads_v;
+  uint32_t dim;
+  float eps;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+};
+static_assert(sizeof(GdnL2NormPc) == 32);
+
+struct GdnScanPc {
+  uint32_t n_rows;
+  uint32_t heads_k;
+  uint32_t heads_v;
+  uint32_t dim;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+  uint32_t pad3;
+};
+static_assert(sizeof(GdnScanPc) == 32);
+
+struct GdnNormGatePc {
+  uint32_t n_rows;
+  uint32_t n_heads;
+  uint32_t dim;
+  uint32_t pad0;
+  float eps;
+  uint32_t pad1;
+  uint32_t pad2;
+  uint32_t pad3;
+};
+static_assert(sizeof(GdnNormGatePc) == 32);
+
+struct AttnQSplitPc {
+  uint32_t n_tokens;
+  uint32_t n_heads;
+  uint32_t head_dim;
+  uint32_t pad0;
+};
+static_assert(sizeof(AttnQSplitPc) == 16);
+
+struct AttnQGatePc {
+  uint32_t n;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+};
+static_assert(sizeof(AttnQGatePc) == 16);
+
 const char* gemv_shader_name(uint32_t format) {
   switch (format) {
     case 0: return "gemv_f32";
@@ -270,6 +386,37 @@ struct LayerDevice {
 
   VkDeviceBuffer k_cache;
   VkDeviceBuffer v_cache;
+
+  // Qwen3.5-MoE + Gated DeltaNet layer state.
+  bool recurrent = false;
+  bool moe = false;
+  WeightRef gdn_qkv;
+  WeightRef gdn_gate;
+  WeightRef gdn_beta;
+  WeightRef gdn_alpha;
+  WeightRef gdn_out;
+  VkDeviceBuffer gdn_conv;
+  VkDeviceBuffer gdn_dt;
+  VkDeviceBuffer gdn_a;
+  VkDeviceBuffer gdn_norm;
+  VkDeviceBuffer gdn_hist;
+  VkDeviceBuffer gdn_mem;
+
+  WeightRef expert_router;
+  WeightRef shared_gate;
+  WeightRef shared_up;
+  WeightRef shared_down;
+  VkDeviceBuffer shared_gate_in;
+
+  WeightRef expert_gate;
+  WeightRef expert_up;
+  WeightRef expert_down;
+  uint32_t expert_gate_bpe = 0;
+  uint32_t expert_up_bpe = 0;
+  uint32_t expert_down_bpe = 0;
+  std::vector<const void*> expert_gate_src;
+  std::vector<const void*> expert_up_src;
+  std::vector<const void*> expert_down_src;
 };
 
 class Dispatcher {
@@ -377,6 +524,22 @@ struct VkLlmSession::Impl {
 
   model::ModelArch arch_ = model::ModelArch::Gemma4;
   bool gemma4_ = false;
+  bool qwen35moe_ = false;
+  enum class ExpertMode { Device, Host, Stream };
+  ExpertMode expert_mode_ = ExpertMode::Device;
+  uint32_t n_expert_ = 0;
+  uint32_t n_used_ = 0;
+  uint32_t expert_ff_ = 0;
+  uint32_t shared_ff_ = 0;
+  float expert_scale_ = 1.0f;
+  uint32_t ssm_k_ = 0;
+  uint32_t ssm_s_ = 0;
+  uint32_t ssm_hk_ = 0;
+  uint32_t ssm_hv_ = 0;
+  uint32_t ssm_key_dim_ = 0;
+  uint32_t ssm_value_dim_ = 0;
+  uint32_t ssm_conv_dim_ = 0;
+  uint64_t expert_total_bytes_ = 0;
   uint32_t d_ = 0;
   uint32_t ff_ = 0;
   uint32_t per_ = 0;
@@ -444,6 +607,29 @@ struct VkLlmSession::Impl {
   VkDeviceBuffer ple_gated_;
   VkDeviceBuffer ple_g1_;
   VkDeviceBuffer ple_g2_;
+
+  // Qwen3.5-MoE / Gated DeltaNet scratch.
+  VkDeviceBuffer q_gate_;
+  VkDeviceBuffer gdn_qkv_raw_;
+  VkDeviceBuffer gdn_qkv_conv_;
+  VkDeviceBuffer gdn_qkv_norm_;
+  VkDeviceBuffer gdn_gate_;
+  VkDeviceBuffer gdn_beta_;
+  VkDeviceBuffer gdn_alpha_;
+  VkDeviceBuffer gdn_ds_;
+  VkDeviceBuffer gdn_dm_;
+  VkDeviceBuffer moe_logits_;
+  VkDeviceBuffer moe_ids_;
+  VkDeviceBuffer moe_weights_;
+  VkDeviceBuffer moe_hidden_;
+  VkDeviceBuffer moe_out_;
+  VkDeviceBuffer stream_gate_;
+  VkDeviceBuffer stream_up_;
+  VkDeviceBuffer stream_down_;
+  VkDeviceBuffer moe_x_single_;
+  VkDeviceBuffer moe_stream_ids_;
+  VkDeviceBuffer moe_stream_weights_;
+  VkDeviceBuffer moe_single_out_;
 
   std::vector<float> logits_host_;
   bool logits_valid_ = false;
@@ -566,6 +752,289 @@ struct VkLlmSession::Impl {
     return true;
   }
 
+  bool upload_quant_or_f32(const quant::QuantizedTensor& qt,
+                           std::span<const float> f32, uint64_t cols,
+                           uint64_t rows, WeightRef& ref, const char* what) {
+    if (qt.valid()) return upload_quant(qt, cols, rows, ref, what);
+    if (!f32.empty()) return upload_matrix_f32(f32, cols * rows, ref, what);
+    return fail(std::string("missing or invalid quantized weight: ") + what);
+  }
+
+  bool upload_to_buffer_at(VkDeviceBuffer& b, size_t off, const void* src,
+                           size_t bytes, const char* what) {
+    if (off > b.size() || bytes > b.size() - off)
+      return fail(std::string("Vulkan buffer transfer out of range for ") +
+                   what);
+    if (bytes == 0) return true;
+    if (!src) return fail(std::string("null transfer source for ") + what);
+    if (b.mapped_ptr()) {
+      std::memcpy(static_cast<std::byte*>(b.mapped_ptr()) + off, src, bytes);
+      return true;
+    }
+    if (!ctx_->upload_buffer(b.handle(), off, src, bytes)) {
+      return fail(std::string("Vulkan upload failed for ") + what + ": " +
+                   ctx_->last_error());
+    }
+    return true;
+  }
+
+  bool zero_device_buffer(VkDeviceBuffer& b, const char* what) {
+    if (!b.valid()) return true;
+    std::vector<std::byte> zeros(static_cast<size_t>(b.size()),
+                                 std::byte{0});
+    if (!b.upload(zeros.data(), zeros.size())) {
+      return fail(std::string("Vulkan zero init failed for ") + what + ": " +
+                   ctx_->last_error());
+    }
+    return true;
+  }
+
+  bool collect_experts(const std::vector<quant::QuantizedTensor>& views,
+                       uint64_t cols, uint64_t rows, uint32_t n_expert,
+                       WeightRef& ref, uint32_t& bpe_out,
+                       std::vector<const void*>& src_out, const char* what) {
+    if (n_expert == 0)
+      return fail(std::string("zero expert count for ") + what);
+    if (views.size() != n_expert)
+      return fail(std::string("expected ") + std::to_string(n_expert) +
+                   " expert views for " + what + ", got " +
+                   std::to_string(views.size()));
+    uint32_t fmt = 0;
+    uint64_t bpe = 0;
+    src_out.assign(n_expert, nullptr);
+    for (uint32_t e = 0; e < n_expert; ++e) {
+      const auto& qt = views[e];
+      if (!qt.valid())
+        return fail(std::string("invalid expert view ") + std::to_string(e) +
+                     " for " + what);
+      const auto& dims = qt.dims();
+      if (dims.size() != 2 || dims[0] != cols || dims[1] != rows)
+        return fail(std::string("unexpected shape for expert ") +
+                     std::to_string(e) + " of " + what);
+      uint32_t f = 0;
+      if (!quant_format_of(qt.type(), &f))
+        return fail(std::string("unsupported quantized format for ") + what);
+      if (f != 3u && f != 6u && f != 7u && f != 8u)
+        return fail(std::string("MoE expert shader supports only Q4_K/Q5_K/"
+                                "Q6_K/Q8_0; unsupported format for ") +
+                     what);
+      const auto data = qt.data();
+      if (data.empty())
+        return fail(std::string("empty expert data for ") + what);
+      if (e == 0) {
+        fmt = f;
+        bpe = data.size();
+        if (bpe > 0xffffffffull)
+          return fail(std::string("expert slice exceeds 32-bit range for ") +
+                       what);
+      } else if (f != fmt || data.size() != bpe) {
+        return fail(std::string("inconsistent expert format/size for ") +
+                     what);
+      }
+      src_out[e] = data.data();
+    }
+    const uint64_t total = bpe * n_expert;
+    if (total > 0xffffffffull)
+      return fail(std::string("stacked expert tensor exceeds 32-bit shader "
+                              "index range for ") +
+                   what);
+    ref.format = fmt;
+    ref.present = true;
+    bpe_out = static_cast<uint32_t>(bpe);
+    return true;
+  }
+
+  bool upload_one_expert_stacked(WeightRef& ref,
+                                 const std::vector<const void*>& srcs,
+                                 uint32_t bpe, uint32_t n_expert, bool host,
+                                 const char* what) {
+    ref.buf.reset();
+    const uint64_t total64 = uint64_t(bpe) * n_expert;
+    if (total64 == 0 || total64 > 0xffffffffull)
+      return fail(std::string("invalid stacked expert size for ") + what);
+    const size_t total = static_cast<size_t>(total64);
+    if (host) {
+      if (!ref.buf.create_host_pinned(total)) {
+        return fail(std::string("Vulkan host-pinned expert allocation "
+                                "failed for ") +
+                     what + ": " + ctx_->last_error());
+      }
+    } else if (!ref.buf.create(total)) {
+      return fail(std::string("Vulkan expert allocation failed for ") + what +
+                   ": " + ctx_->last_error());
+    }
+    bool contiguous = true;
+    const auto* base = static_cast<const char*>(srcs[0]);
+    for (uint32_t e = 0; e < n_expert; ++e) {
+      if (srcs[e] != base + size_t(e) * bpe) {
+        contiguous = false;
+        break;
+      }
+    }
+    if (host) {
+      auto* dst = static_cast<char*>(ref.buf.mapped_ptr());
+      if (!dst) {
+        ref.buf.reset();
+        return fail(std::string("host-pinned expert buffer is not mapped "
+                                "for ") +
+                     what);
+      }
+      for (uint32_t e = 0; e < n_expert; ++e)
+        std::memcpy(dst + size_t(e) * bpe, srcs[e], bpe);
+      return true;
+    }
+    if (contiguous) {
+      if (!upload_to_buffer_at(ref.buf, 0, srcs[0], total, what)) {
+        ref.buf.reset();
+        return false;
+      }
+      return true;
+    }
+    // Merged gate/up views interleave per expert; pack contiguously once.
+    std::vector<std::byte> packed(total);
+    for (uint32_t e = 0; e < n_expert; ++e)
+      std::memcpy(packed.data() + size_t(e) * bpe, srcs[e], bpe);
+    if (!ref.buf.upload(packed.data(), packed.size())) {
+      ref.buf.reset();
+      return fail(std::string("Vulkan expert upload failed for ") + what +
+                   ": " + ctx_->last_error());
+    }
+    return true;
+  }
+
+  void clear_expert_storage() {
+    for (auto& ld : layers_) {
+      ld.expert_gate.buf.reset();
+      ld.expert_up.buf.reset();
+      ld.expert_down.buf.reset();
+    }
+    stream_gate_.reset();
+    stream_up_.reset();
+    stream_down_.reset();
+  }
+
+  bool upload_all_experts(ExpertMode mode) {
+    if (mode == ExpertMode::Stream) {
+      uint32_t mg = 0, mu = 0, md = 0;
+      for (const auto& ld : layers_) {
+        mg = std::max(mg, ld.expert_gate_bpe);
+        mu = std::max(mu, ld.expert_up_bpe);
+        md = std::max(md, ld.expert_down_bpe);
+      }
+      if (mg == 0 || mu == 0 || md == 0)
+        return fail("stream mode requires non-empty expert tensors");
+      auto alloc = [&](VkDeviceBuffer& b, uint32_t bpe, const char* what) {
+        const uint64_t bytes = uint64_t(bpe) * n_used_;
+        if (bytes == 0 || bytes > 0xffffffffull)
+          return fail(std::string("invalid stream slab size for ") + what);
+        if (!b.create(static_cast<size_t>(bytes)))
+          return fail(std::string("Vulkan stream slab allocation failed for ") +
+                       what + ": " + ctx_->last_error());
+        return true;
+      };
+      if (!alloc(stream_gate_, mg, "stream_gate")) return false;
+      if (!alloc(stream_up_, mu, "stream_up")) return false;
+      if (!alloc(stream_down_, md, "stream_down")) return false;
+      return true;
+    }
+    const bool host = (mode == ExpertMode::Host);
+    for (auto& ld : layers_) {
+      if (!upload_one_expert_stacked(ld.expert_gate, ld.expert_gate_src,
+                                     ld.expert_gate_bpe, n_expert_, host,
+                                     "routed expert gate") ||
+          !upload_one_expert_stacked(ld.expert_up, ld.expert_up_src,
+                                     ld.expert_up_bpe, n_expert_, host,
+                                     "routed expert up") ||
+          !upload_one_expert_stacked(ld.expert_down, ld.expert_down_src,
+                                     ld.expert_down_bpe, n_expert_, host,
+                                     "routed expert down")) {
+        clear_expert_storage();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool host_memory_supported() {
+    VkDeviceBuffer probe;
+    if (!probe.create_host_pinned(64, false)) return false;
+    return true;
+  }
+
+  std::vector<ExpertMode> choose_expert_modes() {
+    const auto& info = ctx_->info();
+    const uint64_t base = ctx_->memory_stats().used_bytes;
+    const uint64_t margin = uint64_t(256) << 20;
+    uint64_t modeled = base + expert_total_bytes_;
+    if (modeled <= std::numeric_limits<uint64_t>::max() - margin)
+      modeled += margin;
+    const bool fits_vram =
+        info.device_local_bytes > 0 && modeled <= info.device_local_bytes;
+    const bool fits_ram =
+        info.system_ram_bytes > modeled &&
+        (info.system_ram_bytes - modeled) >= (uint64_t(2) << 30);
+    const bool host_ok =
+        !info.uma_active && fits_ram && host_memory_supported();
+    bool explicit_mode = false;
+    ExpertMode requested = ExpertMode::Device;
+    if (const char* v = std::getenv("SONICBOOM_VK_EXPERT_MODE"); v && *v) {
+      if (std::strcmp(v, "auto") == 0) {
+        explicit_mode = false;
+      } else if (std::strcmp(v, "device") == 0) {
+        requested = ExpertMode::Device;
+        explicit_mode = true;
+      } else if (std::strcmp(v, "host") == 0) {
+        requested = ExpertMode::Host;
+        explicit_mode = true;
+      } else if (std::strcmp(v, "stream") == 0) {
+        requested = ExpertMode::Stream;
+        explicit_mode = true;
+      } else {
+        std::fprintf(stderr,
+                     "[vulkan] invalid SONICBOOM_VK_EXPERT_MODE='%s' "
+                     "(expected auto/device/host/stream); using auto\n",
+                     v);
+      }
+    }
+    if (explicit_mode) return {requested};
+    std::vector<ExpertMode> modes;
+    if (info.uma_active) {
+      modes.push_back(ExpertMode::Device);
+      modes.push_back(ExpertMode::Stream);
+      return modes;
+    }
+    if (fits_vram) {
+      modes.push_back(ExpertMode::Device);
+      if (host_ok) modes.push_back(ExpertMode::Host);
+      modes.push_back(ExpertMode::Stream);
+      return modes;
+    }
+    if (host_ok) modes.push_back(ExpertMode::Host);
+    modes.push_back(ExpertMode::Stream);
+    return modes;
+  }
+
+  const char* expert_mode_name(ExpertMode m) const {
+    switch (m) {
+      case ExpertMode::Device: return "device";
+      case ExpertMode::Host: return "host";
+      case ExpertMode::Stream: return "stream";
+    }
+    return "device";
+  }
+
+  bool zero_gdn_states() {
+    if (!qwen35moe_) return true;
+    for (size_t l = 0; l < layers_.size(); ++l) {
+      auto& ld = layers_[l];
+      if (!ld.recurrent) continue;
+      if (!zero_device_buffer(ld.gdn_hist, "gdn_hist") ||
+          !zero_device_buffer(ld.gdn_mem, "gdn_mem"))
+        return false;
+    }
+    return true;
+  }
+
   bool init_impl(const model::Gemma4Model& model, uint64_t n_ctx) {
     last_error_.clear();
     if (initialized_) return fail("VkLlmSession is already initialized");
@@ -575,13 +1044,16 @@ struct VkLlmSession::Impl {
 
     arch_ = cfg.arch;
     if (arch_ != model::ModelArch::Gemma4 &&
-        arch_ != model::ModelArch::Qwen2) {
+        arch_ != model::ModelArch::Qwen2 &&
+        arch_ != model::ModelArch::Qwen35Moe) {
       return fail(
-          "Vulkan dense executor supports Gemma-4 and Qwen2/Qwen2.5 dense "
-          "models; MoE, Gated DeltaNet, Qwen4 and unrecognized architectures "
-          "are not supported");
+          "Vulkan executor supports Gemma-4, Qwen2/Qwen2.5 dense and "
+          "Qwen3.5-MoE (Gated DeltaNet + full attention) models; Qwen4 and "
+          "other architectures are not supported");
     }
     gemma4_ = (arch_ == model::ModelArch::Gemma4);
+    qwen35moe_ = (arch_ == model::ModelArch::Qwen35Moe);
+    expert_total_bytes_ = 0;
     ctx_ = &VkContext::get();
     if (!ctx_->ok()) {
       return fail("Vulkan context unavailable: " + ctx_->last_error());
@@ -611,6 +1083,52 @@ struct VkLlmSession::Impl {
     rope_attn_scale_ = w.rope_attn_scale > 0.0f ? w.rope_attn_scale : 1.0f;
     rotary_dims_ = cfg.rope_dimension_count;
     embed_scale_ = gemma4_ ? static_cast<float>(std::sqrt(double(d_))) : 1.0f;
+
+    if (qwen35moe_) {
+      if (cfg.recurrent_layers.size() != block_count_)
+        return fail("qwen35moe recurrent layer map does not match blocks");
+      if (cfg.n_expert == 0 || cfg.n_expert > 512)
+        return fail("qwen35moe expert count out of supported range (1..512)");
+      if (cfg.n_expert_used == 0 || cfg.n_expert_used > 64 ||
+          cfg.n_expert_used > cfg.n_expert)
+        return fail(
+            "qwen35moe expert_used_count out of supported range (1..64, "
+            "<= expert_count)");
+      if (cfg.expert_ff == 0 || cfg.shared_expert_ff == 0)
+        return fail("qwen35moe expert feed-forward length is zero");
+      if (!(cfg.expert_weights_scale >= 0.0f) ||
+          !std::isfinite(cfg.expert_weights_scale))
+        return fail("qwen35moe expert_weights_scale is invalid");
+      if (cfg.ssm_conv_kernel < 2 || cfg.ssm_state_size == 0 ||
+          cfg.ssm_group_count == 0 || cfg.ssm_time_step_rank == 0 ||
+          cfg.ssm_time_step_rank % cfg.ssm_group_count != 0)
+        return fail("qwen35moe Gated DeltaNet geometry is invalid");
+      n_expert_ = cfg.n_expert;
+      n_used_ = cfg.n_expert_used;
+      expert_ff_ = cfg.expert_ff;
+      shared_ff_ = cfg.shared_expert_ff;
+      expert_scale_ = cfg.expert_weights_scale;
+      ssm_k_ = cfg.ssm_conv_kernel;
+      ssm_s_ = cfg.ssm_state_size;
+      ssm_hk_ = cfg.ssm_group_count;
+      ssm_hv_ = cfg.ssm_time_step_rank;
+      const uint64_t key_dim = uint64_t(ssm_hk_) * ssm_s_;
+      const uint64_t value_dim = uint64_t(ssm_hv_) * ssm_s_;
+      const uint64_t conv_dim = 2 * key_dim + value_dim;
+      if (key_dim > 0xffffffffull || value_dim > 0xffffffffull ||
+          conv_dim > 0xffffffffull)
+        return fail("qwen35moe Gated DeltaNet geometry exceeds 32-bit range");
+      if (cfg.ssm_inner_size != value_dim)
+        return fail("qwen35moe ssm inner_size mismatch");
+      ssm_key_dim_ = static_cast<uint32_t>(key_dim);
+      ssm_value_dim_ = static_cast<uint32_t>(value_dim);
+      ssm_conv_dim_ = static_cast<uint32_t>(conv_dim);
+      const uint32_t exp_block = 256;
+      if ((d_ % exp_block) != 0 || (expert_ff_ % exp_block) != 0)
+        return fail(
+            "qwen35moe embedding/expert width must be a multiple of 256 for "
+            "the K-quant expert shaders");
+    }
 
     uint64_t nc = n_ctx;
     if (nc == 0) {
@@ -714,10 +1232,143 @@ struct VkLlmSession::Impl {
       const uint64_t kv_width = uint64_t(lc.n_heads_kv) * lc.head_dim;
       if (q_width > 0xffffffffull || kv_width > 0xffffffffull)
         return fail("attention projection width exceeds 32-bit range");
-      max_q_width_ = std::max(max_q_width_, static_cast<uint32_t>(q_width));
+      const uint64_t q_scratch_width =
+          qwen35moe_ ? 2 * q_width : q_width;
+      if (q_scratch_width > 0xffffffffull)
+        return fail("attention projection width exceeds 32-bit range");
+      max_q_width_ =
+          std::max(max_q_width_, static_cast<uint32_t>(q_scratch_width));
       max_kv_width_ = std::max(max_kv_width_, static_cast<uint32_t>(kv_width));
 
       const auto& bw = w.blocks[l];
+      if (qwen35moe_) {
+        if (!upload_vec(bw.attn_norm, d_, ld.attn_norm, "attn_norm.weight",
+                        true))
+          return false;
+        if (!upload_vec(bw.ffn_norm, d_, ld.ffn_norm, "ffn_norm.weight",
+                        true))
+          return false;
+        const bool recurrent = l < cfg.recurrent_layers.size() &&
+                               cfg.recurrent_layers[l];
+        ld.recurrent = recurrent;
+        ld.moe = true;
+        if (recurrent) {
+          if (!upload_quant_or_f32(bw.gdn_qkv, bw.gdn_qkv_f32, d_,
+                                   ssm_conv_dim_, ld.gdn_qkv,
+                                   "attn_qkv.weight"))
+            return false;
+          if (!upload_quant_or_f32(bw.gdn_gate, bw.gdn_gate_f32, d_,
+                                   ssm_value_dim_, ld.gdn_gate,
+                                   "attn_gate.weight"))
+            return false;
+          if (!upload_quant_or_f32(bw.gdn_beta, bw.gdn_beta_f32, d_, ssm_hv_,
+                                   ld.gdn_beta, "ssm_beta.weight"))
+            return false;
+          if (!upload_quant_or_f32(bw.gdn_alpha, bw.gdn_alpha_f32, d_,
+                                   ssm_hv_, ld.gdn_alpha, "ssm_alpha.weight"))
+            return false;
+          if (!upload_quant_or_f32(bw.gdn_out, bw.gdn_out_f32, ssm_value_dim_,
+                                   d_, ld.gdn_out, "ssm_out.weight"))
+            return false;
+          if (!upload_vec(bw.gdn_conv, uint64_t(ssm_k_) * ssm_conv_dim_,
+                          ld.gdn_conv, "ssm_conv1d.weight", true))
+            return false;
+          if (!upload_vec(bw.gdn_dt, ssm_hv_, ld.gdn_dt, "ssm_dt.bias",
+                          true))
+            return false;
+          if (!upload_vec(bw.gdn_a, ssm_hv_, ld.gdn_a, "ssm_a", true))
+            return false;
+          if (!upload_vec(bw.gdn_norm, ssm_s_, ld.gdn_norm,
+                          "ssm_norm.weight", true))
+            return false;
+          const uint64_t hist_elems = uint64_t(ssm_k_ - 1) * ssm_conv_dim_;
+          const uint64_t mem_elems =
+              uint64_t(ssm_hv_) * ssm_s_ * ssm_s_;
+          if (hist_elems > 0xffffffffull || mem_elems > 0xffffffffull)
+            return fail("qwen35moe GDN state exceeds 32-bit shader range");
+          if (!make_f32(ld.gdn_hist, hist_elems, "gdn_hist")) return false;
+          if (!make_f32(ld.gdn_mem, mem_elems, "gdn_mem")) return false;
+          if (!zero_device_buffer(ld.gdn_hist, "gdn_hist") ||
+              !zero_device_buffer(ld.gdn_mem, "gdn_mem"))
+            return false;
+          ld.has_kv = false;
+          ld.donor = l;
+          ld.rope_flags = 0;
+        } else {
+          if (!upload_quant(bw.attn_q, d_, 2 * q_width, ld.attn_q,
+                            "attn_q.weight"))
+            return false;
+          if (!upload_quant(bw.attn_output, q_width, d_, ld.attn_output,
+                            "attn_output.weight"))
+            return false;
+          if (!upload_quant(bw.attn_k, d_, kv_width, ld.attn_k,
+                            "attn_k.weight"))
+            return false;
+          if (!upload_quant(bw.attn_v, d_, kv_width, ld.attn_v,
+                            "attn_v.weight"))
+            return false;
+          if (!upload_vec(bw.attn_q_norm, lc.head_dim, ld.q_norm,
+                          "attn_q_norm.weight", true))
+            return false;
+          if (!upload_vec(bw.attn_k_norm, lc.head_dim, ld.k_norm,
+                          "attn_k_norm.weight", true))
+            return false;
+          ld.has_kv = true;
+          ld.donor = l;
+          ld.rope_flags = 0;
+          ld.attn_scale = static_cast<float>(
+                             1.0 / std::sqrt(double(lc.head_dim))) *
+                          rope_attn_scale_;
+          const uint64_t cache_elems = n_ctx_ * kv_width;
+          if (cache_elems > 0xffffffffull)
+            return fail("KV cache size exceeds 32-bit shader index range");
+          if (!make_f32(ld.k_cache, cache_elems, "k_cache")) return false;
+          if (!make_f32(ld.v_cache, cache_elems, "v_cache")) return false;
+        }
+        if (!bw.expert_router_f32.empty()) {
+          if (!upload_matrix_f32(bw.expert_router_f32,
+                                 uint64_t(d_) * n_expert_, ld.expert_router,
+                                 "ffn_gate_inp.weight"))
+            return false;
+        } else if (!upload_quant(bw.expert_router, d_, n_expert_,
+                                 ld.expert_router, "ffn_gate_inp.weight")) {
+          return false;
+        }
+        if (!collect_experts(bw.expert_gate, d_, expert_ff_, n_expert_,
+                             ld.expert_gate, ld.expert_gate_bpe,
+                             ld.expert_gate_src, "ffn_gate_exps.weight"))
+          return false;
+        if (!collect_experts(bw.expert_up, d_, expert_ff_, n_expert_,
+                             ld.expert_up, ld.expert_up_bpe,
+                             ld.expert_up_src, "ffn_up_exps.weight"))
+          return false;
+        if (!collect_experts(bw.expert_down, expert_ff_, d_, n_expert_,
+                             ld.expert_down, ld.expert_down_bpe,
+                             ld.expert_down_src, "ffn_down_exps.weight"))
+          return false;
+        const uint64_t layer_expert_bytes =
+            uint64_t(n_expert_) *
+            (uint64_t(ld.expert_gate_bpe) + ld.expert_up_bpe +
+             ld.expert_down_bpe);
+        if (layer_expert_bytes >
+            std::numeric_limits<uint64_t>::max() - expert_total_bytes_)
+          return fail("expert weight size overflow");
+        expert_total_bytes_ += layer_expert_bytes;
+        if (!upload_quant(bw.shared_gate, d_, shared_ff_, ld.shared_gate,
+                          "ffn_gate_shexp.weight"))
+          return false;
+        if (!upload_quant(bw.shared_up, d_, shared_ff_, ld.shared_up,
+                          "ffn_up_shexp.weight"))
+          return false;
+        if (!upload_quant(bw.shared_down, shared_ff_, d_, ld.shared_down,
+                          "ffn_down_shexp.weight"))
+          return false;
+        if (!upload_vec(bw.shared_gate_in, d_, ld.shared_gate_in,
+                        "ffn_gate_inp_shexp.weight", true))
+          return false;
+        layers_.push_back(std::move(ld));
+        continue;
+      }
       if (!upload_vec(bw.attn_norm, d_, ld.attn_norm, "attn_norm.weight", true))
         return false;
       if (!upload_vec(bw.ffn_norm, d_, ld.ffn_norm, "ffn_norm.weight", true))
@@ -836,23 +1487,52 @@ struct VkLlmSession::Impl {
       layers_.push_back(std::move(ld));
     }
 
-    for (uint32_t l = 0; l < block_count_; ++l) {
-      const auto& ld = layers_[l];
-      if (!ld.has_kv) {
-        const auto& donor = layers_[ld.donor];
-        if (!donor.has_kv)
-          return fail("shared KV layer donor does not own a KV cache");
-        if (donor.lc.head_dim != ld.lc.head_dim ||
-            donor.lc.n_heads_kv != ld.lc.n_heads_kv)
-          return fail("shared KV layer geometry does not match its donor");
+    if (!qwen35moe_) {
+      for (uint32_t l = 0; l < block_count_; ++l) {
+        const auto& ld = layers_[l];
+        if (!ld.has_kv) {
+          const auto& donor = layers_[ld.donor];
+          if (!donor.has_kv)
+            return fail("shared KV layer donor does not own a KV cache");
+          if (donor.lc.head_dim != ld.lc.head_dim ||
+              donor.lc.n_heads_kv != ld.lc.n_heads_kv)
+            return fail("shared KV layer geometry does not match its donor");
+        }
       }
+    }
+
+    if (qwen35moe_) {
+      const auto modes = choose_expert_modes();
+      ExpertMode chosen = ExpertMode::Device;
+      bool uploaded = false;
+      for (size_t i = 0; i < modes.size(); ++i) {
+        last_error_.clear();
+        if (upload_all_experts(modes[i])) {
+          chosen = modes[i];
+          uploaded = true;
+          break;
+        }
+        if (i + 1 < modes.size()) {
+          std::fprintf(stderr,
+                       "[vulkan] expert mode %s failed (%s); trying %s\n",
+                       expert_mode_name(modes[i]), last_error_.c_str(),
+                       expert_mode_name(modes[i + 1]));
+          clear_expert_storage();
+        }
+      }
+      if (!uploaded) return false;
+      expert_mode_ = chosen;
+      std::fprintf(stderr, "[vulkan] Qwen3.5-MoE expert mode=%s\n",
+                   expert_mode_name(expert_mode_));
     }
 
     // Scratch sized once for the largest chunk / width.
     const uint64_t cd = uint64_t(chunk_) * d_;
     const uint64_t cq = uint64_t(chunk_) * max_q_width_;
     const uint64_t ckv = uint64_t(chunk_) * max_kv_width_;
-    const uint64_t cff = uint64_t(chunk_) * ff_;
+    const uint64_t cff =
+        uint64_t(chunk_) *
+        (qwen35moe_ ? std::max(ff_, shared_ff_) : ff_);
     const uint64_t cper = uint64_t(chunk_) * per_;
     if (cd > 0xffffffffull || cq > 0xffffffffull || ckv > 0xffffffffull ||
         cff > 0xffffffffull || cper > 0xffffffffull)
@@ -898,6 +1578,41 @@ struct VkLlmSession::Impl {
       if (!make_f32(ple_gated_, cper, "ple_gated")) return false;
       if (!make_f32(ple_g1_, cd, "ple_g1")) return false;
       if (!make_f32(ple_g2_, cd, "ple_g2")) return false;
+    }
+
+    if (qwen35moe_) {
+      const uint64_t c_conv = uint64_t(chunk_) * ssm_conv_dim_;
+      const uint64_t c_val = uint64_t(chunk_) * ssm_value_dim_;
+      const uint64_t c_hv = uint64_t(chunk_) * ssm_hv_;
+      const uint64_t c_exp = uint64_t(chunk_) * n_expert_;
+      const uint64_t c_slots = uint64_t(chunk_) * n_used_;
+      const uint64_t c_hidden = uint64_t(chunk_) * n_used_ * expert_ff_;
+      if (c_conv > 0xffffffffull || c_val > 0xffffffffull ||
+          c_hv > 0xffffffffull || c_exp > 0xffffffffull ||
+          c_slots > 0xffffffffull || c_hidden > 0xffffffffull)
+        return fail("Qwen3.5-MoE scratch exceeds 32-bit shader index range");
+      if (!make_f32(q_gate_, cq, "q_gate")) return false;
+      if (!make_f32(gdn_qkv_raw_, c_conv, "gdn_qkv_raw")) return false;
+      if (!make_f32(gdn_qkv_conv_, c_conv, "gdn_qkv_conv")) return false;
+      if (!make_f32(gdn_qkv_norm_, c_conv, "gdn_qkv_norm")) return false;
+      if (!make_f32(gdn_gate_, c_val, "gdn_gate")) return false;
+      if (!make_f32(gdn_beta_, c_hv, "gdn_beta")) return false;
+      if (!make_f32(gdn_alpha_, c_hv, "gdn_alpha")) return false;
+      if (!make_f32(gdn_ds_, c_val, "gdn_ds")) return false;
+      if (!make_f32(gdn_dm_, c_val, "gdn_dm")) return false;
+      if (!make_f32(moe_logits_, c_exp, "moe_logits")) return false;
+      if (!make_u32(moe_ids_, c_slots, "moe_ids")) return false;
+      if (!make_f32(moe_weights_, c_slots, "moe_weights")) return false;
+      if (!make_f32(moe_hidden_, c_hidden, "moe_hidden")) return false;
+      if (!make_f32(moe_out_, cd, "moe_out")) return false;
+      if (expert_mode_ == ExpertMode::Stream) {
+        if (!make_f32(moe_x_single_, d_, "moe_x_single")) return false;
+        if (!make_u32(moe_stream_ids_, n_used_, "moe_stream_ids"))
+          return false;
+        if (!make_f32(moe_stream_weights_, n_used_, "moe_stream_weights"))
+          return false;
+        if (!make_f32(moe_single_out_, d_, "moe_single_out")) return false;
+      }
     }
 
     logits_host_.assign(vocab_, 0.0f);
@@ -1063,6 +1778,229 @@ struct VkLlmSession::Impl {
                       nq, M);
   }
 
+  bool op_moe_route(Dispatcher& d, uint32_t M) {
+    if (M == 0 || M > 65535u)
+      return fail("moe_route token count out of range");
+    MoeRoutePc pc{M, n_expert_, n_used_, 0, expert_scale_, 0, 0, 0};
+    return d.dispatch("moe_route", {&moe_logits_, &moe_ids_, &moe_weights_},
+                      &pc, sizeof(pc), M, 1, 1, 32);
+  }
+
+  bool op_moe_gate_up(Dispatcher& d, VkDeviceBuffer& gate_buf,
+                      VkDeviceBuffer& up_buf, uint32_t format_g,
+                      uint32_t format_u, uint32_t bytes_g, uint32_t bytes_u,
+                      VkDeviceBuffer& x, VkDeviceBuffer& ids,
+                      VkDeviceBuffer& o, uint32_t M, uint32_t n_used,
+                      uint32_t n_in, uint32_t n_out) {
+    if (!gate_buf.valid() || !up_buf.valid() || !x.valid() || !ids.valid() ||
+        !o.valid())
+      return fail("moe_gemv_gate_up called with invalid buffer");
+    auto fmt_ok = [](uint32_t f) {
+      return f == 3u || f == 6u || f == 7u || f == 8u;
+    };
+    if (!fmt_ok(format_g) || !fmt_ok(format_u))
+      return fail("moe_gemv_gate_up called with unsupported format");
+    if (M == 0 || n_used == 0 || n_in == 0 || n_out == 0 || bytes_g == 0 ||
+        bytes_u == 0)
+      return fail("moe_gemv_gate_up called with zero dimension");
+    const uint64_t slots = uint64_t(M) * n_used;
+    if (slots > 0xffffffffull)
+      return fail("moe_gemv_gate_up slot count exceeds 32-bit range");
+    const uint32_t gx = std::min<uint32_t>(n_out, 65535u);
+    const uint32_t gz = (n_out + gx - 1u) / gx;
+    const uint64_t gy64 = (slots + 3u) / 4u;
+    if (gz > 65535u || gy64 > 65535u)
+      return fail("moe_gemv_gate_up dispatch grid exceeds device limits");
+    MoeGateUpPc pc{n_out, n_in, M, n_used, format_g, format_u, bytes_g,
+                   bytes_u};
+    return d.dispatch("moe_gemv_gate_up",
+                      {&gate_buf, &up_buf, &x, &ids, &o}, &pc, sizeof(pc), gx,
+                      static_cast<uint32_t>(gy64), gz, wg_gemv_);
+  }
+
+  bool op_moe_down_acc(Dispatcher& d, VkDeviceBuffer& w_buf,
+                       VkDeviceBuffer& h, VkDeviceBuffer& weights,
+                       VkDeviceBuffer& ids, VkDeviceBuffer& o, uint32_t M,
+                       uint32_t n_used, uint32_t n_in, uint32_t n_out,
+                       uint32_t format, uint32_t bytes_per_expert) {
+    if (!w_buf.valid() || !h.valid() || !weights.valid() || !ids.valid() ||
+        !o.valid())
+      return fail("moe_gemv_down_acc called with invalid buffer");
+    if (format != 3u && format != 6u && format != 7u && format != 8u)
+      return fail("moe_gemv_down_acc called with unsupported format");
+    if (M == 0 || M > 65535u || n_used == 0 || n_in == 0 || n_out == 0 ||
+        bytes_per_expert == 0)
+      return fail("moe_gemv_down_acc called with invalid dimension");
+    const uint32_t gx = std::min<uint32_t>(n_out, 65535u);
+    const uint32_t gz = (n_out + gx - 1u) / gx;
+    if (gz > 65535u)
+      return fail("moe_gemv_down_acc dispatch grid exceeds device limits");
+    MoeDownAccPc pc{n_out, n_in, M, n_used, format, bytes_per_expert, 0, 0};
+    return d.dispatch("moe_gemv_down_acc", {&w_buf, &h, &weights, &ids, &o},
+                      &pc, sizeof(pc), gx, M, gz, wg_gemv_);
+  }
+
+  bool op_shared_expert_gate(Dispatcher& d, VkDeviceBuffer& x,
+                             VkDeviceBuffer& gate_in,
+                             VkDeviceBuffer& shared_out,
+                             VkDeviceBuffer& routed, VkDeviceBuffer& o,
+                             uint32_t M, uint32_t dim) {
+    if (M == 0 || M > 65535u || dim == 0)
+      return fail("shared_expert_gate called with invalid dimension");
+    SharedExpertGatePc pc{M, dim, 0, 0};
+    return d.dispatch("shared_expert_gate",
+                      {&x, &gate_in, &shared_out, &routed, &o}, &pc,
+                      sizeof(pc), M);
+  }
+
+  bool op_gdn_conv_silu(Dispatcher& d, VkDeviceBuffer& hist,
+                        VkDeviceBuffer& qkv, VkDeviceBuffer& conv,
+                        VkDeviceBuffer& o, uint32_t M) {
+    if (M == 0) return fail("gdn_conv_silu called with zero rows");
+    GdnConvPc pc{M, ssm_conv_dim_, ssm_k_, 0};
+    return d.dispatch("gdn_conv_silu", {&hist, &qkv, &conv, &o}, &pc,
+                      sizeof(pc), (ssm_conv_dim_ + 63u) / 64u);
+  }
+
+  bool op_gdn_l2_norm(Dispatcher& d, VkDeviceBuffer& x, VkDeviceBuffer& o,
+                      uint32_t M) {
+    const uint64_t segs =
+        uint64_t(M) * (2u * ssm_hk_ + ssm_hv_);
+    if (segs == 0 || segs > 0xffffffffull)
+      return fail("gdn_l2_norm size out of range");
+    GdnL2NormPc pc{M, ssm_hk_, ssm_hv_, ssm_s_, rms_eps_, 0, 0, 0};
+    return d.dispatch("gdn_l2_norm", {&x, &o}, &pc, sizeof(pc),
+                      static_cast<uint32_t>((segs + 63u) / 64u));
+  }
+
+  bool op_gdn_scan(Dispatcher& d, VkDeviceBuffer& qkv, VkDeviceBuffer& beta,
+                   VkDeviceBuffer& alpha, VkDeviceBuffer& dt,
+                   VkDeviceBuffer& a, VkDeviceBuffer& mem, VkDeviceBuffer& o,
+                   uint32_t M) {
+    if (M == 0) return fail("gdn_scan called with zero rows");
+    GdnScanPc pc{M, ssm_hk_, ssm_hv_, ssm_s_, 0, 0, 0, 0};
+    return d.dispatch("gdn_scan",
+                      {&qkv, &beta, &alpha, &dt, &a, &mem, &o}, &pc,
+                      sizeof(pc), ssm_hv_);
+  }
+
+  bool op_gdn_norm_gate(Dispatcher& d, VkDeviceBuffer& x,
+                        VkDeviceBuffer& gate, VkDeviceBuffer& weight,
+                        VkDeviceBuffer& o, uint32_t M) {
+    const uint64_t total = uint64_t(M) * ssm_hv_;
+    if (total == 0 || total > 0xffffffffull)
+      return fail("gdn_norm_gate size out of range");
+    GdnNormGatePc pc{M, ssm_hv_, ssm_s_, 0, rms_eps_, 0, 0, 0};
+    return d.dispatch("gdn_norm_gate", {&x, &gate, &weight, &o}, &pc,
+                      sizeof(pc), static_cast<uint32_t>((total + 63u) / 64u));
+  }
+
+  bool op_attn_q_split(Dispatcher& d, VkDeviceBuffer& raw,
+                       VkDeviceBuffer& q, VkDeviceBuffer& gate, uint32_t M,
+                       uint32_t n_heads, uint32_t head_dim) {
+    const uint64_t total = uint64_t(M) * n_heads * head_dim;
+    if (total == 0 || total > 0xffffffffull)
+      return fail("attn_q_split size out of range");
+    AttnQSplitPc pc{M, n_heads, head_dim, 0};
+    return d.dispatch("attn_q_split", {&raw, &q, &gate}, &pc, sizeof(pc),
+                      static_cast<uint32_t>((total + 63u) / 64u));
+  }
+
+  bool op_attn_q_gate(Dispatcher& d, VkDeviceBuffer& attn,
+                      VkDeviceBuffer& gate, VkDeviceBuffer& o, uint32_t n) {
+    if (n == 0) return fail("attn_q_gate called with zero length");
+    AttnQGatePc pc{n, 0, 0, 0};
+    return d.dispatch("attn_q_gate", {&attn, &gate, &o}, &pc, sizeof(pc),
+                      (n + 63u) / 64u);
+  }
+
+  bool run_moe_ffn(Dispatcher& d, LayerDevice& ld, uint32_t M,
+                   VkDeviceBuffer& x1, VkDeviceBuffer& x_alt, uint32_t md) {
+    if (!op_gemv(d, ld.expert_router, norm_h_, moe_logits_, M, d_, n_expert_))
+      return false;
+    if (!op_moe_route(d, M)) return false;
+    if (expert_mode_ == ExpertMode::Stream) {
+      const size_t count = size_t(M) * n_used_;
+      std::vector<uint32_t> ids_h(count);
+      std::vector<float> weights_h(count);
+      if (!moe_ids_.download(ids_h.data(), count * sizeof(uint32_t)))
+        return fail("moe ids download failed: " + ctx_->last_error());
+      if (!moe_weights_.download(weights_h.data(), count * sizeof(float)))
+        return fail("moe weights download failed: " + ctx_->last_error());
+      std::vector<uint32_t> slot_ids(n_used_);
+      for (uint32_t t = 0; t < M; ++t) {
+        for (uint32_t s = 0; s < n_used_; ++s) {
+          const uint32_t eid = ids_h[size_t(t) * n_used_ + s];
+          if (eid >= n_expert_)
+            return fail("moe_route produced expert id out of range");
+          const size_t off = size_t(s) * ld.expert_gate_bpe;
+          if (!upload_to_buffer_at(stream_gate_, off,
+                                   ld.expert_gate_src[eid],
+                                   ld.expert_gate_bpe, "stream expert gate"))
+            return false;
+          const size_t up_off = size_t(s) * ld.expert_up_bpe;
+          if (!upload_to_buffer_at(stream_up_, up_off,
+                                   ld.expert_up_src[eid], ld.expert_up_bpe,
+                                   "stream expert up"))
+            return false;
+          const size_t down_off = size_t(s) * ld.expert_down_bpe;
+          if (!upload_to_buffer_at(stream_down_, down_off,
+                                   ld.expert_down_src[eid],
+                                   ld.expert_down_bpe,
+                                   "stream expert down"))
+            return false;
+          slot_ids[s] = s;
+        }
+        if (!moe_stream_ids_.upload(slot_ids.data(),
+                                    slot_ids.size() * sizeof(uint32_t)))
+          return fail("stream expert ids upload failed: " +
+                      ctx_->last_error());
+        if (!moe_stream_weights_.upload(
+                weights_h.data() + size_t(t) * n_used_,
+                size_t(n_used_) * sizeof(float)))
+          return fail("stream expert weight upload failed: " +
+                      ctx_->last_error());
+        if (!op_copy_slice(d, norm_h_, moe_x_single_, d_, t * d_, 0))
+          return false;
+        if (!op_moe_gate_up(d, stream_gate_, stream_up_, ld.expert_gate.format,
+                            ld.expert_up.format, ld.expert_gate_bpe,
+                            ld.expert_up_bpe, moe_x_single_, moe_stream_ids_,
+                            moe_hidden_, 1, n_used_, d_, expert_ff_))
+          return false;
+        if (!op_moe_down_acc(d, stream_down_, moe_hidden_,
+                             moe_stream_weights_, moe_stream_ids_,
+                             moe_single_out_, 1, n_used_, expert_ff_, d_,
+                             ld.expert_down.format, ld.expert_down_bpe))
+          return false;
+        if (!op_copy_slice(d, moe_single_out_, moe_out_, d_, 0, t * d_))
+          return false;
+      }
+    } else {
+      if (!op_moe_gate_up(d, ld.expert_gate.buf, ld.expert_up.buf,
+                          ld.expert_gate.format, ld.expert_up.format,
+                          ld.expert_gate_bpe, ld.expert_up_bpe, norm_h_,
+                          moe_ids_, moe_hidden_, M, n_used_, d_, expert_ff_))
+        return false;
+      if (!op_moe_down_acc(d, ld.expert_down.buf, moe_hidden_, moe_weights_,
+                           moe_ids_, moe_out_, M, n_used_, expert_ff_, d_,
+                           ld.expert_down.format, ld.expert_down_bpe))
+        return false;
+    }
+    if (!op_gemv(d, ld.shared_gate, norm_h_, ff_gate_, M, d_, shared_ff_))
+      return false;
+    if (!op_gemv(d, ld.shared_up, norm_h_, ff_up_, M, d_, shared_ff_))
+      return false;
+    if (!op_silu_mul(d, ff_gate_, ff_up_, ff_hidden_, M * shared_ff_))
+      return false;
+    if (!op_gemv(d, ld.shared_down, ff_hidden_, ffn_out_, M, shared_ff_, d_))
+      return false;
+    if (!op_shared_expert_gate(d, norm_h_, ld.shared_gate_in, ffn_out_,
+                               moe_out_, f2_, M, d_))
+      return false;
+    if (!op_add_residual(d, f2_, x1, x_alt, md)) return false;
+    return true;
+  }
+
   bool run_layer(Dispatcher& d, uint32_t l, uint32_t M,
                  VkDeviceBuffer*& x_cur) {
     LayerDevice& ld = layers_[l];
@@ -1073,6 +2011,76 @@ struct VkLlmSession::Impl {
     const uint32_t kv_width = nkv * hd;
     VkDeviceBuffer* x_alt = (x_cur == &x_a_) ? &x_b_ : &x_a_;
     const uint32_t md = M * d_;
+
+    if (qwen35moe_) {
+      if (!op_rmsnorm(d, *x_cur, &ld.attn_norm, norm_h_, M, d_, 1,
+                      rms_eps_))
+        return false;
+      if (ld.recurrent) {
+        if (!op_gemv(d, ld.gdn_qkv, norm_h_, gdn_qkv_raw_, M, d_,
+                     ssm_conv_dim_))
+          return false;
+        if (!op_gemv(d, ld.gdn_gate, norm_h_, gdn_gate_, M, d_,
+                     ssm_value_dim_))
+          return false;
+        if (!op_gemv(d, ld.gdn_beta, norm_h_, gdn_beta_, M, d_, ssm_hv_))
+          return false;
+        if (!op_gemv(d, ld.gdn_alpha, norm_h_, gdn_alpha_, M, d_, ssm_hv_))
+          return false;
+        if (!op_gdn_conv_silu(d, ld.gdn_hist, gdn_qkv_raw_, ld.gdn_conv,
+                              gdn_qkv_conv_, M))
+          return false;
+        if (!op_gdn_l2_norm(d, gdn_qkv_conv_, gdn_qkv_norm_, M))
+          return false;
+        if (!op_gdn_scan(d, gdn_qkv_norm_, gdn_beta_, gdn_alpha_, ld.gdn_dt,
+                         ld.gdn_a, ld.gdn_mem, gdn_ds_, M))
+          return false;
+        if (!op_gdn_norm_gate(d, gdn_ds_, gdn_gate_, ld.gdn_norm, gdn_dm_,
+                              M))
+          return false;
+        if (!op_gemv(d, ld.gdn_out, gdn_dm_, attn_proj_, M, ssm_value_dim_,
+                     d_))
+          return false;
+        if (!op_add_residual(d, attn_proj_, *x_cur, x1_, md)) return false;
+      } else {
+        if (!op_gemv(d, ld.attn_q, norm_h_, q_tmp_, M, d_, 2 * q_width))
+          return false;
+        if (!op_attn_q_split(d, q_tmp_, q_, q_gate_, M, nq, hd))
+          return false;
+        if (!op_rmsnorm(d, q_, &ld.q_norm, q_tmp_, M * nq, hd, 1, rms_eps_))
+          return false;
+        if (!op_rope(d, q_tmp_, q_rope_, M, nq, hd, rotary_dims_,
+                     ld.lc.rope_base, rope_mscale_, ld.rope_flags, pos_buf_,
+                     rope_freqs_))
+          return false;
+        if (!op_gemv(d, ld.attn_k, norm_h_, k_, M, d_, kv_width))
+          return false;
+        if (!op_rmsnorm(d, k_, &ld.k_norm, k_tmp_, M * nkv, hd, 1, rms_eps_))
+          return false;
+        if (!op_rope(d, k_tmp_, k_rope_, M, nkv, hd, rotary_dims_,
+                     ld.lc.rope_base, rope_mscale_, ld.rope_flags, pos_buf_,
+                     rope_freqs_))
+          return false;
+        if (!op_gemv(d, ld.attn_v, norm_h_, v_, M, d_, kv_width))
+          return false;
+        if (!op_kv_update(d, k_rope_, v_, ld.k_cache, ld.v_cache, M, nkv, hd,
+                          3u))
+          return false;
+        if (!op_attention(d, q_rope_, ld.k_cache, ld.v_cache, attn_out_, ld,
+                          M))
+          return false;
+        if (!op_attn_q_gate(d, attn_out_, q_gate_, q_tmp_, M * q_width))
+          return false;
+        if (!op_gemv(d, ld.attn_output, q_tmp_, attn_proj_, M, q_width, d_))
+          return false;
+        if (!op_add_residual(d, attn_proj_, *x_cur, x1_, md)) return false;
+      }
+      if (!op_rmsnorm(d, x1_, &ld.ffn_norm, norm_h_, M, d_, 1, rms_eps_))
+        return false;
+      if (!run_moe_ffn(d, ld, M, x1_, *x_alt, md)) return false;
+      x_cur = x_alt;
+      return true;
+    }
 
     if (!op_rmsnorm(d, *x_cur, &ld.attn_norm, norm_h_, M, d_, 1, rms_eps_))
       return false;
@@ -1240,7 +2248,9 @@ struct VkLlmSession::Impl {
   bool forward_chunk(uint32_t M, bool want_logits) {
     if (!ctx_ || !ctx_->ok()) return fail("Vulkan context unavailable");
     if (M == 0 || M > chunk_) return fail("invalid chunk size");
-    Dispatcher d(ctx_, batch_submit_, &last_error_);
+    const bool use_batch =
+        batch_submit_ && !(qwen35moe_ && expert_mode_ == ExpertMode::Stream);
+    Dispatcher d(ctx_, use_batch, &last_error_);
     if (!d.begin()) return false;
 
     if (!op_embed(d, M)) return false;
@@ -1362,6 +2372,10 @@ void VkLlmSession::reset() {
     impl_->position_ = 0;
     impl_->logits_valid_ = false;
     impl_->last_error_.clear();
+    if (!impl_->zero_gdn_states()) {
+      if (impl_->last_error_.empty())
+        impl_->last_error_ = "failed to reset Gated DeltaNet state";
+    }
   }
 }
 

@@ -1,0 +1,219 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer H { float h[]; };
+layout(set = 0, binding = 2) readonly buffer Weights { float weights[]; };
+layout(set = 0, binding = 3) readonly buffer Ids { uint ids[]; };
+layout(set = 0, binding = 4) writeonly buffer O { float outv[]; };
+layout(push_constant) uniform PC {
+  uint n_out;
+  uint n_in;
+  uint M;
+  uint n_used;
+  uint format;
+  uint bytes_per_expert;
+  uint pad0;
+  uint pad1;
+} pc;
+uint rd8(uint byte_off) {
+  uint wi = byte_off >> 2;
+  uint sh = (byte_off & 3u) << 3;
+  return (w[wi] >> sh) & 0xFFu;
+}
+uint rd16(uint byte_off) {
+  return rd8(byte_off) | (rd8(byte_off + 1u) << 8);
+}
+uint rd32(uint byte_off) {
+  return rd16(byte_off) | (rd16(byte_off + 2u) << 16);
+}
+float rd_f16(uint byte_off) {
+  uint word = w[byte_off >> 2];
+  uint sh = (byte_off & 3u) << 3;
+  return unpackHalf2x16(word >> sh).x;
+}
+float rd_bf16(uint byte_off) {
+  uint u = rd16(byte_off);
+  return uintBitsToFloat(u << 16);
+}
+float rd_f32(uint byte_off) {
+  return uintBitsToFloat(w[byte_off >> 2]);
+}
+int s8(uint v) {
+  return int(v) - int((v & 0x80u) << 1);
+}
+void get_scale_min_k4(uint sb, uint j, out uint sc, out uint mn) {
+  if (j < 4u) {
+    sc = rd8(sb + j) & 63u;
+    mn = rd8(sb + j + 4u) & 63u;
+  } else {
+    uint s4 = rd8(sb + j - 4u);
+    uint sj = rd8(sb + j);
+    uint s8b = rd8(sb + j + 4u);
+    sc = (s8b & 0x0Fu) | ((s4 >> 6u) << 4u);
+    mn = (s8b >> 4u) | ((sj >> 6u) << 4u);
+  }
+}
+float dq_q4_k(uint idx) {
+  uint blk = idx >> 8;
+  uint lp = idx & 255u;
+  uint base = blk * 144u;
+  float d = rd_f16(base);
+  float dm = rd_f16(base + 2u);
+  uint g = lp >> 6;
+  uint r = lp & 63u;
+  uint is = g << 1;
+  uint scale_idx = is + ((r >= 32u) ? 1u : 0u);
+  uint sc, mn;
+  get_scale_min_k4(base + 4u, scale_idx, sc, mn);
+  uint qb = rd8(base + 16u + (g << 5) + (r & 31u));
+  float q = (r < 32u) ? float(qb & 0x0Fu) : float(qb >> 4u);
+  return d * float(sc) * q - dm * float(mn);
+}
+float dq_q5_k(uint idx) {
+  uint blk = idx >> 8;
+  uint lp = idx & 255u;
+  uint base = blk * 176u;
+  float d = rd_f16(base);
+  float dm = rd_f16(base + 2u);
+  uint g = lp >> 6;
+  uint r = lp & 63u;
+  uint is = g << 1;
+  uint scale_idx = is + ((r >= 32u) ? 1u : 0u);
+  uint sc, mn;
+  get_scale_min_k4(base + 4u, scale_idx, sc, mn);
+  uint qb = rd8(base + 48u + (g << 5) + (r & 31u));
+  uint qh = rd8(base + 16u + (r & 31u));
+  uint bitpos = is + ((r >= 32u) ? 1u : 0u);
+  uint nib = (r < 32u) ? (qb & 0x0Fu) : (qb >> 4u);
+  float q = float(nib) + (((qh >> bitpos) & 1u) != 0u ? 16.0 : 0.0);
+  return d * float(sc) * q - dm * float(mn);
+}
+float dq_q6_k(uint idx) {
+  uint blk = idx >> 8;
+  uint lp = idx & 255u;
+  uint base = blk * 210u;
+  float d = rd_f16(base + 208u);
+  uint h = lp >> 7;
+  uint r = lp & 127u;
+  uint qlbase = base + (h << 6);
+  uint qhbase = base + 128u + (h << 5);
+  uint scalebase = base + 192u + (h << 3);
+  uint l = r & 31u;
+  uint quarter = r >> 5;
+  uint ql_low = rd8(qlbase + l);
+  uint ql_high = rd8(qlbase + l + 32u);
+  uint qh = rd8(qhbase + l);
+  int q;
+  if (quarter == 0u) {
+    q = int((ql_low & 0x0Fu) | (((qh >> 0u) & 3u) << 4u)) - 32;
+  } else if (quarter == 1u) {
+    q = int((ql_high & 0x0Fu) | (((qh >> 2u) & 3u) << 4u)) - 32;
+  } else if (quarter == 2u) {
+    q = int((ql_low >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32;
+  } else {
+    q = int((ql_high >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32;
+  }
+  uint sidx = (quarter << 1) + ((l >= 16u) ? 1u : 0u);
+  int s = s8(rd8(scalebase + sidx));
+  return d * float(s) * float(q);
+}
+float dq_q8_0(uint idx) {
+  uint blk = idx >> 5;
+  uint sub = idx & 31u;
+  uint base = blk * 34u;
+  float d = rd_f16(base);
+  return d * float(s8(rd8(base + 2u + sub)));
+}
+float dq_q4_0(uint idx) {
+  uint blk = idx >> 5;
+  uint sub = idx & 31u;
+  uint base = blk * 18u;
+  float d = rd_f16(base);
+  uint j = sub & 15u;
+  uint qb = rd8(base + 2u + j);
+  uint q = (sub < 16u) ? (qb & 0x0Fu) : (qb >> 4u);
+  return d * float(int(q) - 8);
+}
+float dq_q5_0(uint idx) {
+  uint blk = idx >> 5;
+  uint sub = idx & 31u;
+  uint base = blk * 22u;
+  float d = rd_f16(base);
+  uint qh = rd32(base + 2u);
+  uint j = sub & 15u;
+  uint qb = rd8(base + 6u + j);
+  uint nib = (sub < 16u) ? (qb & 0x0Fu) : (qb >> 4u);
+  uint bitpos = (sub < 16u) ? j : (j + 16u);
+  uint xh = ((qh >> bitpos) & 1u) << 4u;
+  uint q = nib | xh;
+  return d * float(int(q) - 16);
+}
+float dq_f16(uint idx) { return rd_f16(idx * 2u); }
+float dq_bf16(uint idx) { return rd_bf16(idx * 2u); }
+float dq_f32(uint idx) { return rd_f32(idx * 4u); }
+float dq_format(uint idx, uint format) {
+  if (format == 0u) return dq_f32(idx);
+  if (format == 1u) return dq_f16(idx);
+  if (format == 2u) return dq_bf16(idx);
+  if (format == 3u) return dq_q8_0(idx);
+  if (format == 4u) return dq_q4_0(idx);
+  if (format == 5u) return dq_q5_0(idx);
+  if (format == 6u) return dq_q4_k(idx);
+  if (format == 7u) return dq_q5_k(idx);
+  if (format == 8u) return dq_q6_k(idx);
+  return 0.0;
+}
+
+
+float weight_at(uint base_byte, uint k, uint format) {
+  if (format == 3u) return dq_q8_0(((base_byte / 34u) << 5u) + k);
+  if (format == 6u) return dq_q4_k(((base_byte / 144u) << 8u) + k);
+  if (format == 7u) return dq_q5_k(((base_byte / 176u) << 8u) + k);
+  if (format == 8u) return dq_q6_k(((base_byte / 210u) << 8u) + k);
+  return 0.0;
+}
+uint row_bytes_for(uint n_in, uint format) {
+  if (format == 3u) return ((n_in + 31u) >> 5u) * 34u;
+  if (format == 6u) return ((n_in + 255u) >> 8u) * 144u;
+  if (format == 7u) return ((n_in + 255u) >> 8u) * 176u;
+  if (format == 8u) return ((n_in + 255u) >> 8u) * 210u;
+  return 0u;
+}
+shared float s_sum[256];
+void main() {
+  uint row = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+  if (row >= pc.n_out) return;
+  uint tok = gl_WorkGroupID.y;
+  if (tok >= pc.M) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  uint row_bytes = row_bytes_for(pc.n_in, pc.format);
+  float total = 0.0;
+  for (uint sl = 0; sl < pc.n_used; ++sl) {
+    uint slot = tok * pc.n_used + sl;
+    uint eid = ids[slot];
+    uint base = eid * pc.bytes_per_expert + row * row_bytes;
+    uint hoff = slot * pc.n_in;
+    float a = 0.0;
+    for (uint k = tid; k < pc.n_in; k += lsize) {
+      a += weight_at(base, k, pc.format) * h[hoff + k];
+    }
+    a = subgroupAdd(a);
+    uint sid = gl_SubgroupID;
+    if (gl_SubgroupInvocationID == 0) s_sum[sid] = a;
+    barrier();
+    if (tid == 0) {
+      float dot = 0.0;
+      for (uint i = 0; i < uint(gl_NumSubgroups); ++i) dot += s_sum[i];
+      total += weights[slot] * dot;
+    }
+    barrier();
+  }
+  if (tid == 0) outv[tok * pc.n_out + row] = total;
+}

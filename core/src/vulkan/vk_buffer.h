@@ -30,6 +30,9 @@ class VkDeviceBuffer {
   // safely read 32-bit words). `tracked` counts the allocation in the context
   // memory stats.
   bool create(size_t bytes, bool tracked = true);
+  // Host-visible coherent persistently mapped buffer (discrete-GPU fallback
+  // for routed expert weights that do not fit in device-local memory).
+  bool create_host_pinned(size_t bytes, bool tracked = true);
   bool valid() const { return buffer_ != VK_NULL_HANDLE; }
   size_t size() const { return size_; }
   ::VkBuffer handle() const { return buffer_; }

@@ -612,10 +612,48 @@ bool VkContext::allocate_buffer(size_t bytes, int* memory_type,
   return true;
 }
 
+bool VkContext::allocate_host_buffer(size_t bytes, VkBuffer* out_buffer,
+                                     VkDeviceMemory* out_memory,
+                                     void** out_mapped) {
+  if (!available_ || !out_buffer || !out_memory || !out_mapped) return false;
+  if (bytes == 0) bytes = 4;
+  bool mapped = false;
+  VkBuffer buf = VK_NULL_HANDLE;
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  void* ptr = nullptr;
+  // Required coherent host-visible storage buffer; prefer cached host memory
+  // so shader reads do not repeatedly hit uncached PCIe BAR windows.
+  VkResult r = create_raw_buffer(
+      bytes,
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+      VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &buf, &mem, &ptr, &mapped);
+  if (r != VK_SUCCESS || !mapped) {
+    if (buf != VK_NULL_HANDLE || mem != VK_NULL_HANDLE)
+      destroy_raw_buffer(buf, mem);
+    set_error("no host-visible coherent storage-buffer memory type");
+    return false;
+  }
+  *out_buffer = buf;
+  *out_memory = mem;
+  *out_mapped = ptr;
+  const uint64_t prev =
+      used_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+  const uint64_t now = prev + bytes;
+  uint64_t peak = peak_bytes_.load(std::memory_order_relaxed);
+  while (peak < now && !peak_bytes_.compare_exchange_weak(
+                           peak, now, std::memory_order_relaxed)) {
+  }
+  return true;
+}
+
 void VkContext::release_buffer(VkBuffer buffer, VkDeviceMemory memory,
-                               size_t bytes) {
+                               size_t bytes, bool mapped) {
   if (buffer == VK_NULL_HANDLE && memory == VK_NULL_HANDLE) return;
-  if (memory != VK_NULL_HANDLE && info_.uma_active && device_ != VK_NULL_HANDLE) {
+  if (memory != VK_NULL_HANDLE &&
+      (mapped || info_.uma_active) && device_ != VK_NULL_HANDLE) {
     vkUnmapMemory(device_, memory);
   }
   destroy_raw_buffer(buffer, memory);

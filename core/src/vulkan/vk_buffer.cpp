@@ -68,9 +68,28 @@ bool VkDeviceBuffer::create(size_t bytes, bool tracked) {
   return true;
 }
 
+bool VkDeviceBuffer::create_host_pinned(size_t bytes, bool tracked) {
+  reset();
+  VkContext& ctx = VkContext::get();
+  if (!ctx.ok()) return false;
+  const size_t padded = std::max<size_t>(4, (bytes + 3u) & ~size_t(3u));
+  if (!ctx.allocate_host_buffer(padded, &buffer_, &memory_, &mapped_)) {
+    buffer_ = VK_NULL_HANDLE;
+    memory_ = VK_NULL_HANDLE;
+    mapped_ = nullptr;
+    return false;
+  }
+  ctx_ = &ctx;
+  size_ = padded;
+  tracked_ = tracked;
+  owns_ = true;
+  return true;
+}
+
 void VkDeviceBuffer::reset() {
   if (owns_ && ctx_ && (buffer_ != VK_NULL_HANDLE || memory_ != VK_NULL_HANDLE)) {
-    ctx_->release_buffer(buffer_, memory_, tracked_ ? size_ : 0);
+    ctx_->release_buffer(buffer_, memory_, tracked_ ? size_ : 0,
+                         mapped_ != nullptr);
   }
   ctx_ = nullptr;
   buffer_ = VK_NULL_HANDLE;

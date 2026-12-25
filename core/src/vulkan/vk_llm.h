@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
 //
-// Vulkan dense-LLM executor: weights uploaded once in compressed form, a
-// reusable KV cache and activation scratch, and chunked prefill / single-token
-// decode through the portable compute shaders in core/src/vulkan/shaders.
+// Vulkan LLM executor: dense models (Gemma 4, Qwen2) and Qwen3.5-MoE with
+// Gated DeltaNet layers. Weights are uploaded once in compressed form, with a
+// reusable KV cache, persistent GDN recurrent state, and activation scratch;
+// chunked prefill and single-token decode run through the portable compute
+// shaders in core/src/vulkan/shaders. Routed MoE expert weights may live in
+// device-local memory, host-pinned memory, or a small streamed slab depending
+// on the device budget.
 //
 // This header is internal to core/src/vulkan and deliberately exposes no
 // Vulkan types: the Vulkan runtime sits behind a pimpl owned by VkLlmSession.
@@ -40,8 +44,9 @@ class VkLlmSession {
   VkLlmSession& operator=(const VkLlmSession&) = delete;
 
   // Upload the model weights, allocate the KV cache for `n_ctx` slots (0 picks
-  // a default capped at the model context length and 4096) and reusable
-  // scratch. Returns false with `error` (and last_error()) on failure.
+  // a default capped at the model context length and 4096), persistent Gated
+  // DeltaNet state for recurrent layers, and reusable scratch. Returns false
+  // with `error` (and last_error()) on failure.
   bool init(const model::Gemma4Model& model, uint64_t n_ctx,
             std::string* error = nullptr);
 
@@ -56,8 +61,9 @@ class VkLlmSession {
   // leaving next-token logits in logits().
   bool decode_step(uint32_t token);
 
-  // Reset the sequence position. The KV cache is not zeroed: positions are
-  // overwritten before they are read.
+  // Reset the sequence position and zero the Gated DeltaNet conv history and
+  // recurrent memory. The KV cache is not zeroed: positions are overwritten
+  // before they are read.
   void reset();
 
   const std::vector<float>& logits() const noexcept;

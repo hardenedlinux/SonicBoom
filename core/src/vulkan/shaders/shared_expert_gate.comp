@@ -1,0 +1,47 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+// One workgroup per token: out = routed + sigmoid(dot(x, gate_in)) * shared_out.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer GateIn { float gate_in[]; };
+layout(set = 0, binding = 2) readonly buffer SharedOut { float shared_out[]; };
+layout(set = 0, binding = 3) readonly buffer Routed { float routed[]; };
+layout(set = 0, binding = 4) writeonly buffer O { float outv[]; };
+layout(push_constant) uniform PC {
+  uint n_tokens;
+  uint dim;
+  uint pad0;
+  uint pad1;
+} pc;
+shared float s_sum[256];
+shared float s_scale;
+void main() {
+  uint tok = gl_WorkGroupID.x;
+  if (tok >= pc.n_tokens) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  uint base = tok * pc.dim;
+  float a = 0.0;
+  for (uint i = tid; i < pc.dim; i += lsize) {
+    a += x[base + i] * gate_in[i];
+  }
+  a = subgroupAdd(a);
+  uint sid = gl_SubgroupID;
+  if (gl_SubgroupInvocationID == 0) s_sum[sid] = a;
+  barrier();
+  if (tid == 0u) {
+    float dot = 0.0;
+    for (uint i = 0; i < uint(gl_NumSubgroups); ++i) dot += s_sum[i];
+    s_scale = 1.0 / (1.0 + exp(-dot));
+  }
+  barrier();
+  float sc = s_scale;
+  for (uint i = tid; i < pc.dim; i += lsize) {
+    outv[base + i] = routed[base + i] + sc * shared_out[base + i];
+  }
+}

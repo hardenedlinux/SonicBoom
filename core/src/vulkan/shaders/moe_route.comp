@@ -1,0 +1,80 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+// One workgroup per token. Router softmax + deterministic top-k selection with
+// lower-index tie-break, ascending expert ids, and MoE weight renormalization
+// with the 2^-14 floor. Matches core/src/nn/moe.cpp.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer Ids { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer Weights { float weights[]; };
+layout(push_constant) uniform PC {
+  uint n_tokens;
+  uint n_experts;
+  uint n_used;
+  uint pad0;
+  float weight_scale;
+  uint pad1;
+  uint pad2;
+  uint pad3;
+} pc;
+const float kWeightSumFloor = 6.103515625e-5;  // 2^-14
+shared float s_probs[512];
+shared uint s_taken[512];
+shared uint s_sel[64];
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  if (tid != 0u) return;
+  uint tok = gl_WorkGroupID.x;
+  if (tok >= pc.n_tokens) return;
+  uint n = pc.n_experts;
+  uint k = pc.n_used;
+  if (n == 0u || n > 512u || k == 0u || k > 64u || k > n) return;
+  uint lbase = tok * n;
+  float mx = logits[lbase];
+  for (uint e = 1u; e < n; ++e) {
+    float v = logits[lbase + e];
+    if (v > mx) mx = v;
+  }
+  float sum = 0.0;
+  for (uint e = 0u; e < n; ++e) {
+    float p = exp(logits[lbase + e] - mx);
+    s_probs[e] = p;
+    sum += p;
+  }
+  for (uint e = 0u; e < n; ++e) s_probs[e] = s_probs[e] / sum;
+  for (uint e = 0u; e < n; ++e) s_taken[e] = 0u;
+  for (uint pass = 0u; pass < k; ++pass) {
+    uint best = 0u;
+    bool have = false;
+    for (uint e = 0u; e < n; ++e) {
+      if (s_taken[e] != 0u) continue;
+      if (!have || s_probs[e] > s_probs[best]) {
+        best = e;
+        have = true;
+      }
+    }
+    s_taken[best] = 1u;
+    s_sel[pass] = best;
+  }
+  // Sort selected expert ids ascending (insertion sort; k <= 64).
+  for (uint i = 1u; i < k; ++i) {
+    uint key = s_sel[i];
+    uint j = i;
+    while (j > 0u && s_sel[j - 1u] > key) {
+      s_sel[j] = s_sel[j - 1u];
+      --j;
+    }
+    s_sel[j] = key;
+  }
+  float denom = 0.0;
+  for (uint i = 0u; i < k; ++i) denom += s_probs[s_sel[i]];
+  if (denom < kWeightSumFloor) denom = kWeightSumFloor;
+  uint obase = tok * k;
+  for (uint i = 0u; i < k; ++i) {
+    ids[obase + i] = s_sel[i];
+    weights[obase + i] = (s_probs[s_sel[i]] / denom) * pc.weight_scale;
+  }
+}

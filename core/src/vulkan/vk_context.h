@@ -94,7 +94,12 @@ class VkContext {
   // User-visible buffer allocation/transfer (called by VkBuffer).
   bool allocate_buffer(size_t bytes, int* memory_type, VkBuffer* out_buffer,
                        VkDeviceMemory* out_memory, void** out_mapped);
-  void release_buffer(VkBuffer buffer, VkDeviceMemory memory, size_t bytes);
+  // Host-pinned mapped storage buffer (HOST_VISIBLE | HOST_COHERENT) for
+  // discrete-GPU routed-expert weights too large for VRAM.
+  bool allocate_host_buffer(size_t bytes, VkBuffer* out_buffer,
+                            VkDeviceMemory* out_memory, void** out_mapped);
+  void release_buffer(VkBuffer buffer, VkDeviceMemory memory, size_t bytes,
+                      bool mapped = false);
   bool upload_buffer(VkBuffer dst, size_t dst_offset, const void* src,
                      size_t bytes);
   bool download_buffer(VkBuffer src, size_t src_offset, void* dst,
