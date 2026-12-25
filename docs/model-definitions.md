@@ -252,7 +252,7 @@ corpus on every valid and invalid file.
 ## Loading a definition
 
 The core entry point is `sonicboom/sx/model_def.h` (pure C++23; no CUDA,
-native-torch, Guile or MLIR header):
+Layer 1, Guile or MLIR header):
 
 ```cpp
 std::expected<std::string, sx::Error>
@@ -628,7 +628,7 @@ A compile reports, with the names involved:
 
 ## C ABI summary
 
-The layer-2 API stays free of CUDA and native-torch types; the additions are
+The layer-2 API stays free of CUDA and Layer 1 implementation types; the additions are
 new entries in `capi/include/sonicboom/capi.h`:
 
 - `boom_model_def_expand`, `boom_model_def_canonicalize` — the `.def` loader

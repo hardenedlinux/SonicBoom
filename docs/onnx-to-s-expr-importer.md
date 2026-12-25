@@ -189,10 +189,9 @@ generated document is a fresh artifact, never the hand-authored fixture.
 
 ## Boundaries preserved
 
-- S-Expr v0.1 spec, C ABI surface, `third_party/llvm-project`, and
-  `third_party/native-torch` are unmodified.
-- The operator set is not expanded; SonicCross remains the torchgen replacement
-  (ONNX import does not move into it).
+- S-Expr v0.1 spec, C ABI surface, and `third_party/llvm-project` are
+  unmodified.
+- The operator set is not expanded by the importer.
 - No ONNX/protobuf type crosses the C ABI or Layer 2 boundary.
 - `libsonicboom.so` contains **no Python** — the importer is a separate offline
   tool, run ahead of time.

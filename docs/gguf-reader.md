@@ -48,7 +48,7 @@ implemented; the table is format metadata only.
 ## Dependency boundary
 
 The reader is **pure SonicBoom C++23**. It has no dependency on ggml,
-llama.cpp, MLIR, native-torch, or any device backend; the format constants are
+llama.cpp, MLIR, Layer 1, or any device backend; the format constants are
 re-declared by reference to the public GGUF v3 specification
 (`ggml/docs/gguf.md`). This is verified by the fact that `reader.cpp` compiles
 with only `-I core/include` and nothing else. It mirrors only the *format*,
@@ -117,7 +117,7 @@ backend:
   `max_pool`, `reduce_mean`, `reshape`, `gemm`, `softmax` — 8 ops.
 - **Dtypes** (`sx::DType`): `float32/16`, `bfloat16`, `float64`, `int8/16/32/64`,
   `uint8`, `bool` — no quantized block types.
-- **Engines**: S-Expr → MLIR (CPU JIT) and native-torch boxed dispatch.
+- **Engines**: S-Expr → MLIR (CPU JIT) and Layer 1 boxed dispatch.
 
 Gemma 4 is a decoder-only transformer. Mapping requirement → current support:
 

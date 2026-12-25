@@ -124,8 +124,8 @@ without parsing names. It is reserved and not used by the prototype.
 
 - **The name.** It names the PyTorch Core ATen operator the node corresponds
   to, for example `"aten::add.Tensor"`, `"aten::mm"`, `"aten::where.self"`.
-  It is the key a native executor MAY use to dispatch the node directly to a
-  native-torch kernel. The registered schema is found by this name; the
+  It is the key a native executor MAY use to dispatch the node directly to an
+  underlying kernel. The registered schema is found by this name; the
   inputs are passed in order, and the remaining operands come from the node's
   other attributes.
 - **op-name stays canonical.** The `op-name` remains the canonical identity;
@@ -136,7 +136,7 @@ without parsing names. It is reserved and not used by the prototype.
 - **Readers.** A v0.1 reader that ignores the attribute still computes the
   same result.
 
-Whether native-torch actually has a kernel for each name is recorded in the
+Whether the runtime actually has a kernel for each name is recorded in the
 Guile tracing prototype notes.
 
 **Minimal example:**

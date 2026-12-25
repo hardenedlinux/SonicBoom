@@ -23,17 +23,18 @@ runtime to make v0 correct, and now needs to be generalized so that:
    rewrites) > hand-written kernels.** The HAL is what lets the higher layers
    target a device generically; hand-written kernels remain the fallback and the
    numerical/perf reference.
-5. **Layer-2 public headers and the C API never expose CUDA or native-torch
-   types** (CLAUDE.md). The HAL's public surface is the new boundary: it is
-   expressed in SonicBoom types only.
+5. **Layer-2 public headers and the C API never expose CUDA or Layer 1
+   implementation types** (CLAUDE.md). The HAL's public surface is the new
+   boundary: it is expressed in SonicBoom types only.
 
 ## 1. Current CUDA-assumption leakage inventory
 
 ### 1.1 Layer 2 public headers (`core/include/sonicboom/`)
 
-These must stay free of CUDA/native-torch *types*. Today they are free of CUDA
-*types* (no `cudaStream_t`, `__global__`, `at::Tensor`), but CUDA is hard-coded as
-a *name* in the public device/backend identity and in one public backend class:
+These must stay free of CUDA/Layer 1 implementation *types*. Today they are free
+of CUDA *types* (no `cudaStream_t`, `__global__`, implementation tensor structs),
+but CUDA is hard-coded as a *name* in the public device/backend identity and in
+one public backend class:
 
 | File:line | What leaks | Severity |
 |---|---|---|
@@ -368,71 +369,32 @@ The `SONICBOOM_USE_CUDA=OFF` build must: not `find_package(CUDAToolkit)`, not
 makes the *runtime* tests skip cleanly by reporting "no CUDA device" through
 `enumerate_devices()`).
 
-### 3.2 Splitting the whole-archive native-torch CUDA parts
+### 3.2 Splitting the CUDA parts into a separate target
 
-Today `aten_core` and `c10` are whole-archived into `libsonicboom.so`
-(`core/CMakeLists.txt:122-123`) for two reasons:
-
-1. `Register{Schema,CPU,...}*.cpp` register kernels via `TORCH_LIBRARY`
-   static initializers; normal linking drops them (no referenced symbol).
-2. `c10/cuda/impl/CUDAGuardImpl.cpp` is static-initializer-only
-   (`C10_REGISTER_GUARD_IMPL(CUDA, …)`); without whole-archive,
-   `getDeviceGuardImpl(CUDA)` is unregistered and the comment ("not linked with
-   support for cuda devices") bites.
-
-Assessment for the split:
-
-- **CUDA kernels in `aten/src/ATen/native/cuda/**` and `c10/cuda/**`** are the
-  bulk that should move to the CUDA plugin. `CUDAGuardImpl.cpp` belongs there:
-  it registers the CUDA device-guard impl, which is only meaningful when CUDA is
-  present. Moving it out of the whole-archive core into the CUDA plugin (also
-  whole-archived, but only when the plugin is built) is correct and self-contained.
-- **`ExcludedKernelsStubs`** (`third_party/native-torch/CMakeLists.txt`) is the
-  existing mechanism that, on CPU-only native-torch builds, replaces
-  CUDA-registered kernels with stubs so the dispatcher is total. The split
-  reuses it: the core's `aten_core` is built with the CUDA kernels *excluded*
-  (stubbed), and the CUDA plugin carries the real `native/cuda` sources. This is
-  the natural seam — it already exists upstream, so the migration does not invent
-  a new boundary, it just moves which target compiles the `native/cuda` globs.
-- **Risk / obstacle to watch:** if any CPU kernel in `aten_core` transitively
-  references a symbol from a CUDA source that was excluded, the core link fails.
-  That must be resolved per-symbol (either move the shared helper into a common
-  object or keep a thin stub). This is the one place Step 4 may hit a real wall;
-  if it does, the obstacle and options are recorded here and the step stops for
-  review rather than force-proceeding (per the directive).
+Layer 1 is SonicBoom's own pure C++23 runtime (`core/layer1/`): the CPU adapter
+and kernels have no CUDA dependency, and the CUDA sources are SonicBoom's own
+(`core/layer1/adapter/*.cu`, `*.cuh` and the CUDA planner/backend sources).
+There is no external tensor library to split. Moving CUDA into a plugin is a
+build-graph change: the CUDA sources are today compiled into the core under
+`if(SONICBOOM_USE_CUDA)`; the plugin target would carry those sources plus their
+registration entry point, while the CPU-only core omits them and reports "no
+CUDA device" through the HAL.
 
 ### 3.2.1 Deferred (Step 4, commit `2e5680c` / `2ad9904`)
 
 Step 4 Deliverable 1 (CUDA-OFF build + clean ctest) is **done**: the
 `SONICBOOM_USE_CUDA=OFF` core builds with no CUDA runtime dependency (`ldd` clean
-— no cudart/cublas/cusolver/cufft/nvrtc) and `ctest` passes 45/45 with the CUDA
-tests compiled out. This satisfies the Guix-packaging goal (ship `libsonicboom.so`
+— no cudart/cublas/cusolver/cufft/nvrtc) and `ctest` passes with the CUDA tests
+compiled out. This satisfies the Guix-packaging goal (ship `libsonicboom.so`
 with no CUDA toolchain dependency).
 
 Deliverable 2 (CUDA backend → `libsonicboom-backend-cuda.so`, dlopen'd) is
 **deferred** to a follow-up step. Its prerequisites, recorded here:
 
-1. **Split native-torch's CUDA parts into a separate target.** `aten_core` is
-   today one static library that folds the CUDA sources in via
-   `if(SONICBOOM_USE_CUDA)` source-list appends (Layer A `c10/cuda/*.cpp`,
-   Layer B `ATen/cuda/*.{cpp,cu}`, Layer C `native/cuda/*.{cu,cpp}`) — there is no
-   separate CUDA target, and no `ExcludedKernelsStubs` mechanism exists in the
-   current tree (the §3.2 plan assumed it; the CPU-only build actually just omits
-   the CUDA globs and lets the dispatcher report "no kernel" for a CUDA dispatch
-   key that cannot be reached without a CUDA device). Splitting means
-   restructuring `third_party/native-torch/CMakeLists.txt` into `aten_core`
-   (CPU-only) + `aten_core_cuda` (the CUDA globs + `RegisterCUDA*` generated
-   files).
-   **Migration-manifest gate (corrected):** the native-torch migration manifest
-   **exists**, but it classifies the CUDA sources as **deferred / EXCLUDE for v0**
-   (`aten/src/ATen/cuda/**`, `native/cuda/**`, `c10/cuda/**` — see its CUDA
-   section), with a "reopen condition" that CUDA becomes a separate amendment
-   *only if* a CUDA-backed `Device` is a requirement. The tree has since gone
-   beyond that (the manifest was written before the CUDA decode work; the CUDA
-   globs are now compiled in under `SONICBOOM_USE_CUDA`). So this is **not**
-   "the manifest is missing" but "the manifest does not yet classify the CUDA
-   build structure" — restructuring `aten_core` requires re-opening that CUDA
-   section as an explicit migration amendment.
+1. **Split SonicBoom's CUDA sources into a separate target.** Today the CUDA
+   sources are folded into the core via `if(SONICBOOM_USE_CUDA)` source-list
+   appends. Splitting means a CPU-only core target plus a CUDA target carrying
+   the device sources and their registration.
 2. **Build the plugin ABI + device enumeration (§2.3/§2.4).** The Step 1 HAL is
    the minimal `Backend::execute()` / `record_step()` +
    `hal::Buffer`/`hal::Allocator`/`hal::StepProgram`; there is no
@@ -450,12 +412,11 @@ The SonicBoom-owned CUDA sources (`.cu` kernels, `sonic_cuda_backend.cpp`,
 `cuda_block.cpp`, `cuda_stream.h`, `cuda_graph.h`) move wholesale into the CUDA
 plugin; they are not part of the core link at all once the HAL is in place.
 
-### 3.3 What stays whole-archived
+### 3.3 What stays in the core
 
-`aten_core` + `c10` stay whole-archived *in the core* for the CPU-registered
-kernels and the CPU device-guard impl. Only the CUDA `native/cuda`/`c10/cuda`
-objects migrate to the plugin (also whole-archived there). The `--no-whole-archive`
-scope (core/CMakeLists.txt:123) is unchanged for the core's MLIR/LLVM links.
+The CPU Layer 1 adapter and kernels stay in the core. Only the CUDA device
+sources migrate to the plugin. The `--no-whole-archive` scope
+(core/CMakeLists.txt:123) is unchanged for the core's MLIR/LLVM links.
 
 ## 4. Migration checklist
 
@@ -483,7 +444,7 @@ Ordered, each step independently buildable/testable:
    (CUDA must pass); [`backend-author-guide.md`](backend-author-guide.md).
 5. **Step 4 — runtime loading.** CUDA backend → `libsonicboom-backend-cuda.so`,
    dlopen'd; `SONICBOOM_USE_CUDA=OFF` build with no CUDA references and clean
-   `ctest` (CUDA tests skipped). Resolve the §3.2 native-torch split; stop and
+   `ctest` (CUDA tests skipped). Resolve the §3.2 CUDA target split; stop and
    report if it hits an obstacle.
    **Status (commits `2e5680c`/`2ad9904`):** Deliverable 1 done (CUDA-OFF build
    clean); Deliverable 2 **deferred** — prerequisites recorded in §3.2.1.

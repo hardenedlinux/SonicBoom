@@ -36,7 +36,7 @@ Dependencies point down: `app.scm` â†’ `openai`, `engine`, `residency`, `sse` â†
 Artanis; the other modules need Guile and guile-json (4.7.3, built from
 upstream source) only. `real-backend.scm` reaches libsonicboom through
 `(sonicboom inference)`, which sits on the C ABI; it never touches the core or
-native-torch directly.
+Layer 1 directly.
 
 ## 2. Backend protocol
 
