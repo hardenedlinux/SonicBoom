@@ -1,0 +1,43 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer K { float k[]; };
+layout(set = 0, binding = 1) readonly buffer V { float v[]; };
+layout(set = 0, binding = 2) buffer Kc { float kc[]; };
+layout(set = 0, binding = 3) buffer Vc { float vc[]; };
+layout(push_constant) uniform PC {
+  uint n_new;
+  uint n_heads;
+  uint head_dim;
+  uint cache_slots;
+  uint start_pos;
+  uint flags;
+  uint pad0;
+  uint pad1;
+} pc;
+float fp16_round(float x) {
+  return unpackHalf2x16(packHalf2x16(vec2(x, 0.0))).x;
+}
+void main() {
+  uint total = pc.n_new * pc.n_heads * pc.head_dim;
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  bool round_k = (pc.flags & 1u) != 0u;
+  bool round_v = (pc.flags & 2u) != 0u;
+  for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += stride) {
+    uint d = idx % pc.head_dim;
+    uint h = (idx / pc.head_dim) % pc.n_heads;
+    uint tok = idx / (pc.head_dim * pc.n_heads);
+    uint pos = pc.start_pos + tok;
+    uint slot = pos % pc.cache_slots;
+    uint dst = (slot * pc.n_heads + h) * pc.head_dim + d;
+    float kv = k[idx];
+    float vv = v[idx];
+    if (round_k) kv = fp16_round(kv);
+    if (round_v) vv = fp16_round(vv);
+    kc[dst] = kv;
+    vc[dst] = vv;
+  }
+}

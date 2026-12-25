@@ -1,0 +1,54 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer In { float inbuf[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { float outbuf[]; };
+layout(set = 0, binding = 2) readonly buffer Freqs { float freqs[]; };
+layout(set = 0, binding = 3) readonly buffer Pos { uint pos[]; };
+layout(push_constant) uniform PC {
+  uint n_tokens;
+  uint n_heads;
+  uint head_dim;
+  uint rotary_dim;
+  float base;
+  float freq_scale;
+  float mscale;
+  uint flags;
+  uint freqs_offset;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+} pc;
+void main() {
+  uint tok = gl_WorkGroupID.x;
+  uint head = gl_WorkGroupID.y;
+  if (tok >= pc.n_tokens || head >= pc.n_heads) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  uint dims = pc.rotary_dim == 0u ? pc.head_dim : pc.rotary_dim;
+  uint half_rot = dims >> 1;
+  uint base = (tok * pc.n_heads + head) * pc.head_dim;
+  float pos = float(pos[tok]);
+  float log_base = log(pc.base);
+  bool has_freqs = (pc.flags & 1u) != 0u;
+  bool interleaved = (pc.flags & 2u) != 0u;
+  for (uint i = tid; i < half_rot; i += lsize) {
+    float theta = pc.freq_scale * pos *
+                  exp(-2.0 * float(i) / float(dims) * log_base);
+    if (has_freqs) theta /= freqs[pc.freqs_offset + i];
+    float c = cos(theta) * pc.mscale;
+    float s = sin(theta) * pc.mscale;
+    uint i0 = interleaved ? (2u * i) : i;
+    uint i1 = interleaved ? (2u * i + 1u) : (i + half_rot);
+    float x0 = inbuf[base + i0];
+    float x1 = inbuf[base + i1];
+    outbuf[base + i0] = x0 * c - x1 * s;
+    outbuf[base + i1] = x0 * s + x1 * c;
+  }
+  for (uint idx = dims + tid; idx < pc.head_dim; idx += lsize) {
+    outbuf[base + idx] = inbuf[base + idx];
+  }
+}

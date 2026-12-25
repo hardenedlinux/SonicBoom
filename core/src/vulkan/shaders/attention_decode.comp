@@ -1,0 +1,116 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Q { float qbuf[]; };
+layout(set = 0, binding = 1) readonly buffer K { float kbuf[]; };
+layout(set = 0, binding = 2) readonly buffer V { float vbuf[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float obuf[]; };
+layout(push_constant) uniform PC {
+  uint n_heads_q;
+  uint n_heads_kv;
+  uint head_dim;
+  uint pos;
+  uint n_slots;
+  uint sliding_window;
+  uint pad0;
+  uint pad1;
+  float scale;
+  float softcap;
+  uint pad2;
+  uint pad3;
+} pc;
+shared float s_q[1024];
+shared float s_w[256];
+shared float s_max[256];
+shared float s_sum[256];
+shared float s_state[3]; // m_global, l_global, alpha
+const float NEG_INF = -3.402823466e38;
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint tok = 0u;
+  if (h >= pc.n_heads_q) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  uint group = pc.n_heads_q / pc.n_heads_kv;
+  uint kv_h = h / group;
+  uint qoff = (tok * pc.n_heads_q + h) * pc.head_dim;
+  for (uint d = tid; d < pc.head_dim; d += lsize)
+    s_q[d] = qbuf[qoff + d];
+  if (tid == 0) {
+    s_state[0] = NEG_INF;
+    s_state[1] = 0.0;
+    s_state[2] = 0.0;
+  }
+  barrier();
+  float acc[16];
+  for (int i = 0; i < 16; ++i) acc[i] = 0.0;
+  uint pos = pc.pos;
+  uint lower = (pc.sliding_window > 0u && pos >= pc.sliding_window)
+                   ? pos - pc.sliding_window + 1u
+                   : 0u;
+  for (uint base = lower; base <= pos; base += lsize) {
+    uint j = base + tid;
+    float sc = NEG_INF;
+    if (j <= pos) {
+      float dot = 0.0;
+      uint slot = j % pc.n_slots;
+      uint koff = (slot * pc.n_heads_kv + kv_h) * pc.head_dim;
+      for (uint d = 0; d < pc.head_dim; ++d)
+        dot += s_q[d] * kbuf[koff + d];
+      sc = dot * pc.scale;
+      if (pc.softcap > 0.0) sc = pc.softcap * tanh(sc / pc.softcap);
+    }
+    float submax = subgroupMax(sc);
+    uint sid = gl_SubgroupID;
+    if (gl_SubgroupInvocationID == 0) s_max[sid] = submax;
+    barrier();
+    if (tid == 0) {
+      float cm = NEG_INF;
+      for (uint i = 0; i < uint(gl_NumSubgroups); ++i)
+        cm = max(cm, s_max[i]);
+      float oldm = s_state[0];
+      float newm = max(oldm, cm);
+      float alpha = (oldm == NEG_INF) ? 0.0 : exp(oldm - newm);
+      s_state[0] = newm;
+      s_state[2] = alpha;
+    }
+    barrier();
+    float newm = s_state[0];
+    float alpha = s_state[2];
+    float w = (j <= pos) ? exp(sc - newm) : 0.0;
+    s_w[tid] = w;
+    float subsum = subgroupAdd(w);
+    if (gl_SubgroupInvocationID == 0) s_sum[sid] = subsum;
+    barrier();
+    if (tid == 0) {
+      float ss = 0.0;
+      for (uint i = 0; i < uint(gl_NumSubgroups); ++i) ss += s_sum[i];
+      s_state[1] = s_state[1] * alpha + ss;
+    }
+    barrier();
+    uint chunk_len = min(lsize, pos - base + 1u);
+    for (int idx = 0; idx < 16; ++idx) {
+      uint d = tid + uint(idx) * lsize;
+      if (d >= pc.head_dim) break;
+      float a = acc[idx] * alpha;
+      for (uint kk = 0; kk < chunk_len; ++kk) {
+        uint slot = (base + kk) % pc.n_slots;
+        uint voff = (slot * pc.n_heads_kv + kv_h) * pc.head_dim + d;
+        a += s_w[kk] * vbuf[voff];
+      }
+      acc[idx] = a;
+    }
+    barrier();
+  }
+  float inv = (s_state[1] > 0.0) ? (1.0 / s_state[1]) : 0.0;
+  for (int idx = 0; idx < 16; ++idx) {
+    uint d = tid + uint(idx) * lsize;
+    if (d >= pc.head_dim) break;
+    obuf[qoff + d] = acc[idx] * inv;
+  }
+}

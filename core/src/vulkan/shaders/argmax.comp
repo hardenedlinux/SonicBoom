@@ -1,0 +1,45 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer O { uint outv[]; };
+layout(push_constant) uniform PC { uint n; uint pad0; uint pad1; uint pad2; } pc;
+shared float s_val[256];
+shared uint s_idx[256];
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  float best = -3.402823466e38;
+  uint best_idx = 0xFFFFFFFFu;
+  bool have = false;
+  for (uint i = tid; i < pc.n; i += lsize) {
+    float v = x[i];
+    if (!have || v > best || (v == best && i < best_idx)) {
+      best = v;
+      best_idx = i;
+      have = true;
+    }
+  }
+  s_val[tid] = have ? best : -3.402823466e38;
+  s_idx[tid] = have ? best_idx : 0xFFFFFFFFu;
+  barrier();
+  if (tid == 0) {
+    float bv = -3.402823466e38;
+    uint bi = 0xFFFFFFFFu;
+    bool bh = false;
+    for (uint i = 0; i < lsize; ++i) {
+      uint idx = s_idx[i];
+      if (idx == 0xFFFFFFFFu) continue;
+      float v = s_val[i];
+      if (!bh || v > bv || (v == bv && idx < bi)) {
+        bv = v;
+        bi = idx;
+        bh = true;
+      }
+    }
+    outv[0] = bi;
+  }
+}
