@@ -5,12 +5,14 @@ Four layers, with dependencies pointing strictly downward:
 ```
 Layer 3    C ABI / Guile / other bindings
 Layer 2    SonicBoom stable runtime interface
-Layer 1    native C++23 runtime + adapter
+Layer 1    pure C++23 runtime + adapter
 Layer 0    CPU / CUDA
 ```
 
 `libsonicboom.so` is the published core library. MLIR is statically linked
-into it; Layer 1 is a self-contained pure C++23 implementation. The stable
+into it; Layer 1 is a self-contained pure C++23 implementation with no
+external tensor library. A cold CUDA build compiles 470 object files (445
+C++23 translation units and 25 CUDA units). The stable
 binary-compatibility boundary is the C ABI (`capi/`); the C++ Layer 2
 interface is source-level only. Layer 2 public headers expose no
 implementation-specific tensor type, and generated code and the JIT live
@@ -124,9 +126,10 @@ backends as the production route; the binding never links the core directly.
   generator cannot be resumed twice.
 - **A whole training step is one graph.** Reverse-mode autodiff appends the
   backward pass to the traced forward pass, so the forward pass, loss,
-  gradients and optimizer update compile together and replay as one graph. A
-  LoRA fine-tune of a 0.5B decoder runs this way on an 8 GB card (see
-  [Training and fine-tuning](training.md)).
+  gradients and optimizer update compile together and replay as one graph.
+  The native trainer builds on this graph: LoRA/QLoRA fine-tunes of 7B–9B
+  decoders fit an 8 GB card, and multi-head XLM-R classification trains through
+  the same step machinery (see [Training and fine-tuning](training.md)).
 - **PyTorch-compatible at the op level.** Every emitted node carries its Core
   ATen name, so graphs map directly onto the Layer 1 kernels.
 - **Portable by construction.** It uses only R7RS `syntax-rules` and delimited

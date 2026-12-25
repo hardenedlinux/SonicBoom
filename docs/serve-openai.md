@@ -1,12 +1,15 @@
 # OpenAI-compatible local inference service (Guile + GNU Artanis)
 
-Status: **prototype**, with two implementations of the backend protocol. The
-default `--backend real` drives a GGUF through libsonicboom's C ABI (the Guile
-binding), and `--backend mock` is the deterministic in-process backend the
-tests use. The application layer of the production inference route (Route 2 /
-Path 2): an HTTP service speaking the OpenAI
-chat-completions API, written in Guile on GNU Artanis. The backend interface is
-the one a libsonicboom backend implements; its C ABI is drafted in
+Status: working local **multimodal gateway**. The default `--backend real`
+drives a GGUF through libsonicboom's C ABI (the Guile binding) and the other
+modalities through their native bindings; `--backend mock` is the deterministic
+in-process backend the tests use. The application layer of the production
+inference route (Route 2 / Path 2): an HTTP service speaking the OpenAI chat,
+image, speech and video surfaces plus SonicBoom's matte, foley and classify
+extensions, written in Guile on GNU Artanis. One server can serve seven
+modalities — chat, image, video, TTS, matte, Foley SFX and multi-head
+classification — and ships an embedded Web UI. The backend interface is the one
+a libsonicboom backend implements; its C ABI is drafted in
 [`capi.md`](capi.md).
 
 ## 1. Layout
@@ -17,26 +20,36 @@ bindings/guile/scheme/sonicboom/serve/
 ├── real-backend.scm   the libsonicboom backend, through the Guile binding
 ├── mock-backend.scm   a deterministic mock implementing the protocol
 ├── chat-template.scm  hand-written chat templates: gemma, qwen; tool-call text
+├── chat-client.scm    the chat surface's client helpers
 ├── sessions.scm       session pool: prefix matching, fork, LRU, token budget
 ├── engine.scm         FIFO request queue (one device) + the generation loop
-├── residency.scm      the model catalog and the one-model-on-the-device switch
+├── residency.scm      the model catalog and generalized lazy device residency
+├── discovery.scm      metadata-first model discovery for --models-dir
+├── multimodal.scm     request parsing for speech, video, matte, foley, classify
+├── styles.scm         named style cards and prefill steering vectors
+├── fingerprint.scm    reproducibility fingerprint of model + build
 ├── openai.scm         request validation, response / chunk / error objects
+├── ui.scm             embedded zero-dependency Web UI (one HTML document)
 ├── sse.scm            a minimal SSE writer on Artanis (no Artanis change)
 └── app.scm            the single-file Artanis app: the HTTP layer only
 
 bindings/guile/tests/serve/
-├── test-serve-units.scm    below HTTP (templates, mock, sampler, pool, engine)
-├── test-serve-http.scm     end to end with Guile's HTTP client, raw SSE, WebSocket
-├── test-serve-images.scm   POST /v1/images/generations against the real model
-└── test-openai-sdk.py      the official openai Python SDK against the app
+├── test-serve-units.scm      below HTTP (templates, mock, sampler, pool, engine)
+├── test-serve-http.scm       end to end with Guile's HTTP client, raw SSE, WebSocket
+├── test-serve-images.scm     POST /v1/images/generations against the real model
+├── test-serve-multimodal.scm discovery, multimodal endpoints and Web UI
+└── test-openai-sdk.py        the official openai Python SDK against the app
 ```
 
-Dependencies point down: `app.scm` → `openai`, `engine`, `residency`, `sse` →
-`sessions` → `backend` ← `mock-backend`, `real-backend`. Only `app.scm` and `sse.scm` import
-Artanis; the other modules need Guile and guile-json (4.7.3, built from
-upstream source) only. `real-backend.scm` reaches libsonicboom through
-`(sonicboom inference)`, which sits on the C ABI; it never touches the core or
-Layer 1 directly.
+Dependencies point down: `app.scm` → `openai`, `engine`, `residency`,
+`discovery`, `multimodal`, `styles`, `ui`, `sse` → `sessions` → `backend` ←
+`mock-backend`, `real-backend`. Only `app.scm` and `sse.scm` import Artanis;
+the other modules need Guile and guile-json (4.7.3, built from upstream source)
+only. `real-backend.scm` reaches libsonicboom through `(sonicboom inference)`,
+which sits on the C ABI; it never touches the core or Layer 1 directly. The
+other modalities reach their bindings (`(sonicboom image)`, `(sonicboom tts)`,
+`(sonicboom video)`, `(sonicboom matte)`, `(sonicboom foley)`,
+`(sonicboom classify)`), all of which sit on the same C ABI.
 
 ## 2. Backend protocol
 
@@ -192,16 +205,18 @@ fit the budget. `usage.prompt_tokens_details.cached_tokens` is the backend's
 `(sonicboom serve engine)`:
 
 - **Queue.** One device: one unit of work runs at a time, in arrival order —
-  a chat completion, an image generation, or an explicit model load/unload.
-  `engine-admit!` (in the HTTP handler, before any response is written) takes
-  a place or raises `queue-full` → HTTP 429 `rate_limit_error` / `queue_full`
-  when `--queue` requests already wait. `engine-run` waits for the turn and
-  always leaves the queue; `engine-drop!` releases a place never run.
+  a chat completion, a legacy completion, an image generation, speech
+  synthesis, video generation, matting, Foley audio, classification, or an
+  explicit model load/unload. `engine-admit!` (in the HTTP handler, before any
+  response is written) takes a place or raises `queue-full` → HTTP 429
+  `rate_limit_error` / `queue_full` when `--queue` requests already wait.
+  `engine-run` waits for the turn and always leaves the queue; `engine-drop!`
+  releases a place never run.
 - **Prepare.** When a request's turn comes, its model is made resident
   (`engine`'s prepare hook calls `residency-ensure!`) before it runs, so a
-  switch never happens under a running generation. Chat requests name the
-  model they need; image requests and the load/unload endpoints run as jobs
-  on the same FIFO (`engine-run-job`).
+  switch never happens under a running generation. Chat and legacy completions
+  name the chat model they need; the multimodal endpoints and the load/unload
+  endpoints run as jobs on the same FIFO (`engine-run-job`).
 - **Loop.** Render, tokenize (a prompt at the context length → 400
   `context_length_exceeded`), take a session, prefill, then step until an
   end-of-turn token, `max_tokens`, the context length, a stop string, or
@@ -230,11 +245,19 @@ Endpoints:
 
 | endpoint | |
 |---|---|
-| `GET /v1/models`, `GET /v1/models/:id` | the served chat models: one real model (default `qwen2.5-7b`), or under `--backend mock` the two mock models (`sonicboom-mock-gemma`, `sonicboom-mock-qwen`). Each object carries `loaded`; `family` is `null` until the model has been loaded once, and stays known after it is unloaded |
-| `GET /sonicboom/models` | the whole catalog, chat and image: per entry `id`, `kind` (`chat`/`image`), `arch`, `loaded`, `vram_mib`, `last_load_ms`, `last_switch_ms` (not OpenAI) |
+| `GET /`, `GET /index.html` | the embedded Web UI: one self-contained HTML document (about 9.2 KB, inline CSS and JS, no external assets or network dependency) with Chat, Image, TTS, Matte, Classify and Models tabs, all calling same-origin JSON endpoints |
+| `GET /v1/models`, `GET /v1/models/:id` | with `--models-dir`, every discovered model (all seven kinds, each carrying `kind`); otherwise the served chat models: one real model (default `qwen2.5-7b`), or under `--backend mock` the two mock models (`sonicboom-mock-gemma`, `sonicboom-mock-qwen`). Each object carries `loaded`; `family` is `null` until the model has been loaded once, and stays known after it is unloaded |
+| `GET /sonicboom/models` | the whole catalog across every kind (`chat`, `image`, `video`, `tts`, `matte`, `foley`, `classify`): per entry `id`, `kind`, `arch`, `loaded`, `vram_mib`, `last_load_ms`, `last_switch_ms` (not OpenAI) |
 | `POST /sonicboom/models/:id/load`, `POST /sonicboom/models/:id/unload` | make a catalog model resident, or free it; queued like a generation, 404 `model_not_found` for an unknown id (not OpenAI) |
 | `POST /v1/chat/completions` | `stream: false` → `chat.completion`; `stream: true` → SSE of `chat.completion.chunk`, then `data: [DONE]` |
+| `POST /v1/completions` | legacy text completion: `prompt` becomes one user message; non-streaming only (`stream: true` is a 400); fields `model`, `prompt`, `max_tokens` (default 256), `temperature` (default 0), `seed`; response `text_completion` with `choices[0].text`, `finish_reason` and `usage` |
 | `POST /v1/images/generations` | MOSS-Image: `{"created", "data": [{"b64_json": …}]}`, each entry a PNG; the header `sonicboom-job-id` names the generation, `stream: true` answers with SSE progress instead |
+| `POST /v1/audio/speech` | TTS (default model `ming3-tts`; `qwen3-tts`, `cosyvoice`): `input` or `text` required; optional `seed`, `speaker`, `language`, `instruct`, `prompt_wav`, `prompt_dir`, `response_format`. Default JSON response is `{"object": "audio.speech", "model", "format": "wav", "sample_rate", "audio_b64"}`; `response_format: "wav"` returns raw `audio/wav` bytes |
+| `POST /v1/videos/generations` | Wan2.2 video (default model `wan22-i2v-a14b`): synchronous `{"object": "video.generation", "model", "width", "height", "n_frames", "frames": [base64 PNG …], "stats"}`; `async: true` returns 202 `{"id", "object": "video.generation", "model", "status": "queued"}` |
+| `GET /v1/jobs/:id` | read an async video job: `{"id", "status", "result", "error"}` with status `queued`, `running`, `completed` or `failed`; 404 `job_not_found` for an unknown id |
+| `POST /v1/images/matte` | BiRefNet matting (default model `birefnet`): `image_b64` (or `image`) or safe relative `image_path`; optional `threshold`; response `{"object": "image.matte", "model", "width", "height", "image_b64"}` holding a straight RGBA PNG |
+| `POST /v1/audio/foley` | MMAudio Foley SFX (default model `mmaudio`): optional `prompt`, `negative_prompt`, `duration` (default 8.0), `seed` (default 42), `video_path`/`video`; V2A when a video is given, otherwise T2A. Response `{"object": "audio.foley", "model", "format": "wav", "sample_rate", "duration", "audio_b64", "stats"}` |
+| `POST /v1/classify` | XLM-R multi-head classification (default model `argus-refine-v1-2027.01`): `items` (objects or strings), `input` (string or array), or `text`; optional per-item `context`, plus `batch` (default 32), `top_k` (default 1), `max_tokens` (default 0), `device` (`cpu` default or `cuda`). Response `{"object": "classify.list", "model", "results", "raw", "stats"}` where each result has `id`, `model` and `heads` (`name`, `label`, `probability`, `alternatives`) |
 | `DELETE /sonicboom/jobs/:id` | cancel a generation by job id: `{"id", "status": "cancelled"}`; 404 `job_not_found` for an unknown or finished job (not OpenAI) |
 | `GET /v1/ws/chat` | WebSocket: one request (the same JSON body) per text message; the reply is the chunk objects as text messages, then `[DONE]`; a bad request gets an `error` object |
 | `GET /sonicboom/styles` | the style assets: per entry `id`, `version`, `model`, `layer` (null for a card-only style), `vector` (whether it has one), `system` (whether it has one), `exemplars` (count) and `created`; the vector itself is not returned (not OpenAI; see "Style assets") |
@@ -463,26 +486,63 @@ measures the same either way). Reproducibility holds inside the usual scope:
 with `temperature` 0.8 and the same seed, two styled requests are
 byte-identical, and a new seed differs.
 
-### One model on the device
+### Model discovery and one model on the device
 
-The server keeps a catalog of the models it can serve — the chat model(s) and
-the image model — and only one of them is on the device at a time (the KV
-cache and the DiT's buffers do not fit together). The first chat model in the
-catalog is loaded at startup; anything else loads on demand.
+The server keeps a catalog of the models it can serve — across all seven kinds
+`chat`, `image`, `video`, `tts`, `matte`, `foley` and `classify` — and only
+one of them is on the device at a time (their buffers do not fit together).
+The single-model server loads its chat model at startup (or none with
+`--image-only 1`); a `--models-dir` server is lazy: nothing is loaded until
+the first request, which loads its model when it reaches the front of the
+queue.
 
-A request names its chat model; when that request reaches the front of the
-queue the server unloads the resident model (its session pool, then the model
-itself, then a device trim) and loads the requested one, measuring the switch.
-A model that is not resident can still be requested: `/v1/models` lists it with
-`loaded: false` and keeps reporting its `family` once it has been loaded once.
+A request names the model it needs; when it reaches the front of the queue the
+server unloads the resident model (its session pool, then the model itself,
+then a device trim) and loads the requested one, measuring the switch.
+Reloading the model that is already resident skips the switch. A model that is
+not resident can still be requested: `/v1/models` lists it with `loaded:
+false` and keeps reporting its `family` once it has been loaded once.
 `POST /sonicboom/models/:id/load` and `.../unload` do the same switch
 explicitly; both return the entry's info. `/sonicboom/models` shows the
 catalog, what is loaded, how much VRAM the loaded model holds (`memory.free`
 delta around the load, 0 when it cannot be measured), and the times of the
 last load and last switch.
 
-The queue is shared by chat, image and load/unload jobs, so a switch is never
-made while another unit of work runs, and `--queue` bounds the whole device.
+The queue is shared by chat, completions, image, speech, video, matte, Foley,
+classification and load/unload jobs, so a switch is never made while another
+unit of work runs, and `--queue` bounds the whole device.
+
+### Embedded Web UI
+
+`GET /` and `GET /index.html` serve one self-contained HTML document (about
+9.2 KB): inline CSS and JavaScript, no external assets and no network
+dependency. Its tabs call the same-origin endpoints directly: Chat
+(`/v1/chat/completions`), Image (`/v1/images/generations`), TTS
+(`/v1/audio/speech`), Matte (`/v1/images/matte`), Classify (`/v1/classify`)
+and a Models table (`/v1/models`). The UI is served in both real and mock
+runs and adds no authentication boundary of its own.
+
+#### `--models-dir` auto-discovery
+
+`--models-dir DIR` discovers every servable model under `DIR` with
+metadata-first predicates and documented basename fallbacks, recursing at most
+two levels while skipping hidden/VCS trees and model component directories
+(`transformer`, `weights`, `HighNoise`, `loras`, …). Ids are sorted
+deterministically and aliases (basename, slug, kind aliases) resolve to the
+canonical id:
+
+| kind | detected by | canonical id |
+|---|---|---|
+| `chat` | a `.gguf` file | basename without `.gguf` |
+| `image` | `model_index.json`, or `transformer/` + `vae/` | `moss-image` for MOSS-Image roots |
+| `video` | Wan2.2 config/layout (`HighNoise`/`high_noise_model` + UMT5 tokenizer) or `wan2…` basename with expert dirs | `wan22-i2v-a14b` |
+| `tts` | `configuration.json` task `text-to-speech`, Qwen3-TTS config/architecture, or Ming/Qwen3-TTS/CosyVoice basename with weights | `ming3-tts`, `qwen3-tts`, `cosyvoice` |
+| `matte` | BiRefNet architecture/`birefnet`/`matte` basename with `model.safetensors` | `birefnet` |
+| `foley` | `weights/` with vocoder, CLIP or `.pth`/`.pt`, or `mmaudio` basename | `mmaudio` |
+| `classify` | `labels.scm` with XLM-R architecture/`xlm-roberta`/classifier basename and `model.safetensors` or `model.gguf` | slugified directory name |
+
+Every discovered kind shares the same lazy residency, one-device switch,
+catalog listing, aliases and explicit load/unload surface.
 
 ### Image generation
 
@@ -541,6 +601,50 @@ released before the request ends. Two ways to cancel:
   the generation is cancelled the same way (there is no one left to answer).
   A non-streamed request is not watched while it generates; cancel it by id.
 
+### Speech, video, matte, foley and classification
+
+The remaining endpoints validate before touching the device: request parsing
+happens in `multimodal.scm` before any queue place or model load is taken, so
+an invalid body is a 400 `invalid_request_error` immediately. Client-supplied
+file paths must be safe relative paths (no absolute paths, `..` components or
+control characters).
+
+- **`/v1/audio/speech`** — the default model is `ming3-tts`; `qwen3-tts` and
+  `cosyvoice` use the same endpoint. `input` (alias `text`) is required and
+  non-empty. `seed` is `0..2147483647` (default 0); `speaker`, `language` and
+  `instruct` are optional strings; `prompt_wav` and `prompt_dir` are optional
+  safe relative paths for speaker conditioning; `response_format` defaults to
+  `json` and `wav` returns the raw WAV. A requested model of another kind is
+  404 `model_not_found`.
+- **`/v1/videos/generations`** — the default model is `wan22-i2v-a14b`.
+  `prompt` defaults to `""`; `negative_prompt` is optional; image input is
+  given as `image_b64`, a safe relative `image_path`, or the first element of
+  `images` (base64 string or an object with `b64_json`/`image_b64`). `frames`
+  defaults to 33 and must be in 1..257 and `1 mod 4`; `width`/`height` default
+  to 832/480 and must be multiples of 32 in 32..4096; `steps` defaults to 20
+  (1..200), `guidance_scale` to 5.0 (0..50), `seed` to 0. `refine` enables
+  the pixel-space refinement pass. Synchronous responses carry one base64 PNG
+  per frame plus `width`, `height`, `n_frames` and `stats`; `async: true`
+  queues the work under a job id that `GET /v1/jobs/:id` reports.
+- **`/v1/images/matte`** — the default model is `birefnet`. One of `image_b64`
+  (alias `image`) or a safe relative `image_path` is required. `threshold` is
+  in `[0, 0.999999]` and defaults to 0 (no clipping). The response PNG has a
+  straight alpha channel.
+- **`/v1/audio/foley`** — the default model is `mmaudio`. `prompt` defaults to
+  `""`; `negative_prompt` defaults to `"speech, talking, vocals, singing,
+  music"`; `duration` defaults to 8.0 seconds (0..120); `seed` defaults to 42
+  (0..2147483647). Supplying a safe relative `video_path` (alias `video`)
+  selects video-to-audio; otherwise the request is text-to-audio. The default
+  schedule is 25 steps at CFG 4.5.
+- **`/v1/classify`** — the default model is `argus-refine-v1-2027.01`.
+  `items` is an array of strings or objects with `text` and optional `id` and
+  `context`; alternatively `input` may be a string or array, or `text` a
+  single string (the top-level `context` applies to each item). `batch`
+  defaults to 32 (1..4096), `top_k` to 1 (1..64), `max_tokens` to 0, and
+  `device` to `cpu` (the other choice is `cuda`). Each result carries parsed
+  heads with `name`, `label`, `probability` and `alternatives`; `raw` holds
+  the classifier's S-expression lines and `stats` its run counters.
+
 Streaming: the first chunk carries `delta.role`, then content deltas (one per
 token here), the tool-call deltas (a header with `index`, `id`, `type`, `name`
 and empty `arguments`, then the arguments in pieces), a chunk with
@@ -569,13 +673,15 @@ write each chunk. Both workarounds stay inside `serve/`.
 Options: `--backend real|mock`, `--model` (default
 `models/qwen2.5-7b-instruct-1m-q4_k_m.gguf`), `--model-id` (default
 `qwen2.5-7b`), `--image-model`, `--image-only 1` (catalog holds only the image
-model; no chat model is served or loaded at startup), `--host`, `--port`, `--queue`,
-`--max-sessions` (default 1 for the real backend, 4 for the mock), `--token-budget`,
-`--context-length` (default 16384 for the real backend, 8192 for the mock),
-`--step-delay`, `--prefill-delay`, `--runtime-dir`, `--request-log`,
-`--replay-store`. Through `boom serve --model PATH` the model kind is detected
-from metadata (a GGUF file is a chat model; an image model directory selects
-the `--image-only 1` catalog). The app sets `server.websocket = true` and
+model; no chat model is served or loaded at startup), `--models-dir DIR`
+(discover and serve every kind together), `--host`, `--port`, `--queue`,
+`--max-sessions` (default 1 for the real backend, 4 for the mock),
+`--token-budget`, `--context-length` (default 16384 for the real backend, 8192
+for the mock), `--step-delay`, `--prefill-delay`, `--runtime-dir`,
+`--request-log`, `--replay-store`. Through `boom serve --model PATH` the model
+kind is detected from metadata (a GGUF file is a chat model; an image model
+directory selects the `--image-only 1` catalog); `boom serve --models-dir DIR`
+is the multi-kind gateway. The app sets `server.websocket = true` and
 `server.runners = queue + 2` (each running or waiting stream holds a runner).
 `--replay-store DIR` is off by default and stores request bodies locally; see
 [`reproducible-api.md`](reproducible-api.md) for what it keeps and the privacy
@@ -597,17 +703,27 @@ guile -L bindings/guile/scheme bindings/guile/scheme/sonicboom/serve/app.scm \
       --port 8000 --model models/qwen2.5-7b-instruct-1m-q4_k_m.gguf \
       --model-id qwen2.5-7b --context-length 16384 --max-sessions 1
 
+# every discovered modality behind one gateway and Web UI
+boom serve --models-dir /path/to/models --host 127.0.0.1 --port 8000
+
 # the same service with no model file or shared library
 guile -L bindings/guile/scheme bindings/guile/scheme/sonicboom/serve/app.scm --backend mock --port 8000
+
+# remote CLI against the gateway (plain HTTP and JSON, no local library)
+boom --remote http://127.0.0.1:8000 models
+boom --remote http://127.0.0.1:8000 chat --model qwen2.5-7b --prompt "Hello"
 
 # tests, from the repository root
 guile -L bindings/guile/scheme bindings/guile/tests/serve/test-serve-units.scm
 guile -L bindings/guile/scheme bindings/guile/tests/serve/test-serve-http.scm
+guile -L bindings/guile/scheme bindings/guile/tests/serve/test-serve-multimodal.scm
 python3 bindings/guile/tests/serve/test-openai-sdk.py      # pip install openai
 ```
 
-Results: units 85/85, HTTP 169/169, images 36/36; openai SDK (3.29.0) 24/24
-when last run.
+`boom --remote URL` exposes the client surface for `models`, `chat`, `image`,
+`tts`, `matte`, `foley`, `classify` and `video`, with `--model ID`, `--out
+PATH` and `--json`; it uses only plain HTTP and JSON so it works from a bare
+Guile installation.
 
 ## 8. Limits of the prototype
 

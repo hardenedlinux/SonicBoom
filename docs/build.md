@@ -29,7 +29,9 @@ needed at run time.
 ## Build
 
 SonicBoom's Layer 1 operator implementation is a self-contained pure C++23
-component; no external tensor library or code generator is required. Build
+component; no external tensor library or code generator is required. A cold
+CUDA build is 352 Ninja targets, 470 object files: 445 C++23 translation
+units and 25 CUDA units, all compiled into the shared library. Build
 SonicBoom:
 
 ```sh
@@ -149,11 +151,15 @@ To serve an OpenAI-compatible API, see
 
 ## Test
 
-Every test carries one cost label: `quick` (no large model, seconds to about a
-minute), `model` (loads a test model) or `long` (over five minutes).
+Every test carries one cost label: `quick` (163 tests, about 145 s on the CUDA
+build), `slow` (focused attention suites), `model` (loads a test model) or
+`long` (over five minutes), plus the `docs` label for documentation checks and
+the `cpu`/`gpu` execution labels.
 
 ```sh
 ctest --test-dir build -L quick -j4 --output-on-failure   # fast, per change
+ctest --test-dir build -L slow -j1 --output-on-failure    # focused attention
+ctest --test-dir build -L docs --output-on-failure        # documentation
 ctest --test-dir build -L model -j4 --output-on-failure   # model-driven suites
 ctest --test-dir build -L long -j1 --output-on-failure    # over five minutes
 ctest --test-dir build -LE long --output-on-failure       # quick + model

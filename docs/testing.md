@@ -6,23 +6,33 @@ directory the source happened to land in.
 
 | label   | meaning                                                    |
 |---------|------------------------------------------------------------|
-| `quick` | no large model; seconds to about a minute                  |
+| `quick` | no large model, no oversized run; 163 tests, ~145 s        |
+| `slow`  | focused attention suites that do not belong in `quick`     |
 | `model` | loads a test model (a real GGUF, or the image model)       |
 | `long`  | over five minutes                                           |
+| `docs`  | documentation checks (docstrings, examples, map, site)     |
 
 The labels are assigned at registration in
 `tests/core/CMakeLists.txt`, the out-of-tree suites' CMake files and
 `bindings/guile/CMakeLists.txt`; `boom_add_cpp_test` defaults a C++ test to
 `quick` and the model and long suites override it where they are declared.
-Four suites are `long`: `test_spec_invariance`, `test_capi_spec_decode`,
-`test_prefill_effects_identity` and `test_prefill_split_last`. The four
-documentation tests keep their historical `docs` label as a second label, so
-`ctest -L docs` still selects them.
+The `quick` suite was rebalanced to 163 tests (~145 s on the CUDA build).
+Three focused attention suites carry `slow` when the out-of-tree attention
+suite is configured: `test_decode_attention_mq`,
+`test_attn_prefill_boom_fattn` and `test_fattn_fa2`. Four suites are `long`:
+`test_spec_invariance`, `test_capi_spec_decode`,
+`test_prefill_effects_identity` and `test_prefill_split_last`. Three
+documentation checks are `quick;docs` (`test-docs-coverage`,
+`test-docs-examples`, `test-docs-map`), while the site generator
+(`test-docs-site`) is `docs` only so its extra build time stays out of
+`quick`; `ctest -L docs` selects all four.
 
 ## Running
 
 ```sh
 ctest --test-dir build -L quick -j1 --output-on-failure   # fast, per change
+ctest --test-dir build -L slow -j1 --output-on-failure    # focused attention
+ctest --test-dir build -L docs --output-on-failure        # documentation
 ctest --test-dir build -L model -j1 --output-on-failure   # model-driven suites
 ctest --test-dir build -L long -j1 --output-on-failure    # over five minutes
 ctest --test-dir build -LE long -j1 --output-on-failure   # quick + model
@@ -41,9 +51,11 @@ export SONICBOOM_QWEN36_GGUF=/path/to/Qwen3.6-35B-A3B-Q4_K_M.gguf
 Each test also carries an execution label: `gpu` when it creates a CUDA
 context (the same set that takes the `gpu_vram` CTest resource lock) and `cpu`
 otherwise. Device work therefore stays serial even when ctest runs tests in
-parallel. The `model` and `long` suites also share a process-global
-tuning/compile cache that is only isolated within one test process, so they
-run one at a time.
+parallel. The CPU-only build registers 46 tests under `cpu` (`ctest -L cpu`
+runs them in about 12 s), all against the pure C++23 Layer 1 with no
+`native-torch` or SonicCross dependency. The `model` and `long` suites also
+share a process-global tuning/compile cache that is only isolated within one
+test process, so they run one at a time.
 
 `test_spec_invariance` walks 441 verify-vs-decode cases and takes about an
 hour. `SONICBOOM_SPEC_INVARIANCE_SAMPLE=N` runs only the cases whose

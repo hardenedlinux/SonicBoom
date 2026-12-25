@@ -1,19 +1,38 @@
 # Training and fine-tuning
 
-SonicBoom trains small models on the same runtime that serves them: a traced
-training step is one graph, compiled once and replayed. The graph holds the
-forward pass, the reverse pass and the optimizer update, so there is no Python
-autograd engine in the loop and no eager per-op dispatch between steps.
+SonicBoom trains on the same runtime that serves the models: the native trainer
+compiles a training step once and replays it, with no Python autograd engine,
+no Python optimizer and no Python tokenizer in the loop. There are two
+first-class training paths:
 
-This guide covers the traced training API in the Guile binding. It is the API
-the binding's own training tests use; a complete LoRA fine-tune of a 0.5B
-decoder runs with it on an 8 GB card.
+- **`boom train`** fine-tunes a language model with LoRA or QLoRA over
+  quantized GGUF weights, including 7B–9B decoders on an 8 GB card;
+- **`boom train --task classify`** LoRA fine-tunes a multi-head classifier on
+  the native XLM-R encoder and merges the adapter offline.
+
+The traced training API in the Guile binding (forward, `backward!`, optimizer
+update as one graph) is the lower-level interface the native trainer uses.
+
+## Reproducibility boundary
+
+The contract is split by purpose:
+
+- **Inference is same-device bit-identical.** A repeated inference run on the
+  same device, model and inputs produces identical outputs (see
+  [Reproducibility](reproducibility.md)).
+- **Training prioritizes speed, low VRAM and stable convergence.** A run takes
+  a fixed seed for data order and initialization, but training is not required
+  to be cross-run bit-exact: tensor-core GEMMs, TF32, activation recompute and
+  different device or library paths may reassociate arithmetic. Checkpoints and
+  resume restore the adapter, optimizer moments, step, epoch and data
+  position; they continue the same schedule rather than promising a bytewise
+  copy of an uninterrupted run.
 
 ## The `boom train` command line
 
 The `boom` command builds the Python-free end-to-end path — `prep`, `train`,
-`export`, `prune`, `quant` — on this API and adds the data, schedule and
-checkpoint machinery a reproducible fine-tune needs. The option tables are in
+`export`, `prune`, `quant` — on the native trainer and adds the data, schedule
+and checkpoint machinery a fine-tune needs. The option tables are in
 [The `boom` command line](cli.md); the semantics are:
 
 - `boom prep` tokenizes ChatML JSONL into length-bucketed shards. System and
@@ -24,8 +43,9 @@ checkpoint machinery a reproducible fine-tune needs. The option tables are in
   compiled once and replayed. Per-block activation checkpointing is planned
   from free device memory by default (`--checkpoint auto`); `--checkpoint all`
   checkpoints every block and `--checkpoint none` keeps them all. The plan
-  keeps the 0.5B case (576-token sequences, rank 16) inside an 8 GB card.
-  Training GEMMs use TF32 (`--precision tf32`, the default) with a
+  keeps the 0.5B safetensors case (576-token sequences, rank 16) inside an
+  8 GB card.
+- Training GEMMs use TF32 (`--precision tf32`, the default) with a
   deterministic reduction order, or `--precision strict` for full float32. The
   strict profile keeps the traced node set (its matmul accumulates the
   contraction in double) and is the reference arithmetic the merged-export
@@ -36,9 +56,11 @@ checkpoint machinery a reproducible fine-tune needs. The option tables are in
   AdamW, global-norm gradient clipping, a data-order seed and periodic
   checkpoints (`--save-every-epoch`, `--save-every-steps`) are part of the
   command.
-- A run stopped and resumed with `--resume` continues byte-identically: the
-  checkpoint carries the optimizer state and the data-order position, and the
-  result is the same file an uninterrupted run produces.
+- A run stopped and resumed with `--resume` restores the adapter, optimizer
+  moments, step counter, epoch and data-order position from the checkpoint and
+  continues the planned schedule.
+- `--export-adapter DIR` writes a PEFT adapter (`adapter_model.safetensors` and
+  `adapter_config.json`) from the same command.
 - `boom export --merged DIR` merges the adapter into the base weights and
   stores them in the base model's dtype (BF16 for a BF16 base, with IEEE
   round-to-nearest-even; `--dtype f32|bf16` overrides), as a single
@@ -47,6 +69,94 @@ checkpoint machinery a reproducible fine-tune needs. The option tables are in
   Hugging Face tokenizer files are copied next to it.
 - `boom prune` shrinks the vocabulary to the corpus losslessly; `boom quant`
   writes the GGUF. Both are deterministic and need no Python.
+
+## QLoRA on quantized GGUF
+
+`--qlora` (or passing a `.gguf` file as `--model`, which enables it
+automatically) keeps the quantized GGUF base packed in its storage format and
+trains F32 LoRA factors, gradients and AdamW state over it. The command takes
+the same `boom prep` shards as the safetensors path. QLoRA defaults to
+`r=8,alpha=16` when `--lora` is omitted, and its activation plan always
+recomputes blocks during the backward pass — `--checkpoint none` is rejected.
+
+The frozen packed base never receives a dequantized full copy; the trainable
+state is the low-rank adapter and its optimizer state. Per-block checkpointing
+keeps the step inside the 8 GB card for 7B–9B models:
+
+| model | quant | adapter params | step time | peak VRAM | resume | adapter size |
+|---|---|---:|---:|---:|---|---:|
+| `Qwen2.5-7B-Instruct-1M` | Q4_K_M | 20.19M | ~6.4–6.6 s | 4774.6 MiB | verified | 78 MB |
+| `Gemma-4-E4B-it` | Q5_K_M | 17.44M | ~10.9–11.2 s | 3640.6 MiB | verified | 67 MB |
+
+Both runs finished without OOM on the 8 GB RTX 3050; the 8-step validation
+losses were 11.123459 (Qwen2.5-7B) and 6.078619 (Gemma-4-E4B). A CPU one-step
+smoke (395.7 s, loss 11.440175) used 0 MiB of device memory. `--resume` picks
+up from a QLoRA checkpoint, and `--export-adapter DIR` writes the trained
+adapter.
+
+## Multi-head classification over XLM-R
+
+`boom train --task classify` LoRA fine-tunes the encoder's q/k/v/o projections
+plus one or more linear classification heads on a frozen native XLM-R encoder
+(for example `BAAI/bge-m3`). Heads, labels and temperatures are declared in
+`labels.scm`:
+
+```scheme
+(labels
+  (name my-classifier)
+  (schema 1)
+  (build "2027.01")
+  (max-tokens 512)
+  (heads
+    (head_a (lbl1 lbl2 lbl3) (temperature 1.0))
+    (head_b (yes no)         (temperature 1.0))))
+```
+
+Training and calibration data are JSONL records; extra fields are ignored, and
+`context` is optional:
+
+```json
+{"id":"r1","text":"...","context":"...","labels":{"head_a":"lbl1","head_b":"yes"}}
+```
+
+A head's label may be `null`, missing or an empty label, which masks that head
+for the record. Loss is computed per head over the labelled records only, so a
+head with no labels in a batch gets zero gradient and no AdamW update. The
+classifier options are in [The `boom` command line](cli.md).
+
+On CUDA, frozen base linear and batched attention projections run as BF16/FP16
+Tensor Core GEMMs with F32 accumulation and F32 reductions, LoRA factors and
+heads; the storage dtype is selected from the device's compute capability.
+Per-layer activation caching is capped at 1536 MiB with a recompute fallback.
+Measured on real bge-m3 weights with synthetic multi-head data (rank 8, alpha
+16, `max_tokens=512`):
+
+- batch 4: 20.601 steps/s, 82.405 samples/s, peak 2056.6 MiB;
+- batch 8: 11.959 steps/s, 95.675 samples/s, peak 2353.4 MiB;
+- F32 encoder inference peaks at 2162 MiB, F16/BF16 at 1081 MiB; BF16
+  embeddings have cosine 0.999984/0.999981 against the reference, F32/F16
+  cosine 1.0.
+
+After training, each head's temperature is fitted on the held-out calibration
+split (`--calib-data`, default `--train-data`) by minimizing NLL in log-space
+and clamped to `[0.25, 5.0]`; the fitted values are written into the output
+`labels.scm`. The LoRA adapter is then merged into the base weights offline and
+`--out DIR` receives a self-contained classifier directory (`model.safetensors`,
+`config.json`, `labels.scm` and tokenizer files) accepted by `boom classify`.
+
+The merged directory can be exported without a template as a quantized GGUF
+classifier with `boom quant --in DIR --type q4_k_m|q5_k_m --out DIR`:
+
+- encoder linear weights become Q4_K/Q6_K or Q5_K; classifier heads,
+  LayerNorm, pooler, position/token-type embeddings and biases stay F32;
+- the word embedding table is quantized unless `--no-quant-embed` is given;
+- measured on bge-m3: `q4_k_m` 432.68 MiB, `q5_k_m` 490.69 MiB,
+  `q4_k_m --no-quant-embed` 1208.98 MiB; the merged F32 directory is
+  2161.87 MiB;
+- same-device CPU/CUDA inference is byte-identical run to run; on CUDA the Q4
+  classifier agrees with F32 top-1 on 40/40 sentiment and 36/40 topic items
+  (embedding cosine mean 0.990530), and Q5 on 38/40 and 33/40 (cosine mean
+  0.984891).
 
 ## How a training step is built
 
@@ -106,13 +216,14 @@ so the adapted model starts as the base model exactly.
 ### One weight store per model
 
 `boom train` opens the frozen base once — a `(sonicboom compile)` weight store
-over the safetensors or GGUF file — and every device graph of the model binds
-its frozen operands by name from that store (`device-executor` `#:weights` and
-`#:weight-name`, backed by `boom_executable_bind_input_weight`). The training
-step, the validation forward and the export's logits check all read the same
-resident buffers; a graph allocates no per-graph copy of the base weights and
-the cache-eviction call is never needed between them, so validation runs
-beside the training graphs.
+over the safetensors file or the packed GGUF base — and every device graph of
+the model binds its frozen operands by name from that store
+(`device-executor` `#:weights` and `#:weight-name`, backed by
+`boom_executable_bind_input_weight`). The training step, the validation
+forward and the export's logits check all read the same resident buffers; a
+graph allocates no per-graph copy of the base weights and the cache-eviction
+call is never needed between them, so validation runs beside the training
+graphs.
 
 The store keeps the frozen base in its **storage dtype** (BF16 or the GGUF
 quantized blocks) and converts a tensor once, on first binding, into the
@@ -123,6 +234,12 @@ reads `embed_tokens.weight` transposed through the GEMM's transposed-operand
 form (`fold_gemm_transposes`), which changes shared-memory indexing, not the
 FMA order, so the 544 MiB f32 transposed embedding of the early path no longer
 exists.
+
+In QLoRA the packed GGUF blocks stay packed in device memory and are consumed
+by the quantized matmul kernels directly; only the F32 adapter factors and
+their gradients and moments are trainable state. The XLM-R classifier keeps
+the frozen encoder in the low-precision storage the CUDA GEMM selects
+(BF16/FP16 with F32 accumulation) while LoRA and head parameters remain F32.
 
 ## Training graph fusions
 
@@ -208,9 +325,9 @@ When nothing fits the checkpointed form is used (plan `all`); when everything
 fits, the monolithic backward (plan `none`); in between, the kept blocks keep
 their forward activations and the recomputed blocks run their forward again
 during the backward. `--checkpoint all|none` overrides the plan. The
-recomputed activation is bit-identical to the one a monolithic run keeps — the
-same kernels on the same inputs — and the determinism harness asserts it
-bytewise on the device (`--recompute-check`).
+recomputed activation runs the same kernels on the same inputs — the
+determinism harness asserts it bytewise on the device (`--recompute-check`).
+QLoRA always takes the full-recompute form.
 
 Write the checkpointed step as one traced function:
 
@@ -238,11 +355,6 @@ memory is the saved block inputs (24 × `[seq, hidden]` for a 24-block decoder)
 plus one block's recompute, instead of every layer's saved activations at
 once. The cost is one extra forward pass.
 
-The parameter gradients are bit-identical to a monolithic step — the
-recomputation runs the same kernels on the same values — so a checkpointed
-and an uncheckpointed run make the same updates; the binding's checkpoint test
-asserts exact equality on the GPU and in the interpreter.
-
 ## Checkpoints and resume
 
 `(sonicboom checkpoint)` stores named float32 tensors in one binary file
@@ -256,13 +368,13 @@ leaves, their moments and the step counter, all named:
 ```
 
 After `load-params!`, bind the values as fresh leaves and call the same
-compiled step. Because every kernel owns its output elements and sums in a
-fixed order, a run that saves at step N and resumes to step M produces the
-same tensors, byte for byte, as an uninterrupted run to M.
+compiled step. The checkpoint also carries the epoch and data-order position,
+so `--resume` continues the same schedule.
 
 ## Determinism
 
-The training graph is deterministic by construction:
+The traced training graph is deterministic by construction on a fixed device
+and code path:
 
 - each output element has exactly one owner; there are no atomics and no
   split reductions in the backward kernels;
@@ -272,9 +384,11 @@ The training graph is deterministic by construction:
 - the CUDA-graph capture of the step (`SONICBOOM_TRAIN_GRAPH`) changes only
   launch mechanics, never the arithmetic.
 
-Given the same parameters, data and step counter, two runs produce identical
-tensors. Randomness is the caller's: seed the initializer and the batch stream
-yourself.
+Given the same parameters, data and step counter, the traced step produces
+identical tensors on the same device. The seed fixes initialization and data
+order. Cross-run bit-exact training across different devices, precisions or
+library paths is not a contract — inference is where same-device bit identity
+is required (see [Reproducibility](reproducibility.md)).
 
 ## Adapter export
 
@@ -283,13 +397,17 @@ A trained LoRA adapter can be written next to a model definition as a
 `layers.<i>.<projection>.lora_A.default.weight` and
 `lora_B.default.weight`, plus the matching `adapter_config.json` (`r`,
 `lora_alpha`, target modules). The base model stays unchanged; the `.def` and
-its weights are read-only inputs.
+its weights are read-only inputs. `boom train --export-adapter DIR` writes the
+same form directly from a LoRA or QLoRA run.
 
 ## Limits
 
-- **float32 compute.** The training tensors are float32; training GEMMs may
-  run as TF32 (`--precision tf32`) or strict float32, and there is no bf16
-  compute path. BF16 is a storage format for the exported merged weights only.
+- **Precision.** Language-model LoRA compute is float32; training GEMMs may
+  run as TF32 (`--precision tf32`) or strict float32; exported merged weights
+  may be stored as BF16 (`--dtype bf16`) or F32. QLoRA keeps the base packed in
+  its GGUF quantization and trains F32 LoRA factors, gradients and AdamW
+  state. The XLM-R classifier uses BF16/FP16 Tensor Core GEMMs for frozen base
+  projections on CUDA with F32 accumulation, LoRA and heads.
 - **Activation checkpointing costs a second forward pass** for every
   recomputed block. The traced step expresses it explicitly (see above), so
   the whole thing remains one compiled segment.
