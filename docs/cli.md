@@ -14,23 +14,31 @@ the source and build trees when run from a checkout — so it needs no
 
 ```
 boom COMMAND [OPTIONS]
+boom --remote URL COMMAND [OPTIONS]
 ```
 
 Run `boom --help` for the command list, `boom help COMMAND` or
-`boom COMMAND --help` for a command's options.
+`boom COMMAND --help` for a command's options. The global `--remote URL`
+switch sends `models`, `chat`, `image`, `tts`, `video`, `matte`, `foley` or
+`classify` to a running `boom serve` server over plain HTTP/JSON; it never
+loads the local library.
 
 | Command   | What it does |
 |-----------|--------------|
 | `chat`    | interactive chat with a GGUF model |
-| `serve`   | OpenAI-compatible HTTP server |
+| `serve`   | OpenAI-compatible HTTP server (single model or `--models-dir` gateway) |
 | `image`   | generate an image from a diffusion model directory |
+| `video`   | generate video frames with a Wan2.2 model directory |
 | `tts`     | synthesize speech from a TTS model directory |
+| `matte`   | remove image background with a BiRefNet model, writing RGBA PNG |
+| `foley`   | synthesize Foley sound effects with an MMAudio model |
+| `classify`| classify JSONL records with an XLM-R multi-head model |
 | `prep`    | tokenize ChatML JSONL into training shards |
-| `train`   | LoRA fine-tune, then export merged weights or an adapter |
+| `train`   | LoRA or QLoRA fine-tune, or train classification heads |
 | `export`  | merge a checkpoint into base weights or write an adapter |
 | `prune`   | shrink the vocabulary to a corpus, losslessly |
 | `eval`    | deterministic greedy evaluation over ChatML JSONL |
-| `quant`   | quantize safetensors into a GGUF file |
+| `quant`   | quantize safetensors into a GGUF file or classifier directory |
 | `tune`    | forward arguments to `sb-tune` |
 | `version` | print the version and the library's build fingerprint |
 
@@ -70,29 +78,42 @@ list; the same inputs produce the same bytes.
 
 ## `boom train`
 
-LoRA fine-tunes a Qwen2/Llama-layout safetensors model on shards from
-`boom prep`. The base weights are frozen; q/k/v/o and gate/up/down receive a
-low-rank adapter, and the embedding and tied output head are untouched. The
-trainer is native: the step graph is compiled once and replayed, with
-per-block activation checkpointing keeping the 0.5B case inside an 8 GB card.
+Without `--task` (or with `--task lm`) it LoRA fine-tunes a Qwen2/Llama-layout
+model on shards from `boom prep`. The base weights are frozen; q/k/v/o and
+gate/up/down receive a low-rank adapter, and the embedding and tied output head
+are untouched. The trainer is native: the step graph is compiled once and
+replayed, with per-block activation checkpointing keeping the 0.5B case inside
+an 8 GB card.
+
+`--qlora` (automatic when `--model` is a `.gguf` file) keeps a quantized GGUF
+base packed and trains F32 LoRA factors, gradients and AdamW state over it.
+QLoRA defaults to `r=8,alpha=16` when `--lora` is omitted.
+
+With `--task classify` it LoRA fine-tunes multi-head classification heads and
+q/k/v/o adapters over a native XLM-R encoder (for example `BAAI/bge-m3`),
+calibrates a per-head temperature on the held-out split and merges the
+adapters offline into a self-contained directory for `boom classify`.
 
 | Option | Meaning |
 |--------|---------|
-| `--model PATH` | base `model.safetensors` or its directory (required) |
-| `--shards DIR` | shard directory from `boom prep` (required) |
+| `--task lm\|classify` | training task (default `lm`) |
+| `--model PATH` | base `model.safetensors`, its directory, or (QLoRA) a `.gguf` file (required) |
+| `--shards DIR` | shard directory from `boom prep` (required for `lm`) |
 | `--def FILE` | model definition (`.def`) for architectures that need one |
 | `--gguf FILE` | GGUF for hyper-parameters (default: a sibling `*.gguf`, then `config.json`) |
-| `--lora r=16,alpha=32` | adapter rank and alpha |
+| `--lora r=16,alpha=32` | adapter rank and alpha; QLoRA defaults to `r=8,alpha=16` |
+| `--qlora` | keep a quantized GGUF base packed; enabled automatically for `.gguf` |
 | `--precision P` | `tf32` (default) or `strict` float32 |
-| `--checkpoint[=auto\|all\|none]` | activation plan: `auto` (default) plans from free device memory, `all` recomputes every block, `none` keeps every block; a bare `--checkpoint` means `all` |
+| `--checkpoint MODE` | activation plan: `auto` (default) from free device memory, `all`, or `none`; a bare `--checkpoint` means `all` |
+| `--no-checkpoint` | same as `--checkpoint none` |
 | `--epochs N` | epochs to plan (default 3) |
 | `--steps N` | stop after N macro-steps in total |
-| `--grad-accum K` | micro-batches per macro-batch (default 8) |
+| `--grad-accum K` | micro-batches per macro-batch (`lm` default 8, `classify` default 4) |
 | `--lr X` / `--min-lr X` | peak and final cosine learning rates |
 | `--warmup F` | linear warmup fraction of the plan |
 | `--weight-decay X` / `--grad-clip X` | AdamW decay and gradient max-norm |
 | `--seed N` | data-order seed (default 20261209) |
-| `--save PATH` | final checkpoint |
+| `--save PATH` | final checkpoint (default `./boom-final.ckpt`) |
 | `--save-every-epoch DIR` | `DIR/epoch-N.ckpt` per epoch, `DIR/best.ckpt` at the lowest validation loss |
 | `--save-every-steps N` | atomically write `<save dir>/latest.ckpt` every N steps |
 | `--resume PATH` | continue from a checkpoint |
@@ -100,9 +121,24 @@ per-block activation checkpointing keeping the 0.5B case inside an 8 GB card.
 | `--export-adapter DIR` | write a PEFT adapter |
 | `--dtype TYPE` | storage for `--export-merged`: default the base model's dtype, or `f32` / `bf16` |
 
-A run stopped and resumed from its checkpoint continues byte-identically: the
-checkpoint carries the optimizer state and the data-order position, and the
-result of resuming is the same file an uninterrupted run produces.
+Classification options:
+
+| Option | Meaning |
+|--------|---------|
+| `--labels FILE` | `labels.scm` declaring heads, labels and temperatures (default `<model>/labels.scm`) |
+| `--train-data FILE` | training JSONL records |
+| `--calib-data FILE` | held-out calibration JSONL (default `--train-data`) |
+| `--out DIR` | output model directory (required) |
+| `--lora-rank N` / `--lora-alpha X` | LoRA rank and alpha (defaults 8 / 16) |
+| `--batch N` | micro-batch size (default 4) |
+| `--max-tokens N` | tokenizer truncation (default: `labels.scm` value) |
+| `--device DEV` | `cuda` or `cpu` (default `cpu`) |
+
+A run stopped and resumed from its checkpoint continues the planned schedule:
+the checkpoint carries the adapter, optimizer moments, step counter, epoch and
+data-order position. Training is seeded and reproducible in behavior, but it
+is not required to be cross-run bit-exact; inference is the same-device
+bit-identical contract (see [Training and fine-tuning](training.md)).
 
 ## `boom export`
 
@@ -176,12 +212,21 @@ order, the special-token ids and any `*.vocab_size` value are rewritten, and
 The resulting GGUF carries the pruned vocabulary; no `--template` edit is
 needed.
 
+Without `--template`, `--in` is a merged XLM-R multi-head classifier directory
+(`config.json`, `labels.scm`, `model.safetensors`) and `--out` is an output
+directory receiving `model.gguf` plus the companion config, labels and
+tokenizer files. Only `q4_k_m` and `q5_k_m` are accepted: encoder linear
+weights are quantized (Q4_K/Q6_K or Q5_K), while classifier heads, LayerNorm,
+pooler, position/token-type embeddings and all biases stay F32. The word
+embedding table is quantized unless `--no-quant-embed` is given.
+
 | Option | Meaning |
 |--------|---------|
-| `--in PATH` | safetensors file or merged model directory (required) |
-| `--template FILE` | base GGUF whose metadata and naming the output follows (required) |
-| `--type TYPE` | `q8_0`, `q4_0`, `q4_k_m` or `q5_k_m` (required) |
-| `--out FILE` | output GGUF (required) |
+| `--in PATH` | safetensors file, merged model directory, or (without `--template`) merged classifier directory (required) |
+| `--template FILE` | base GGUF whose metadata and naming the output follows (required for LLM export; omitted for classifier export) |
+| `--type TYPE` | `q8_0`, `q4_0`, `q4_k_m` or `q5_k_m` (required; classifier export accepts `q4_k_m` or `q5_k_m` only) |
+| `--out PATH` | output GGUF file, or output directory for classifier export (required) |
+| `--no-quant-embed` | keep the classifier word embedding table F32 (classifier export only) |
 
 The `q4_k_m` and `q5_k_m` mixed recipes keep the sensitive tensors at higher
 precision: `q4_k_m` stores the majority of 2-D tensors as Q4_K and
@@ -205,19 +250,26 @@ recognized from its metadata (see below), never from its name.
 |--------|---------|
 | `--model DIR` | image model directory (required) |
 | `--prompt TEXT` | text prompt (default: empty) |
+| `--prompts-file P` | batch mode: one prompt per non-empty line, each generated on the same resident model; `--out` gets `-NNNN` inserted before the extension and prompt `i` uses `seed + i` |
 | `--negative TEXT` | negative prompt for classifier-free guidance (default: empty) |
 | `--size WxH` | image size, both multiples of 16 (default `512x512`) |
 | `--steps N` | denoising steps (default 20) |
 | `--cfg X` | classifier-free guidance scale (default 3.0) |
 | `--seed N` | noise seed (default 0) |
 | `--quant F` | DiT body weight format: `q8_0` (default), `q4_k` or `q4_0` |
-| `--step-cache T` | cross-step residual cache: `off` (default), `balanced` or `fast` |
+| `--lora PATH[:S]` | stack a LoRA adapter into the DiT at runtime (repeatable; default scale 1.0, scale 0 disables it) |
+| `--step-cache T` | cross-step residual cache: `off` (default), `balanced` or `fast`; the library also accepts `liteca` and `liteca-fast` through `SONICBOOM_MOSS_STEP_CACHE` |
 | `--cache T` | alias for `--step-cache` |
 | `--no-cfg-batch` | run the unconditional pass as its own forward |
-| `--image PATH` | image-to-image input (`.png`, `.ppm` P6 or `.pgm` P5), bilinearly resized to `--size`; omit for text-to-image |
+| `--image PATH` | image-to-image input (PNG, JPEG, WebP, PPM P6 or PGM P5), resized to `--size`; omit for text-to-image |
 | `--strength F` | flow-matching SDEdit strength in `(0, 1]`, default 0.75 with `--image`; 1.0 is plain text-to-image |
-| `--mask PATH` | inpainting mask (`.png` gray/RGB or `.pgm`/`.ppm`; white `>= 128` regenerates, black `< 128` is kept); requires `--image` |
+| `--mask PATH` | inpainting mask (PNG gray/RGB, PGM or PPM; white `>= 128` regenerates, black `< 128` is kept); requires `--image` |
 | `--out PATH` | output image, `.png` or `.ppm` (required) |
+
+Input images are decoded natively by the library (PNG, baseline/progressive
+JPEG, lossy/lossless WebP, binary PPM/PGM); no Python or external decoder is
+involved. `--prompts-file` keeps the text encoder, DiT and VAE resident across
+consecutive calls with bounded embedding caching.
 
 ```
 boom image --model models/MOSS-Image-SFT --prompt "a red apple" \
@@ -242,42 +294,53 @@ Paths are classified from authoritative metadata, never from a file name:
 
 | Path | Kind |
 |------|------|
-| directory with `model_index.json`, or both `transformer/` and `vae/` | `image` (architecture recognized through `boom_image_model_arch`) |
-| directory whose `config.json` names `_class_name` `WanModel` with `model_type` `ti2v` and carries the DiT shard index, UMT5 encoder, VAE and tokenizer files | `video` |
+| directory with `model_index.json`, or both `transformer/` and `vae/` | `image` (architecture recognized through `boom_image_model_arch`; must be `moss-image`) |
+| directory recognized as a Wan2.2 model — TI2V-5B (`WanModel`/`ti2v` with DiT shard index, UMT5 encoder, VAE and tokenizer) or A14B (`high_noise_model/` and `low_noise_model/` naming `t2v`/`i2v`, `HighNoise/`/`LowNoise/` GGUF experts, `Wan2.1_VAE.pth` or `Wan2.2_VAE.pth`, UMT5 encoder and tokenizer) | `video` |
 | directory whose `configuration.json` records the `text-to-speech` task | `tts` |
 | `.gguf` file | `llm` (its `general.architecture` header is read) |
 | directory with `model.safetensors` and `config.json` | `llm-weights` |
 
 Anything else is an explicit error. `boom image` requires `image`; `boom video`
-requires `video`; `boom tts` requires `tts`; `boom serve` uses the same
-detection to decide which endpoints to mount.
+requires `video`; `boom tts` requires `tts`. `boom serve --models-dir` also
+discovers matte (BiRefNet), foley (MMAudio) and classifier (XLM-R
+`labels.scm`) directories in the same metadata-driven pass. A path is never
+classified by its file name alone.
 
 ## `boom tts`
 
-Synthesizes speech from a TTS model directory (CosyVoice3: `configuration.json`,
-`flow.safetensors`, `hift.safetensors`, `llm.safetensors`, and the
-`CosyVoice-BlankEN/` tokenizer) through the Guile binding and the stable C ABI
-(`boom_tts_*`); no external tool is launched. The directory is recognized from
-its metadata (see above), never from its name. The model definitions, the
-builtin voice and the pipeline orchestration are embedded in the library.
+Synthesizes speech from a TTS model directory through the Guile binding and
+the stable C ABI (`boom_tts_*`); no external tool is launched. The family is
+recognized from its metadata (see above), never from its name:
+
+- **CosyVoice3** (`configuration.json`, `flow.safetensors`, `hift.safetensors`,
+  `llm.safetensors`, `CosyVoice-BlankEN/` tokenizer) — 24 kHz, `--prompt-dir`
+  and `--instruct`;
+- **Qwen3-TTS-12Hz-1.7B-CustomVoice** — 24 kHz mono, `--speaker`,
+  `--language`, `--instruct`;
+- **Ming-3.0-tts-0.5B** — 44.1 kHz mono, native C++ CAM++ speaker encoder,
+  optional `--prompt-wav`, `--instruct`.
 
 | Option | Meaning |
 |--------|---------|
 | `--model DIR` | TTS model directory (required) |
-| `--text TEXT` | text to speak (required) |
-| `--out PATH` | output WAV file, 24 kHz mono PCM16 (required) |
+| `--text TEXT` | text to speak (or use `--segments-file`) |
+| `--segments-file FILE` | JSON array of script segments; synthesized in order and concatenated into one WAV (Qwen3-TTS/Ming) |
+| `--out PATH` | output WAV file, mono PCM16 (required) |
 | `--seed N` | sampling seed (default 0) |
-| `--instruct TEXT` | CosyVoice3 instruction (tone, style, speed, language); wrapped in the official instruct2 form and tokenized as the LM prompt text |
-| `--prompt-dir DIR` | speaker reference directory (default: builtin voice): `prompt_speech_tokens.i32` (or `prompt_tokens.i32`), `prompt_speech_feat.f32` (or `prompt_feat.f32`, 174x80 float32) and `spk_embedding.f32` (192 float32); optional `prompt_text.i32` or `prompt_text.txt` supplies the LM prompt text when `--instruct` is not given |
+| `--speaker NAME` | built-in speaker name (Qwen3-TTS custom voice) |
+| `--language NAME` | language name (Qwen3-TTS; e.g. `english`, `auto`) |
+| `--instruct TEXT` | style/instruction control |
+| `--prompt-dir DIR` | CosyVoice3 speaker reference directory: `prompt_speech_tokens.i32`, `prompt_speech_feat.f32` (174x80 float32) and `spk_embedding.f32` (192 float32), with optional `prompt_text` |
+| `--prompt-wav PATH` | reference WAV for prompt-conditioned synthesis (Ming) |
 
 ```
 boom tts --model models/Fun-CosyVoice3-0.5B --text "你好，世界。" \
          --seed 0 --out hello.wav
 
-boom tts --model models/Fun-CosyVoice3-0.5B \
-         --text "时间，只为懂得停驻的人停留。" \
-         --instruct "请用沉稳、低沉、从容、优雅的奢华广告女声，语速放慢，轻声娓娓道来。" \
-         --out luxury.wav
+boom tts --model models/Ming-3.0-tts-0.5B \
+         --text "Lumen Arc brings warm light to every room." \
+         --instruct "A warm, confident American female voice, calm and clear." \
+         --prompt-wav reference.wav --seed 1895 --out narration.wav
 ```
 
 The output is deterministic: the same text, seed and options produce
@@ -286,36 +349,43 @@ reports the unsupported status.
 
 ## `boom video`
 
-Generates a video from a Wan2.2-TI2V-5B model directory (`config.json`,
-`diffusion_pytorch_model.safetensors.index.json`, its shards,
-`models_t5_umt5-xxl-enc-bf16.pth`, `Wan2.2_VAE.pth`, and
-`google/umt5-xxl/`) through the Guile binding and the stable C ABI
-(`boom_video_*`); no Python is involved. Without `--image` the request is
-text-to-video; with `--image` it is image-to-video, and the image can be a
-PNG written by `boom image` (or a binary PPM, `P6`). The directory is
-recognized from its metadata (see above), never from its name.
+Generates a video from a Wan2.2 model directory (TI2V-5B, T2V-A14B or
+I2V-A14B) through the Guile binding and the stable C ABI (`boom_video_*`); no
+Python is involved. Without `--image` the request is text-to-video; with
+`--image` it is image-to-video (TI2V-5B or I2V-A14B). `--refine-video` takes
+a draft video, upscales frames in pixel space with Lanczos-3 to `--size`,
+VAE-encodes at output size, re-noises at `--strength` and denoises with the
+LowNoise expert only. The directory is recognized from its metadata (see
+above), never from its name.
 
 | Option | Meaning |
 |--------|---------|
-| `--model DIR` | Wan2.2-TI2V-5B model directory (required) |
+| `--model DIR` | Wan2.2-TI2V-5B, T2V-A14B or I2V-A14B model directory (required) |
 | `--prompt TEXT` | text prompt (default: empty) |
 | `--negative TEXT` | negative prompt (default: the pipeline's reference negative prompt) |
-| `--image PATH` | I2V input image, `.png` from `boom image` or `.ppm` (P6); omit for T2V |
+| `--image PATH` | I2V input image (PNG, JPEG, WebP, PPM P6 or PGM P5); omit for T2V |
+| `--refine-video PATH` | pure-video refinement input decoded by ffmpeg: Lanczos-3 pixel upscale to `--size`, VAE encode, partial FlowMatch denoise; conflicts with `--image` |
+| `--strength X` | refinement starting sigma in `(0, 1]` (default 0.45; recommended 0.40–0.60) |
 | `--size WxH` | output size, both multiples of 32 (default `832x480`; alias `480p`) |
 | `--frames N` | number of frames, 1 mod 4 (default 33; e.g. 17, 33, 49) |
 | `--steps N` | denoising steps (default 20) |
 | `--cfg X` | classifier-free guidance scale (default 5.0) |
 | `--seed N` | noise seed (default 0) |
 | `--quant Q` | DiT weight format: `q8_0` (default) or `q4_k` |
-| `--lora PATH` | safetensors LoRA merged into the DiT F32 weights at load, before quantization (`W += scale * (alpha/rank) * (up @ down)`); zero runtime overhead |
-| `--lora-scale F` | LoRA multiplier (default 1.0; requires `--lora`) |
+| `--lora PATH` | LoRA for Wan2.2: A14B runtime low-rank (a directory with high/low `.safetensors` is auto-paired; a single file serves both experts); TI2V-5B offline F32 merge |
+| `--lora-high PATH` | A14B high-noise LoRA `.safetensors` (with `--lora-low`) |
+| `--lora-low PATH` | A14B low-noise LoRA `.safetensors` (with `--lora-high`) |
+| `--lora-scale F` | LoRA multiplier (default 1.0) |
 | `--step-cache T` | cross-step residual cache: `off` (default), `balanced` or `fast` |
 | `--fast` | shorthand for `--step-cache fast` |
 | `--out PATH` | output directory of PNG frames (`frame_0000.png`, ...), or a `.mp4` file wrapped with ffmpeg (required) |
 
 ```
-boom video --model models/wan22-ti2v-5b --prompt "a cat walking on the grass" \
-           --size 832x480 --frames 33 --steps 20 --quant q4_k --out clip.mp4
+boom video --model models/wan22-i2v-a14b \
+  --lora-high models/wan22-i2v-a14b/loras/high_noise_model.safetensors \
+  --lora-low  models/wan22-i2v-a14b/loras/low_noise_model.safetensors \
+  --prompt "a cat walking on the grass" \
+  --size 832x480 --frames 33 --steps 4 --cfg 1.0 --quant q4_k --out clip.mp4
 ```
 
 For image-to-video, `--size` gives the maximum output pixel area and the
@@ -323,6 +393,66 @@ output geometry keeps the input aspect ratio in multiples of 32. The frames
 are always produced by the core library as PNGs; when `--out` ends in
 `.mp4`, ffmpeg (if installed) wraps them into an H.264 file. The same model,
 prompt, image, geometry and seed produce byte-identical frames.
+
+## `boom matte`
+
+Removes the background from an image with a native BiRefNet_lite model
+(`model.safetensors` + `config.json`) through the C ABI (`boom_matte_*`) and
+writes a 4-channel straight RGBA PNG.
+
+| Option | Meaning |
+|--------|---------|
+| `--model DIR` | BiRefNet_lite model directory (required) |
+| `--in PATH` | input image: PNG, JPEG, WebP, PPM/PGM (required) |
+| `--out PATH` | output RGBA PNG (required) |
+| `--threshold F` | soft alpha rescale threshold in `[0, 1)` (default 0 disables clipping) |
+
+The same input and threshold produce byte-identical PNG output.
+
+## `boom foley`
+
+Synthesizes mono 44.1 kHz Foley sound effects with a native MMAudio
+`medium_44k` model (`boom_foley_*`). With `--video` the audio is conditioned
+on the video (video-to-audio, V2A); without it the prompt drives
+text-to-audio (T2A). The internal schedule is 25 steps at CFG 4.5, and the
+output is deterministic for a fixed seed and inputs.
+
+| Option | Meaning |
+|--------|---------|
+| `--model DIR` | MMAudio model directory (required) |
+| `--video PATH` | input video for V2A (decoded with ffmpeg/ffprobe) |
+| `--prompt TEXT` | text prompt (default: empty) |
+| `--negative-prompt TEXT` | CFG negative prompt (default `"speech, talking, vocals, singing, music"`; empty disables it) |
+| `--duration S` | requested duration in seconds (default 8.0 for T2A, the full video duration for V2A) |
+| `--seed N` | noise seed (default 42) |
+| `--out-wav PATH` | output 16-bit PCM WAV (required) |
+| `--mux-out PATH` | mux the audio into `--video`, copying the video stream (`ffmpeg -c:v copy`, V2A only) |
+
+## `boom classify`
+
+Classifies JSONL records with a multi-head XLM-R model directory (F32
+safetensors or a quantized `model.gguf` directory). Each input line is
+`{"id": "...", "text": "...", "context": "..."}` (other fields are ignored)
+and produces one S-expression line in the same order:
+
+```scheme
+(item "id" (model NAME SCHEMA "BUILD") (head LABEL P 0.91) ...)
+```
+
+| Option | Meaning |
+|--------|---------|
+| `--model DIR` | classifier model directory (required) |
+| `--labels FILE` | `labels.scm` override (default `<model>/labels.scm`) |
+| `--input FILE` | input JSONL file (required) |
+| `--output FILE` | S-expression output file (required) |
+| `--embed FILE` | optional raw little-endian float32 embeddings (N × 1024 × 4 bytes) |
+| `--batch N` | records per encoder batch (default 32) |
+| `--device cuda\|cpu` | inference device (default `cuda` when available) |
+| `--min-free-vram MB` | require at least MB MiB free CUDA memory before model load; exits 75 (`EX_TEMPFAIL`) without touching outputs |
+| `--top-k K` | report the top K labels per head (default 1) |
+| `--max-tokens N` | tokenizer truncation (default `labels.scm` value) |
+
+Same-device repeated runs are byte-identical.
 
 ## `boom eval`
 
@@ -363,21 +493,29 @@ re-rendered with the model family's chat template each turn, and `/exit` or
 auto-detects the model kind from its metadata: a `.gguf` file mounts the chat
 endpoints, an image model directory mounts the image endpoint
 (`/v1/images/generations`, `/sonicboom/models`, ...) alone. `--image-model DIR`
-still names an image model served alongside a chat model. The endpoints and
+still names an image model served alongside a chat model. `--models-dir DIR`
+discovers chat, image, video, TTS, matte, foley and classifier models under
+`DIR` and serves them together with lazy VRAM residency. The endpoints and
 request format are described in [serve-openai.md](serve-openai.md).
 
 | Option | `chat` | `serve` |
 |--------|--------|---------|
 | `--model PATH` | GGUF or merged directory (required) | GGUF file or image model directory (auto-detected) |
 | `--image-model DIR` | — | image model served alongside a chat model |
+| `--models-dir DIR` | — | auto-discover all supported model kinds under `DIR` |
 | `--tokenizer FILE` | tokenizer GGUF for a merged model | — |
 | `--n-ctx N` | default 2048 | default 16384 |
 | `--temp X` / `--seed N` | sampling | — |
 | `--max-tokens N` | per reply, default 512 | — |
 | `--system TEXT` | system message | — |
 | `--host ADDR` / `--port N` | — | default 127.0.0.1:8000 |
-| `--model-id ID` | — | name clients ask for |
+| `--model-id ID` | — | name clients ask for (default: GGUF basename sans `.gguf`) |
 | `--backend NAME` | — | `real` (default) or `mock` |
+
+`boom --remote URL COMMAND` is the thin client for a running server. It needs
+only Guile and speaks plain HTTP/JSON; the local library is never loaded.
+Commands: `models`, `chat`, `image`, `tts`, `video`, `matte`, `foley` and
+`classify`, with common `--model ID`, `--out PATH` and `--json` options.
 
 ## `boom tune` and `boom version`
 

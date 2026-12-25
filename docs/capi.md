@@ -10,18 +10,17 @@ This document maps the backend protocol of the Guile inference service
 libsonicboom one without changing the service.
 
 "Route 2" is Path 2 of the execution-path plan: GGUF → model loader →
-planner spine → native-torch / hand-written CUDA / MLIR kernels (Gemma 4 E4B
+planner spine → Layer 1 / hand-written CUDA / MLIR kernels (Gemma 4 E4B
 today). The functions below are a facade over that path. They follow
 `capi/include/sonicboom/capi.h` and the C API rules of `CLAUDE.md`:
 
 - pure C: opaque handles, C scalars, caller-provided buffers; no C++ classes,
-  templates, STL, exceptions, RTTI; no native-torch / ATen / c10 / CUDA / MLIR
-  types;
+  templates, STL, exceptions, RTTI; no Layer 1 / CUDA / MLIR types;
 - every fallible call returns `boom_status` and takes `boom_error **err_out` with
   the ownership discipline already defined in `capi.h`;
 - the implementation lives in `capi/src/` and calls the Layer 2 / model API of
   the core; the Guile binding calls these functions only, never `core/` or
-  `third_party/native-torch/`.
+  Layer 1 internals.
 
 The prefix `boom_llm_` keeps these functions apart from the S-Expr graph API
 (`boom_parse` / `boom_compile` / …) already in `capi.h`.

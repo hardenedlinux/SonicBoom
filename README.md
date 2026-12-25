@@ -17,8 +17,9 @@ host memory.
 
 SonicBoom is written from the ground up in C++ and CUDA, exposed through a
 stable C ABI, with GNU Guile as its first-class language. The same single
-`.so` on the same 8 GB card also drives multimodal generation and native
-deterministic training.
+`.so` on the same 8 GB card drives seven modalities — LLM, image, video, TTS,
+matting, foley SFX and multi-head classification — and native deterministic
+training.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
@@ -89,6 +90,34 @@ long-context tiers are in [docs/benchmark.md](docs/benchmark.md). Models under
 use. Qwen3.6-35B-A3B, a 35B-parameter routed-expert model, runs on the same
 8 GB card with its experts streamed from host memory: 18.9 tok/s on the
 512-token chat set against llama.cpp's 22.0.
+
+## Models
+
+| Modality | Shipped models |
+|---|---|
+| **LLM** | Gemma 4 E4B-it `Q5_K_M` · Qwen2.5-7B-Instruct-1M `Q4_K_M` · Qwen3.6-35B-A3B MoE (`Q4_K_M`, abliterated `Q5_K`) · Qwythos-9B `Q4_K_M` |
+| **Image** | MOSS-Image-SFT — native PNG/JPEG/WebP I/O, runtime multi-LoRA (`--lora PATH[:SCALE]`), step cache (`balanced` / `fast`; `liteca`, `liteca-fast` via `SONICBOOM_MOSS_STEP_CACHE`) |
+| **Video** | Wan2.2-I2V-A14B and Wan2.2-T2V-A14B — 16 fps, pixel-space Lanczos-3 `--refine-video`, VRAM-adaptive expert streaming |
+| **TTS** | Ming-3.0-tts-0.5B (44.1 kHz, native C++ CAM++) · Qwen3-TTS-12Hz-1.7B-CustomVoice (24 kHz) · CosyVoice3 |
+| **Matting** | BiRefNet_lite — `boom matte`, straight RGBA PNG |
+| **Foley SFX** | MMAudio `medium_44k` — `boom foley`, 44.1 kHz V2A and T2A |
+| **Encoder / classifier** | BAAI/bge-m3 (XLM-R) — multi-head classification, F32 and `Q4_K_M`/`Q5_K_M` GGUF |
+
+Full file list, sizes and retired models: [docs/models.md](docs/models.md).
+
+**Since Round 49**
+
+- **Layer 1 is pure C++23.** No native-torch, no SonicCross: a cold CUDA build
+  is 470 objects (25 CUDA).
+- **One gateway.** `boom serve --models-dir DIR` discovers seven model kinds
+  with lazy VRAM residency, serves an embedded Web UI at `/`, and talks to
+  `boom --remote URL` thin clients over plain HTTP/JSON.
+- **Training on 8 GB.** QLoRA on quantized 7B–9B GGUFs — Qwen2.5-7B `Q4_K_M`
+  peaks at 4,774.6 MiB, Gemma-4-E4B `Q5_K_M` at 3,640.6 MiB — with `--resume`
+  and `--export-adapter`.
+- **Classification.** Frozen-encoder XLM-R with multi-head LoRA, held-out
+  temperature calibration in `[0.25, 5.0]`, and template-free `Q4_K_M` /
+  `Q5_K_M` GGUF export.
 
 ## Multimodal
 
@@ -161,7 +190,9 @@ tools/community-multimodal-bench.sh \
 
 End-to-end native training runs in C++ and CUDA through the same `boom` CLI.
 
-- **Full pipeline:** `boom prep` (ChatML JSONL → shards) → `boom train` (LoRA or full fine-tuning) → merge (`float32` / `bfloat16`) → `boom prune` (corpus vocabulary pruning) → `boom quant` (GGUF quantization).
+- **Full pipeline:** `boom prep` (ChatML JSONL → shards) → `boom train` (LoRA or QLoRA on a quantized GGUF) → merge (`float32` / `bfloat16`) → `boom prune` (corpus vocabulary pruning) → `boom quant` (GGUF quantization).
+- **QLoRA on 8 GB:** `--model model.gguf` keeps the quantized base packed and trains F32 LoRA adapters; `--resume` continues the schedule and `--export-adapter` writes a PEFT adapter.
+- **Classification:** `boom train --task classify` trains XLM-R classification heads with LoRA, calibrates per-head temperatures on held-out data, merges offline, and `boom quant` exports `q4_k_m`/`q5_k_m` without a template GGUF.
 - **Deterministic release gates:** `train determinism (chatml)` and `train determinism (lora)` are verified on every release gate run.
 - **Details:** [docs/training.md](docs/training.md) and [docs/cli.md](docs/cli.md).
 
@@ -304,6 +335,20 @@ one session on an 8 GB card; see
 [docs/serve-openai.md](docs/serve-openai.md#7-running) to serve several
 conversations on larger GPUs.
 
+For a multimodal gateway, point `--models-dir` at a directory of models:
+
+```sh
+build/bin/boom serve --models-dir models --port 8000
+build/bin/boom --remote http://127.0.0.1:8000 models
+```
+
+It discovers chat, image, video, TTS, matte, foley and classifier models,
+loads each lazily on first request, serves the embedded Web UI at `/`, and
+exposes `/v1/chat/completions`, `/v1/completions`, `/v1/images/generations`,
+`/v1/audio/speech`, `/v1/videos/generations`, `/v1/images/matte`,
+`/v1/audio/foley` and `/v1/classify`. `boom --remote URL` needs only Guile:
+plain HTTP/JSON, no local library.
+
 ### Reproduce the table
 
 ```sh
@@ -394,8 +439,9 @@ also surfaced the CUDA 12.9/13.x build and benchmark-harness fixes.
 
 ## What's inside
 
-- **Runtime.** Each decode step is one CUDA Graph replay, with an on-device KV
-  cache and exact prefix reuse.
+- **Runtime.** Pure C++23 Layer 1 with its own refcounted storage, operator
+  registry and CPU/CUDA kernels. Each decode step is one CUDA Graph replay,
+  with an on-device KV cache and exact prefix reuse.
 - **Kernels.** SonicBoom's own attention kernels (`boom_fattn` for prefill,
   `boom_fdec` for decode and verification) and ggml-derived quantized matmuls,
   6.2% of the engine's code being line-identical to llama.cpp (commit
@@ -404,9 +450,9 @@ also surfaced the CUDA 12.9/13.x build and benchmark-harness fixes.
   [NOTICE](NOTICE) and not linked as a dependency.
 - **Compiler.** An MLIR dialect, Boom IR, that lowers fused glue kernels
   straight to PTX; every pass has an on/off switch.
-- **Beyond LLMs.** Video, image, TTS, and native deterministic training run
-  through the same C ABI, alongside a Scheme research route with autograd and
-  AdamW.
+- **Beyond LLMs.** Video, image, TTS, matting, foley SFX, multi-head
+  classification and native deterministic training run through the same C ABI,
+  alongside a Scheme research route with autograd and AdamW.
 
 Architecture, scope and roadmap: [docs/architecture.md](docs/architecture.md),
 [docs/scope.md](docs/scope.md), [docs/roadmap.md](docs/roadmap.md).

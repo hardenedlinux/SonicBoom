@@ -20,9 +20,9 @@ implements is three small, device-neutral pieces:
 | `hal::Buffer` / `hal::Allocator` | `core/include/sonicboom/hal/buffer.h` | stable-address device memory + copies |
 | `hal::StepProgram` | `core/include/sonicboom/hal/command.h` | a pre-recorded, re-playable step |
 
-No CUDA / Vulkan / native-torch type appears in any of these headers — a
-backend's device-specific machinery lives entirely behind `execute()` and
-`record_step()`.
+No CUDA / Vulkan / Layer 1 implementation type appears in any of these
+headers — a backend's device-specific machinery lives entirely behind
+`execute()` and `record_step()`.
 
 ### The `Backend` contract
 

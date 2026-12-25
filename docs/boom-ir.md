@@ -136,7 +136,7 @@ arity is checked with the shape/dtype/quant checks rather than fixed per op.
 
 - **Frozen S-Expr v0.1 CNN operators** (tier 2, lowered to linalg):
   `boom.conv`, `boom.relu`, `boom.add`, `boom.max_pool`, `boom.reduce_mean`,
-  `boom.reshape`, `boom.gemm`; `boom.softmax` routes to native-torch;
+  `boom.reshape`, `boom.gemm`; `boom.softmax` routes to Layer 1;
   `boom.whole_graph` is a task-granularity marker.
 - **Transformer operators:** `boom.quantized_matmul`, `boom.quantize`,
   `boom.quantized_matmul_q8`, `boom.matmul_q8_tc`, `boom.rms_norm_quantize`,
