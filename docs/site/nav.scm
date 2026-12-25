@@ -22,7 +22,8 @@
      ("reproducibility" "Reproducibility")
      ("serve-openai" "The OpenAI-compatible server")
      ("onnx-to-s-expr-importer" "Importing ONNX")
-     ("training" "Training and fine-tuning"))
+     ("training" "Training and fine-tuning")
+     ("testing" "Testing"))
     ("API reference"
      ("api/index" "Guile binding")
      ("capi" "The C API"))
