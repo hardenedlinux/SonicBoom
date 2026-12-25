@@ -27,6 +27,23 @@
 
 #include <sonicboom/planner/backend.h>
 
+#include <string>
+
+namespace sonicboom::vulkan {
+
+// Backend selected for the dense LLM session path via SONICBOOM_BACKEND:
+//   auto   -> CUDA (built and available) -> Vulkan (built and available) -> CPU
+//   cuda   -> CUDA; fails if unavailable
+//   vulkan -> Vulkan; fails if unavailable
+//   cpu    -> CPU
+enum class BackendChoice { Cpu, Cuda, Vulkan };
+
+// Resolve SONICBOOM_BACKEND. Returns false and sets *error for an invalid value
+// or a forced backend that is not available in this build/machine.
+bool selected_backend(BackendChoice* out, std::string* error = nullptr);
+
+}  // namespace sonicboom::vulkan
+
 namespace sonicboom::planner {
 
 class VulkanBackend : public Backend {

@@ -30,6 +30,7 @@
 #include <sonicboom/model/config.h>
 #include <sonicboom/model/loader.h>
 #include <sonicboom/model/plan.h>
+#include <sonicboom/nn/sampling.h>
 #include <sonicboom/numerics.h>
 #include <sonicboom/planner/kv_cache.h>
 #include <sonicboom/quant/quantized_matmul.h>
@@ -54,6 +55,10 @@
 #include "planner/autotune.h"
 #include "planner/decision_registry.h"
 #include "planner/memory_budget.h"
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+#include "planner/vulkan_backend.h"
+#include "vulkan/vk_llm.h"
+#endif
 // Private to this directory: boom_error's definition + the guard/set_error
 // helpers shared with capi_image.cpp.
 #include "capi_private.h"
@@ -215,6 +220,15 @@ struct boom_llm_session {
   uint64_t pos = 0;                   // next decode position (CUDA path)
   int64_t pending = -1;               // first token from prefill, awaiting emit
   bool prefill_done = false;          // a CUDA prefill has run
+  // Resolved backend for this session. use_cuda keeps the CUDA/CPU dispatch
+  // below independent of the machine's GPU once SONICBOOM_BACKEND selected it.
+  bool use_cuda = false;
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  // Vulkan dense executor and the final prompt logits kept for the first
+  // sampled decode token.
+  std::unique_ptr<sonicboom::vulkan::VkLlmSession> vk;
+  std::vector<float> vk_logits;
+#endif
 
   // Constrained decoding (optional): the grammar every sampled token must keep
   // acceptable. `grammar_mask` is the allowed-token bitmap recomputed from the
@@ -3328,12 +3342,38 @@ boom_status boom_llm_session_new(boom_llm_model *model, uint64_t n_ctx,
         // The KV cache and the warmed decode runtime allocate device blocks;
         // they belong to the model, so the model's free returns them.
         model::DeviceOwnerScope owner_scope(h->bundle->owner);
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+        sonicboom::vulkan::BackendChoice choice =
+            sonicboom::vulkan::BackendChoice::Cpu;
+        std::string backend_err;
+        if (!sonicboom::vulkan::selected_backend(&choice, &backend_err)) {
+          set_error(err_out, BOOM_ERRKIND_RUNTIME, backend_err.c_str());
+          delete h;
+          return BOOM_ERR_UNSUPPORTED;
+        }
+        h->use_cuda = choice == sonicboom::vulkan::BackendChoice::Cuda;
+        if (choice == sonicboom::vulkan::BackendChoice::Vulkan) {
+          h->vk = std::make_unique<sonicboom::vulkan::VkLlmSession>();
+          std::string verr;
+          if (!h->vk || !h->vk->init(model->bundle->model, n_ctx, &verr)) {
+            const std::string msg =
+                "cannot initialize the Vulkan LLM session" +
+                (verr.empty() ? std::string() : ": " + verr);
+            set_error(err_out, BOOM_ERRKIND_INTERNAL, msg.c_str());
+            h->vk.reset();
+            delete h;
+            return BOOM_ERR_INTERNAL;
+          }
+        }
+#else
+        h->use_cuda = quant::cuda_available();
+#endif
         // The session owns its KV cache exclusively, allocated at construction
         // so every runtime built for it can bind the cache from the start. A
         // failure leaves no half-initialized session: the handle is discarded
         // and the error returned. n_ctx == 0 keeps its meaning (the cache is
         // sized by the first prefill); the CPU path never allocates one.
-        if (quant::cuda_available() && n_ctx != 0) {
+        if (h->use_cuda && n_ctx != 0) {
           const model::Gemma4Model &m = model->bundle->model;
           if (!model::kv_session_allocate(m, h->kv, n_ctx)) {
             set_error(err_out, BOOM_ERRKIND_INTERNAL,
@@ -3388,6 +3428,9 @@ void boom_llm_session_free(boom_llm_session *session) {
   session->kv.cache_id = 0;
   session->kv.n_ctx = 0;
   session->kv.capacity = 0;
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  session->vk.reset();
+#endif
   delete session;
 }
 
@@ -3444,7 +3487,7 @@ boom_status boom_llm_prefill(boom_llm_session *session, const boom_token *tokens
         // function itself owns this decision (it is also called directly by
         // harnesses), so the decay here is only for the CPU fallback that never
         // reaches it.
-        if (!quant::cuda_available()) {
+        if (!session->use_cuda) {
           const std::vector<uint64_t>& history = session->kv.filled_tokens;
           const bool continuation =
               !history.empty() && n >= history.size() &&
@@ -3476,7 +3519,66 @@ boom_status boom_llm_prefill(boom_llm_session *session, const boom_token *tokens
         session->sampled_started = false;
         session->sampled_history.assign(session->prompt.begin(),
                                         session->prompt.end());
-        if (quant::cuda_available() && n > 0) {
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+        if (session->vk && n > 0) {
+          if (n_reused_out) *n_reused_out = 0;
+          const model::Gemma4Model &m = session->bundle->model;
+          std::vector<uint32_t> ids;
+          ids.reserve(n);
+          for (size_t i = 0; i < n; ++i) {
+            if (tokens[i] < 0 ||
+                static_cast<uint64_t>(tokens[i]) >= m.config.vocab_size) {
+              set_error(err_out, BOOM_ERRKIND_BINDING,
+                        "prefill token id out of range");
+              return BOOM_ERR_BINDING;
+            }
+            ids.push_back(static_cast<uint32_t>(tokens[i]));
+          }
+          session->vk->reset();
+          session->vk_logits.clear();
+          if (!session->vk->prefill(std::span<const uint32_t>(ids))) {
+            const std::string msg =
+                "Vulkan prefill failed: " + session->vk->last_error();
+            set_error(err_out, BOOM_ERRKIND_INTERNAL, msg.c_str());
+            return BOOM_ERR_INTERNAL;
+          }
+          session->vk_logits = session->vk->logits();
+          std::span<const uint8_t> mask;
+          if (session->grammar) {
+            session->grammar_mask = session->grammar->mask();
+            mask = session->grammar_mask;
+          }
+          nn::SamplingParams greedy;
+          const int64_t first = nn::sample_token(
+              session->vk_logits, greedy, static_cast<uint64_t>(n), {}, mask);
+          if (first < 0 ||
+              static_cast<uint64_t>(first) >= m.config.vocab_size) {
+            set_error(err_out, BOOM_ERRKIND_INTERNAL,
+                      "Vulkan prefill produced no token");
+            return BOOM_ERR_INTERNAL;
+          }
+          if (session->grammar) {
+            if (!session->grammar->accept(int32_t(first))) {
+              set_error(err_out, BOOM_ERRKIND_INTERNAL,
+                        "grammar rejected the prefill token");
+              return BOOM_ERR_INTERNAL;
+            }
+            if (session->grammar->finished()) {
+              session->grammar_done = true;
+              session->token = static_cast<uint64_t>(first);
+              session->pos = n;
+              session->prefill_done = true;
+              return BOOM_OK;
+            }
+          }
+          session->token = static_cast<uint64_t>(first);
+          session->pos = n;
+          session->pending = first;
+          session->prefill_done = true;
+          return BOOM_OK;
+        }
+#endif
+        if (session->use_cuda && n > 0) {
           const model::Gemma4Model &m = session->bundle->model;
           std::vector<uint64_t> prompt(tokens, tokens + n);
           std::vector<int64_t> first(1, -1);
@@ -3757,7 +3859,7 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
         // from the 256 downloaded candidates with the token's absolute
         // position, so a given (seed, position, history) always yields the same
         // token, independently of KV capacity or prefix reuse.
-        if (sampling_mode && quant::cuda_available() && session->prefill_done) {
+        if (sampling_mode && session->use_cuda && session->prefill_done) {
           // The device penalty window is int32[1024]
           // (nn::cuda::kSampleSelectMaxWindow), the most a sampled step can
           // apply; a larger window is a caller error on this path.
@@ -3904,11 +4006,163 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
           return BOOM_OK;
         }
 
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+        // Sampled Vulkan decode: the prefill ran once into the session's Vulkan
+        // KV cache and kept the final prompt logits for the first draw. Every
+        // later step feeds one token through the same cache and samples on the
+        // host from the returned logits.
+        if (sampling_mode && session->vk && session->prefill_done) {
+          const size_t prompt_len = session->prompt.size();
+          std::vector<int64_t> &history = session->sampled_history;
+          uint32_t n = 0;
+          if (session->grammar && session->grammar_done) {
+            *n_out = 0;
+            return BOOM_OK;
+          }
+          if (!session->sampled_started) {
+            if (session->vk_logits.size() != m.config.vocab_size) {
+              set_error(err_out, BOOM_ERRKIND_INTERNAL,
+                        "Vulkan sampled decode: prompt logits unavailable");
+              return BOOM_ERR_INTERNAL;
+            }
+            session->grammar_mask.clear();
+            std::span<const uint8_t> mask;
+            if (session->grammar) {
+              session->grammar_mask = session->grammar->mask();
+              if (session->grammar_mask.empty()) {
+                *n_out = 0;
+                return BOOM_OK;
+              }
+              mask = session->grammar_mask;
+            }
+            const int64_t first =
+                nn::sample_token(session->vk_logits, sp, prompt_len, history,
+                                 mask);
+            if (first < 0 ||
+                static_cast<uint64_t>(first) >= m.config.vocab_size) {
+              set_error(err_out, BOOM_ERRKIND_INTERNAL,
+                        "Vulkan sampled first token failed");
+              return BOOM_ERR_INTERNAL;
+            }
+            session->token = static_cast<uint64_t>(first);
+            session->pos = prompt_len;
+            session->pending = -1;
+            session->sampled_started = true;
+            if (session->grammar) {
+              if (!session->grammar->accept(int32_t(first))) {
+                set_error(err_out, BOOM_ERRKIND_INTERNAL,
+                          "grammar rejected the sampled token");
+                return BOOM_ERR_INTERNAL;
+              }
+              if (session->grammar->finished()) {
+                session->grammar_done = true;
+                *n_out = 0;
+                return BOOM_OK;
+              }
+            }
+            if (emit_one_token(*session, cb, user, first)) {
+              *n_out = 0;
+              return BOOM_OK;
+            }
+            history.push_back(first);
+            n = 1;
+          }
+          while (n < max_tokens) {
+            session->grammar_mask.clear();
+            std::span<const uint8_t> mask;
+            if (session->grammar) {
+              session->grammar_mask = session->grammar->mask();
+              if (session->grammar_mask.empty()) break;
+              mask = session->grammar_mask;
+            }
+            const uint64_t fed = session->token;
+            if (!session->vk->decode_step(static_cast<uint32_t>(fed))) break;
+            session->kv.filled_tokens.push_back(fed);
+            ++session->pos;
+            const int64_t next = nn::sample_token(
+                session->vk->logits(), sp, session->pos, history, mask);
+            if (next < 0 ||
+                static_cast<uint64_t>(next) >= m.config.vocab_size)
+              break;
+            session->token = static_cast<uint64_t>(next);
+            if (session->grammar) {
+              if (!session->grammar->accept(int32_t(next))) break;
+              if (session->grammar->finished()) {
+                session->grammar_done = true;
+                break;
+              }
+            }
+            if (emit_one_token(*session, cb, user, next)) {
+              *n_out = n;
+              return BOOM_OK;
+            }
+            history.push_back(next);
+            ++n;
+          }
+          *n_out = n;
+          return BOOM_OK;
+        }
+
+        // Greedy Vulkan decode: the persistent Vulkan KV cache already holds the
+        // prompt. Emit the prefill's first token, then feed one token per step.
+        if (!sampling_mode && session->vk && session->prefill_done) {
+          uint32_t n = 0;
+          if (session->grammar && session->grammar_done) {
+            *n_out = 0;
+            return BOOM_OK;
+          }
+          if (session->pending >= 0) {
+            if (emit_one_token(*session, cb, user, session->pending)) {
+              *n_out = 0;
+              return BOOM_OK;
+            }
+            session->sampled_history.push_back(session->pending);
+            session->pending = -1;
+            n = 1;
+          }
+          nn::SamplingParams greedy;
+          while (n < max_tokens) {
+            session->grammar_mask.clear();
+            std::span<const uint8_t> mask;
+            if (session->grammar) {
+              session->grammar_mask = session->grammar->mask();
+              if (session->grammar_mask.empty()) break;
+              mask = session->grammar_mask;
+            }
+            const uint64_t fed = session->token;
+            if (!session->vk->decode_step(static_cast<uint32_t>(fed))) break;
+            session->kv.filled_tokens.push_back(fed);
+            ++session->pos;
+            const int64_t next = nn::sample_token(
+                session->vk->logits(), greedy, session->pos, {}, mask);
+            if (next < 0 ||
+                static_cast<uint64_t>(next) >= m.config.vocab_size)
+              break;
+            session->token = static_cast<uint64_t>(next);
+            if (session->grammar) {
+              if (!session->grammar->accept(int32_t(next))) break;
+              if (session->grammar->finished()) {
+                session->grammar_done = true;
+                break;
+              }
+            }
+            if (emit_one_token(*session, cb, user, next)) {
+              *n_out = n;
+              return BOOM_OK;
+            }
+            session->sampled_history.push_back(next);
+            ++n;
+          }
+          *n_out = n;
+          return BOOM_OK;
+        }
+#endif
+
         // CUDA fast path: the prefill already filled the persistent KV cache and
         // sampled the first token. Emit it, then decode the rest one step at a
         // time — each step advances the same persistent cache, so this never
         // re-runs the prefill or the whole generation.
-        if (!sampling_mode && session->prefill_done && quant::cuda_available()) {
+        if (!sampling_mode && session->prefill_done && session->use_cuda) {
           const uint64_t n_ctx = session->n_ctx;
           uint32_t n = 0;
           // The grammar finished on the prefill token (a stop token): the

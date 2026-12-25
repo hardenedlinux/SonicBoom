@@ -3,7 +3,84 @@
 
 #include "vulkan_backend.h"
 
+#include <cctype>
+#include <cstdlib>
+
+#include <sonicboom/quant/quantized_matmul.h>
+
 #include "vulkan/vk_context.h"
+
+namespace sonicboom::vulkan {
+
+namespace {
+
+std::string backend_from_env() {
+  const char* raw = std::getenv("SONICBOOM_BACKEND");
+  if (!raw) return "auto";
+  std::string s(raw);
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    if (!std::isspace(c)) out.push_back(static_cast<char>(std::tolower(c)));
+  }
+  return out.empty() ? "auto" : out;
+}
+
+bool backend_fail(std::string* error, const std::string& msg) {
+  if (error) *error = msg;
+  return false;
+}
+
+}  // namespace
+
+bool selected_backend(BackendChoice* out, std::string* error) {
+  if (!out) return backend_fail(error, "selected_backend: null output");
+  if (error) error->clear();
+  const std::string mode = backend_from_env();
+  const bool cuda_ok = quant::cuda_available();
+  const bool vk_ok = vulkan_available();
+  if (mode == "auto") {
+    if (cuda_ok) {
+      *out = BackendChoice::Cuda;
+    } else if (vk_ok) {
+      *out = BackendChoice::Vulkan;
+    } else {
+      *out = BackendChoice::Cpu;
+    }
+    return true;
+  }
+  if (mode == "cuda") {
+    if (!cuda_ok)
+      return backend_fail(error,
+                          "SONICBOOM_BACKEND=cuda but CUDA is not available in "
+                          "this build or machine");
+    *out = BackendChoice::Cuda;
+    return true;
+  }
+  if (mode == "vulkan") {
+    if (!vk_ok) {
+      std::string why;
+      try {
+        why = VkContext::get().last_error();
+      } catch (...) {
+      }
+      return backend_fail(error,
+                          std::string("SONICBOOM_BACKEND=vulkan but Vulkan is "
+                                      "not available") +
+                              (why.empty() ? std::string() : ": " + why));
+    }
+    *out = BackendChoice::Vulkan;
+    return true;
+  }
+  if (mode == "cpu") {
+    *out = BackendChoice::Cpu;
+    return true;
+  }
+  return backend_fail(error, "invalid SONICBOOM_BACKEND value '" + mode +
+                                 "' (expected auto|cuda|vulkan|cpu)");
+}
+
+}  // namespace sonicboom::vulkan
 
 namespace sonicboom::planner {
 
