@@ -1,0 +1,1235 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+
+#include "vk_context.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <string_view>
+#include <utility>
+
+#include <unistd.h>
+
+#include "vk_shaders_gen.h"
+
+namespace sonicboom::vulkan {
+
+namespace {
+
+const char* env_or_null(const char* name) {
+  const char* v = std::getenv(name);
+  return (v && *v) ? v : nullptr;
+}
+
+bool env_is_one(const char* name) {
+  const char* v = env_or_null(name);
+  return v && std::string_view(v) == "1";
+}
+
+const char* device_type_name(VkPhysicalDeviceType t) {
+  switch (t) {
+    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "integrated";
+    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return "discrete";
+    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return "virtual";
+    case VK_PHYSICAL_DEVICE_TYPE_CPU: return "cpu";
+    default: return "other";
+  }
+}
+
+int device_score(VkPhysicalDeviceType t) {
+  switch (t) {
+    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 5;
+    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 4;
+    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 3;
+    case VK_PHYSICAL_DEVICE_TYPE_OTHER: return 2;
+    case VK_PHYSICAL_DEVICE_TYPE_CPU: return 1;
+    default: return 0;
+  }
+}
+
+uint32_t api_major(uint32_t v) { return VK_API_VERSION_MAJOR(v); }
+uint32_t api_minor(uint32_t v) { return VK_API_VERSION_MINOR(v); }
+uint32_t api_patch(uint32_t v) { return VK_API_VERSION_PATCH(v); }
+
+void compute_barrier(VkCommandBuffer cmd) {
+  VkMemoryBarrier mb{};
+  mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                       nullptr, 0, nullptr);
+}
+
+}  // namespace
+
+VkContext& VkContext::get() {
+  static VkContext* instance = new VkContext();
+  return *instance;
+}
+
+VkContext::VkContext() { available_ = init(); }
+
+void VkContext::set_error(const std::string& msg) { error_ = msg; }
+
+bool VkContext::create_instance() {
+  std::vector<const char*> layers;
+  if (env_is_one("SONICBOOM_VK_VALIDATION")) {
+    uint32_t count = 0;
+    vkEnumerateInstanceLayerProperties(&count, nullptr);
+    std::vector<VkLayerProperties> props(count);
+    if (count) vkEnumerateInstanceLayerProperties(&count, props.data());
+    bool found = false;
+    for (const auto& lp : props) {
+      if (std::string_view(lp.layerName) == "VK_LAYER_KHRONOS_validation") {
+        found = true;
+        break;
+      }
+    }
+    if (found) {
+      layers.push_back("VK_LAYER_KHRONOS_validation");
+    } else {
+      std::fprintf(stderr,
+                   "[vulkan] SONICBOOM_VK_VALIDATION=1 but "
+                   "VK_LAYER_KHRONOS_validation is not installed; continuing "
+                   "without validation\n");
+    }
+  }
+
+  VkApplicationInfo app{};
+  app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+  app.pApplicationName = "SonicBoom";
+  app.applicationVersion = VK_MAKE_VERSION(0, 1, 5);
+  app.pEngineName = "SonicBoom";
+  app.engineVersion = VK_MAKE_VERSION(0, 1, 5);
+  app.apiVersion = VK_API_VERSION_1_2;
+
+  VkInstanceCreateInfo ci{};
+  ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+  ci.pApplicationInfo = &app;
+  ci.enabledLayerCount = static_cast<uint32_t>(layers.size());
+  ci.ppEnabledLayerNames = layers.empty() ? nullptr : layers.data();
+
+  VkResult r = vkCreateInstance(&ci, nullptr, &instance_);
+  if (r != VK_SUCCESS) {
+    set_error("vkCreateInstance failed (VkResult " + std::to_string(r) + ")");
+    instance_ = VK_NULL_HANDLE;
+    return false;
+  }
+  return true;
+}
+
+bool VkContext::select_device() {
+  uint32_t count = 0;
+  VkResult r = vkEnumeratePhysicalDevices(instance_, &count, nullptr);
+  if (r != VK_SUCCESS || count == 0) {
+    set_error("no Vulkan physical devices available");
+    return false;
+  }
+  std::vector<VkPhysicalDevice> devices(count);
+  r = vkEnumeratePhysicalDevices(instance_, &count, devices.data());
+  if (r != VK_SUCCESS) {
+    set_error("vkEnumeratePhysicalDevices failed (VkResult " +
+              std::to_string(r) + ")");
+    return false;
+  }
+
+  int explicit_index = -1;
+  bool has_explicit = false;
+  if (const char* dv = env_or_null("SONICBOOM_VK_DEVICE")) {
+    char* end = nullptr;
+    unsigned long v = std::strtoul(dv, &end, 10);
+    if (!end || *end != '\0' || v >= count) {
+      set_error(std::string("SONICBOOM_VK_DEVICE='") + dv +
+                "' is not a valid physical device index (device count " +
+                std::to_string(count) + ")");
+      return false;
+    }
+    explicit_index = static_cast<int>(v);
+    has_explicit = true;
+  }
+  const bool allow_cpu = env_is_one("SONICBOOM_VK_ALLOW_CPU");
+
+  int best = -1;
+  int best_score = -1;
+  std::string reject_reason;
+  VkPhysicalDeviceProperties best_props{};
+  VkPhysicalDeviceSubgroupProperties best_subgroup{};
+  uint32_t best_family = 0;
+
+  for (uint32_t i = 0; i < count; ++i) {
+    if (has_explicit && static_cast<int>(i) != explicit_index) continue;
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(devices[i], &props);
+    if (props.apiVersion < VK_API_VERSION_1_2) {
+      reject_reason = "Vulkan 1.2 required";
+      continue;
+    }
+    uint32_t qcount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &qcount, nullptr);
+    std::vector<VkQueueFamilyProperties> qprops(qcount);
+    if (qcount) {
+      vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &qcount,
+                                               qprops.data());
+    }
+    int compute_family = -1;
+    for (uint32_t q = 0; q < qcount; ++q) {
+      if (qprops[q].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+        compute_family = static_cast<int>(q);
+        break;
+      }
+    }
+    if (compute_family < 0) {
+      reject_reason = "no compute queue family";
+      continue;
+    }
+    VkPhysicalDeviceSubgroupProperties subgroup{};
+    subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &subgroup;
+    vkGetPhysicalDeviceProperties2(devices[i], &props2);
+    if (subgroup.subgroupSize == 0) {
+      reject_reason = "subgroups unsupported";
+      continue;
+    }
+    if (!(subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)) {
+      reject_reason = "subgroup arithmetic unsupported";
+      continue;
+    }
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !has_explicit &&
+        !allow_cpu) {
+      reject_reason =
+          "CPU Vulkan device skipped (set SONICBOOM_VK_ALLOW_CPU=1 or "
+          "SONICBOOM_VK_DEVICE=<idx>)";
+      continue;
+    }
+    const int score = device_score(props.deviceType);
+    if (score > best_score) {
+      best = static_cast<int>(i);
+      best_score = score;
+      best_props = props;
+      best_subgroup = subgroup;
+      best_family = static_cast<uint32_t>(compute_family);
+    }
+  }
+
+  if (best < 0) {
+    std::string msg = "no suitable Vulkan 1.2 compute device";
+    if (has_explicit) {
+      msg += " at SONICBOOM_VK_DEVICE=" + std::to_string(explicit_index);
+    }
+    if (!reject_reason.empty()) msg += " (" + reject_reason + ")";
+    set_error(msg);
+    return false;
+  }
+
+  physical_device_ = devices[best];
+  queue_family_ = best_family;
+  info_.name = best_props.deviceName;
+  info_.vendor_id = best_props.vendorID;
+  info_.device_id = best_props.deviceID;
+  info_.api_version = best_props.apiVersion;
+  info_.type = best_props.deviceType;
+  info_.subgroup_size = best_subgroup.subgroupSize;
+  info_.subgroup_ops = best_subgroup.supportedOperations;
+  info_.physical_device_index = best;
+  info_.device_local_bytes = 0;
+  info_.system_ram_bytes = 0;
+  info_.uma_active = false;
+  info_.float16_supported = false;
+  info_.timestamp_supported = false;
+  info_.timestamp_period_ns = 0.0f;
+
+  vkGetPhysicalDeviceMemoryProperties(physical_device_, &mem_props_);
+  for (uint32_t i = 0; i < mem_props_.memoryHeapCount; ++i) {
+    const auto& heap = mem_props_.memoryHeaps[i];
+    if (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+      info_.device_local_bytes += heap.size;
+    }
+  }
+  {
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psize = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && psize > 0) {
+      info_.system_ram_bytes =
+          static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
+    }
+  }
+
+  // UMA detection: a device-local + host-visible + host-coherent memory type
+  // whose heap covers more than half of system RAM is a unified-memory device.
+  int combined_type = -1;
+  VkDeviceSize combined_heap_bytes = 0;
+  std::vector<uint32_t> seen_heaps;
+  for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
+    const VkMemoryPropertyFlags f = mem_props_.memoryTypes[i].propertyFlags;
+    const VkMemoryPropertyFlags want =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if ((f & want) == want) {
+      if (combined_type < 0) combined_type = static_cast<int>(i);
+      const uint32_t heap_index = mem_props_.memoryTypes[i].heapIndex;
+      if (std::find(seen_heaps.begin(), seen_heaps.end(), heap_index) ==
+          seen_heaps.end()) {
+        seen_heaps.push_back(heap_index);
+        combined_heap_bytes += mem_props_.memoryHeaps[heap_index].size;
+      }
+    }
+  }
+  bool uma_auto = combined_type >= 0 && info_.system_ram_bytes > 0 &&
+                  static_cast<uint64_t>(combined_heap_bytes) * 2 >
+                      info_.system_ram_bytes;
+  bool uma_active = uma_auto;
+  if (const char* ue = env_or_null("SONICBOOM_VK_UMA")) {
+    if (std::string_view(ue) == "0") {
+      uma_active = false;
+    } else if (std::string_view(ue) == "1") {
+      uma_active = true;
+    } else if (std::string_view(ue) != "auto") {
+      set_error(std::string("SONICBOOM_VK_UMA='") + ue +
+                "' must be auto, 0, or 1");
+      return false;
+    }
+  }
+  if (uma_active && combined_type < 0) {
+    set_error(
+        "UMA requested but the selected Vulkan device has no "
+        "DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT memory type");
+    return false;
+  }
+  info_.uma_active = uma_active;
+
+  // Optional shaderFloat16 feature query (our shaders do not require 16-bit
+  // storage or arithmetic; this is informational).
+  VkPhysicalDeviceShaderFloat16Int8Features f16{};
+  f16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+  VkPhysicalDeviceFeatures2 features2{};
+  features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+  features2.pNext = &f16;
+  vkGetPhysicalDeviceFeatures2(physical_device_, &features2);
+  info_.float16_supported = f16.shaderFloat16 == VK_TRUE;
+
+  return true;
+}
+
+bool VkContext::create_device() {
+  const float priority = 1.0f;
+  VkDeviceQueueCreateInfo qci{};
+  qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+  qci.queueFamilyIndex = queue_family_;
+  qci.queueCount = 1;
+  qci.pQueuePriorities = &priority;
+
+  VkDeviceCreateInfo ci{};
+  ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+  ci.queueCreateInfoCount = 1;
+  ci.pQueueCreateInfos = &qci;
+
+  VkResult r = vkCreateDevice(physical_device_, &ci, nullptr, &device_);
+  if (r != VK_SUCCESS) {
+    set_error("vkCreateDevice failed (VkResult " + std::to_string(r) + ")");
+    device_ = VK_NULL_HANDLE;
+    return false;
+  }
+  vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+  if (!queue_) {
+    set_error("vkGetDeviceQueue returned a null queue");
+    return false;
+  }
+  return true;
+}
+
+bool VkContext::create_command_resources() {
+  VkCommandPoolCreateInfo pci{};
+  pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+  pci.queueFamilyIndex = queue_family_;
+  VkResult r = vkCreateCommandPool(device_, &pci, nullptr, &command_pool_);
+  if (r != VK_SUCCESS) {
+    set_error("vkCreateCommandPool failed (VkResult " + std::to_string(r) +
+              ")");
+    return false;
+  }
+  VkCommandBufferAllocateInfo ai{};
+  ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  ai.commandPool = command_pool_;
+  ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  ai.commandBufferCount = 1;
+  r = vkAllocateCommandBuffers(device_, &ai, &command_buffer_);
+  if (r != VK_SUCCESS) {
+    set_error("vkAllocateCommandBuffers failed (VkResult " +
+              std::to_string(r) + ")");
+    return false;
+  }
+
+  VkFenceCreateInfo fci{};
+  fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+  r = vkCreateFence(device_, &fci, nullptr, &immediate_fence_);
+  if (r != VK_SUCCESS) {
+    set_error("vkCreateFence failed (VkResult " + std::to_string(r) + ")");
+    return false;
+  }
+  r = vkCreateFence(device_, &fci, nullptr, &batch_fence_);
+  if (r != VK_SUCCESS) {
+    set_error("vkCreateFence failed (VkResult " + std::to_string(r) + ")");
+    return false;
+  }
+
+  VkPipelineCacheCreateInfo cci{};
+  cci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  r = vkCreatePipelineCache(device_, &cci, nullptr, &pipeline_cache_);
+  if (r != VK_SUCCESS) {
+    set_error("vkCreatePipelineCache failed (VkResult " +
+              std::to_string(r) + ")");
+    return false;
+  }
+
+  VkPhysicalDeviceProperties props{};
+  vkGetPhysicalDeviceProperties(physical_device_, &props);
+  uint32_t qcount = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &qcount, nullptr);
+  std::vector<VkQueueFamilyProperties> qprops(qcount);
+  if (qcount) {
+    vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &qcount,
+                                             qprops.data());
+  }
+  uint32_t valid_bits =
+      queue_family_ < qcount ? qprops[queue_family_].timestampValidBits : 0;
+  const bool can_timestamp =
+      props.limits.timestampComputeAndGraphics == VK_TRUE && valid_bits > 0 &&
+      props.limits.timestampPeriod > 0.0f;
+  info_.timestamp_period_ns = props.limits.timestampPeriod;
+  if (can_timestamp) {
+    VkQueryPoolCreateInfo qpci{};
+    qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpci.queryCount = kMaxProfileQueries;
+    r = vkCreateQueryPool(device_, &qpci, nullptr, &query_pool_);
+    if (r == VK_SUCCESS) {
+      info_.timestamp_supported = true;
+    } else {
+      query_pool_ = VK_NULL_HANDLE;
+    }
+  }
+  const bool want_profile = env_is_one("SONICBOOM_VK_PROFILE");
+  if (want_profile && !info_.timestamp_supported) {
+    std::fprintf(stderr,
+                 "[vulkan] SONICBOOM_VK_PROFILE=1 but timestamp queries are "
+                 "not supported on this queue/device\n");
+  }
+  profile_enabled_ = want_profile && info_.timestamp_supported;
+  return true;
+}
+
+bool VkContext::create_staging() {
+  if (info_.uma_active) return true;
+  staging_size_ = 16u * 1024u * 1024u;
+  VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  bool mapped = false;
+  VkResult r = create_raw_buffer(
+      staging_size_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      required, 0, &staging_buffer_, &staging_memory_, &staging_mapped_,
+      &mapped);
+  if (r != VK_SUCCESS || !staging_mapped_) {
+    set_error("failed to allocate the reusable Vulkan staging buffer");
+    return false;
+  }
+  return true;
+}
+
+bool VkContext::init() {
+  if (!create_instance()) return false;
+  if (!select_device()) return false;
+  if (!create_device()) return false;
+  if (!create_command_resources()) return false;
+  if (!create_staging()) return false;
+  return true;
+}
+
+std::string VkContext::summary() const {
+  if (!available_) return "Vulkan unavailable: " + error_;
+  char buf[512];
+  std::snprintf(
+      buf, sizeof buf,
+      "Vulkan device[%d]: %s (type=%s api=%u.%u.%u subgroup=%u UMA=%s "
+      "device_local=%.2f GiB system_ram=%.2f GiB float16=%s timestamps=%s)",
+      info_.physical_device_index, info_.name.c_str(),
+      device_type_name(info_.type), api_major(info_.api_version),
+      api_minor(info_.api_version), api_patch(info_.api_version),
+      info_.subgroup_size, info_.uma_active ? "on" : "off",
+      static_cast<double>(info_.device_local_bytes) / (1024.0 * 1024.0 * 1024.0),
+      static_cast<double>(info_.system_ram_bytes) / (1024.0 * 1024.0 * 1024.0),
+      info_.float16_supported ? "yes" : "no",
+      info_.timestamp_supported ? "yes" : "no");
+  return buf;
+}
+
+VulkanMemoryStats VkContext::memory_stats() const {
+  VulkanMemoryStats s;
+  s.used_bytes = used_bytes_.load(std::memory_order_relaxed);
+  s.peak_bytes = peak_bytes_.load(std::memory_order_relaxed);
+  s.uma_active = info_.uma_active;
+  s.device_name = info_.name;
+  s.subgroup_size = info_.subgroup_size;
+  return s;
+}
+
+int VkContext::find_memory_type(uint32_t type_bits,
+                                VkMemoryPropertyFlags required,
+                                VkMemoryPropertyFlags preferred) const {
+  int fallback = -1;
+  for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
+    if (!(type_bits & (1u << i))) continue;
+    const VkMemoryPropertyFlags flags =
+        mem_props_.memoryTypes[i].propertyFlags;
+    if ((flags & required) != required) continue;
+    if ((flags & preferred) == preferred) return static_cast<int>(i);
+    if (fallback < 0) fallback = static_cast<int>(i);
+  }
+  return fallback;
+}
+
+VkResult VkContext::create_raw_buffer(VkDeviceSize size,
+                                      VkBufferUsageFlags usage,
+                                      VkMemoryPropertyFlags required,
+                                      VkMemoryPropertyFlags preferred,
+                                      VkBuffer* buffer,
+                                      VkDeviceMemory* memory, void** mapped,
+                                      bool* is_mapped) {
+  if (mapped) *mapped = nullptr;
+  if (is_mapped) *is_mapped = false;
+  VkBufferCreateInfo bci{};
+  bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  bci.size = size;
+  bci.usage = usage;
+  bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  VkResult r = vkCreateBuffer(device_, &bci, nullptr, buffer);
+  if (r != VK_SUCCESS) {
+    set_error("vkCreateBuffer failed (VkResult " + std::to_string(r) + ")");
+    return r;
+  }
+  VkMemoryRequirements req{};
+  vkGetBufferMemoryRequirements(device_, *buffer, &req);
+  const int type = find_memory_type(req.memoryTypeBits, required, preferred);
+  if (type < 0) {
+    vkDestroyBuffer(device_, *buffer, nullptr);
+    *buffer = VK_NULL_HANDLE;
+    set_error("no Vulkan memory type satisfies the buffer requirements");
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  }
+  VkMemoryAllocateInfo mai{};
+  mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  mai.allocationSize = req.size;
+  mai.memoryTypeIndex = static_cast<uint32_t>(type);
+  r = vkAllocateMemory(device_, &mai, nullptr, memory);
+  if (r != VK_SUCCESS) {
+    vkDestroyBuffer(device_, *buffer, nullptr);
+    *buffer = VK_NULL_HANDLE;
+    set_error("vkAllocateMemory failed (VkResult " + std::to_string(r) + ")");
+    return r;
+  }
+  r = vkBindBufferMemory(device_, *buffer, *memory, 0);
+  if (r != VK_SUCCESS) {
+    vkDestroyBuffer(device_, *buffer, nullptr);
+    vkFreeMemory(device_, *memory, nullptr);
+    *buffer = VK_NULL_HANDLE;
+    *memory = VK_NULL_HANDLE;
+    set_error("vkBindBufferMemory failed (VkResult " + std::to_string(r) +
+              ")");
+    return r;
+  }
+  if (mapped && is_mapped &&
+      (required & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+      (mem_props_.memoryTypes[type].propertyFlags &
+       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+    void* p = nullptr;
+    r = vkMapMemory(device_, *memory, 0, VK_WHOLE_SIZE, 0, &p);
+    if (r != VK_SUCCESS) {
+      set_error("vkMapMemory failed (VkResult " + std::to_string(r) + ")");
+      return r;
+    }
+    *mapped = p;
+    *is_mapped = true;
+  }
+  return VK_SUCCESS;
+}
+
+void VkContext::destroy_raw_buffer(VkBuffer buffer,
+                                   VkDeviceMemory memory) const {
+  if (buffer != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) {
+    vkDestroyBuffer(device_, buffer, nullptr);
+  }
+  if (memory != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) {
+    vkFreeMemory(device_, memory, nullptr);
+  }
+}
+
+bool VkContext::allocate_buffer(size_t bytes, int* memory_type,
+                                VkBuffer* out_buffer,
+                                VkDeviceMemory* out_memory, void** out_mapped) {
+  if (!available_ || !out_buffer || !out_memory || !out_mapped) return false;
+  if (bytes == 0) bytes = 4;
+  VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+  if (info_.uma_active) {
+    required |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  }
+  bool mapped = false;
+  VkBuffer buf = VK_NULL_HANDLE;
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  void* ptr = nullptr;
+  VkResult r = create_raw_buffer(
+      bytes,
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      required, 0, &buf, &mem, &ptr, &mapped);
+  if (r != VK_SUCCESS) return false;
+  if (info_.uma_active && !mapped) {
+    destroy_raw_buffer(buf, mem);
+    set_error("UMA buffer allocation did not map");
+    return false;
+  }
+  if (memory_type) *memory_type = 0;
+  *out_buffer = buf;
+  *out_memory = mem;
+  *out_mapped = mapped ? ptr : nullptr;
+  const uint64_t prev =
+      used_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+  const uint64_t now = prev + bytes;
+  uint64_t peak = peak_bytes_.load(std::memory_order_relaxed);
+  while (peak < now && !peak_bytes_.compare_exchange_weak(
+                           peak, now, std::memory_order_relaxed)) {
+  }
+  return true;
+}
+
+void VkContext::release_buffer(VkBuffer buffer, VkDeviceMemory memory,
+                               size_t bytes) {
+  if (buffer == VK_NULL_HANDLE && memory == VK_NULL_HANDLE) return;
+  if (memory != VK_NULL_HANDLE && info_.uma_active && device_ != VK_NULL_HANDLE) {
+    vkUnmapMemory(device_, memory);
+  }
+  destroy_raw_buffer(buffer, memory);
+  if (bytes > 0) {
+    const uint64_t prev =
+        used_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
+    (void)prev;
+  }
+}
+
+bool VkContext::upload_buffer(VkBuffer dst, size_t dst_offset,
+                              const void* src, size_t bytes) {
+  if (!available_ || info_.uma_active || staging_mapped_ == nullptr ||
+      staging_buffer_ == VK_NULL_HANDLE) {
+    set_error("discrete staging upload called without a staging buffer");
+    return false;
+  }
+  if (bytes == 0) return true;
+  if (!src) return false;
+  const auto* in = static_cast<const uint8_t*>(src);
+  size_t off = 0;
+  while (off < bytes) {
+    const size_t chunk = std::min(bytes - off, staging_size_);
+    std::memcpy(staging_mapped_, in + off, chunk);
+    if (!send_immediate_copy(staging_buffer_, dst, 0, dst_offset + off,
+                             chunk)) {
+      return false;
+    }
+    off += chunk;
+  }
+  return true;
+}
+
+bool VkContext::download_buffer(VkBuffer src, size_t src_offset, void* dst,
+                                size_t bytes) {
+  if (!available_ || info_.uma_active || staging_mapped_ == nullptr ||
+      staging_buffer_ == VK_NULL_HANDLE) {
+    set_error("discrete staging download called without a staging buffer");
+    return false;
+  }
+  if (bytes == 0) return true;
+  if (!dst) return false;
+  auto* out = static_cast<uint8_t*>(dst);
+  size_t off = 0;
+  while (off < bytes) {
+    const size_t chunk = std::min(bytes - off, staging_size_);
+    if (!send_immediate_copy(src, staging_buffer_, src_offset + off, 0,
+                             chunk)) {
+      return false;
+    }
+    std::memcpy(out + off, staging_mapped_, chunk);
+    off += chunk;
+  }
+  return true;
+}
+
+bool VkContext::send_immediate_copy(VkBuffer src, VkBuffer dst,
+                                    size_t src_offset, size_t dst_offset,
+                                    size_t bytes) {
+  if (!available_ || in_batch_ || command_buffer_ == VK_NULL_HANDLE) {
+    set_error("immediate copy while a command batch is active");
+    return false;
+  }
+  if (bytes == 0) return true;
+  VkResult r = vkResetCommandBuffer(command_buffer_, 0);
+  if (r != VK_SUCCESS) {
+    set_error("vkResetCommandBuffer failed (VkResult " + std::to_string(r) +
+              ")");
+    return false;
+  }
+  VkCommandBufferBeginInfo bi{};
+  bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  r = vkBeginCommandBuffer(command_buffer_, &bi);
+  if (r != VK_SUCCESS) {
+    set_error("vkBeginCommandBuffer failed (VkResult " + std::to_string(r) +
+              ")");
+    return false;
+  }
+  VkMemoryBarrier before{};
+  before.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  before.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT |
+                         VK_ACCESS_TRANSFER_WRITE_BIT |
+                         VK_ACCESS_SHADER_WRITE_BIT;
+  before.dstAccessMask =
+      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(command_buffer_,
+                       VK_PIPELINE_STAGE_HOST_BIT |
+                           VK_PIPELINE_STAGE_TRANSFER_BIT |
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr,
+                       0, nullptr);
+  VkBufferCopy region{};
+  region.srcOffset = src_offset;
+  region.dstOffset = dst_offset;
+  region.size = bytes;
+  vkCmdCopyBuffer(command_buffer_, src, dst, 1, &region);
+  VkMemoryBarrier after{};
+  after.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  after.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                        VK_ACCESS_SHADER_WRITE_BIT;
+  vkCmdPipelineBarrier(command_buffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_HOST_BIT |
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       0, 1, &after, 0, nullptr, 0, nullptr);
+  r = vkEndCommandBuffer(command_buffer_);
+  if (r != VK_SUCCESS) {
+    set_error("vkEndCommandBuffer failed (VkResult " + std::to_string(r) +
+              ")");
+    return false;
+  }
+  VkSubmitInfo si{};
+  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &command_buffer_;
+  vkResetFences(device_, 1, &immediate_fence_);
+  r = vkQueueSubmit(queue_, 1, &si, immediate_fence_);
+  if (r != VK_SUCCESS) {
+    set_error("vkQueueSubmit (copy) failed (VkResult " + std::to_string(r) +
+              ")");
+    return false;
+  }
+  r = vkWaitForFences(device_, 1, &immediate_fence_, VK_TRUE,
+                      std::numeric_limits<uint64_t>::max());
+  if (r != VK_SUCCESS) {
+    set_error("vkWaitForFences (copy) failed (VkResult " +
+              std::to_string(r) + ")");
+    return false;
+  }
+  return true;
+}
+
+void VkContext::record_batch_barriers() {
+  VkMemoryBarrier mb{};
+  mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT |
+                     VK_ACCESS_TRANSFER_WRITE_BIT |
+                     VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                     VK_ACCESS_TRANSFER_READ_BIT |
+                     VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(command_buffer_,
+                       VK_PIPELINE_STAGE_HOST_BIT |
+                           VK_PIPELINE_STAGE_TRANSFER_BIT |
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                           VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+VkDescriptorSetLayout VkContext::descriptor_set_layout(
+    uint32_t binding_count) {
+  if (binding_count == 0 || binding_count >= 17) return VK_NULL_HANDLE;
+  if (descriptor_layouts_[binding_count] != VK_NULL_HANDLE) {
+    return descriptor_layouts_[binding_count];
+  }
+  VkDescriptorSetLayoutBinding bindings[16]{};
+  for (uint32_t i = 0; i < binding_count; ++i) {
+    bindings[i].binding = i;
+    bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[i].descriptorCount = 1;
+    bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  }
+  VkDescriptorSetLayoutCreateInfo ci{};
+  ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+  ci.bindingCount = binding_count;
+  ci.pBindings = bindings;
+  VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+  VkResult r =
+      vkCreateDescriptorSetLayout(device_, &ci, nullptr, &layout);
+  if (r != VK_SUCCESS) {
+    set_error("vkCreateDescriptorSetLayout failed (VkResult " +
+              std::to_string(r) + ")");
+    return VK_NULL_HANDLE;
+  }
+  descriptor_layouts_[binding_count] = layout;
+  return layout;
+}
+
+VkPipelineLayout VkContext::pipeline_layout(uint32_t binding_count) {
+  if (binding_count == 0 || binding_count >= 17) return VK_NULL_HANDLE;
+  if (pipeline_layouts_[binding_count] != VK_NULL_HANDLE) {
+    return pipeline_layouts_[binding_count];
+  }
+  VkDescriptorSetLayout set_layout = descriptor_set_layout(binding_count);
+  if (set_layout == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+  VkPushConstantRange range{};
+  range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  range.offset = 0;
+  range.size = 128;
+  VkPipelineLayoutCreateInfo ci{};
+  ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  ci.setLayoutCount = 1;
+  ci.pSetLayouts = &set_layout;
+  ci.pushConstantRangeCount = 1;
+  ci.pPushConstantRanges = &range;
+  VkPipelineLayout layout = VK_NULL_HANDLE;
+  VkResult r = vkCreatePipelineLayout(device_, &ci, nullptr, &layout);
+  if (r != VK_SUCCESS) {
+    set_error("vkCreatePipelineLayout failed (VkResult " +
+              std::to_string(r) + ")");
+    return VK_NULL_HANDLE;
+  }
+  pipeline_layouts_[binding_count] = layout;
+  return layout;
+}
+
+VkPipeline VkContext::get_pipeline(const char* shader,
+                                   uint32_t binding_count,
+                                   uint32_t local_size) {
+  if (!available_ || !shader) return VK_NULL_HANDLE;
+  if (local_size == 0) local_size = 64;
+  PipelineKey key{shader, binding_count, local_size};
+  for (const auto& kv : pipelines_) {
+    if (!(kv.first < key) && !(key < kv.first)) return kv.second;
+  }
+  const shaders::ShaderEntry* entry = nullptr;
+  for (uint32_t i = 0; i < shaders::kShaderTableSize; ++i) {
+    if (std::strcmp(shaders::kShaderTable[i].name, shader) == 0) {
+      entry = &shaders::kShaderTable[i];
+      break;
+    }
+  }
+  if (!entry) {
+    set_error(std::string("Vulkan shader not embedded: ") + shader);
+    return VK_NULL_HANDLE;
+  }
+  VkPipelineLayout pl = pipeline_layout(binding_count);
+  if (pl == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+
+  VkShaderModuleCreateInfo smci{};
+  smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+  smci.codeSize = static_cast<size_t>(entry->count) * sizeof(uint32_t);
+  smci.pCode = entry->words;
+  VkShaderModule module = VK_NULL_HANDLE;
+  VkResult r = vkCreateShaderModule(device_, &smci, nullptr, &module);
+  if (r != VK_SUCCESS) {
+    set_error("vkCreateShaderModule failed for " + std::string(shader) +
+              " (VkResult " + std::to_string(r) + ")");
+    return VK_NULL_HANDLE;
+  }
+
+  uint32_t spec_value = local_size;
+  VkSpecializationMapEntry spec_entry{};
+  spec_entry.constantID = 0;
+  spec_entry.offset = 0;
+  spec_entry.size = sizeof(uint32_t);
+  VkSpecializationInfo spec_info{};
+  spec_info.mapEntryCount = 1;
+  spec_info.pMapEntries = &spec_entry;
+  spec_info.dataSize = sizeof(uint32_t);
+  spec_info.pData = &spec_value;
+
+  VkPipelineShaderStageCreateInfo stage{};
+  stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+  stage.module = module;
+  stage.pName = "main";
+  stage.pSpecializationInfo = &spec_info;
+
+  VkComputePipelineCreateInfo ci{};
+  ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+  ci.stage = stage;
+  ci.layout = pl;
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  r = vkCreateComputePipelines(device_, pipeline_cache_, 1, &ci, nullptr,
+                               &pipeline);
+  vkDestroyShaderModule(device_, module, nullptr);
+  if (r != VK_SUCCESS) {
+    set_error("vkCreateComputePipelines failed for " + std::string(shader) +
+              " (VkResult " + std::to_string(r) + ")");
+    return VK_NULL_HANDLE;
+  }
+  pipelines_.emplace_back(std::move(key), pipeline);
+  return pipeline;
+}
+
+VkDescriptorSet VkContext::allocate_descriptor_set(
+    VkDescriptorSetLayout layout) {
+  if (!available_ || layout == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+  auto make_pool = [&]() -> bool {
+    VkDescriptorPoolSize size{};
+    size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    size.descriptorCount = 2048u * 16u;
+    VkDescriptorPoolCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    ci.maxSets = 2048;
+    ci.poolSizeCount = 1;
+    ci.pPoolSizes = &size;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkResult r = vkCreateDescriptorPool(device_, &ci, nullptr, &pool);
+    if (r != VK_SUCCESS) {
+      set_error("vkCreateDescriptorPool failed (VkResult " +
+                std::to_string(r) + ")");
+      return false;
+    }
+    descriptor_pools_.push_back(pool);
+    active_descriptor_pool_ = descriptor_pools_.size() - 1;
+    return true;
+  };
+  if (descriptor_pools_.empty() && !make_pool()) return VK_NULL_HANDLE;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = descriptor_pools_[active_descriptor_pool_];
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &layout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkResult r = vkAllocateDescriptorSets(device_, &ai, &set);
+    if (r == VK_SUCCESS) return set;
+    if (r == VK_ERROR_OUT_OF_POOL_MEMORY || r == VK_ERROR_FRAGMENTED_POOL ||
+        r == VK_ERROR_OUT_OF_HOST_MEMORY) {
+      if (!make_pool()) return VK_NULL_HANDLE;
+      continue;
+    }
+    set_error("vkAllocateDescriptorSets failed (VkResult " +
+              std::to_string(r) + ")");
+    return VK_NULL_HANDLE;
+  }
+  return VK_NULL_HANDLE;
+}
+
+void VkContext::reset_descriptor_pools() {
+  for (VkDescriptorPool pool : descriptor_pools_) {
+    vkResetDescriptorPool(device_, pool, 0);
+  }
+  active_descriptor_pool_ = 0;
+}
+
+void VkContext::profile_begin_batch() {
+  profile_queries_.clear();
+  profile_names_.clear();
+  profile_count_ = 0;
+  if (!profile_enabled_ || query_pool_ == VK_NULL_HANDLE) return;
+  vkCmdResetQueryPool(command_buffer_, query_pool_, 0, kMaxProfileQueries);
+}
+
+uint32_t VkContext::profile_write_begin() {
+  if (!profile_enabled_ || query_pool_ == VK_NULL_HANDLE ||
+      profile_count_ + 2 > kMaxProfileQueries) {
+    return std::numeric_limits<uint32_t>::max();
+  }
+  const uint32_t idx = profile_count_++;
+  vkCmdWriteTimestamp(command_buffer_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                      query_pool_, idx);
+  return idx;
+}
+
+uint32_t VkContext::profile_write_end(uint32_t start) {
+  if (start == std::numeric_limits<uint32_t>::max() ||
+      !profile_enabled_ || query_pool_ == VK_NULL_HANDLE ||
+      profile_count_ >= kMaxProfileQueries) {
+    return std::numeric_limits<uint32_t>::max();
+  }
+  const uint32_t idx = profile_count_++;
+  vkCmdWriteTimestamp(command_buffer_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                      query_pool_, idx);
+  return idx;
+}
+
+void VkContext::profile_record(const char* op, uint32_t qstart, uint32_t qend) {
+  if (!op || qstart == std::numeric_limits<uint32_t>::max() ||
+      qend == std::numeric_limits<uint32_t>::max()) {
+    return;
+  }
+  profile_queries_.emplace_back(qstart, qend);
+  profile_names_.emplace_back(op);
+}
+
+void VkContext::profile_end_batch() {
+  if (!profile_enabled_ || query_pool_ == VK_NULL_HANDLE ||
+      profile_count_ == 0 || profile_queries_.empty()) {
+    profile_queries_.clear();
+    profile_names_.clear();
+    profile_count_ = 0;
+    return;
+  }
+  std::vector<uint64_t> stamps(profile_count_, 0);
+  const VkResult r = vkGetQueryPoolResults(
+      device_, query_pool_, 0, profile_count_,
+      stamps.size() * sizeof(uint64_t), stamps.data(), sizeof(uint64_t),
+      VK_QUERY_RESULT_64_BIT);
+  if (r == VK_SUCCESS) {
+    std::lock_guard<std::mutex> lk(profile_mu_);
+    const double period = static_cast<double>(info_.timestamp_period_ns);
+    for (size_t i = 0; i < profile_queries_.size(); ++i) {
+      const uint32_t q0 = profile_queries_[i].first;
+      const uint32_t q1 = profile_queries_[i].second;
+      if (q0 >= stamps.size() || q1 >= stamps.size()) continue;
+      const uint64_t delta = stamps[q1] >= stamps[q0] ? stamps[q1] - stamps[q0]
+                                                      : 0;
+      const double ns = static_cast<double>(delta) * period;
+      const std::string& name = profile_names_[i];
+      auto it = std::find_if(
+          profile_stats_.begin(), profile_stats_.end(),
+          [&](const auto& e) { return e.first == name; });
+      if (it == profile_stats_.end()) {
+        profile_stats_.push_back({name, ProfileAccum{1, ns}});
+      } else {
+        it->second.calls += 1;
+        it->second.total_ns += ns;
+      }
+    }
+  }
+  profile_queries_.clear();
+  profile_names_.clear();
+  profile_count_ = 0;
+}
+
+void VkContext::dump_profile(const char* tag, bool reset) {
+  if (!profile_enabled_) return;
+  std::lock_guard<std::mutex> lk(profile_mu_);
+  if (profile_stats_.empty()) {
+    std::fprintf(stderr, "[vulkan-profile] %s: no samples\n", tag ? tag : "");
+    return;
+  }
+  auto sorted = profile_stats_;
+  std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+    return a.second.total_ns > b.second.total_ns;
+  });
+  double total = 0.0;
+  for (const auto& e : sorted) total += e.second.total_ns;
+  std::fprintf(stderr, "[vulkan-profile] %s total=%.1f us\n", tag ? tag : "",
+               total / 1000.0);
+  for (const auto& e : sorted) {
+    const double us = e.second.total_ns / 1000.0;
+    const double avg = e.second.calls ? us / e.second.calls : 0.0;
+    std::fprintf(stderr,
+                 "[vulkan-profile] %s op=%-18s calls=%llu total_us=%.1f "
+                 "avg_us=%.2f\n",
+                 tag ? tag : "", e.first.c_str(),
+                 static_cast<unsigned long long>(e.second.calls), us, avg);
+  }
+  if (reset) profile_stats_.clear();
+}
+
+std::unique_ptr<VkContext::Batch> VkContext::begin_batch() {
+  return std::make_unique<Batch>(this);
+}
+
+VkContext::Batch::Batch(VkContext* ctx) : ctx_(ctx) {
+  if (!ctx_ || !ctx_->available_ || ctx_->in_batch_) {
+    failed_ = true;
+    return;
+  }
+  cmd_ = ctx_->command_buffer_;
+  VkResult r = vkResetCommandBuffer(cmd_, 0);
+  if (r != VK_SUCCESS) {
+    ctx_->set_error("vkResetCommandBuffer failed (VkResult " +
+                    std::to_string(r) + ")");
+    failed_ = true;
+    return;
+  }
+  VkCommandBufferBeginInfo bi{};
+  bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  r = vkBeginCommandBuffer(cmd_, &bi);
+  if (r != VK_SUCCESS) {
+    ctx_->set_error("vkBeginCommandBuffer failed (VkResult " +
+                    std::to_string(r) + ")");
+    failed_ = true;
+    return;
+  }
+  active_ = true;
+  ctx_->set_in_batch(true);
+  ctx_->record_batch_barriers();
+  profiled_ = ctx_->profile_enabled();
+  if (profiled_) ctx_->profile_begin_batch();
+}
+
+VkContext::Batch::~Batch() {
+  if (active_) (void)submit();
+}
+
+void VkContext::Batch::barrier() {
+  if (!active_ || failed_ || cmd_ == VK_NULL_HANDLE) return;
+  compute_barrier(cmd_);
+}
+
+void VkContext::Batch::dispatch(const char* shader,
+                                std::initializer_list<VkDeviceBuffer*> buffers,
+                                const void* push, size_t push_bytes,
+                                uint32_t gx, uint32_t gy, uint32_t gz,
+                                uint32_t local_size) {
+  std::vector<VkDeviceBuffer*> list(buffers.begin(), buffers.end());
+  dispatch(shader, list, push, push_bytes, gx, gy, gz, local_size);
+}
+
+void VkContext::Batch::dispatch(const char* shader,
+                                const std::vector<VkDeviceBuffer*>& buffers,
+                                const void* push, size_t push_bytes,
+                                uint32_t gx, uint32_t gy, uint32_t gz,
+                                uint32_t local_size) {
+  if (!active_ || failed_) return;
+  if (!shader) {
+    ctx_->set_error("Vulkan dispatch called without a shader");
+    failed_ = true;
+    return;
+  }
+  if (push_bytes > 128 || (push_bytes % 4) != 0 ||
+      (push_bytes > 0 && !push)) {
+    ctx_->set_error("Vulkan push constants exceed 128 bytes or are unaligned");
+    failed_ = true;
+    return;
+  }
+  const uint32_t n = static_cast<uint32_t>(buffers.size());
+  if (n == 0 || n >= 17) {
+    ctx_->set_error("Vulkan dispatch requires 1..16 storage buffers");
+    failed_ = true;
+    return;
+  }
+  for (VkDeviceBuffer* b : buffers) {
+    if (!b || !b->valid()) {
+      ctx_->set_error("Vulkan dispatch received an invalid buffer");
+      failed_ = true;
+      return;
+    }
+  }
+  if (local_size == 0) local_size = 64;
+  VkPipeline pipeline = ctx_->get_pipeline(shader, n, local_size);
+  if (pipeline == VK_NULL_HANDLE) {
+    failed_ = true;
+    return;
+  }
+  VkDescriptorSetLayout layout = ctx_->descriptor_set_layout(n);
+  VkDescriptorSet set = ctx_->allocate_descriptor_set(layout);
+  if (set == VK_NULL_HANDLE) {
+    failed_ = true;
+    return;
+  }
+  VkDescriptorBufferInfo infos[16]{};
+  VkWriteDescriptorSet writes[16]{};
+  for (uint32_t i = 0; i < n; ++i) {
+    infos[i].buffer = buffers[i]->handle();
+    infos[i].offset = 0;
+    infos[i].range = VK_WHOLE_SIZE;
+    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[i].dstSet = set;
+    writes[i].dstBinding = i;
+    writes[i].descriptorCount = 1;
+    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[i].pBufferInfo = &infos[i];
+  }
+  vkUpdateDescriptorSets(ctx_->device_, n, writes, 0, nullptr);
+  const uint32_t q0 = ctx_->profile_write_begin();
+  const VkPipelineLayout pl = ctx_->pipeline_layout(n);
+  vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+  vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1,
+                          &set, 0, nullptr);
+  if (push_bytes > 0) {
+    vkCmdPushConstants(cmd_, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                       static_cast<uint32_t>(push_bytes), push);
+  }
+  vkCmdDispatch(cmd_, gx, gy, gz);
+  compute_barrier(cmd_);
+  const uint32_t q1 = ctx_->profile_write_end(q0);
+  if (q0 != std::numeric_limits<uint32_t>::max() &&
+      q1 != std::numeric_limits<uint32_t>::max()) {
+    ctx_->profile_record(shader, q0, q1);
+  }
+}
+
+bool VkContext::Batch::submit() {
+  if (!active_) return false;
+  VkResult r = VK_SUCCESS;
+  if (!failed_) {
+    r = vkEndCommandBuffer(cmd_);
+    if (r != VK_SUCCESS) {
+      ctx_->set_error("vkEndCommandBuffer failed (VkResult " +
+                      std::to_string(r) + ")");
+      failed_ = true;
+    }
+  } else {
+    (void)vkEndCommandBuffer(cmd_);
+  }
+  if (!failed_) {
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd_;
+    vkResetFences(ctx_->device_, 1, &ctx_->batch_fence_);
+    r = vkQueueSubmit(ctx_->queue_, 1, &si, ctx_->batch_fence_);
+    if (r != VK_SUCCESS) {
+      ctx_->set_error("vkQueueSubmit failed (VkResult " + std::to_string(r) +
+                      ")");
+      failed_ = true;
+    } else {
+      r = vkWaitForFences(ctx_->device_, 1, &ctx_->batch_fence_, VK_TRUE,
+                          std::numeric_limits<uint64_t>::max());
+      if (r != VK_SUCCESS) {
+        ctx_->set_error("vkWaitForFences failed (VkResult " +
+                        std::to_string(r) + ")");
+        failed_ = true;
+      }
+    }
+  }
+  if (profiled_) ctx_->profile_end_batch();
+  ctx_->reset_descriptor_pools();
+  ctx_->set_in_batch(false);
+  active_ = false;
+  return !failed_;
+}
+
+}  // namespace sonicboom::vulkan
+
+namespace sonicboom::vulkan {
+
+bool vulkan_available() noexcept {
+  try {
+    return VkContext::get().ok();
+  } catch (...) {
+    return false;
+  }
+}
+
+}  // namespace sonicboom::vulkan

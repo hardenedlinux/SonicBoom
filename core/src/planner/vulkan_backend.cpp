@@ -1,20 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU General Public License for more details.
-//
-// You should have received a copy of the GNU General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "vulkan_backend.h"
+
+#include "vulkan/vk_context.h"
 
 namespace sonicboom::planner {
 
@@ -22,11 +11,22 @@ std::expected<std::vector<TensorValue>, RuntimeError> VulkanBackend::execute(
     const TaskDesc& task, const std::vector<TensorValue>& inputs) {
   (void)task;
   (void)inputs;
+  const auto& vk = sonicboom::vulkan::VkContext::get();
+  if (!vk.ok()) {
+    return std::unexpected(RuntimeError(
+        RuntimeErrorCode::BackendFailure,
+        "Vulkan backend unavailable: " + vk.last_error(),
+        Phase::Execution));
+  }
+  // The dense LLM path drives the Vulkan compute runtime directly from the C
+  // API session; planner-level operator kernels are not registered here yet.
   return std::unexpected(RuntimeError(
       RuntimeErrorCode::BackendFailure,
-      "Vulkan backend is a stub: no kernels registered (community backend "
-      "template); route this task to the CPU reference instead",
+      "Vulkan backend compute runtime is available (" +
+          vk.info().name +
+          "), but no planner operator kernels are registered; route this task "
+          "to the CPU reference instead",
       Phase::Execution));
 }
 
-} // namespace sonicboom::planner
+}  // namespace sonicboom::planner

@@ -16,18 +16,14 @@
 
 #pragma once
 
-// Vulkan backend — community-backend stub (Step 3). This is the scaffold a
-// third-party backend author copies: it implements the `Backend` interface
-// (core/include/sonicboom/planner/backend.h) but registers *zero* kernels, so
-// every task routed to it falls back to the CPU reference. It performs no real
-// Vulkan compute and links no Vulkan loader — it exists to prove the authoring
-// path (compile, instantiate, register in a backend map, advertise an empty op
-// set) and is OFF by default (SONICBOOM_USE_VULKAN).
+// Vulkan backend adapter. It implements the `Backend` interface
+// (core/include/sonicboom/planner/backend.h) while the dense LLM execution path
+// uses the Vulkan compute runtime directly through the C API session. Planner
+// operator kernels are not registered here yet, so planner tasks routed to this
+// backend fail with BackendFailure and fall back to the CPU reference.
 //
-// It deliberately lives under core/src/ (internal), not the public Layer 2 tree:
-// a community backend is a plugin (libsonicboom-backend-vulkan.so in the Step 4
-// layout), and its declaration is not part of the stable runtime interface. See
-// docs/backend-author-guide.md.
+// It deliberately lives under core/src/ (internal), not the public Layer 2 tree;
+// its declaration is not part of the stable runtime interface.
 
 #include <sonicboom/planner/backend.h>
 

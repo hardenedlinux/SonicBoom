@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+//
+// Internal Vulkan 1.2 compute runtime: instance/device selection, UMA and
+// staging buffer allocation, embedded SPIR-V pipelines, descriptor pools,
+// command batches with explicit compute barriers, and optional profiling.
+//
+// This header is internal to core/src/vulkan; it is never included from
+// core/include/sonicboom or capi/. Vulkan types stay behind this boundary.
+
+#pragma once
+
+#include <vulkan/vulkan.h>
+
+#include <atomic>
+#include <cstdint>
+#include <initializer_list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "vk_buffer.h"
+
+namespace sonicboom::vulkan {
+
+struct VulkanMemoryStats {
+  uint64_t used_bytes = 0;
+  uint64_t peak_bytes = 0;
+  bool uma_active = false;
+  std::string device_name;
+  uint32_t subgroup_size = 0;
+};
+
+struct VulkanDeviceInfo {
+  std::string name;
+  uint32_t vendor_id = 0;
+  uint32_t device_id = 0;
+  uint32_t api_version = 0;
+  VkPhysicalDeviceType type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+  uint32_t subgroup_size = 0;
+  VkSubgroupFeatureFlags subgroup_ops = 0;
+  uint64_t device_local_bytes = 0;
+  uint64_t system_ram_bytes = 0;
+  bool uma_active = false;
+  bool float16_supported = false;
+  bool timestamp_supported = false;
+  float timestamp_period_ns = 0.0f;
+  int physical_device_index = -1;
+};
+
+// Runtime availability query used by the backend selector.
+bool vulkan_available() noexcept;
+
+class VkContext {
+ public:
+  static VkContext& get();
+
+  VkContext(const VkContext&) = delete;
+  VkContext& operator=(const VkContext&) = delete;
+
+  bool ok() const { return available_; }
+  const std::string& last_error() const { return error_; }
+  const VulkanDeviceInfo& info() const { return info_; }
+  std::string summary() const;
+
+  VkDevice device() const { return device_; }
+  VkQueue queue() const { return queue_; }
+  VkCommandBuffer command_buffer() const { return command_buffer_; }
+  uint32_t subgroup_size() const { return info_.subgroup_size; }
+  bool uma_active() const { return info_.uma_active; }
+  bool profile_enabled() const { return profile_enabled_; }
+  uint32_t max_profile_queries() const { return kMaxProfileQueries; }
+  const VkPhysicalDeviceMemoryProperties& memory_properties() const {
+    return mem_props_;
+  }
+
+  VulkanMemoryStats memory_stats() const;
+
+  // Pipeline and descriptor helpers (used by VkBatch).
+  VkPipeline get_pipeline(const char* shader, uint32_t binding_count,
+                          uint32_t local_size);
+  VkDescriptorSetLayout descriptor_set_layout(uint32_t binding_count);
+  VkPipelineLayout pipeline_layout(uint32_t binding_count);
+  VkDescriptorSet allocate_descriptor_set(VkDescriptorSetLayout layout);
+  void reset_descriptor_pools();
+  VkResult create_raw_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
+                             VkMemoryPropertyFlags required,
+                             VkMemoryPropertyFlags preferred,
+                             VkBuffer* buffer, VkDeviceMemory* memory,
+                             void** mapped, bool* is_mapped);
+  void destroy_raw_buffer(VkBuffer buffer, VkDeviceMemory memory) const;
+
+  // User-visible buffer allocation/transfer (called by VkBuffer).
+  bool allocate_buffer(size_t bytes, int* memory_type, VkBuffer* out_buffer,
+                       VkDeviceMemory* out_memory, void** out_mapped);
+  void release_buffer(VkBuffer buffer, VkDeviceMemory memory, size_t bytes);
+  bool upload_buffer(VkBuffer dst, size_t dst_offset, const void* src,
+                     size_t bytes);
+  bool download_buffer(VkBuffer src, size_t src_offset, void* dst,
+                       size_t bytes);
+
+  // Command batching.
+  class Batch;
+  std::unique_ptr<Batch> begin_batch();
+  bool in_batch() const { return in_batch_; }
+  void set_in_batch(bool v) { in_batch_ = v; }
+  void record_batch_barriers();
+  bool send_immediate_copy(VkBuffer src, VkBuffer dst, size_t src_offset,
+                           size_t dst_offset, size_t bytes);
+  void profile_begin_batch();
+  uint32_t profile_write_begin();
+  uint32_t profile_write_end(uint32_t start);
+  void profile_record(const char* op, uint32_t qstart, uint32_t qend);
+  void profile_end_batch();
+  void dump_profile(const char* tag, bool reset = true);
+  void set_error(const std::string& msg);
+
+ private:
+  VkContext();
+  ~VkContext() = default;  // singleton is intentionally process-lifetime
+
+  bool init();
+  bool create_instance();
+  bool select_device();
+  bool create_device();
+  bool create_command_resources();
+  bool create_staging();
+
+  int find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags required,
+                       VkMemoryPropertyFlags preferred) const;
+
+  bool available_ = false;
+  std::string error_;
+  VulkanDeviceInfo info_;
+  VkPhysicalDeviceMemoryProperties mem_props_{};
+  VkInstance instance_ = VK_NULL_HANDLE;
+  VkDebugUtilsMessengerEXT debug_messenger_ = VK_NULL_HANDLE;
+  VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
+  VkDevice device_ = VK_NULL_HANDLE;
+  VkQueue queue_ = VK_NULL_HANDLE;
+  uint32_t queue_family_ = 0;
+  VkCommandPool command_pool_ = VK_NULL_HANDLE;
+  VkCommandBuffer command_buffer_ = VK_NULL_HANDLE;
+  VkFence immediate_fence_ = VK_NULL_HANDLE;
+  VkFence batch_fence_ = VK_NULL_HANDLE;
+  VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+  VkQueryPool query_pool_ = VK_NULL_HANDLE;
+  static constexpr uint32_t kMaxProfileQueries = 16384;
+  bool profile_enabled_ = false;
+  bool in_batch_ = false;
+
+  VkBuffer staging_buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory staging_memory_ = VK_NULL_HANDLE;
+  void* staging_mapped_ = nullptr;
+  size_t staging_size_ = 0;
+
+  std::vector<VkDescriptorPool> descriptor_pools_;
+  size_t active_descriptor_pool_ = 0;
+  VkDescriptorSetLayout descriptor_layouts_[17]{};
+  VkPipelineLayout pipeline_layouts_[17]{};
+  struct PipelineKey {
+    std::string name;
+    uint32_t bindings = 0;
+    uint32_t local_size = 0;
+    bool operator<(const PipelineKey& o) const {
+      if (name != o.name) return name < o.name;
+      if (bindings != o.bindings) return bindings < o.bindings;
+      return local_size < o.local_size;
+    }
+  };
+  std::vector<std::pair<PipelineKey, VkPipeline>> pipelines_;
+
+  std::atomic<uint64_t> used_bytes_{0};
+  std::atomic<uint64_t> peak_bytes_{0};
+
+  struct ProfileAccum {
+    uint64_t calls = 0;
+    double total_ns = 0.0;
+  };
+  std::mutex profile_mu_;
+  std::vector<std::pair<std::string, ProfileAccum>> profile_stats_;
+  std::vector<std::pair<uint32_t, uint32_t>> profile_queries_;
+  std::vector<std::string> profile_names_;
+  uint32_t profile_count_ = 0;
+};
+
+class VkContext::Batch {
+ public:
+  explicit Batch(VkContext* ctx);
+  ~Batch();
+
+  Batch(const Batch&) = delete;
+  Batch& operator=(const Batch&) = delete;
+
+  bool ok() const { return active_ && !failed_; }
+  void dispatch(const char* shader, std::initializer_list<VkDeviceBuffer*> buffers,
+                const void* push, size_t push_bytes, uint32_t gx,
+                uint32_t gy = 1, uint32_t gz = 1, uint32_t local_size = 64);
+  void dispatch(const char* shader, const std::vector<VkDeviceBuffer*>& buffers,
+                const void* push, size_t push_bytes, uint32_t gx,
+                uint32_t gy = 1, uint32_t gz = 1, uint32_t local_size = 64);
+  void barrier();
+  bool submit();
+
+ private:
+  VkContext* ctx_ = nullptr;
+  VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+  bool active_ = false;
+  bool failed_ = false;
+  bool profiled_ = false;
+};
+
+}  // namespace sonicboom::vulkan
