@@ -17,102 +17,115 @@
 #pragma once
 
 // Layer 1 adapter internal header. NOT public — included only by adapter .cpp
-// files under core/layer1/. This is the ONLY place where native-torch
-// (c10/ATen) types meet the Native Torch Layer 2 (nt::) types.
+// files under core/layer1/. Pure C++23: it owns the minimal tensor storage,
+// the process-lifetime operator registry, and the built-in aten:: kernels
+// behind the Layer 2 (nt::) API.
 
 #include <sonicboom/sonicboom.h>
 
-#include <ATen/core/TensorBody.h>
-#include <ATen/core/boxing/BoxedKernel.h>
-#include <ATen/core/boxing/KernelFunction.h>
-#include <ATen/core/dispatch/Dispatcher.h>
-#include <ATen/core/function_schema.h>
-#include <ATen/core/ivalue.h>
-#include <ATen/core/jit_type.h>
-#include <ATen/core/stack.h>
-
-#include <c10/core/Allocator.h>
-#include <c10/core/CPUAllocator.h>
-#include <c10/core/Device.h>
-#include <c10/core/DispatchKey.h>
-#include <c10/core/DispatchKeySet.h>
-#include <c10/core/Layout.h>
-#include <c10/core/MemoryFormat.h>
-#include <c10/core/Scalar.h>
-#include <c10/core/ScalarType.h>
-#include <c10/core/ScalarTypeToTypeMeta.h>
-#include <c10/core/Storage.h>
-#include <c10/core/SymInt.h>
-#include <c10/core/TensorImpl.h>
-#include <c10/util/Exception.h>
-#include <c10/util/intrusive_ptr.h>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace nt {
 namespace detail {
 
-// --- opaque impls referenced by the public headers ---
+// --- opaque impls referenced by the public Layer 2 headers ---
+
+struct StorageImpl {
+  void* data = nullptr;
+  std::size_t nbytes = 0;
+  DeviceType device = DeviceType::CPU;
+  void (*deleter)(void*) = nullptr;
+
+  StorageImpl() = default;
+  StorageImpl(void* d, std::size_t n, DeviceType dev, void (*del)(void*))
+      : data(d), nbytes(n), device(dev), deleter(del) {}
+  ~StorageImpl() {
+    if (data != nullptr && deleter != nullptr) deleter(data);
+  }
+  StorageImpl(const StorageImpl&) = delete;
+  StorageImpl& operator=(const StorageImpl&) = delete;
+};
 
 struct TensorImpl {
-  at::Tensor t;
+  std::shared_ptr<StorageImpl> storage;
+  ScalarType dtype = ScalarType::Float;
+  Device device{DeviceType::CPU, 0};
+  Layout layout = Layout::Strided;
+  std::vector<int64_t> sizes;
+  bool defined = false;
+};
+
+struct KernelEntry {
+  BackendId backend = BackendId::cpu();
+  Functionality functionality = Functionality::Dense;
+  KernelFn fn = nullptr;
+};
+
+struct OperatorEntry {
+  OperatorSchema schema;
+  bool has_schema = false;
+  std::vector<KernelEntry> kernels;
 };
 
 struct OperatorHandleImpl {
-  c10::OperatorHandle handle;
+  std::shared_ptr<OperatorEntry> entry;
 };
 
 struct RegistrationState {
-  c10::RegistrationHandleRAII raii;
-  explicit RegistrationState(c10::RegistrationHandleRAII&& r)
-      : raii(std::move(r)) {}
+  std::shared_ptr<OperatorEntry> entry;
+};
+
+struct OperatorRegistry {
+  std::mutex mu;
+  std::unordered_map<std::string, std::shared_ptr<OperatorEntry>> entries;
 };
 
 // --- friend access point for Tensor (declared friend in tensor.h) ---
+
 struct Adapter {
   static const std::shared_ptr<TensorImpl>& impl_of(const Tensor& t) {
     return t.impl_;
   }
-  static Tensor from_impl(std::shared_ptr<TensorImpl> i) {
-    return Tensor(std::move(i));
+  static Tensor from_impl(std::shared_ptr<TensorImpl> impl) {
+    return Tensor(std::move(impl));
   }
 };
 
-// --- scalar-type conversions ---
-c10::ScalarType to_aten(ScalarType s);
-ScalarType from_aten(c10::ScalarType s);
+// --- tensor helpers ---
 
-c10::Device to_aten(const Device& d);
-Device from_aten(const c10::Device& d);
+// Size in bytes of one element of `t`.
+std::size_t scalar_itemsize(ScalarType t);
 
-c10::Layout to_aten(Layout l);
-Layout from_aten(c10::Layout l);
+// Allocate a contiguous tensor on `device`; storage is owned by the tensor.
+Tensor make_tensor(const std::vector<int64_t>& sizes, ScalarType dtype,
+                   Device device);
 
-c10::MemoryFormat to_aten(MemoryFormat m);
-MemoryFormat from_aten(c10::MemoryFormat m);
+// Checked impl accessors (throw std::runtime_error on an undefined tensor).
+const TensorImpl& impl_or_throw(const Tensor& t, const char* what);
+TensorImpl& mutable_impl_or_throw(const Tensor& t, const char* what);
 
-c10::Scalar to_aten(const Scalar& s);
-Scalar from_aten(const c10::Scalar& s);
+// --- operator registry ---
 
-// --- value / tensor / list ---
-c10::IValue to_aten(const Value& v);
-Value from_aten(const c10::IValue& iv);
+std::string operator_key(const std::string& name, const std::string& overload);
+OperatorRegistry& operator_registry();
 
-at::Tensor to_aten(const Tensor& t);
-Tensor from_aten(at::Tensor t);
+// Registry mutations (throw std::runtime_error on invalid requests).
+std::shared_ptr<OperatorEntry> find_entry(const OperatorName& name);
+std::shared_ptr<OperatorEntry> define_entry(const OperatorSchema& schema);
+std::shared_ptr<OperatorEntry> add_kernel(const OperatorName& name,
+                                          BackendId backend,
+                                          Functionality functionality,
+                                          KernelFn fn);
 
-c10::Stack to_aten(const ArgumentList& args);
-ArgumentList from_aten(const c10::Stack& stack);
-
-// --- schema ---
-c10::Argument to_aten(const Argument& a);
-c10::FunctionSchema to_aten(const OperatorSchema& s);
-OperatorSchema from_aten(const c10::FunctionSchema& s);
-
-// --- backend dispatch mapping ---
-c10::DispatchKey to_dispatch_key(BackendId backend,
-                                 Functionality functionality);
-
-// --- minimal tensor construction (adapter / tests) ---
-Tensor make_cpu_tensor(const std::vector<int64_t>& sizes, ScalarType dtype);
+// Fills the registry with the built-in aten:: operators. Called once from
+// operator_registry()'s first initialization.
+void register_builtin_operators(OperatorRegistry& reg);
 
 } // namespace detail
 } // namespace nt

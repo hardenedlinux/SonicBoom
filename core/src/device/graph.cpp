@@ -49,10 +49,8 @@
 #include "../training/backward_internal.h"
 #include "../training/device_graph_kernels.h"
 
-// Direct native-torch kernel calls for the ops the switch selects
-// (SONICBOOM_TRAIN_ATEN); the header is ATen-free on purpose.
-#include "../../layer1/adapter/aten_direct.h"
-
+// The executor's private CUDA stream: work that belongs to one graph is
+// ordered on one stream (see training/device_graph_kernels.h).
 #include "../planner/device_pool.h"
 
 #include "sonicboom/compiler/BladeToBoom.h"
@@ -1470,11 +1468,6 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       if (tensor(n.inputs[1]).dtype != sx::DType::Int32)
         return fail("indices must be int32");
       const bool table_bf16 = b_bf16(n.inputs[0]);
-      if (!table_bf16 && detail::aten_direct_enabled("index_select") &&
-          detail::aten_direct_index_select(buf(n.outputs[0]), buf(n.inputs[0]),
-                                   buf(n.inputs[1]), ids[0], table[0],
-                                   table[1], detail::dev_stream_current()))
-        return true;
       if (!detail::graph_index_select(buf(n.outputs[0]), buf(n.inputs[0]),
                                       buf(n.inputs[1]), ids[0], table[1],
                                       table_bf16))
@@ -1525,18 +1518,10 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
                                   buf(n.inputs[1]), sa.data(), sb.data(),
                                   out.data(),
                                   static_cast<std::int64_t>(out.size()), n_out)
-              : (detail::aten_direct_enabled("mul") &&
-                         detail::aten_direct_mul(buf(n.outputs[0]), buf(n.inputs[0]),
-                                         buf(n.inputs[1]), sa.data(), sb.data(),
-                                         out.data(),
-                                         static_cast<std::int64_t>(out.size()),
-                                         n_out, detail::dev_stream_current())
-                     ? true
-                     : detail::graph_mul(buf(n.outputs[0]), buf(n.inputs[0]),
-                                         buf(n.inputs[1]), sa.data(), sb.data(),
-                                         out.data(),
-                                         static_cast<std::int64_t>(out.size()),
-                                         n_out));
+              : detail::graph_mul(buf(n.outputs[0]), buf(n.inputs[0]),
+                                  buf(n.inputs[1]), sa.data(), sb.data(),
+                                  out.data(),
+                                  static_cast<std::int64_t>(out.size()), n_out);
       return ok ? true : fail("kernel launch failed");
     }
     case OpKind::Relu: {
@@ -1549,11 +1534,6 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       if (!arity(1, 1)) return false;
       const auto in = shape(n.inputs[0]);
       const std::int64_t cols = in.empty() ? 1 : in.back();
-      if (detail::aten_direct_enabled("softmax") &&
-          detail::aten_direct_softmax(buf(n.outputs[0]), buf(n.inputs[0]),
-                              numel(n.inputs[0]) / cols, cols,
-                              detail::dev_stream_current()))
-        return true;
       if (!detail::graph_softmax(buf(n.outputs[0]), buf(n.inputs[0]),
                                  numel(n.inputs[0]) / cols, cols))
         return fail("kernel launch failed");
@@ -3321,13 +3301,11 @@ private:
 // instantiated: record the launches, instantiate once, and replay. After that
 // the instantiated graph is launched directly. With capture off, or when the
 // runtime refuses to capture this stream, the nodes launch one by one.
-// The per-execution switches a node launch reads. Two of them change which
-// kernel or which operand the step uses, so a graph captured under one
+// The per-execution switches a node launch reads. The AdamW and TF32 modes
+// change which arithmetic the step performs, so a graph captured under one
 // configuration must not be replayed under another.
 std::string launch_config_key(bool training_tf32) {
-  const char* aten = std::getenv("SONICBOOM_TRAIN_ATEN");
-  std::string key = aten ? aten : "";
-  key += '|';
+  std::string key;
   key += adamw_lr_attr_mode() ? '1' : '0';
   key += '|';
   key += tf32_fidelity() ? '1' : '0';

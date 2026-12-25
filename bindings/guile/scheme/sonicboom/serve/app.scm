@@ -25,6 +25,14 @@
 ;;;   POST /v1/images/generations     MOSS-Image, PNG as base64 (b64_json);
 ;;;                                   stream=true: SSE progress; the response
 ;;;                                   header sonicboom-job-id names the job
+;;;   POST /v1/audio/speech           TTS (WAV as base64 JSON, or raw WAV)
+;;;   POST /v1/videos/generations     Wan2.2 T2V/I2V; async:true queues a job
+;;;   GET  /v1/jobs/:id               asynchronous job status and result
+;;;   POST /v1/images/matte           BiRefNet RGBA matte as base64 PNG
+;;;   POST /v1/audio/foley            MMAudio Foley WAV as base64 JSON
+;;;   POST /v1/classify               XLM-R multi-head classification
+;;;   POST /v1/completions            legacy prompt completions (non-stream)
+;;;   GET  /, /index.html             built-in zero-dependency Web UI
 ;;;   DELETE /sonicboom/jobs/:id      cancel a generation by job id
 ;;;   GET  /v1/ws/chat                WebSocket: a request per text message,
 ;;;                                   answered by chunk JSON messages, "[DONE]"
@@ -52,6 +60,10 @@
 ;;;   --image-model DIR               MOSS-Image root, served as the
 ;;;                                   "moss-image" model and switched to on
 ;;;                                   an image request (models/MOSS-Image-SFT)
+;;;   --models-dir DIR                discover every servable model under DIR
+;;;                                   (chat GGUF, image, video, TTS, matte,
+;;;                                   Foley, classifier) and expose it in
+;;;                                   /v1/models with its kind
 ;;;   --image-only 1                  catalog holds only the image model; no
 ;;;                                   chat model is served or loaded at startup
 ;;;   --queue N                       requests allowed to wait (8)
@@ -83,8 +95,16 @@
              (ice-9 threads)
              (ice-9 binary-ports)
              (ice-9 match)
+             (ice-9 popen)
+             (ice-9 rdelim)
+             (system foreign)
              (sonicboom error)
+             (sonicboom ffi)
              (sonicboom image)
+             (sonicboom tts)
+             (sonicboom video)
+             (sonicboom classify)
+             (sonicboom cli image-io)
              ((sonicboom inference) #:select (device-trim!))
              (sonicboom serve backend)
              (sonicboom serve real-backend)
@@ -96,7 +116,10 @@
              (sonicboom serve chat-template)
              (sonicboom serve fingerprint)
              (sonicboom serve openai)
-             (sonicboom serve sse))
+             (sonicboom serve sse)
+             (sonicboom serve discovery)
+             (sonicboom serve multimodal)
+             (sonicboom serve ui))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Options
@@ -108,7 +131,7 @@
                  (max-sessions (value #t)) (token-budget (value #t))
                  (context-length (value #t)) (step-delay (value #t))
                  (prefill-delay (value #t)) (image-model (value #t))
-                 (image-only (value #t))
+                 (image-only (value #t)) (models-dir (value #t))
                  (request-log (value #t))
                  (replay-store (value #t))
                  (runtime-dir (value #t)))))
@@ -176,23 +199,55 @@
 ;; Image-only catalog: no chat model is served or loaded at startup (--model
 ;; named an image model directory, or only --image-model was given).
 (define image-only (option 'image-only #f))
+(define models-dir (option 'models-dir #f))
+(define discovered (and models-dir (discover-models models-dir)))
+
+(define (family-guess id)
+  (if (string-contains (string-downcase id) "qwen") 'qwen 'gemma))
+
+(define (discovered-mock-config id)
+  (mock-config id (family-guess id)))
+
+(define (catalog-entry-for m)
+  (let ((id (discovered-model-id m))
+        (kind (discovered-model-kind m))
+        (path (discovered-model-path m))
+        (arch (discovered-model-arch m)))
+    (case kind
+      ((chat)
+       (if (equal? backend-name "mock")
+           (make-residency-entry id 'chat (discovered-mock-config id)
+                                 #:arch arch #:family (family-guess id))
+           (make-residency-entry
+            id 'chat
+            `((id . ,id) (path . ,path)
+              (context-length . ,(option 'context-length 16384)))
+            #:arch arch)))
+      ((image) (make-residency-entry id 'image path #:arch "moss-image"))
+      (else (make-residency-entry id kind path #:arch arch)))))
 
 (define catalog
-  (append
-   (if image-only
-       '()
-       (case (string->symbol backend-name)
-         ((mock) (list (make-residency-entry "sonicboom-mock-gemma" 'chat
-                                             (mock-config "sonicboom-mock-gemma" 'gemma))
-                       (make-residency-entry "sonicboom-mock-qwen" 'chat
-                                             (mock-config "sonicboom-mock-qwen" 'qwen))))
-         (else
-          (list (make-residency-entry
-                 model-id 'chat
-                 `((id . ,model-id) (path . ,model-path)
-                   (context-length . ,(option 'context-length 16384))))))))
-   (list (make-residency-entry image-model-id 'image image-model-path
-                               #:arch "moss-image"))))
+  (if models-dir
+      (map catalog-entry-for
+           (let ((all (or discovered '())))
+             (if image-only
+                 (filter (lambda (m) (eq? 'image (discovered-model-kind m))) all)
+                 all)))
+      (append
+       (if image-only
+           '()
+           (case (string->symbol backend-name)
+             ((mock) (list (make-residency-entry "sonicboom-mock-gemma" 'chat
+                                                 (mock-config "sonicboom-mock-gemma" 'gemma))
+                           (make-residency-entry "sonicboom-mock-qwen" 'chat
+                                                 (mock-config "sonicboom-mock-qwen" 'qwen))))
+             (else
+              (list (make-residency-entry
+                     model-id 'chat
+                     `((id . ,model-id) (path . ,model-path)
+                       (context-length . ,(option 'context-length 16384))))))))
+       (list (make-residency-entry image-model-id 'image image-model-path
+                                   #:arch "moss-image")))))
 
 (define engine
   (make-engine '()
@@ -203,6 +258,62 @@
                #:prepare (lambda (request)
                            (residency-ensure! residency (chat-request-model request)))))
 
+(define (matte-model-load dir)
+  (let ((slot (make-slot)) (err (make-slot)))
+    (sb-check! ((proc 'boom_matte_model_load) (string->pointer dir)
+                (slot-ptr slot) (slot-ptr err)) err "boom matte model load")
+    (slot-ref slot)))
+
+(define (matte-model-free model)
+  (unless (null-pointer? model)
+    ((proc 'boom_matte_model_free) model)))
+
+(define (foley-model-load dir)
+  (let ((slot (make-slot)) (err (make-slot)))
+    (sb-check! ((proc 'boom_foley_model_load) (string->pointer dir)
+                (slot-ptr slot) (slot-ptr err)) err "boom foley model load")
+    (slot-ref slot)))
+
+(define (foley-model-free model)
+  (unless (null-pointer? model)
+    ((proc 'boom_foley_model_free) model)))
+
+(define (classify-load dir)
+  (classify-model-load dir #:cuda (classify-cuda-available?)))
+
+(define mock? (equal? backend-name "mock"))
+
+(define (mock-loader kind)
+  (lambda (config) (list 'mock-model kind config)))
+(define (mock-unloader h) h)
+
+(define loaders
+  (if mock?
+      `((tts . ,(mock-loader 'tts))
+        (video . ,(mock-loader 'video))
+        (matte . ,(mock-loader 'matte))
+        (foley . ,(mock-loader 'foley))
+        (classify . ,(mock-loader 'classify)))
+      `((tts . ,load-tts-model)
+        (video . ,load-video-model)
+        (matte . ,matte-model-load)
+        (foley . ,foley-model-load)
+        (classify . ,classify-load))))
+
+(define unloaders
+  (if mock?
+      '((tts . mock-unloader) (video . mock-unloader) (matte . mock-unloader)
+        (foley . mock-unloader) (classify . mock-unloader))
+      `((tts . ,free-tts-model!)
+        (video . ,free-video-model!)
+        (matte . ,matte-model-free)
+        (foley . ,foley-model-free)
+        (classify . ,classify-model-free))))
+
+(define arches
+  '((tts . "tts") (video . "wan22-video") (matte . "birefnet")
+    (foley . "mmaudio") (classify . "xlmr-classifier")))
+
 (define residency
   (make-residency engine catalog
                   #:backend backend
@@ -211,20 +322,41 @@
                   #:image-loader load-image-model
                   #:image-unloader free-image-model!
                   #:image-arch image-model-arch
+                  #:loaders loaders
+                  #:unloaders unloaders
+                  #:arches arches
                   ;; Only a real device has buffers to return; the mock has no
                   ;; library to call.
                   #:trim (if (equal? backend-name "real")
                              device-trim!
                              (lambda () #f))))
 
+;; Model aliases discovered under --models-dir (basename, slug, kind aliases).
+(define alias-table (make-hash-table))
+(when models-dir
+  (for-each (lambda (m)
+              (for-each (lambda (a) (hash-set! alias-table a (discovered-model-id m)))
+                        (append (discovered-model-aliases m)
+                                (list (discovered-model-id m)))))
+            (or discovered '())))
+
+(define (resolve-model-id id)
+  (or (and (residency-known? residency id) id)
+      (hash-ref alias-table id)
+      id))
+
 ;; Like a single-model server, the first chat model is loaded before the
 ;; server serves anything; a failed load fails startup as it always did.
 (let ((first-chat (find (lambda (id) (eq? 'chat (residency-kind residency id)))
                         (residency-ids residency))))
-  (if first-chat
-      (residency-load! residency first-chat)
-      (unless image-only
-        (error "the catalog has no chat model"))))
+  ;; With --models-dir the catalog is lazy: the first request loads its model.
+  ;; The single-model server keeps loading its one chat model at startup.
+  (if models-dir
+      #t
+      (if first-chat
+          (residency-load! residency first-chat)
+          (unless image-only
+            (error "the catalog has no chat model")))))
 
 ;; The style registry: named, versioned style assets a chat request asks for
 ;; with "sonicboom": {"style": {"id", "version", "alpha"}}. In memory; created
@@ -250,9 +382,16 @@
 ;;; and is never part of the request log.)
 
 (define model-files
-  (if (and (equal? backend-name "real") (not image-only))
-      (list (cons model-id model-path))
-      '()))
+  (cond
+   ((and models-dir (equal? backend-name "real"))
+    (filter-map (lambda (m)
+                  (and (eq? 'chat (discovered-model-kind m))
+                       (cons (discovered-model-id m)
+                             (discovered-model-path m))))
+                (or discovered '())))
+   ((and (equal? backend-name "real") (not image-only))
+    (list (cons model-id model-path)))
+   (else '())))
 
 (define (model-file id) (assoc-ref model-files id))
 
@@ -966,6 +1105,519 @@
 (define (logged-delete rule . rest) (logged-register page-delete rule rest))
 
 ;;; ---------------------------------------------------------------------------
+;;; Multimodal request helpers (TTS, video, matte, Foley, classify)
+
+(define async-dynamic-state (current-dynamic-state))
+
+(define temp-counter 0)
+(define temp-lock (make-mutex))
+
+(define (new-temp-path suffix)
+  (with-mutex temp-lock
+    (set! temp-counter (1+ temp-counter))
+    (format #f "~a/gw-~a-~a-~a.~a"
+            runtime-dir (getpid) (car (gettimeofday)) temp-counter suffix)))
+
+(define (read-file-bytes path)
+  (call-with-input-file path get-bytevector-all))
+
+;; Read an image request's bytes (base64 or a checked relative file path).
+(define (with-request-image request thunk)
+  (let ((path (assoc-ref request "image_path"))
+        (b64 (assoc-ref request "image_b64")))
+    (cond
+     (path
+      (unless (and (file-exists? path) (not (file-is-directory? path)))
+        (raise-openai-error 400 "invalid_request_error"
+                            (format #f "image path does not exist: ~a" path)
+                            "image_path"))
+      (thunk (read-image-file path)))
+     (b64
+      (let ((tmp (new-temp-path "img")))
+        (call-with-output-file tmp
+          (lambda (port) (put-bytevector port b64)))
+        (dynamic-wind
+          (lambda () #t)
+          (lambda () (thunk (read-image-file tmp)))
+          (lambda () (catch #t (lambda () (delete-file tmp)) (lambda _ #f))))))
+     (else (thunk #f)))))
+
+(define (solid-rgb width height seed)
+  (make-bytevector (* width height 3)
+                   (modulo (+ 48 seed 17) 256)))
+
+(define (rgba-bytes width height rgb threshold)
+  (let* ((npix (* width height))
+         (out (make-bytevector (* npix 4) 0)))
+    (let loop ((i 0))
+      (when (< i npix)
+        (let* ((r (bytevector-u8-ref rgb (* i 3)))
+               (g (bytevector-u8-ref rgb (+ (* i 3) 1)))
+               (b (bytevector-u8-ref rgb (+ (* i 3) 2)))
+               (lum (quotient (+ r g b) 3))
+               (a (if (> (/ lum 255.0) threshold) 255 0)))
+          (bytevector-u8-set! out (* i 4) r)
+          (bytevector-u8-set! out (+ (* i 4) 1) g)
+          (bytevector-u8-set! out (+ (* i 4) 2) b)
+          (bytevector-u8-set! out (+ (* i 4) 3) a))
+        (loop (+ i 1))))
+    out))
+
+(define (png-rgba-bytes width height rgba)
+  (let ((path (new-temp-path "png")))
+    (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (write-png-rgba path rgba width height)
+        (read-file-bytes path))
+      (lambda ()
+        (catch #t (lambda () (delete-file path)) (lambda _ #f))))))
+
+;;; --- async job registry for video generations ------------------------------
+
+(define async-jobs (make-hash-table))
+(define async-lock (make-mutex))
+
+(define-record-type <async-job>
+  (make-async-job* id status result error)
+  async-job?
+  (id async-job-id)
+  (status async-job-status set-async-job-status!)
+  (result async-job-result set-async-job-result!)
+  (error async-job-error set-async-job-error!))
+
+(define (async-job-id-new)
+  (format #f "vjob-~8,'0x~8,'0x"
+          (random (expt 2 32)) (random (expt 2 32))))
+
+(define (async-job-start thunk)
+  (let* ((id (async-job-id-new))
+         (job (make-async-job* id "queued" #f #f)))
+    (with-mutex async-lock (hash-set! async-jobs id job))
+    (call-with-new-thread
+     (lambda ()
+       (with-dynamic-state async-dynamic-state
+         (lambda ()
+           (with-mutex async-lock (set-async-job-status! job "running"))
+           (catch #t
+             (lambda ()
+               (let ((result (run-job thunk)))
+                 (with-mutex async-lock
+                   (set-async-job-result! job result)
+                   (set-async-job-status! job "completed"))))
+             (lambda (key args)
+               (with-mutex async-lock
+                 (set-async-job-error! job (classify key args))
+                 (set-async-job-status! job "failed"))))))))
+    id))
+
+(define (async-job-view id)
+  (with-mutex async-lock
+    (match (hash-ref async-jobs id)
+      (#f #f)
+      (job
+       (let ((err (async-job-error job)))
+         `(("id" . ,id)
+           ("status" . ,(async-job-status job))
+           ("result" . ,(or (async-job-result job) 'null))
+           ("error" . ,(if err
+                           (match err
+                             ((status type message param code)
+                              (openai-error-object type message param code)))
+                           'null))))))))
+
+;;; --- individual endpoint implementations -----------------------------------
+
+(define (tts-response-for request)
+  (let* ((id (resolve-model-id (assoc-ref request "model")))
+         (kind (residency-kind residency id)))
+    (request-log-note! id 'tts)
+    (unless (eq? kind 'tts)
+      (throw 'model-not-found id))
+    (let* ((wav
+            (if mock?
+                (wav-bytes 0.2 #:rate 24000
+                           #:seed (assoc-ref request "seed"))
+                ;; Temp-file lifetime stays inside the runner: call-with-runner
+                ;; suspends the Ragnarok task, which would run an outer
+                ;; dynamic-wind's after thunk while the runner still needs it.
+                (run-job
+                 (lambda ()
+                   (residency-ensure! residency id)
+                   (let ((out (new-temp-path "wav"))
+                         (handle (residency-model residency id)))
+                     (dynamic-wind
+                       (lambda () #t)
+                       (lambda ()
+                         (synthesize-wav handle
+                                         (assoc-ref request "input") out
+                                         #:seed (assoc-ref request "seed")
+                                         #:instruct (assoc-ref request "instruct")
+                                         #:prompt-dir (assoc-ref request "prompt_dir")
+                                         #:speaker (assoc-ref request "speaker")
+                                         #:language (assoc-ref request "language")
+                                         #:prompt-wav (assoc-ref request "prompt_wav"))
+                         (read-file-bytes out))
+                       (lambda ()
+                         (catch #t (lambda () (delete-file out))
+                                (lambda _ #f)))))))))
+           (fmt (assoc-ref request "response_format")))
+      (if (equal? fmt "wav")
+          (response-emit wav #:headers '((content-type . (audio/wav))))
+          (json-emit 200
+                     `(("object" . "audio.speech")
+                       ("model" . ,id)
+                       ("format" . "wav")
+                       ("sample_rate" . 24000)
+                       ("audio_b64" . ,(base64-encode-bytevector wav))))))))
+
+(define (decode-user-video path)
+  ;; Decode a validated relative video path into (w h times-list rgb-bytes).
+  (let* ((quote-sh (lambda (p)
+                     (string-append "'" (string-join (string-split p #\') "'\\''") "'")))
+         (port (catch #t
+                 (lambda ()
+                   (open-input-pipe
+                    (format #f "ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x ~a"
+                            (quote-sh path))))
+                 (lambda _ #f))))
+    (unless port
+      (raise-openai-error 400 "invalid_request_error"
+                          "ffprobe is required to read video_path" "video_path"))
+    (let* ((line (read-line port)))
+      (close-pipe port)
+      (let* ((parts (and line (string-split (string-trim-both line) #\x)))
+             (w (and parts (string->number (car parts))))
+             (h (and parts (pair? (cdr parts)) (string->number (cadr parts)))))
+        (unless (and w h (> w 0) (> h 0))
+          (raise-openai-error 400 "invalid_request_error"
+                              "cannot determine video dimensions" "video_path"))
+        (let* ((tport (catch #t
+                        (lambda ()
+                          (open-input-pipe
+                           (format #f "ffprobe -v error -select_streams v:0 -show_entries frame=pts_time -of csv=p=0 ~a"
+                                   (quote-sh path))))
+                        (lambda _ #f)))
+               (times
+                (let loop ((acc '()))
+                  (let ((l (and tport (read-line tport))))
+                    (if (or (not l) (eof-object? l))
+                        (begin (when tport (close-pipe tport)) (reverse acc))
+                        (let* ((trim (string-trim-both l))
+                               (comma (string-index trim #\,))
+                               (field (if comma (substring trim 0 comma) trim))
+                               (t (string->number field)))
+                          (loop (if t (cons (exact->inexact t) acc) acc))))))))
+          (when (null? times)
+            (raise-openai-error 400 "invalid_request_error"
+                                "no video frames found" "video_path"))
+          (let* ((tmp (new-temp-path "rgb"))
+                 (st (catch 'system-error
+                       (lambda ()
+                         (system* "ffmpeg" "-y" "-loglevel" "error"
+                                  "-i" path "-map" "0:v:0"
+                                  "-fps_mode" "passthrough"
+                                  "-f" "rawvideo" "-pix_fmt" "rgb24" tmp))
+                       (lambda _ #f)))
+                 (bytes (and (integer? st) (= st 0)
+                             (read-file-bytes tmp))))
+            (catch #t (lambda () (delete-file tmp)) (lambda _ #f))
+            (unless (and bytes (= (bytevector-length bytes)
+                                  (* w h (length times) 3)))
+              (raise-openai-error 400 "invalid_request_error"
+                                  "ffmpeg failed to decode video_path"
+                                  "video_path"))
+            (values w h times bytes)))))))
+
+(define (foley-wav-for request)
+  (let* ((id (resolve-model-id (assoc-ref request "model")))
+         (duration (assoc-ref request "duration"))
+         (seed (assoc-ref request "seed")))
+    (request-log-note! id 'foley)
+    (unless (eq? (residency-kind residency id) 'foley)
+      (throw 'model-not-found id))
+    (if mock?
+        (let* ((d (min duration 1.0))
+               (wav (wav-bytes d #:rate 44100 #:seed seed))
+               (samples (max 1 (quotient (* (round (* d 44100)) 2) 4))))
+          (values wav
+                  (list (cons 'samples samples)
+                        (cons 'sample_rate 44100)
+                        (cons 'seconds d)
+                        (cons 'peak_device_bytes 0)
+                        (cons 'cuda #f))))
+        (let* ((job
+                (run-job
+                 (lambda ()
+                   (residency-ensure! residency id)
+                   (let* ((out (new-temp-path "wav"))
+                          (handle (residency-model residency id))
+                          (prompt (assoc-ref request "prompt"))
+                          (neg (assoc-ref request "negative_prompt"))
+                          (video-path (assoc-ref request "video_path"))
+                          (prompt-ptr (string->pointer prompt))
+                          (neg-ptr (string->pointer neg))
+                          (opt-bv (make-bytevector 48 0))
+                          (stats-bv (make-bytevector 40 0))
+                          (err-slot (make-slot))
+                          (video-bv #f)
+                          (times-bv #f)
+                          (rgb-bv #f))
+                          (bytevector-u64-native-set! opt-bv 0 48)
+                          (bytevector-u64-native-set! opt-bv 8
+                                                      (pointer-address prompt-ptr))
+                          (bytevector-u64-native-set! opt-bv 16
+                                                      (pointer-address neg-ptr))
+                          (bytevector-ieee-double-native-set! opt-bv 24 duration)
+                          (bytevector-s64-native-set! opt-bv 32 seed)
+                          (bytevector-s32-native-set! opt-bv 40 25)
+                          (bytevector-ieee-single-native-set! opt-bv 44 4.5)
+                          (bytevector-u64-native-set! stats-bv 0 40)
+                          (when video-path
+                            (call-with-values
+                                (lambda () (decode-user-video video-path))
+                              (lambda (w h times rgb)
+                                (set! rgb-bv rgb)
+                                (set! times-bv (make-bytevector (* 8 (length times)) 0))
+                                (let loop ((i 0) (rest times))
+                                  (unless (null? rest)
+                                    (bytevector-ieee-double-native-set!
+                                     times-bv (* i 8) (car rest))
+                                    (loop (+ i 1) (cdr rest))))
+                                (set! video-bv (make-bytevector 40 0))
+                                (bytevector-u64-native-set! video-bv 0 40)
+                                (bytevector-u64-native-set!
+                                 video-bv 8
+                                 (pointer-address (bytevector->pointer rgb)))
+                                (bytevector-u32-native-set! video-bv 16 w)
+                                (bytevector-u32-native-set! video-bv 20 h)
+                                (bytevector-u32-native-set! video-bv 24 (length times))
+                                (bytevector-u64-native-set!
+                                 video-bv 32
+                                 (pointer-address (bytevector->pointer times-bv))))))
+                          (dynamic-wind
+                            (lambda () #t)
+                            (lambda ()
+                              (sb-check!
+                               ((proc 'boom_foley_generate_wav)
+                                handle
+                                (if video-bv (bytevector->pointer video-bv) %null-pointer)
+                                (bytevector->pointer opt-bv)
+                                (string->pointer out)
+                                (bytevector->pointer stats-bv)
+                                (slot-ptr err-slot))
+                               err-slot "boom foley generate")
+                              (cons
+                               (read-file-bytes out)
+                               (list (cons 'samples (bytevector-u64-native-ref stats-bv 32))
+                                     (cons 'sample_rate (bytevector-u32-native-ref stats-bv 24))
+                                     (cons 'seconds
+                                           (bytevector-ieee-double-native-ref stats-bv 8))
+                                     (cons 'peak_device_bytes
+                                           (bytevector-u64-native-ref stats-bv 16))
+                                     (cons 'cuda
+                                           (not (zero?
+                                                 (bytevector-u32-native-ref
+                                                  stats-bv 28)))))))
+                            (lambda ()
+                              (catch #t (lambda () (delete-file out))
+                                     (lambda _ #f)))))))))
+          (values (car job) (cdr job))))))
+
+(define (render-video-frames request)
+  (let* ((id (resolve-model-id (assoc-ref request "model")))
+         (prompt (assoc-ref request "prompt"))
+         (negative (assoc-ref request "negative_prompt"))
+         (width (assoc-ref request "width"))
+         (height (assoc-ref request "height"))
+         (frames (assoc-ref request "frames"))
+         (steps (assoc-ref request "steps"))
+         (guidance (assoc-ref request "guidance"))
+         (seed (assoc-ref request "seed")))
+    (request-log-note! id 'video)
+    (unless (eq? (residency-kind residency id) 'video)
+      (throw 'model-not-found id))
+    (if mock?
+        (let ((pngs (map (lambda (i)
+                           (base64-encode-bytevector
+                            (png-bytes width height
+                                       (solid-rgb width height (+ seed i)))))
+                         (iota frames))))
+          `(("object" . "video.generation")
+            ("model" . ,id)
+            ("width" . ,width) ("height" . ,height)
+            ("n_frames" . ,frames)
+            ("frames" . ,(list->vector pngs))
+            ("stats" . (("mock" . #t)))))
+        (with-request-image request
+          (lambda (image)
+            (run-job
+             (lambda ()
+               (residency-ensure! residency id)
+               (let* ((handle (residency-model residency id)))
+                 (call-with-values
+                     (lambda ()
+                       (generate-video
+                        handle
+                        #:prompt prompt
+                        #:negative negative
+                        #:image image
+                        #:width width #:height height
+                        #:frames frames #:steps steps
+                        #:guidance guidance #:seed seed))
+                   (lambda (out-frames stats)
+                     (let ((pngs (map (lambda (fr)
+                                        (base64-encode-bytevector
+                                         (png-bytes (car fr) (cadr fr) (caddr fr))))
+                                      out-frames)))
+                       `(("object" . "video.generation")
+                         ("model" . ,id)
+                         ("width" . ,(if (pair? out-frames)
+                                         (caar out-frames) width))
+                         ("height" . ,(if (pair? out-frames)
+                                          (cadar out-frames) height))
+                         ("n_frames" . ,(length pngs))
+                         ("frames" . ,(list->vector pngs))
+                         ("stats" . ,(alist->json stats))))))))))))))
+
+(define (matte-image-for request)
+  (let* ((id (resolve-model-id (assoc-ref request "model")))
+         (threshold (assoc-ref request "threshold")))
+    (request-log-note! id 'matte)
+    (unless (eq? (residency-kind residency id) 'matte)
+      (throw 'model-not-found id))
+    (with-request-image request
+      (lambda (image)
+        (unless image
+          (raise-openai-error 400 "invalid_request_error"
+                              "image_b64 or image_path is required" "image_b64"))
+        (let* ((width (car image)) (height (cadr image)) (rgb (caddr image)))
+          (if mock?
+              (let* ((rgba (rgba-bytes width height rgb threshold))
+                     (png (png-rgba-bytes width height rgba)))
+                `(("object" . "image.matte")
+                  ("model" . ,id) ("width" . ,width) ("height" . ,height)
+                  ("image_b64" . ,(base64-encode-bytevector png))))
+              (run-job
+               (lambda ()
+                 (residency-ensure! residency id)
+                 (let* ((model (residency-model residency id))
+                        (size-bv (make-bytevector 8 0))
+                        (err-slot (make-slot))
+                        (need
+                         (begin
+                           (let ((st ((proc 'boom_matte_process)
+                                      model (bytevector->pointer rgb)
+                                      width height threshold %null-pointer 0
+                                      (bytevector->pointer size-bv)
+                                      (slot-ptr err-slot))))
+                             (unless (or (sb-status-ok? st)
+                                         (= st BOOM_ERR_BINDING))
+                               (sb-check! st err-slot "boom matte"))
+                             (capture-error err-slot)
+                             (bytevector-u64-native-ref size-bv 0))))
+                        (rgba (make-bytevector need 0))
+                        (st ((proc 'boom_matte_process)
+                             model (bytevector->pointer rgb)
+                             width height threshold
+                             (bytevector->pointer rgba) need
+                             (bytevector->pointer size-bv)
+                             (slot-ptr err-slot))))
+                   (sb-check! st err-slot "boom matte")
+                   (let ((png (png-rgba-bytes width height rgba)))
+                     `(("object" . "image.matte")
+                       ("model" . ,id) ("width" . ,width) ("height" . ,height)
+                       ("image_b64" . ,(base64-encode-bytevector png)))))))))))))
+
+(define (classify-request-result request)
+  (let* ((id (resolve-model-id (assoc-ref request "model")))
+         (items (assoc-ref request "items")))
+    (request-log-note! id 'classify)
+    (unless (eq? (residency-kind residency id) 'classify)
+      (throw 'model-not-found id))
+    (if mock?
+        (let ((results
+               (list->vector
+                (map (lambda (item i)
+                       `(("id" . ,(assoc-ref item 'id))
+                         ("model" . (("name" . ,id) ("schema" . "1")
+                                     ("build" . "mock")))
+                         ("heads" . #((("name" . "mock")
+                                       ("label" . "unknown")
+                                       ("probability" . 1.0)
+                                       ("alternatives" . #()))))))
+                     items (iota (length items))))))
+          `(("object" . "classify.list")
+            ("model" . ,id)
+            ("results" . ,results)
+            ("raw" . ,(list->vector '()))
+            ("stats" . (("items" . ,(length items)) ("cuda" . #f)))))
+        ;; The temp files live and die inside the runner: call-with-runner
+        ;; suspends the Ragnarok task, which would run an outer dynamic-wind's
+        ;; after thunk before the runner opens its input.
+        (let* ((job
+                (run-job
+                 (lambda ()
+                   (residency-ensure! residency id)
+                   (let* ((in-path (new-temp-path "jsonl"))
+                          (out-path (new-temp-path "sexp")))
+                     (dynamic-wind
+                       (lambda () #t)
+                       (lambda ()
+                         (call-with-output-file in-path
+                           (lambda (port)
+                             (for-each
+                              (lambda (item)
+                                (let ((idv (assoc-ref item 'id))
+                                      (text (assoc-ref item 'text))
+                                      (ctx (assoc-ref item 'context)))
+                                  (display (scm->json-string
+                                            `(("id" . ,idv) ("text" . ,text)
+                                              ,@(if (and (string? ctx)
+                                                         (not (string-null? ctx)))
+                                                    `(("context" . ,ctx)) '())))
+                                           port)
+                                  (newline port)))
+                              items)))
+                         (let* ((stats
+                                 (classify-run (residency-model residency id)
+                                               in-path out-path
+                                               #:batch (assoc-ref request "batch")
+                                               #:top-k (assoc-ref request "top_k")
+                                               #:max-tokens (assoc-ref request "max_tokens")))
+                                (lines
+                                 (call-with-input-file out-path
+                                   (lambda (port)
+                                     (let loop ((acc '()))
+                                       (let ((l (read-line port)))
+                                         (if (eof-object? l)
+                                             (reverse
+                                              (remove string-null?
+                                                      (map string-trim-both acc)))
+                                             (loop (cons l acc)))))))))
+                           (cons stats lines)))
+                       (lambda ()
+                         (for-each (lambda (p)
+                                     (catch #t (lambda () (delete-file p))
+                                            (lambda _ #f)))
+                                   (list in-path out-path))))))))
+               (stats (car job))
+               (lines (cdr job))
+               (results
+                (list->vector
+                 (map (lambda (l)
+                        (catch #t
+                          (lambda () (parse-classify-line l))
+                          (lambda _ `(("id" . "") ("model" . #f)
+                                      ("heads" . #())))))
+                      lines))))
+          `(("object" . "classify.list")
+            ("model" . ,id)
+            ("results" . ,results)
+            ("raw" . ,(list->vector lines))
+            ("stats" . ,(alist->json stats)))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Routes
 
 (logged-get "/health" (lambda (rc) "ok"))
@@ -978,20 +1630,34 @@
               . ,(list->vector
                   (filter-map
                    (lambda (id)
-                     (and (eq? 'chat (residency-kind residency id))
-                          (model-object id (residency-family residency id)
-                                        start-time
-                                        #:loaded (residency-loaded? residency id))))
+                     (let ((kind (residency-kind residency id)))
+                       (and (or models-dir (eq? 'chat kind))
+                            (model-object id (residency-family residency id)
+                                          start-time
+                                          #:loaded (residency-loaded? residency id)
+                                          #:kind kind))))
                    (residency-ids residency))))))))
 
 (logged-get "/v1/models/:id"
   (lambda (rc)
-    (let ((id (params rc "id")))
-      (if (eq? 'chat (residency-kind residency id))
+    (let* ((raw (params rc "id"))
+           (id (resolve-model-id raw)))
+      (if (residency-known? residency id)
           (json-emit 200 (model-object id (residency-family residency id)
                                        start-time
-                                       #:loaded (residency-loaded? residency id)))
-          (apply error-emit (classify 'model-not-found (list id)))))))
+                                       #:loaded (residency-loaded? residency id)
+                                       #:kind (residency-kind residency id)))
+          (apply error-emit (classify 'model-not-found (list raw)))))))
+
+(logged-get "/"
+  (lambda (rc)
+    (response-emit (web-ui-html)
+                   #:headers '((content-type . (text/html))))))
+
+(logged-get "/index.html"
+  (lambda (rc)
+    (response-emit (web-ui-html)
+                   #:headers '((content-type . (text/html))))))
 
 ;; Every served model, chat and image, with its residency state. Only one of
 ;; them is loaded at a time (the one the last job left on the device).
@@ -1141,6 +1807,148 @@
                     (apply throw key args))))))
         (lambda (key . args)
           (apply error-emit (classify key args)))))))
+
+(logged-post "/v1/completions"
+  (lambda (rc)
+    (let ((ctx (current-request-log)))
+      (catch #t
+        (lambda ()
+          (let* ((body (read-json-body rc))
+                 (request (parse-completion-request body))
+                 (id (resolve-model-id (assoc-ref request "model")))
+                 (chat-body
+                  `(("model" . ,id)
+                    ("messages" . #((("role" . "user")
+                                     ("content" . ,(assoc-ref request "prompt")))))
+                    ("max_tokens" . ,(assoc-ref request "max_tokens"))
+                    ("temperature" . ,(assoc-ref request "temperature"))
+                    ("seed" . ,(assoc-ref request "seed"))
+                    ("stream" . #f))))
+            (call-with-values (lambda () (admit chat-body))
+              (lambda (chat-request stream? include-usage? ticket admitted-body)
+                (let* ((seed (assoc-ref request "seed"))
+                       (result
+                        (catch #t
+                          (lambda ()
+                            (call-with-runner
+                             (lambda ()
+                               (engine-run engine ticket chat-request
+                                           (lambda _ #t)))
+                             #:timeout 0))
+                          (lambda (key . args)
+                            (engine-drop! engine ticket)
+                            (apply throw key args)))))
+                  (request-log-result! ctx result)
+                  (let* ((created (now))
+                         (chat-id (new-completion-id))
+                         (seed-val (completion-object chat-id created id result
+                                                      #:seed seed))
+                         (choice (vector-ref (assoc-ref seed-val "choices") 0))
+                         (msg (assoc-ref choice "message"))
+                         (content (assoc-ref msg "content"))
+                         (text (if (string? content) content ""))
+                         (finish (assoc-ref choice "finish_reason")))
+                    (json-emit 200
+                               `(("id" . ,(string-append
+                                           "cmpl-"
+                                           (string-join
+                                            (cdr (string-split chat-id #\-))
+                                            "-")))
+                                 ("object" . "text_completion")
+                                 ("created" . ,created)
+                                 ("model" . ,id)
+                                 ("choices"
+                                  . ,(vector
+                                      `(("text" . ,text)
+                                        ("index" . 0)
+                                        ("logprobs" . null)
+                                        ("finish_reason" . ,finish))))
+                                 ("usage" . ,(assoc-ref seed-val "usage"))))))))))
+        (lambda (key . args)
+          (apply error-emit (classify key args)))))))
+
+(logged-post "/v1/audio/speech"
+  (lambda (rc)
+    (catch #t
+      (lambda ()
+        (let* ((body (read-json-body rc))
+               (request (parse-tts-request body "ming3-tts")))
+          (tts-response-for request)))
+      (lambda (key . args)
+        (apply error-emit (classify key args))))))
+
+(logged-post "/v1/videos/generations"
+  (lambda (rc)
+    (catch #t
+      (lambda ()
+        (let* ((body (read-json-body rc))
+               (request (parse-video-request body "wan22-i2v-a14b"))
+               (id (resolve-model-id (assoc-ref request "model"))))
+          (request-log-note! id 'video)
+          (unless (eq? (residency-kind residency id) 'video)
+            (throw 'model-not-found id))
+          (if (assoc-ref request "async")
+              (let ((job-id
+                     (async-job-start
+                      (lambda ()
+                        (render-video-frames request)))))
+                (json-emit 202
+                           `(("id" . ,job-id)
+                             ("object" . "video.generation")
+                             ("model" . ,id)
+                             ("status" . "queued"))))
+              (json-emit 200 (render-video-frames request)))))
+      (lambda (key . args)
+        (apply error-emit (classify key args))))))
+
+(logged-get "/v1/jobs/:id" #:mime 'json
+  (lambda (rc)
+    (let ((id (params rc "id")))
+      (match (async-job-view id)
+        (#f (apply error-emit (classify 'job-not-found (list id))))
+        (view (:mime rc view))))))
+
+(logged-post "/v1/images/matte"
+  (lambda (rc)
+    (catch #t
+      (lambda ()
+        (let* ((body (read-json-body rc))
+               (request (parse-matte-request body "birefnet")))
+          (json-emit 200 (matte-image-for request))))
+      (lambda (key . args)
+        (apply error-emit (classify key args))))))
+
+(logged-post "/v1/audio/foley"
+  (lambda (rc)
+    (catch #t
+      (lambda ()
+        (let* ((body (read-json-body rc))
+               (request (parse-foley-request body "mmaudio")))
+          (call-with-values (lambda () (foley-wav-for request))
+            (lambda (wav stats)
+              (let ((id (resolve-model-id (assoc-ref request "model"))))
+                (json-emit 200
+                           `(("object" . "audio.foley")
+                             ("model" . ,id)
+                             ("format" . "wav")
+                             ("sample_rate" . ,(or (assq-ref stats 'sample_rate)
+                                                   44100))
+                             ("duration" . ,(assoc-ref request "duration"))
+                             ("audio_b64"
+                              . ,(base64-encode-bytevector wav))
+                             ("stats" . ,(alist->json stats)))))))))
+      (lambda (key . args)
+        (apply error-emit (classify key args))))))
+
+(logged-post "/v1/classify"
+  (lambda (rc)
+    (catch #t
+      (lambda ()
+        (let* ((body (read-json-body rc))
+               (request (parse-classify-request body "argus-refine-v1-2027.01")))
+          (json-emit 200 (classify-request-result request))))
+      (lambda (key . args)
+        (apply error-emit (classify key args))))))
 
 ;; Cancel a running or queued generation. The device work stops after the
 ;; current denoising step and its buffers are released; the response names the

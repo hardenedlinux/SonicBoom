@@ -1,7 +1,7 @@
 # SonicBoom — optimized AI compiler
 #
-# v0 is a generic interpreter: Layer 2 (SonicBoom) → Layer 1 (native-torch) →
-# Layer 0 (CPU). CPU-only for v0; CUDA is a deferred manifest amendment.
+# Layer 3 (C ABI / Guile) → Layer 2 (SonicBoom) → Layer 1 (native C++23
+# adapter) → Layer 0 (CPU / CUDA).
 
 cmake_minimum_required(VERSION 3.24)
 
@@ -31,14 +31,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # registers its suites under a single `ctest` invocation.
 enable_testing()
 
-# libsonicboom.so is the final published core library; native-torch and MLIR are
-# statically linked into it, so all static libraries must be position-independent.
+# libsonicboom.so is the final published core library; MLIR is statically
+# linked into it, so all static libraries must be position-independent.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Backend selection. CPU is always on; CUDA is opt-in (SONICBOOM_USE_CUDA=ON),
-# wiring the native-torch CUDA sources into libsonicboom.so and linking the
-# CUDA runtime. cuDNN / MAGMA / cutlass remain disabled (see the CUDA plan).
-option(SONICBOOM_USE_CUDA "Enable CUDA support (native-torch CUDA kernels)" OFF)
+# compiling the CUDA sources into libsonicboom.so and linking the CUDA runtime.
+option(SONICBOOM_USE_CUDA "Enable CUDA support" OFF)
 
 # Vulkan is a community target. This option only builds the Vulkan *stub*
 # (VulkanBackend: a Backend subclass with zero kernels — no real Vulkan compute,
@@ -59,11 +58,11 @@ set(SONICBOOM_PRIVATE_TESTS_DIR "" CACHE PATH
 # linked into every executable that loads libsonicboom.so.
 #
 # Scope: only SonicBoom's own targets are instrumented (core, compiler, C ABI,
-# tests). third_party/native-torch and the installed MLIR/LLVM are NOT: they are
-# implementation dependencies with their own upstream build constraints, and a
-# report inside them is not SonicBoom's to triage. Instrumented code still
-# calls into them, and ASan/TSan interceptors see the process-wide heap, so the
-# runtime boundary is still observed.
+# tests). The installed MLIR/LLVM is NOT: it is an implementation dependency
+# with its own upstream build constraints, and a report inside it is not
+# SonicBoom's to triage. Instrumented code still calls into it, and ASan/TSan
+# interceptors see the process-wide heap, so the runtime boundary is still
+# observed.
 set(SONICBOOM_SANITIZE "" CACHE STRING
     "Sanitizers for SonicBoom-owned targets (empty, 'address;undefined', or 'thread')")
 set_property(CACHE SONICBOOM_SANITIZE PROPERTY STRINGS
@@ -164,11 +163,8 @@ if(SONICBOOM_USE_CUDA)
         "CUDA SM archs (default: the host GPU's, SASS only)")
   endif()
 
-  # native-torch headers (c10/util/intrusive_ptr.h) use C++20's operator<=>,
-  # so .cu host compilation needs C++20. The default toolkit is 13.0, but 12.0
-  # remains the minimum supported and tops out at C++20 for the host compiler,
-  # so the CUDA standard stays at 20. This mirrors the C++23 the CPU
-  # native-torch TUs already compile under.
+  # The default toolkit is 13.0, but 12.0 remains the minimum supported and
+  # tops out at C++20 for the host compiler, so the CUDA standard stays at 20.
   set(CMAKE_CUDA_STANDARD 20)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
@@ -193,20 +189,9 @@ if(SONICBOOM_USE_CUDA)
 
   # Compress embedded SASS in every fatbin. The CUDA driver decompresses a
   # module when it is loaded (already a one-time cost before the first launch),
-  # so kernel execution is unaffected while libsonicboom.so loses most of the
-  # native-torch ATen kernel image size (~70% of .nv_fatbin in a sample TU).
+  # so kernel execution is unaffected while libsonicboom.so shrinks.
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xfatbin -compress-all")
 endif()
-
-# SonicCross build-time code generator for the native-torch sources (matches
-# upstream PyTorch's build-time torchgen). Defines the generation hook used by
-# third_party/native-torch; `guild` is a required build-time dependency.
-include(tools/generation/GenerateNativeTorch.cmake)
-
-# The native-torch implementation dependency (c10 + aten/core). It is built
-# with its own language constraints (C++17) and CPU-only; its headers must not
-# leak into SonicBoom's public Layer 2 interface.
-add_subdirectory(third_party/native-torch)
 
 # MLIR integration: link the official MLIR CMake targets into libsonicboom.so.
 # MLIR/LLVM are a build-time input, not a runtime dependency.
@@ -430,7 +415,7 @@ endif()
 add_subdirectory(capi)
 
 # SonicBoom core: Layer 2 public API (core/include/sonicboom/) + Layer 1 adapter
-# (core/layer1/). The adapter is the only SonicBoom-owned code that uses c10/ATen.
+# (core/layer1/). Pure C++23; no external tensor library.
 add_subdirectory(core)
 
 # Public benchmark tools (C ABI).

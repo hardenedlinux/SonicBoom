@@ -13,7 +13,7 @@ Modes:
   tidy            clang-tidy using a project config
 
 Diagnostics are attributed to SonicBoom-owned files only (core/, capi/, tests/).
-Diagnostics from third_party/native-torch, the MLIR/LLVM install, or system
+Diagnostics from the MLIR/LLVM install or system
 headers are recorded in the per-TU logs but do not fail the gate: those trees
 are not SonicBoom-owned and are explicitly out of scope (see the root
 CMakeLists.txt sanitizer note).

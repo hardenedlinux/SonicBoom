@@ -23,6 +23,7 @@
   #:export (parse-chat-request
             check-greedy-body
             parse-image-request images-object base64-encode-bytevector
+            base64-decode-bytevector
             openai-error-object raise-openai-error
             completion-object chunk-object usage-chunk-object
             role-delta content-delta tool-call-deltas finish-delta
@@ -512,6 +513,62 @@ PyTorch: none"
                            (string-ref %base64-alphabet (remainder v 64))))
             (loop (+ i 3) (+ o 4)))))))
 
+;; Decode RFC 4648 base64 text (with or without whitespace). Raises an
+;; OpenAI invalid_request_error through the caller on malformed input.
+(define (base64-decode-bytevector str)
+  "Decode RFC 4648 base64 text to a bytevector.
+
+Args:
+  str: base64 text, possibly containing whitespace.
+Returns: a bytevector.
+Raises: an error condition if the text is not valid base64.
+PyTorch: none"
+  (unless (string? str)
+    (error "base64 input must be a string"))
+  (let* ((clean (string-filter (lambda (c)
+                                 (not (char-whitespace? c)))
+                               str))
+         (n (string-length clean)))
+    (when (or (not (zero? (remainder n 4)))
+              (string-index clean (lambda (c)
+                                    (not (or (char-alphabetic? c)
+                                             (char-numeric? c)
+                                             (memv c '(#\+ #\/ #\=)))))))
+      (error "invalid base64 text"))
+    (let* ((pad (cond ((and (>= n 2) (char=? (string-ref clean (- n 1)) #\=)
+                            (char=? (string-ref clean (- n 2)) #\=)) 2)
+                      ((and (>= n 1) (char=? (string-ref clean (- n 1)) #\=)) 1)
+                      (else 0)))
+           (outlen (- (* 3 (quotient n 4)) pad))
+           (out (make-bytevector outlen 0)))
+      (define (val c)
+        (cond ((and (char>=? c #\A) (char<=? c #\Z))
+               (- (char->integer c) (char->integer #\A)))
+              ((and (char>=? c #\a) (char<=? c #\z))
+               (+ 26 (- (char->integer c) (char->integer #\a))))
+              ((and (char>=? c #\0) (char<=? c #\9))
+               (+ 52 (- (char->integer c) (char->integer #\0))))
+              ((char=? c #\+) 62)
+              ((char=? c #\/) 63)
+              (else 0)))
+      (let lp ((i 0) (o 0))
+        (if (>= i n)
+            out
+            (let* ((c0 (string-ref clean i))
+                   (c1 (string-ref clean (+ i 1)))
+                   (c2 (string-ref clean (+ i 2)))
+                   (c3 (string-ref clean (+ i 3)))
+                   (v (+ (* (val c0) 262144) (* (val c1) 4096)
+                         (* (val c2) 64) (val c3))))
+              (when (< o outlen)
+                (bytevector-u8-set! out o (quotient v 65536)))
+              (when (< (+ o 1) outlen)
+                (bytevector-u8-set! out (+ o 1)
+                                    (quotient (remainder v 65536) 256)))
+              (when (< (+ o 2) outlen)
+                (bytevector-u8-set! out (+ o 2) (remainder v 256)))
+              (lp (+ i 4) (+ o 3))))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Responses
 
@@ -766,20 +823,21 @@ PyTorch: none"
 ;; family-for-arch). It is not part of the OpenAI schema, but it tells a client
 ;; which prompt format and which stop tokens this model expects instead of
 ;; leaving it to infer the family from the file name.
-(define* (model-object id family created #:key (loaded #t))
+(define* (model-object id family created #:key (loaded #t) (kind 'chat))
   "One entry of the model list.
 
 Besides the OpenAI fields it carries family, the chat-template family the
 loaded model selected, so a client knows which prompt format and stop tokens
-the model expects, and loaded, whether the model is on the device right now.
-A model that has not been loaded yet has no family to report: family is null
-until its first load.
+the model expects, loaded, whether the model is on the device right now, and
+kind (chat, image, video, tts, matte, foley or classify). A model that has not
+been loaded yet has no family to report: family is null until its first load.
 
 Args:
   id: the model id.
   family: the model's family symbol, or #f when not known yet.
   created: the creation time.
   loaded: keyword; whether the model is resident on the device (default #t).
+  kind: keyword; the model kind symbol (default chat).
 Returns: a JSON object alist.
 Example:
   (use-modules (sonicboom serve openai))
@@ -789,6 +847,7 @@ PyTorch: none"
   `(("id" . ,id) ("object" . "model") ("created" . ,created)
     ("owned_by" . "sonicboom")
     ("family" . ,(if family (symbol->string family) 'null))
+    ("kind" . ,(symbol->string kind))
     ("loaded" . ,loaded)))
 
 ;; `models` is an (id . family) alist, in serving order.

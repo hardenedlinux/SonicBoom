@@ -2,7 +2,7 @@
 # clang-tidy configuration for the SonicBoom quality gate.
 #
 # HeaderFilterRegex limits diagnostics to SonicBoom-owned headers; clang-tidy
-# still parses third_party/native-torch and MLIR/LLVM headers as inputs.
+# still parses MLIR/LLVM headers as inputs.
 #
 # The intentionally disabled checks are either noisy in tensor code
 # (swappable parameters, narrowing arithmetic) or fire on vendored-style

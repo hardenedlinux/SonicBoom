@@ -6950,4 +6950,58 @@ bool gather_f32_mapped_dev_batched_ids(const QuantizedTensor& W,
                                W.type(), int(width), int(blocks_per_row), n, out);
 }
 
+
+bool dequant_to_f16_device(const QuantizedTensor& W, const void* d_w,
+                           void* out_f16, uint64_t row_begin,
+                           uint64_t n_rows) {
+  if (!d_w || !out_f16 || !W.valid() || W.dims().size() != 2) return false;
+  const uint64_t cols = W.dims()[0];
+  const uint64_t rows = W.dims()[1];
+  if (cols == 0 || rows == 0 || row_begin > rows) return false;
+  if (n_rows == 0) n_rows = rows - row_begin;
+  if (n_rows > rows - row_begin || n_rows == 0) return false;
+  const uint64_t row_bytes = W.byte_size() / rows;
+  if (row_bytes == 0 || row_bytes * rows != W.byte_size()) return false;
+  const int64_t numel = int64_t(n_rows * cols);
+  const uint8_t* src = static_cast<const uint8_t*>(d_w) + row_begin * row_bytes;
+  __half* dst = static_cast<__half*>(out_f16);
+  const int threads = 256;
+  const int blocks = int((numel + threads - 1) / threads);
+  switch (W.type()) {
+    case QuantType::Q3_K:
+      dequant_q3_K_f16<<<blocks, threads, 0, cur_stream()>>>(src, dst, numel);
+      break;
+    case QuantType::Q4_K:
+      dequant_q4_K_f16<<<blocks, threads, 0, cur_stream()>>>(src, dst, numel);
+      break;
+    case QuantType::Q5_K:
+      dequant_q5_K_f16<<<blocks, threads, 0, cur_stream()>>>(src, dst, numel);
+      break;
+    case QuantType::Q6_K:
+      dequant_q6_K_f16<<<blocks, threads, 0, cur_stream()>>>(src, dst, numel);
+      break;
+    case QuantType::Q5_0:
+      dequant_q5_0_f16<<<blocks, threads, 0, cur_stream()>>>(src, dst, numel);
+      break;
+    case QuantType::Q8_0:
+      dequant_q8_0_f16<<<blocks, threads, 0, cur_stream()>>>(src, dst, numel);
+      break;
+    case QuantType::Q4_0:
+      dequant_q4_0_f16<<<blocks, threads, 0, cur_stream()>>>(src, dst, numel);
+      break;
+    case QuantType::IQ3_XXS:
+      dequant_iq3_xxs_f16<<<blocks, threads, 0, cur_stream()>>>(src, dst, numel);
+      break;
+    case QuantType::IQ3_S:
+      dequant_iq3_s_f16<<<blocks, threads, 0, cur_stream()>>>(src, dst, numel);
+      break;
+    case QuantType::IQ2_S:
+      dequant_iq2_s_f16<<<blocks, threads, 0, cur_stream()>>>(src, dst, numel);
+      break;
+    default:
+      return false;
+  }
+  return cudaGetLastError() == cudaSuccess;
+}
+
 } // namespace sonicboom::quant::cuda

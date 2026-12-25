@@ -14,136 +14,46 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-// Direct native-torch CPU kernel calls for the CPU Boom executor.
+// Native C++ kernels for the CPU Boom executor (dense matmul/bmm, NCHW
+// convolution and max pooling). Pure C++23, no device or torch types.
 
 #include "aten_cpu.h"
 
-#include <ATen/ops/_slow_conv2d_forward_native.h>
-#include <ATen/ops/bmm_native.h>
-#include <ATen/ops/from_blob.h>
-#include <ATen/ops/max_pool2d_with_indices_native.h>
-#include <ATen/ops/mm_native.h>
-
-#include <c10/core/TensorOptions.h>
-
-#include <array>
-#include <optional>
-#include <vector>
+#include <algorithm>
+#include <limits>
 
 namespace sonicboom::cpu::detail {
 
-namespace {
-
-// A host buffer as a non-owning CPU float32 tensor.
-at::Tensor wrap_f32(const float* p, at::IntArrayRef sizes) {
-  return at::from_blob(const_cast<float*>(p), sizes,
-                       at::TensorOptions().dtype(at::kFloat));
-}
-
-at::Tensor wrap_f32(float* p, at::IntArrayRef sizes) {
-  return at::from_blob(p, sizes, at::TensorOptions().dtype(at::kFloat));
-}
-
-at::Tensor wrap_i64(std::int64_t* p, at::IntArrayRef sizes) {
-  return at::from_blob(p, sizes, at::TensorOptions().dtype(at::kLong));
-}
-
-// The structured `_out` kernels are abstract: the generated dispatcher derives a
-// concrete class whose set_output_* target the caller's out tensor. This is the
-// same, minus the proxy path: a shape or dtype the caller did not allocate is a
-// compile-time (graph) error here, not a resize.
-template <class Base>
-class DirectOut final : public Base {
- public:
-  explicit DirectOut(at::Tensor& out) : out_(out) {}
-
-  void set_output_strided(std::int64_t, at::IntArrayRef sizes,
-                          at::IntArrayRef, at::TensorOptions options) override {
-    check(sizes, options);
-  }
-  void set_output_raw_strided(std::int64_t, at::IntArrayRef sizes,
-                              at::IntArrayRef,
-                              at::TensorOptions options) override {
-    check(sizes, options);
-  }
-  const at::Tensor& maybe_get_output(std::int64_t) override { return out_; }
-
- private:
-  void check(at::IntArrayRef sizes, const at::TensorOptions& options) {
-    TORCH_CHECK(options.dtype() == out_.dtype(), "aten_cpu: out dtype mismatch");
-    TORCH_CHECK(options.device() == out_.device(),
-                "aten_cpu: out device mismatch");
-    TORCH_CHECK(out_.sizes().equals(sizes), "aten_cpu: out shape mismatch");
-  }
-
-  at::Tensor& out_;
-};
-
-// Two-output variant (max_pool2d_with_indices).
-template <class Base>
-class DirectOut2 final : public Base {
- public:
-  DirectOut2(at::Tensor& out0, at::Tensor& out1) : out_{out0, out1} {}
-
-  void set_output_strided(std::int64_t i, at::IntArrayRef sizes,
-                          at::IntArrayRef, at::TensorOptions options) override {
-    check(i, sizes, options);
-  }
-  void set_output_raw_strided(std::int64_t i, at::IntArrayRef sizes,
-                              at::IntArrayRef,
-                              at::TensorOptions options) override {
-    check(i, sizes, options);
-  }
-  const at::Tensor& maybe_get_output(std::int64_t i) override {
-    return out_[static_cast<std::size_t>(i)];
-  }
-
- private:
-  void check(std::int64_t i, at::IntArrayRef sizes,
-             const at::TensorOptions& options) {
-    at::Tensor& out = out_[static_cast<std::size_t>(i)];
-    TORCH_CHECK(options.dtype() == out.dtype(), "aten_cpu: out dtype mismatch");
-    TORCH_CHECK(options.device() == out.device(),
-                "aten_cpu: out device mismatch");
-    TORCH_CHECK(out.sizes().equals(sizes), "aten_cpu: out shape mismatch");
-  }
-
-  std::array<at::Tensor, 2> out_;
-};
-
-} // namespace
-
 bool aten_cpu_mm(float* out, const float* a, const float* b, std::int64_t M,
                  std::int64_t K, std::int64_t N) {
-  if (M <= 0 || K <= 0 || N <= 0) return false;
-  try {
-    const at::Tensor ta = wrap_f32(a, {M, K});
-    const at::Tensor tb = wrap_f32(b, {K, N});
-    at::Tensor to = wrap_f32(out, {M, N});
-    DirectOut<at::native::structured_mm_out_cpu> st(to);
-    st.meta(ta, tb);
-    st.impl(ta, tb, st.maybe_get_output(0));
-    return true;
-  } catch (...) {
+  if (out == nullptr || a == nullptr || b == nullptr || M <= 0 || K <= 0 ||
+      N <= 0)
     return false;
+  for (std::int64_t m = 0; m < M; ++m) {
+    float* row = out + m * N;
+    const float* ar = a + m * K;
+    for (std::int64_t n = 0; n < N; ++n) row[n] = 0.0f;
+    for (std::int64_t k = 0; k < K; ++k) {
+      const float av = ar[k];
+      if (av == 0.0f) continue;
+      const float* br = b + k * N;
+      for (std::int64_t n = 0; n < N; ++n) row[n] += av * br[n];
+    }
   }
+  return true;
 }
 
 bool aten_cpu_bmm(float* out, const float* a, const float* b,
                   std::int64_t batch, std::int64_t M, std::int64_t K,
                   std::int64_t N) {
-  if (batch <= 0 || M <= 0 || K <= 0 || N <= 0) return false;
-  try {
-    const at::Tensor ta = wrap_f32(a, {batch, M, K});
-    const at::Tensor tb = wrap_f32(b, {batch, K, N});
-    at::Tensor to = wrap_f32(out, {batch, M, N});
-    DirectOut<at::native::structured_bmm_out_cpu> st(to);
-    st.meta(ta, tb);
-    st.impl(ta, tb, st.maybe_get_output(0));
-    return true;
-  } catch (...) {
+  if (out == nullptr || a == nullptr || b == nullptr || batch <= 0 || M <= 0 ||
+      K <= 0 || N <= 0)
     return false;
+  for (std::int64_t i = 0; i < batch; ++i) {
+    if (!aten_cpu_mm(out + i * M * N, a + i * M * K, b + i * K * N, M, K, N))
+      return false;
   }
+  return true;
 }
 
 bool aten_cpu_conv2d(float* out, const float* x, const float* w,
@@ -151,20 +61,45 @@ bool aten_cpu_conv2d(float* out, const float* x, const float* w,
                      std::int64_t H, std::int64_t W, std::int64_t O,
                      std::int64_t KH, std::int64_t KW, std::int64_t SH,
                      std::int64_t SW, std::int64_t OH, std::int64_t OW) {
-  if (N <= 0 || C <= 0 || H <= 0 || W <= 0 || O <= 0 || KH <= 0 || KW <= 0)
+  if (out == nullptr || x == nullptr || w == nullptr || N <= 0 || C <= 0 ||
+      H <= 0 || W <= 0 || O <= 0 || KH <= 0 || KW <= 0 || SH <= 0 || SW <= 0 ||
+      OH <= 0 || OW <= 0)
     return false;
-  try {
-    const at::Tensor tx = wrap_f32(x, {N, C, H, W});
-    const at::Tensor tw = wrap_f32(w, {O, C, KH, KW});
-    at::Tensor to = wrap_f32(out, {N, O, OH, OW});
-    std::optional<at::Tensor> tb;
-    if (bias != nullptr) tb = wrap_f32(bias, {O});
-    at::native::slow_conv2d_forward_out_cpu(tx, tw, {KH, KW}, tb, {SH, SW},
-                                            {0, 0}, to);
-    return true;
-  } catch (...) {
-    return false;
+  const std::int64_t hw = H * W;
+  const std::int64_t ohw = OH * OW;
+  for (std::int64_t n = 0; n < N; ++n) {
+    for (std::int64_t o = 0; o < O; ++o) {
+      float* dst = out + (n * O + o) * ohw;
+      const float b = bias != nullptr ? bias[o] : 0.0f;
+      for (std::int64_t i = 0; i < ohw; ++i) dst[i] = b;
+      for (std::int64_t c = 0; c < C; ++c) {
+        const float* xc = x + (n * C + c) * hw;
+        const float* wc = w + (o * C + c) * KH * KW;
+        for (std::int64_t ky = 0; ky < KH; ++ky) {
+          for (std::int64_t kx = 0; kx < KW; ++kx) {
+            const float wv = wc[ky * KW + kx];
+            if (wv == 0.0f) continue;
+            int64_t ox_end = OW;
+            if (kx >= W) {
+              ox_end = 0;
+            } else {
+              ox_end = std::min<std::int64_t>(OW, (W - 1 - kx) / SW + 1);
+            }
+            for (std::int64_t oy = 0; oy < OH; ++oy) {
+              const std::int64_t iy = oy * SH + ky;
+              if (iy < 0 || iy >= H) continue;
+              const float* xr = xc + iy * W;
+              float* dr = dst + oy * OW;
+              for (std::int64_t ox = 0; ox < ox_end; ++ox) {
+                dr[ox] += wv * xr[kx + ox * SW];
+              }
+            }
+          }
+        }
+      }
+    }
   }
+  return true;
 }
 
 bool aten_cpu_max_pool2d(float* out, std::int64_t* indices, const float* x,
@@ -172,22 +107,38 @@ bool aten_cpu_max_pool2d(float* out, std::int64_t* indices, const float* x,
                          std::int64_t W, std::int64_t KH, std::int64_t KW,
                          std::int64_t SH, std::int64_t SW, std::int64_t OH,
                          std::int64_t OW) {
-  if (N <= 0 || C <= 0 || H <= 0 || W <= 0 || KH <= 0 || KW <= 0 ||
-      indices == nullptr)
+  if (out == nullptr || indices == nullptr || x == nullptr || N <= 0 ||
+      C <= 0 || H <= 0 || W <= 0 || KH <= 0 || KW <= 0 || SH <= 0 || SW <= 0 ||
+      OH <= 0 || OW <= 0)
     return false;
-  try {
-    const at::Tensor tx = wrap_f32(x, {N, C, H, W});
-    at::Tensor to = wrap_f32(out, {N, C, OH, OW});
-    at::Tensor ti = wrap_i64(indices, {N, C, OH, OW});
-    DirectOut2<at::native::structured_max_pool2d_with_indices_out_cpu> st(to,
-                                                                         ti);
-    st.meta(tx, {KH, KW}, {SH, SW}, {0, 0}, {1, 1}, false);
-    st.impl(tx, {KH, KW}, {SH, SW}, {0, 0}, {1, 1}, false,
-            st.maybe_get_output(0), st.maybe_get_output(1));
-    return true;
-  } catch (...) {
-    return false;
+  const std::int64_t ohw = OH * OW;
+  for (std::int64_t nc = 0; nc < N * C; ++nc) {
+    float* dst = out + nc * ohw;
+    std::int64_t* idx = indices + nc * ohw;
+    for (std::int64_t oy = 0; oy < OH; ++oy) {
+      for (std::int64_t ox = 0; ox < OW; ++ox) {
+        float best = -std::numeric_limits<float>::infinity();
+        std::int64_t best_idx = 0;
+        for (std::int64_t ky = 0; ky < KH; ++ky) {
+          const std::int64_t iy = oy * SH + ky;
+          if (iy < 0 || iy >= H) continue;
+          for (std::int64_t kx = 0; kx < KW; ++kx) {
+            const std::int64_t ix = ox * SW + kx;
+            if (ix < 0 || ix >= W) continue;
+            const std::int64_t flat = nc * H * W + iy * W + ix;
+            const float v = x[flat];
+            if (v > best) {
+              best = v;
+              best_idx = flat;
+            }
+          }
+        }
+        dst[oy * OW + ox] = best;
+        idx[oy * OW + ox] = best_idx;
+      }
+    }
   }
+  return true;
 }
 
 } // namespace sonicboom::cpu::detail

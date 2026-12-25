@@ -231,9 +231,8 @@ A SonicBoom-packaged Artanis is planned.
 
 Requirements: Linux x86-64, g++-13, CMake, Ninja, CUDA 13.0 (12.0 is the
 minimum supported toolkit), an NVIDIA GPU (tested on sm_86), GNU Guile 3.0 and
-guile-json 4.7.3 as set up in [Install](#install), and
-[SonicCross](https://github.com/hardenedlinux/SonicCross) v0.0.2 at build
-time. Full details are in [docs/build.md](docs/build.md).
+guile-json 4.7.3 as set up in [Install](#install). Full details are in
+[docs/build.md](docs/build.md).
 
 ```sh
 git clone --recursive https://github.com/hardenedlinux/SonicBoom

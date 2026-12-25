@@ -53,7 +53,7 @@ void dev_stream_destroy(std::uint64_t stream);
 std::uint64_t dev_stream_push(std::uint64_t stream);
 void dev_stream_pop(std::uint64_t previous);
 // The calling thread's current stream, as a handle (for a kernel provider that
-// runs on the same stream outside this file, e.g. layer1/adapter/aten_direct).
+// runs on the same stream outside this file).
 std::uint64_t dev_stream_current();
 
 // --- step capture -----------------------------------------------------------

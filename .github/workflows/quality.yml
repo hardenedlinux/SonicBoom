@@ -28,17 +28,13 @@ jobs:
       # files; the hosted runner has 16 GiB, so analyze one TU at a time.
       SONICBOOM_QUALITY_ANALYZER_JOBS: 1
       SONICBOOM_MLIR_PREFIX: ${{ github.workspace }}/build/llvm-mlir-install
-      # `guild` is Guile's own command (installed with guile-3.0); SonicCross
-      # installs no binary of that name. Its Scheme modules are installed under
-      # the workspace prefix below, so point guild at them. An unset
-      # SONICCROSS_GUILD lets tools/quality/config.sh resolve `guild` on PATH.
       # guile-json is built from its upstream source (aconchillo/guile-json)
-      # into a second workspace prefix; the `(json)` modules the Guile binding
-      # imports live there, not in a distribution package.
+      # into a workspace prefix; the `(json)` modules the Guile binding imports
+      # live there, not in a distribution package.
       GUILE_LOAD_PATH: >-
-        ${{ github.workspace }}/.soniccross/share/guile/site/3.0:${{ github.workspace }}/.guile-json/share/guile/site/3.0
+        ${{ github.workspace }}/.guile-json/share/guile/site/3.0
       GUILE_LOAD_COMPILED_PATH: >-
-        ${{ github.workspace }}/.soniccross/lib/guile/3.0/ccache:${{ github.workspace }}/.guile-json/lib/guile/3.0/site-ccache
+        ${{ github.workspace }}/.guile-json/lib/guile/3.0/site-ccache
 
     steps:
       - name: Check out repository
@@ -67,48 +63,13 @@ jobs:
             clang-19 clang-tidy-19 pandoc \
             libpng-dev libjpeg-dev libwebp-dev
 
-      # Shallow clones only: the four native-torch submodules are always
-      # needed; llvm-project is fetched only when the MLIR cache misses.
-      - name: Check out native-torch submodules (shallow)
-        run: |
-          git submodule update --init --depth 1 --jobs 4 -- \
-            third_party/native-torch/third_party/cpuinfo \
-            third_party/native-torch/third_party/sleef \
-            third_party/native-torch/third_party/FP16 \
-            third_party/native-torch/third_party/fmt
-
+      # Shallow clone only: llvm-project is fetched only when the MLIR cache
+      # misses.
       - name: Build MLIR from the in-tree submodule
         if: steps.mlir-cache.outputs.cache-hit != 'true'
         run: |
           git submodule update --init --depth 1 --jobs 4 -- third_party/llvm-project
           tools/mlir/build-mlir.sh
-
-      - name: Restore SonicCross
-        id: soniccross-cache
-        uses: actions/cache@v4
-        with:
-          path: .soniccross
-          # v2: the install now lands under the workspace prefix; an older
-          # cache would be missing the Guile module directories.
-          key: soniccross-v0.0.2-prefix-${{ runner.os }}
-
-      - name: Build SonicCross v0.0.2
-        if: steps.soniccross-cache.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch v0.0.2 \
-            https://github.com/hardenedlinux/SonicCross .soniccross-src
-          cd .soniccross-src
-          ./bootstrap
-          ./configure --prefix="$GITHUB_WORKSPACE/.soniccross"
-          make -j"$(nproc)"
-          # SonicCross installs its Guile modules to guile-config's site
-          # directories, which do not follow --prefix (they default to the
-          # system-wide /usr/share and /usr/lib paths, not writable here).
-          # Redirect them into the same prefix; the job-level Guile load paths
-          # above make `guild` find them.
-          make install \
-            GUILE_SITE="$GITHUB_WORKSPACE/.soniccross/share/guile/site/3.0" \
-            GUILE_SITE_CCACHE="$GITHUB_WORKSPACE/.soniccross/lib/guile/3.0/ccache"
 
       - name: Build guile-json
         run: |

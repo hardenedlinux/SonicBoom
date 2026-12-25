@@ -456,6 +456,21 @@ if(GUILE_EXECUTABLE)
     set_tests_properties(guile-serve-http PROPERTIES
       WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+    # guile-serve-multimodal drives the multimodal HTTP gateway and the
+    # `boom --remote URL COMMAND' client against the mock backend with
+    # --models-dir models: discovery, TTS/video/matte/foley/classify,
+    # /v1/completions, async jobs, the static Web UI and request validation.
+    add_test(
+      NAME guile-serve-multimodal
+      COMMAND ${CMAKE_COMMAND} -E env
+              GUILE_AUTO_COMPILE=0
+              LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+              ${GUILE_EXECUTABLE} --no-auto-compile
+              -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/serve/test-serve-multimodal.scm)
+    set_tests_properties(guile-serve-multimodal PROPERTIES
+      WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
     # guile-serve-images drives POST /v1/images/generations against the real
     # MOSS-Image model (the mock chat backend, so no GGUF is loaded beside it).
     # The script skips when the model or a CUDA device is absent; it generates
@@ -590,8 +605,11 @@ if(GUILE_EXECUTABLE)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/docs/test-docs-site.scm)
 
   set_tests_properties(
-    test-docs-coverage test-docs-examples test-docs-map test-docs-site
+    test-docs-coverage test-docs-examples test-docs-map
     PROPERTIES LABELS "quick;docs" TIMEOUT 900)
+  # The docs-site build is heavier than the other docs checks and is kept out
+  # of the quick label; run it explicitly with `ctest -L docs` or by name.
+  set_tests_properties(test-docs-site PROPERTIES LABELS "docs" TIMEOUT 900)
 
   # Cost labels, one per test (docs/testing.md): quick = no large model,
   # model = loads a real GGUF / image model, long = over five minutes. The
@@ -606,7 +624,8 @@ if(GUILE_EXECUTABLE)
       guile-model-binding guile-model-concurrency guile-executable-cache
       guile-compile guile-trace-grad guile-trace-lower guile-train-tiny
       test_adamw_lr_input
-      guile-nn-trace guile-serve-http guile-serve-units guile-cpp-e2e
+      guile-nn-trace guile-serve-http guile-serve-multimodal
+      guile-serve-units guile-cpp-e2e
       guile-cli-image guile-cli-video guile-cli-tts guile-cli-classify)
     if(TEST ${_quick_test})
       set_tests_properties(${_quick_test} PROPERTIES LABELS quick)

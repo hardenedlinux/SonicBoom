@@ -4,7 +4,7 @@
 #
 # Scope limits (reported, not hidden):
 #   * SONICBOOM_SANITIZE=thread instruments SonicBoom-owned code only.
-#     native-torch, MLIR/LLVM, and libguile are uninstrumented; races whose
+#     MLIR/LLVM and libguile are uninstrumented; races whose
 #     both accesses are in those trees are invisible to TSan.
 #   * The Guile concurrency test is run as supplementary evidence. Guile's own
 #     mutex/finalizer machinery is uninstrumented, so its result cannot be read
