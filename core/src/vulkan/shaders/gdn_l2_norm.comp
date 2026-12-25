@@ -1,0 +1,46 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (no device-specific warp assumptions).
+// FP32 arithmetic. Per-key-head L2 normalization of the q and k segments of
+// each GDN qkv row, with the reference's two-stage scale order; the value
+// segments are copied through unchanged.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float outv[]; };
+layout(push_constant) uniform PC {
+  uint n_rows;
+  uint heads_k;
+  uint heads_v;
+  uint dim;
+  float eps;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+} pc;
+void main() {
+  uint segs_per_row = 2u * pc.heads_k + pc.heads_v;
+  uint total = pc.n_rows * segs_per_row;
+  uint seg = gl_GlobalInvocationID.x;
+  if (seg >= total) return;
+  uint row = seg / segs_per_row;
+  uint gh = seg % segs_per_row;
+  uint C = segs_per_row * pc.dim;
+  uint off = row * C + gh * pc.dim;
+  if (gh < 2u * pc.heads_k) {
+    float sumsq = 0.0;
+    for (uint i = 0; i < pc.dim; ++i) {
+      float v = x[off + i];
+      sumsq += v * v;
+    }
+    float mean = sumsq / float(pc.dim);
+    float inv = inversesqrt(mean + pc.eps / float(pc.dim));
+    float inv_sqrt_S = 1.0 / sqrt(float(pc.dim));
+    for (uint i = 0; i < pc.dim; ++i) {
+      float v = x[off + i] * inv;
+      outv[off + i] = v * inv_sqrt_S;
+    }
+  } else {
+    for (uint i = 0; i < pc.dim; ++i) outv[off + i] = x[off + i];
+  }
+}

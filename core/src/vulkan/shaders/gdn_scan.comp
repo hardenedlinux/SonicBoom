@@ -1,0 +1,58 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (no device-specific warp assumptions).
+// FP32 arithmetic. One workgroup per value head h; each thread owns rows j of
+// the head's S x S memory matrix and walks the token rows sequentially. Inner
+// reductions over i run in fixed ascending order, so the result is
+// deterministic for both n = 1 decode and sequential multi-token prefill.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Qkv { float qkv[]; };
+layout(set = 0, binding = 1) readonly buffer Beta { float beta[]; };
+layout(set = 0, binding = 2) readonly buffer Alpha { float alpha[]; };
+layout(set = 0, binding = 3) readonly buffer Dt { float dt[]; };
+layout(set = 0, binding = 4) readonly buffer A { float a[]; };
+layout(set = 0, binding = 5) buffer Mem { float mem[]; };
+layout(set = 0, binding = 6) writeonly buffer O { float outv[]; };
+layout(push_constant) uniform PC {
+  uint n_rows;
+  uint heads_k;
+  uint heads_v;
+  uint dim;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+  uint pad3;
+} pc;
+void main() {
+  uint h = gl_WorkGroupID.x;
+  if (h >= pc.heads_v) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  uint S = pc.dim;
+  uint hk = pc.heads_k;
+  uint g = h % hk;
+  uint C = (2u * hk + pc.heads_v) * S;
+  float inv_sqrt_S = 1.0 / sqrt(float(S));
+  uint mbase = h * S * S;
+  for (uint t = 0; t < pc.n_rows; ++t) {
+    uint qoff = t * C + g * S;
+    uint koff = t * C + hk * S + g * S;
+    uint voff = t * C + 2u * hk * S + h * S;
+    float beta = 1.0 / (1.0 + exp(-beta[t * pc.heads_v + h]));
+    float t_gate = alpha[t * pc.heads_v + h] + dt[h];
+    float sp = t_gate > 20.0 ? t_gate : log(1.0 + exp(t_gate));
+    float eg = exp(sp * a[h]);
+    for (uint j = tid; j < S; j += lsize) {
+      uint mj = mbase + j * S;
+      for (uint i = 0; i < S; ++i) mem[mj + i] *= eg;
+      float sk = 0.0;
+      for (uint i = 0; i < S; ++i) sk += mem[mj + i] * qkv[koff + i];
+      float delta = (qkv[voff + j] - sk) * beta;
+      for (uint i = 0; i < S; ++i) mem[mj + i] += qkv[koff + i] * delta;
+      float acc = 0.0;
+      for (uint i = 0; i < S; ++i) acc += mem[mj + i] * qkv[qoff + i];
+      outv[(t * pc.heads_v + h) * S + j] = acc * inv_sqrt_S;
+    }
+  }
+}

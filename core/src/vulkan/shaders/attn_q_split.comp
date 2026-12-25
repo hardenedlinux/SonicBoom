@@ -1,0 +1,28 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (no device-specific warp assumptions).
+// FP32 arithmetic. Split Qwen3.5 doubled-Q projections from the per-head
+// interleaved [query | gate] layout into contiguous query and gate buffers.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Raw { float raw[]; };
+layout(set = 0, binding = 1) writeonly buffer Q { float q[]; };
+layout(set = 0, binding = 2) writeonly buffer Gate { float gate[]; };
+layout(push_constant) uniform PC {
+  uint n_tokens;
+  uint n_heads;
+  uint head_dim;
+  uint pad0;
+} pc;
+void main() {
+  uint total = pc.n_tokens * pc.n_heads * pc.head_dim;
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += stride) {
+    uint d = idx % pc.head_dim;
+    uint h = (idx / pc.head_dim) % pc.n_heads;
+    uint tok = idx / (pc.head_dim * pc.n_heads);
+    uint base = (tok * pc.n_heads + h) * 2u * pc.head_dim;
+    q[idx] = raw[base + d];
+    gate[idx] = raw[base + pc.head_dim + d];
+  }
+}

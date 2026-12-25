@@ -1,0 +1,36 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (no device-specific warp assumptions).
+// FP32 arithmetic. Causal depthwise conv1d over the persistent raw history and
+// each incoming qkv row, then SiLU, updating the history in place.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer Hist { float hist[]; };
+layout(set = 0, binding = 1) readonly buffer Qkv { float qkv[]; };
+layout(set = 0, binding = 2) readonly buffer Conv { float conv[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float outv[]; };
+layout(push_constant) uniform PC {
+  uint n_rows;
+  uint channels;
+  uint kernel;
+  uint pad0;
+} pc;
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  if (c >= pc.channels) return;
+  uint K = pc.kernel;
+  for (uint t = 0; t < pc.n_rows; ++t) {
+    float sum = 0.0;
+    for (uint i = 0; i < K; ++i) {
+      float x = (i < K - 1u) ? hist[i * pc.channels + c]
+                             : qkv[t * pc.channels + c];
+      sum += x * conv[c * K + i];
+    }
+    outv[t * pc.channels + c] = sum / (1.0 + exp(-sum));
+    if (K > 1u) {
+      for (uint i = 0; i + 1u < K - 1u; ++i)
+        hist[i * pc.channels + c] = hist[(i + 1u) * pc.channels + c];
+      hist[(K - 2u) * pc.channels + c] = qkv[t * pc.channels + c];
+    }
+  }
+}

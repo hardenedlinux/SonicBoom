@@ -1,0 +1,42 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (no device-specific warp assumptions).
+// FP32 arithmetic. Per-value-head RMSNorm with the ssm_norm weight, multiplied
+// by SiLU of the gate projection.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Gate { float gate[]; };
+layout(set = 0, binding = 2) readonly buffer Wt { float weight[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float outv[]; };
+layout(push_constant) uniform PC {
+  uint n_rows;
+  uint n_heads;
+  uint dim;
+  uint pad0;
+  float eps;
+  uint pad1;
+  uint pad2;
+  uint pad3;
+} pc;
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint total = pc.n_rows * pc.n_heads;
+  if (idx >= total) return;
+  uint row = idx / pc.n_heads;
+  uint h = idx % pc.n_heads;
+  uint off = (row * pc.n_heads + h) * pc.dim;
+  float sumsq = 0.0;
+  for (uint i = 0; i < pc.dim; ++i) {
+    float v = x[off + i];
+    sumsq += v * v;
+  }
+  float inv = inversesqrt(sumsq / float(pc.dim) + pc.eps);
+  for (uint i = 0; i < pc.dim; ++i) {
+    float v = x[off + i] * inv;
+    v = v * weight[i];
+    float g = gate[off + i];
+    float sg = g / (1.0 + exp(-g));
+    outv[off + i] = v * sg;
+  }
+}
