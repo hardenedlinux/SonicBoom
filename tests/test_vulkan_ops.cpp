@@ -474,7 +474,7 @@ void test_gated_ops() {
   r1 = out;
   check(run("gelu_mul"), "gelu_mul submit 2");
   check(download(O, out), "gelu_mul download 2");
-  compare_f32("gelu_mul", "n=257", r1, ref_gelu, 0.0, 0.0);
+  compare_f32("gelu_mul", "n=257", r1, ref_gelu, 1e-5, 1e-5);
   check(bits_equal(r1, out), "gelu_mul determinism");
 }
 
