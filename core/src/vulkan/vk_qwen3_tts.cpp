@@ -1249,20 +1249,32 @@ struct VkQwen3Tts::Impl {
                             sc.v.buf(), 0, T, KD, H),
               "v_proj", err))
         return false;
-      if (!ck(ops.rmsnorm_bf16(sc.q.buf(), lw.q_norm, sc.q.buf(), T * w.heads,
-                               w.head_dim, 0, w.eps),
-              "q_norm", err) ||
-          !ck(ops.rmsnorm_bf16(sc.k.buf(), lw.k_norm, sc.k.buf(),
-                               T * w.kv_heads, w.head_dim, 0, w.eps),
-              "k_norm", err))
-        return false;
-      if (!ck(ops.rope_bf16(sc.q.buf(), nullptr, T, w.heads, w.head_dim, past,
-                            w.theta, 1),
-              "rope q", err) ||
-          !ck(ops.rope_bf16(sc.k.buf(), nullptr, T, w.kv_heads, w.head_dim,
-                            past, w.theta, 1),
-              "rope k", err))
-        return false;
+      if ((w.head_dim % 4u) == 0u) {
+        if (!ck(ops.rmsnorm_rope_bf16(sc.q.buf(), lw.q_norm, sc.q.buf(), T,
+                                      w.heads, w.head_dim, past, w.theta,
+                                      w.eps),
+                "q norm+rope", err) ||
+            !ck(ops.rmsnorm_rope_bf16(sc.k.buf(), lw.k_norm, sc.k.buf(), T,
+                                      w.kv_heads, w.head_dim, past, w.theta,
+                                      w.eps),
+                "k norm+rope", err))
+          return false;
+      } else {
+        if (!ck(ops.rmsnorm_bf16(sc.q.buf(), lw.q_norm, sc.q.buf(),
+                                 T * w.heads, w.head_dim, 0, w.eps),
+                "q_norm", err) ||
+            !ck(ops.rmsnorm_bf16(sc.k.buf(), lw.k_norm, sc.k.buf(),
+                                 T * w.kv_heads, w.head_dim, 0, w.eps),
+                "k_norm", err))
+          return false;
+        if (!ck(ops.rope_bf16(sc.q.buf(), nullptr, T, w.heads, w.head_dim,
+                              past, w.theta, 1),
+                "rope q", err) ||
+            !ck(ops.rope_bf16(sc.k.buf(), nullptr, T, w.kv_heads, w.head_dim,
+                              past, w.theta, 1),
+                "rope k", err))
+          return false;
+      }
       if (!ck(ops.copy_words(sc.k.buf(), 0, kv.k[static_cast<size_t>(li)].buf(),
                              static_cast<uint32_t>(
                                  static_cast<uint64_t>(past) * row_words),
@@ -1890,18 +1902,18 @@ struct VkQwen3Tts::Impl {
     const int ph = cfg.p_hidden;
     if (!pred_cat.reset(static_cast<size_t>(2) * th * 2) ||
         !pred_proj.reset(static_cast<size_t>(2) * ph * 2) ||
-        !pred_logits.reset(2048 * 2) ||
+        !pred_logits.reset_host(2048 * 2) ||
         !pred_emb.reset(static_cast<size_t>(th) * 2) ||
-        !id_dev.reset(4))
+        !id_dev.reset_host(4))
       return fail(err, "qwen3-tts: predictor buffer allocation failed");
     if (!pred_out.reset(static_cast<size_t>(2) * ph * 2))
       return fail(err, "qwen3-tts: predictor output allocation failed");
+    int32_t id = tok;
+    if (!ck(ops.upload(id_dev.buf(), &id, 4), "predictor id upload", err))
+      return false;
     if (!ck(ops.copy_words(past_hidden_buf, past_hidden_off_bf16 / 2,
                            pred_cat.buf(), 0, static_cast<uint32_t>(th / 2)),
-            "predictor past hidden copy", err))
-      return false;
-    int32_t id = tok;
-    if (!ck(ops.upload(id_dev.buf(), &id, 4), "predictor id upload", err) ||
+            "predictor past hidden copy", err) ||
         !ck(ops.embed_gather_bf16(talker.codec_emb, 0, id_dev.buf(), 0,
                                   pred_cat.buf(), static_cast<uint32_t>(th), 1,
                                   static_cast<uint32_t>(th)),
@@ -2127,7 +2139,7 @@ struct VkQwen3Tts::Impl {
     TtsBuf prompt_dev(&ops), tts_pad_dev(&ops), logits_dev(&ops);
     if (!prompt_dev.reset(prompt_host.size() * 2) ||
         !tts_pad_dev.reset(static_cast<size_t>(H) * 2) ||
-        !logits_dev.reset(static_cast<size_t>(cfg.vocab) * 2))
+        !logits_dev.reset_host(static_cast<size_t>(cfg.vocab) * 2))
       return fail(err, "qwen3-tts: device allocation failed for prompt");
     if (!ck(ops.upload(prompt_dev.buf(), prompt_host.data(),
                        prompt_host.size() * 2),
@@ -2218,7 +2230,7 @@ struct VkQwen3Tts::Impl {
     int generated = 1;
 
     TtsBuf frame_dev(&ops), sum_dev(&ops);
-    if (!frame_dev.reset(64) || !sum_dev.reset(static_cast<size_t>(H) * 2))
+    if (!frame_dev.reset_host(64) || !sum_dev.reset(static_cast<size_t>(H) * 2))
       return fail(err, "qwen3-tts: talker decode buffer allocation failed");
 
     while (tok != cfg.codec_eos && generated < max_new) {

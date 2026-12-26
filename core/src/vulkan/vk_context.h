@@ -82,7 +82,8 @@ class VkContext {
                           uint32_t local_size);
   VkDescriptorSetLayout descriptor_set_layout(uint32_t binding_count);
   VkPipelineLayout pipeline_layout(uint32_t binding_count);
-  VkDescriptorSet allocate_descriptor_set(VkDescriptorSetLayout layout);
+  VkDescriptorSet allocate_descriptor_set(VkDescriptorSetLayout layout,
+                                         uint32_t binding_count = 0);
   void reset_descriptor_pools();
   VkResult create_raw_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
                              VkMemoryPropertyFlags required,
@@ -163,6 +164,10 @@ class VkContext {
 
   std::vector<VkDescriptorPool> descriptor_pools_;
   size_t active_descriptor_pool_ = 0;
+  static constexpr uint32_t kSetChunk = 128;
+  VkDescriptorSet descriptor_chunks_[17][128]{};
+  uint32_t descriptor_chunk_next_[17]{};
+  uint32_t descriptor_chunk_left_[17]{};
   VkDescriptorSetLayout descriptor_layouts_[17]{};
   VkPipelineLayout pipeline_layouts_[17]{};
   struct PipelineKey {
@@ -206,10 +211,16 @@ class VkContext::Batch {
   bool ok() const { return active_ && !failed_; }
   void dispatch(const char* shader, std::initializer_list<VkDeviceBuffer*> buffers,
                 const void* push, size_t push_bytes, uint32_t gx,
-                uint32_t gy = 1, uint32_t gz = 1, uint32_t local_size = 64);
+                uint32_t gy = 1, uint32_t gz = 1, uint32_t local_size = 64,
+                uint32_t write_mask = 0);
   void dispatch(const char* shader, const std::vector<VkDeviceBuffer*>& buffers,
                 const void* push, size_t push_bytes, uint32_t gx,
-                uint32_t gy = 1, uint32_t gz = 1, uint32_t local_size = 64);
+                uint32_t gy = 1, uint32_t gz = 1, uint32_t local_size = 64,
+                uint32_t write_mask = 0);
+  void dispatch(const char* shader, VkDeviceBuffer* const* buffers,
+                uint32_t buffer_count, const void* push, size_t push_bytes,
+                uint32_t gx, uint32_t gy = 1, uint32_t gz = 1,
+                uint32_t local_size = 64, uint32_t write_mask = 0);
   void barrier();
   void copy_to_staging(VkBuffer src, size_t bytes);
   bool submit();
@@ -218,12 +229,18 @@ class VkContext::Batch {
   void dispatch_impl(const char* shader, VkDeviceBuffer* const* buffers,
                      uint32_t n, const void* push, size_t push_bytes,
                      uint32_t gx, uint32_t gy, uint32_t gz,
-                     uint32_t local_size);
+                     uint32_t local_size, uint32_t write_mask);
   VkContext* ctx_ = nullptr;
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
   bool active_ = false;
   bool failed_ = false;
   bool profiled_ = false;
+  static constexpr uint32_t kTracked = 96;
+  VkBuffer tracked_writes_[kTracked]{};
+  VkBuffer tracked_reads_[kTracked]{};
+  uint32_t tracked_write_count_ = 0;
+  uint32_t tracked_read_count_ = 0;
+  bool tracked_overflow_ = false;
 };
 
 }  // namespace sonicboom::vulkan

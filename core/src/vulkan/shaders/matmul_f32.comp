@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
 // Portable FP32 GEMM: C[M, ldc] = A[M,K] * W[N,K]^T (+ optional FP32 bias),
-// tile 16x32 with K blocking 32. Supports an output row stride ldc >= N.
+// tile 32x64 with K blocking 16 and 2x4 per-thread accumulators, deterministic
+// per-output accumulation order over K. Supports an output row stride ldc >= N.
+#include "tts_common.glsl"
 layout(local_size_x_id = 0) in;
 layout(set = 0, binding = 0) readonly buffer A { float a[]; };
 layout(set = 0, binding = 1) readonly buffer W { float w[]; };
 layout(set = 0, binding = 2) readonly buffer BIAS { float bias[]; };
 layout(set = 0, binding = 3) buffer C { float c[]; };
+layout(set = 0, binding = 4) readonly buffer A4 { vec4 a4[]; };
+layout(set = 0, binding = 5) readonly buffer W4 { vec4 w4[]; };
 layout(push_constant) uniform PC {
   uint M;
   uint N;
@@ -22,56 +26,108 @@ layout(push_constant) uniform PC {
   uint pad1;
   uint pad2;
 } pc;
-shared float s_a[16][32];
-shared float s_w[32][32];
+shared float s_a[32][33];
+shared float s_w[16][65];
+
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint tx = tid & 15u;
   uint ty = tid >> 4u;
-  uint m0 = gl_WorkGroupID.y * 16u;
-  uint n0 = gl_WorkGroupID.x * 32u;
-  float acc0 = 0.0f;
-  float acc1 = 0.0f;
-  for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
-    for (uint idx = tid; idx < 512u; idx += 256u) {
-      uint m = idx >> 5u;
-      uint kk = idx & 31u;
+  uint m0 = gl_WorkGroupID.y * 32u;
+  uint n0 = gl_WorkGroupID.x * 64u;
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+  for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+    // Load A tile: 8 threads per row (one vec4 each), 32 rows.
+    {
+      uint m = tid >> 3u;
+      uint kvec = tid & 7u;
       uint gm = m0 + m;
-      uint gk = k0 + kk;
-      s_a[m][kk] = (gm < pc.M && gk < pc.K)
-                       ? a[pc.a_off + gm * pc.K + gk]
-                       : 0.0f;
+      uint gk = k0 + kvec * 4u;
+      float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+      if (gm < pc.M) {
+        uint idx = pc.a_off + gm * pc.K + gk;
+        if (gk + 3u < pc.K && (idx & 3u) == 0u) {
+          vec4 v = a4[idx >> 2u];
+          v0 = v.x; v1 = v.y; v2 = v.z; v3 = v.w;
+        } else {
+          if (gk + 0u < pc.K) v0 = a[idx + 0u];
+          if (gk + 1u < pc.K) v1 = a[idx + 1u];
+          if (gk + 2u < pc.K) v2 = a[idx + 2u];
+          if (gk + 3u < pc.K) v3 = a[idx + 3u];
+        }
+      }
+      s_a[m][kvec * 4u + 0u] = v0;
+      s_a[m][kvec * 4u + 1u] = v1;
+      s_a[m][kvec * 4u + 2u] = v2;
+      s_a[m][kvec * 4u + 3u] = v3;
     }
-    for (uint idx = tid; idx < 1024u; idx += 256u) {
-      uint n = idx >> 5u;
-      uint kk = idx & 31u;
+    // Load W tile: 4 threads per row (one vec4 each), 64 rows.
+    {
+      uint n = tid >> 2u;
+      uint kvec = tid & 3u;
       uint gn = n0 + n;
-      uint gk = k0 + kk;
-      s_w[kk][n] = (gn < pc.N && gk < pc.K)
-                       ? w[pc.w_off + gn * pc.K + gk]
-                       : 0.0f;
+      uint gk = k0 + kvec * 4u;
+      float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+      if (gn < pc.N) {
+        uint idx = pc.w_off + gn * pc.K + gk;
+        if (gk + 3u < pc.K && (idx & 3u) == 0u) {
+          vec4 v = w4[idx >> 2u];
+          v0 = v.x; v1 = v.y; v2 = v.z; v3 = v.w;
+        } else {
+          if (gk + 0u < pc.K) v0 = w[idx + 0u];
+          if (gk + 1u < pc.K) v1 = w[idx + 1u];
+          if (gk + 2u < pc.K) v2 = w[idx + 2u];
+          if (gk + 3u < pc.K) v3 = w[idx + 3u];
+        }
+      }
+      s_w[kvec * 4u + 0u][n] = v0;
+      s_w[kvec * 4u + 1u][n] = v1;
+      s_w[kvec * 4u + 2u][n] = v2;
+      s_w[kvec * 4u + 3u][n] = v3;
     }
     barrier();
-    for (uint kk = 0u; kk < 32u; ++kk) {
-      float av = s_a[ty][kk];
-      acc0 += av * s_w[kk][2u * tx];
-      acc1 += av * s_w[kk][2u * tx + 1u];
+    uint cbase = tx * 4u;
+    for (uint kk = 0u; kk < 16u; ++kk) {
+      float a0 = s_a[ty][kk];
+      float a1 = s_a[ty + 16u][kk];
+      float w0 = s_w[kk][cbase + 0u];
+      float w1 = s_w[kk][cbase + 1u];
+      float w2 = s_w[kk][cbase + 2u];
+      float w3 = s_w[kk][cbase + 3u];
+      acc0 += a0 * w0;
+      acc1 += a0 * w1;
+      acc2 += a0 * w2;
+      acc3 += a0 * w3;
+      acc4 += a1 * w0;
+      acc5 += a1 * w1;
+      acc6 += a1 * w2;
+      acc7 += a1 * w3;
     }
     barrier();
   }
-  uint row = m0 + ty;
-  if (row >= pc.M) return;
-  uint col0 = n0 + 2u * tx;
-  if (col0 >= pc.N) return;
-  uint col1 = col0 + 1u;
-  bool has1 = col1 < pc.N;
-  float b0 = 0.0f;
-  float b1 = 0.0f;
+  uint col0 = n0 + tx * 4u;
+  uint crow0 = pc.c_off + (m0 + ty) * pc.ldc;
+  uint crow1 = pc.c_off + (m0 + ty + 16u) * pc.ldc;
+  bool row0_ok = (m0 + ty) < pc.M;
+  bool row1_ok = (m0 + ty + 16u) < pc.M;
+  float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
   if (pc.has_bias != 0u) {
-    b0 = bias[pc.bias_off + col0];
-    if (has1) b1 = bias[pc.bias_off + col1];
+    if (col0 + 0u < pc.N) b0 = bias[pc.bias_off + col0 + 0u];
+    if (col0 + 1u < pc.N) b1 = bias[pc.bias_off + col0 + 1u];
+    if (col0 + 2u < pc.N) b2 = bias[pc.bias_off + col0 + 2u];
+    if (col0 + 3u < pc.N) b3 = bias[pc.bias_off + col0 + 3u];
   }
-  uint crow = pc.c_off + row * pc.ldc;
-  c[crow + col0] = acc0 + b0;
-  if (has1) c[crow + col1] = acc1 + b1;
+  if (row0_ok) {
+    if (col0 + 0u < pc.N) c[crow0 + col0 + 0u] = acc0 + b0;
+    if (col0 + 1u < pc.N) c[crow0 + col0 + 1u] = acc1 + b1;
+    if (col0 + 2u < pc.N) c[crow0 + col0 + 2u] = acc2 + b2;
+    if (col0 + 3u < pc.N) c[crow0 + col0 + 3u] = acc3 + b3;
+  }
+  if (row1_ok) {
+    if (col0 + 0u < pc.N) c[crow1 + col0 + 0u] = acc4 + b0;
+    if (col0 + 1u < pc.N) c[crow1 + col0 + 1u] = acc5 + b1;
+    if (col0 + 2u < pc.N) c[crow1 + col0 + 2u] = acc6 + b2;
+    if (col0 + 3u < pc.N) c[crow1 + col0 + 3u] = acc7 + b3;
+  }
 }

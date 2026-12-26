@@ -3,6 +3,8 @@
 
 #include "vk_context.h"
 
+#include <cstring>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -964,8 +966,13 @@ VkPipeline VkContext::get_pipeline(const char* shader,
 }
 
 VkDescriptorSet VkContext::allocate_descriptor_set(
-    VkDescriptorSetLayout layout) {
+    VkDescriptorSetLayout layout, uint32_t binding_count) {
   if (!available_ || layout == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+  if (binding_count < 17u && descriptor_chunk_left_[binding_count] > 0u) {
+    --descriptor_chunk_left_[binding_count];
+    return descriptor_chunks_[binding_count]
+                             [descriptor_chunk_next_[binding_count]++];
+  }
   auto make_pool = [&]() -> bool {
     VkDescriptorPoolSize size{};
     size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -987,15 +994,27 @@ VkDescriptorSet VkContext::allocate_descriptor_set(
     return true;
   };
   if (descriptor_pools_.empty() && !make_pool()) return VK_NULL_HANDLE;
+  const uint32_t chunk =
+      binding_count < 17u ? kSetChunk : 1u;
   for (int attempt = 0; attempt < 2; ++attempt) {
     VkDescriptorSetAllocateInfo ai{};
     ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     ai.descriptorPool = descriptor_pools_[active_descriptor_pool_];
-    ai.descriptorSetCount = 1;
-    ai.pSetLayouts = &layout;
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    VkResult r = vkAllocateDescriptorSets(device_, &ai, &set);
-    if (r == VK_SUCCESS) return set;
+    ai.descriptorSetCount = chunk;
+    VkDescriptorSetLayout layouts[kSetChunk];
+    for (uint32_t i = 0; i < chunk; ++i) layouts[i] = layout;
+    ai.pSetLayouts = layouts;
+    VkDescriptorSet sets[kSetChunk]{};
+    VkResult r = vkAllocateDescriptorSets(device_, &ai, sets);
+    if (r == VK_SUCCESS) {
+      if (binding_count < 17u) {
+        std::memcpy(descriptor_chunks_[binding_count], sets,
+                    sizeof(VkDescriptorSet) * chunk);
+        descriptor_chunk_next_[binding_count] = 1u;
+        descriptor_chunk_left_[binding_count] = chunk - 1u;
+      }
+      return sets[0];
+    }
     if (r == VK_ERROR_OUT_OF_POOL_MEMORY || r == VK_ERROR_FRAGMENTED_POOL ||
         r == VK_ERROR_OUT_OF_HOST_MEMORY) {
       if (!make_pool()) return VK_NULL_HANDLE;
@@ -1013,6 +1032,10 @@ void VkContext::reset_descriptor_pools() {
     vkResetDescriptorPool(device_, pool, 0);
   }
   active_descriptor_pool_ = 0;
+  for (uint32_t i = 0; i < 17u; ++i) {
+    descriptor_chunk_next_[i] = 0;
+    descriptor_chunk_left_[i] = 0;
+  }
 }
 
 void VkContext::profile_begin_batch() {
@@ -1163,13 +1186,16 @@ VkContext::Batch::~Batch() {
 void VkContext::Batch::barrier() {
   if (!active_ || failed_ || cmd_ == VK_NULL_HANDLE) return;
   compute_barrier(cmd_);
+  tracked_write_count_ = 0;
+  tracked_read_count_ = 0;
+  tracked_overflow_ = false;
 }
 
 void VkContext::Batch::dispatch(const char* shader,
                                 std::initializer_list<VkDeviceBuffer*> buffers,
                                 const void* push, size_t push_bytes,
                                 uint32_t gx, uint32_t gy, uint32_t gz,
-                                uint32_t local_size) {
+                                uint32_t local_size, uint32_t write_mask) {
   VkDeviceBuffer* list[16];
   uint32_t n = 0;
   for (VkDeviceBuffer* b : buffers) {
@@ -1177,7 +1203,8 @@ void VkContext::Batch::dispatch(const char* shader,
     ++n;
   }
   if (n <= 16u)
-    dispatch_impl(shader, list, n, push, push_bytes, gx, gy, gz, local_size);
+    dispatch_impl(shader, list, n, push, push_bytes, gx, gy, gz, local_size,
+                  write_mask);
   else
     dispatch(shader,
              std::vector<VkDeviceBuffer*>(buffers.begin(), buffers.end()),
@@ -1188,17 +1215,27 @@ void VkContext::Batch::dispatch(const char* shader,
                                 const std::vector<VkDeviceBuffer*>& buffers,
                                 const void* push, size_t push_bytes,
                                 uint32_t gx, uint32_t gy, uint32_t gz,
-                                uint32_t local_size) {
+                                uint32_t local_size, uint32_t write_mask) {
   dispatch_impl(shader, buffers.data(),
                 static_cast<uint32_t>(buffers.size()), push, push_bytes, gx, gy,
-                gz, local_size);
+                gz, local_size, write_mask);
+}
+
+void VkContext::Batch::dispatch(const char* shader,
+                                VkDeviceBuffer* const* buffers,
+                                uint32_t buffer_count, const void* push,
+                                size_t push_bytes, uint32_t gx, uint32_t gy,
+                                uint32_t gz, uint32_t local_size,
+                                uint32_t write_mask) {
+  dispatch_impl(shader, buffers, buffer_count, push, push_bytes, gx, gy, gz,
+                local_size, write_mask);
 }
 
 void VkContext::Batch::dispatch_impl(const char* shader,
                                      VkDeviceBuffer* const* buffers, uint32_t n,
                                      const void* push, size_t push_bytes,
                                      uint32_t gx, uint32_t gy, uint32_t gz,
-                                     uint32_t local_size) {
+                                     uint32_t local_size, uint32_t write_mask) {
   if (!active_ || failed_) return;
   if (!shader) {
     ctx_->set_error("Vulkan dispatch called without a shader");
@@ -1224,6 +1261,69 @@ void VkContext::Batch::dispatch_impl(const char* shader,
       return;
     }
   }
+  // Conservative mode (write_mask == 0) keeps the explicit barrier before
+  // every dispatch. The masked mode tracks buffers written since the last
+  // barrier and only inserts a barrier on a real RAW/WAW/WAR hazard.
+  bool need_barrier = (write_mask == 0u) || tracked_overflow_;
+  if (!need_barrier) {
+    for (uint32_t i = 0; i < n && !need_barrier; ++i) {
+      VkBuffer h = buffers[i]->handle();
+      for (uint32_t j = 0; j < tracked_write_count_; ++j) {
+        if (tracked_writes_[j] == h) {
+          need_barrier = true;
+          break;
+        }
+      }
+      if (need_barrier) break;
+      if ((write_mask & (1u << i)) != 0u) {
+        for (uint32_t j = 0; j < tracked_read_count_; ++j) {
+          if (tracked_reads_[j] == h) {
+            need_barrier = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (need_barrier) {
+    compute_barrier(cmd_);
+    tracked_write_count_ = 0;
+    tracked_read_count_ = 0;
+    tracked_overflow_ = false;
+  }
+  if (write_mask != 0u) {
+    for (uint32_t i = 0; i < n; ++i) {
+      VkBuffer h = buffers[i]->handle();
+      bool seen = false;
+      for (uint32_t j = 0; j < tracked_read_count_; ++j) {
+        if (tracked_reads_[j] == h) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) {
+        if (tracked_read_count_ < kTracked)
+          tracked_reads_[tracked_read_count_++] = h;
+        else
+          tracked_overflow_ = true;
+      }
+      if ((write_mask & (1u << i)) != 0u) {
+        bool wseen = false;
+        for (uint32_t j = 0; j < tracked_write_count_; ++j) {
+          if (tracked_writes_[j] == h) {
+            wseen = true;
+            break;
+          }
+        }
+        if (!wseen) {
+          if (tracked_write_count_ < kTracked)
+            tracked_writes_[tracked_write_count_++] = h;
+          else
+            tracked_overflow_ = true;
+        }
+      }
+    }
+  }
   if (local_size == 0) local_size = 64;
   VkPipeline pipeline = ctx_->get_pipeline(shader, n, local_size);
   if (pipeline == VK_NULL_HANDLE) {
@@ -1231,7 +1331,7 @@ void VkContext::Batch::dispatch_impl(const char* shader,
     return;
   }
   VkDescriptorSetLayout layout = ctx_->descriptor_set_layout(n);
-  VkDescriptorSet set = ctx_->allocate_descriptor_set(layout);
+  VkDescriptorSet set = ctx_->allocate_descriptor_set(layout, n);
   if (set == VK_NULL_HANDLE) {
     failed_ = true;
     return;
@@ -1260,7 +1360,6 @@ void VkContext::Batch::dispatch_impl(const char* shader,
                        static_cast<uint32_t>(push_bytes), push);
   }
   vkCmdDispatch(cmd_, gx, gy, gz);
-  compute_barrier(cmd_);
   const uint32_t q1 = ctx_->profile_write_end(q0);
   if (q0 != std::numeric_limits<uint32_t>::max() &&
       q1 != std::numeric_limits<uint32_t>::max()) {
@@ -1293,6 +1392,9 @@ void VkContext::Batch::copy_to_staging(VkBuffer src, size_t bytes) {
   region.dstOffset = 0;
   region.size = bytes;
   vkCmdCopyBuffer(cmd_, src, ctx_->staging_buffer_, 1, &region);
+  tracked_write_count_ = 0;
+  tracked_read_count_ = 0;
+  tracked_overflow_ = false;
   VkMemoryBarrier after{};
   after.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
   after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

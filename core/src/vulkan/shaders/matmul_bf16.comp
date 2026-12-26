@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
 // Portable BF16 GEMM: C[M,N] = A[M,K] * W[N,K]^T (+ optional BF16 bias),
-// FP32 accumulation, output BF16 (single RNE round) or F32. Tile 16x32 with
-// K blocking 32; deterministic per-thread accumulation order over K.
-// Bindings are uint storage; BF16 is packed two lanes per word.
+// FP32 accumulation, output BF16 (single RNE round) or F32. Tile 32x64 with
+// K blocking 32 and 2x4 per-thread accumulators; deterministic per-output
+// accumulation order over K. Bindings are uint storage; BF16 is packed two
+// lanes per word.
 // a_off/w_off/bias_off/c_off are element offsets (even for BF16 output).
 // ldc is the C row stride (must be even when out_f32 == 0).
 #include "tts_common.glsl"
@@ -27,65 +28,141 @@ layout(push_constant) uniform PC {
   uint pad0;
   uint pad1;
 } pc;
-shared float s_a[16][32];
-shared float s_w[32][32];
+shared float s_a[32][33];
+shared float s_w[32][64];
+
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint tx = tid & 15u;
   uint ty = tid >> 4u;
-  uint m0 = gl_WorkGroupID.y * 16u;
-  uint n0 = gl_WorkGroupID.x * 32u;
-  float acc0 = 0.0f;
-  float acc1 = 0.0f;
+  uint m0 = gl_WorkGroupID.y * 32u;
+  uint n0 = gl_WorkGroupID.x * 64u;
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
   for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
-    for (uint idx = tid; idx < 512u; idx += 256u) {
-      uint m = idx >> 5u;
-      uint kk = idx & 31u;
+    // Load A tile: 16 threads per row, one packed word (2 BF16) per thread,
+    // two row passes (rows 0..15 then 16..31).
+    uint kw = tid & 15u;
+    uint row_base = tid >> 4u;
+    for (uint rp = 0u; rp < 2u; ++rp) {
+      uint m = rp * 16u + row_base;
       uint gm = m0 + m;
-      uint gk = k0 + kk;
-      s_a[m][kk] = (gm < pc.M && gk < pc.K)
-                       ? tts_ld_bf16(a, pc.a_off + gm * pc.K + gk)
-                       : 0.0f;
+      uint gk = k0 + kw * 2u;
+      float v0 = 0.0f;
+      float v1 = 0.0f;
+      if (gm < pc.M) {
+        uint idx = pc.a_off + gm * pc.K + gk;
+        if (gk + 1u < pc.K && (idx & 1u) == 0u) {
+          uint word = a[idx >> 1u];
+          v0 = tts_bf16_lo(word);
+          v1 = tts_bf16_hi(word);
+        } else {
+          if (gk < pc.K) v0 = tts_ld_bf16(a, idx);
+          if (gk + 1u < pc.K) v1 = tts_ld_bf16(a, idx + 1u);
+        }
+      }
+      s_a[m][kw * 2u] = v0;
+      s_a[m][kw * 2u + 1u] = v1;
     }
-    for (uint idx = tid; idx < 1024u; idx += 256u) {
-      uint n = idx >> 5u;
-      uint kk = idx & 31u;
+    // Load W tile: 16 threads per row, one packed word per thread, four row
+    // passes (rows 0..63).
+    for (uint rp = 0u; rp < 4u; ++rp) {
+      uint n = rp * 16u + row_base;
       uint gn = n0 + n;
-      uint gk = k0 + kk;
-      s_w[kk][n] = (gn < pc.N && gk < pc.K)
-                       ? tts_ld_bf16(w, pc.w_off + gn * pc.K + gk)
-                       : 0.0f;
+      uint gk = k0 + kw * 2u;
+      float v0 = 0.0f;
+      float v1 = 0.0f;
+      if (gn < pc.N) {
+        uint idx = pc.w_off + gn * pc.K + gk;
+        if (gk + 1u < pc.K && (idx & 1u) == 0u) {
+          uint word = w[idx >> 1u];
+          v0 = tts_bf16_lo(word);
+          v1 = tts_bf16_hi(word);
+        } else {
+          if (gk < pc.K) v0 = tts_ld_bf16(w, idx);
+          if (gk + 1u < pc.K) v1 = tts_ld_bf16(w, idx + 1u);
+        }
+      }
+      s_w[kw * 2u][n] = v0;
+      s_w[kw * 2u + 1u][n] = v1;
     }
     barrier();
+    uint cbase = tx * 4u;
     for (uint kk = 0u; kk < 32u; ++kk) {
-      float av = s_a[ty][kk];
-      acc0 += av * s_w[kk][2u * tx];
-      acc1 += av * s_w[kk][2u * tx + 1u];
+      float a0 = s_a[ty][kk];
+      float a1 = s_a[ty + 16u][kk];
+      float w0 = s_w[kk][cbase + 0u];
+      float w1 = s_w[kk][cbase + 1u];
+      float w2 = s_w[kk][cbase + 2u];
+      float w3 = s_w[kk][cbase + 3u];
+      acc0 += a0 * w0;
+      acc1 += a0 * w1;
+      acc2 += a0 * w2;
+      acc3 += a0 * w3;
+      acc4 += a1 * w0;
+      acc5 += a1 * w1;
+      acc6 += a1 * w2;
+      acc7 += a1 * w3;
     }
     barrier();
   }
-  uint row = m0 + ty;
-  if (row >= pc.M) return;
-  uint col0 = n0 + 2u * tx;
-  if (col0 >= pc.N) return;
-  uint col1 = col0 + 1u;
-  bool has1 = col1 < pc.N;
-  float b0 = 0.0f;
-  float b1 = 0.0f;
+  uint col0 = n0 + tx * 4u;
+  uint crow0 = pc.c_off + (m0 + ty) * pc.ldc;
+  uint crow1 = pc.c_off + (m0 + ty + 16u) * pc.ldc;
+  bool row0_ok = (m0 + ty) < pc.M;
+  bool row1_ok = (m0 + ty + 16u) < pc.M;
+  float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
   if (pc.has_bias != 0u) {
-    uint bw = bias[(pc.bias_off + col0) >> 1u];
-    b0 = tts_bf16_lo(bw);
-    b1 = tts_bf16_hi(bw);
+    if (col0 + 0u < pc.N) b0 = tts_ld_bf16(bias, pc.bias_off + col0 + 0u);
+    if (col0 + 1u < pc.N) b1 = tts_ld_bf16(bias, pc.bias_off + col0 + 1u);
+    if (col0 + 2u < pc.N) b2 = tts_ld_bf16(bias, pc.bias_off + col0 + 2u);
+    if (col0 + 3u < pc.N) b3 = tts_ld_bf16(bias, pc.bias_off + col0 + 3u);
   }
-  float v0 = acc0 + b0;
-  float v1 = acc1 + b1;
-  uint crow = pc.c_off + row * pc.ldc;
   if (pc.out_f32 != 0u) {
-    c[crow + col0] = tts_st_f32(v0);
-    if (has1) c[crow + col1] = tts_st_f32(v1);
+    if (row0_ok) {
+      if (col0 + 0u < pc.N) c[crow0 + col0 + 0u] = tts_st_f32(acc0 + b0);
+      if (col0 + 1u < pc.N) c[crow0 + col0 + 1u] = tts_st_f32(acc1 + b1);
+      if (col0 + 2u < pc.N) c[crow0 + col0 + 2u] = tts_st_f32(acc2 + b2);
+      if (col0 + 3u < pc.N) c[crow0 + col0 + 3u] = tts_st_f32(acc3 + b3);
+    }
+    if (row1_ok) {
+      if (col0 + 0u < pc.N) c[crow1 + col0 + 0u] = tts_st_f32(acc4 + b0);
+      if (col0 + 1u < pc.N) c[crow1 + col0 + 1u] = tts_st_f32(acc5 + b1);
+      if (col0 + 2u < pc.N) c[crow1 + col0 + 2u] = tts_st_f32(acc6 + b2);
+      if (col0 + 3u < pc.N) c[crow1 + col0 + 3u] = tts_st_f32(acc7 + b3);
+    }
   } else {
-    uint word = (tts_f32_to_bf16_bits(v0) & 0xFFFFu) |
-                (has1 ? (tts_f32_to_bf16_bits(v1) << 16u) : 0u);
-    c[(crow + col0) >> 1u] = word;
+    if (row0_ok) {
+      if (col0 + 0u < pc.N) {
+        uint w0 = (tts_f32_to_bf16_bits(acc0 + b0) & 0xFFFFu) |
+                  ((col0 + 1u < pc.N)
+                       ? (tts_f32_to_bf16_bits(acc1 + b1) << 16u)
+                       : 0u);
+        c[(crow0 + col0) >> 1u] = w0;
+      }
+      if (col0 + 2u < pc.N) {
+        uint w1 = (tts_f32_to_bf16_bits(acc2 + b2) & 0xFFFFu) |
+                  ((col0 + 3u < pc.N)
+                       ? (tts_f32_to_bf16_bits(acc3 + b3) << 16u)
+                       : 0u);
+        c[(crow0 + col0 + 2u) >> 1u] = w1;
+      }
+    }
+    if (row1_ok) {
+      if (col0 + 0u < pc.N) {
+        uint w0 = (tts_f32_to_bf16_bits(acc4 + b0) & 0xFFFFu) |
+                  ((col0 + 1u < pc.N)
+                       ? (tts_f32_to_bf16_bits(acc5 + b1) << 16u)
+                       : 0u);
+        c[(crow1 + col0) >> 1u] = w0;
+      }
+      if (col0 + 2u < pc.N) {
+        uint w1 = (tts_f32_to_bf16_bits(acc6 + b2) & 0xFFFFu) |
+                  ((col0 + 3u < pc.N)
+                       ? (tts_f32_to_bf16_bits(acc7 + b3) << 16u)
+                       : 0u);
+        c[(crow1 + col0 + 2u) >> 1u] = w1;
+      }
+    }
   }
 }

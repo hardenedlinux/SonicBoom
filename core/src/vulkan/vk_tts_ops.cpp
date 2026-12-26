@@ -59,7 +59,8 @@ struct PcGemmBf16 {
   uint32_t w_off;
   uint32_t bias_off;
   uint32_t c_off;
-  uint32_t pad0, pad1;
+  uint32_t fast;
+  uint32_t pad1;
 };
 
 struct PcGemmF32 {
@@ -244,6 +245,19 @@ struct PcRmsnormBf16 {
   uint32_t n_rows;
   uint32_t dim;
   uint32_t mode;
+  float eps;
+  uint32_t x_off;
+  uint32_t w_off;
+  uint32_t out_off;
+  uint32_t pad0;
+};
+
+struct PcRmsnormRopeBf16 {
+  uint32_t n_rows;
+  uint32_t heads;
+  uint32_t head_dim;
+  uint32_t pos_start;
+  float theta;
   float eps;
   uint32_t x_off;
   uint32_t w_off;
@@ -451,6 +465,35 @@ bool TtsOps::create_buffer(VkDeviceBuffer* buf, size_t bytes, const char* what) 
   return true;
 }
 
+bool TtsOps::create_host_buffer(VkDeviceBuffer* buf, size_t bytes,
+                                const char* what) {
+  if (failed_) return false;
+  if (!buf) {
+    record_error("Vulkan buffer allocation failed: null handle");
+    return false;
+  }
+  if (bytes == 0) {
+    if (!flush()) return false;
+    buf->reset();
+    return true;
+  }
+  if (!flush()) return false;
+  VkDeviceBuffer fresh;
+  if (!fresh.create_host_pinned(bytes)) {
+    std::string msg = "Vulkan host buffer allocation failed";
+    if (what && *what) {
+      msg += " for ";
+      msg += what;
+    }
+    if (!ctx_->last_error().empty()) msg += ": " + ctx_->last_error();
+    record_error(msg);
+    return false;
+  }
+  if (buf->valid()) buf->reset();
+  *buf = std::move(fresh);
+  return true;
+}
+
 bool TtsOps::release_buffer(VkDeviceBuffer* buf) {
   if (!buf) return !failed_;
   if (batch_) {
@@ -471,7 +514,7 @@ bool TtsOps::copy_words(const VkDeviceBuffer* src, uint32_t src_word_off,
   PcCopy pc{n_words, 0u, src_word_off, dst_word_off};
   return dispatch("tts_copy",
                   {const_cast<VkDeviceBuffer*>(src), dst}, &pc, pc_size<PcCopy>(),
-                  ceil_div(n_words, 256), 1, 1, 256);
+                  ceil_div(n_words, 256), 1, 1, 256, 2u);
 }
 
 bool TtsOps::zero_words(VkDeviceBuffer* dst, uint32_t dst_word_off,
@@ -480,7 +523,7 @@ bool TtsOps::zero_words(VkDeviceBuffer* dst, uint32_t dst_word_off,
   if (n_words == 0) return true;
   PcCopy pc{n_words, 1u, 0u, dst_word_off};
   return dispatch("tts_copy", {&dummy_, dst}, &pc, pc_size<PcCopy>(),
-                  ceil_div(n_words, 256), 1, 1, 256);
+                  ceil_div(n_words, 256), 1, 1, 256, 2u);
 }
 
 uint16_t TtsOps::f32_to_bf16_bits(float f) {
@@ -515,14 +558,27 @@ void TtsOps::host_bf16_to_f32(const uint16_t* src, float* dst, size_t n) {
 bool TtsOps::dispatch(const char* shader,
                       std::initializer_list<VkDeviceBuffer*> buffers,
                       const void* push, size_t push_bytes, uint32_t gx,
-                      uint32_t gy, uint32_t gz, uint32_t local_size) {
+                      uint32_t gy, uint32_t gz, uint32_t local_size,
+                      uint32_t write_mask) {
   if (failed_) return false;
   if (gx == 0 || gy == 0 || gz == 0) return true;
   if (!ensure_batch()) return false;
-  std::vector<VkDeviceBuffer*> bufs;
-  bufs.reserve(buffers.size());
-  for (VkDeviceBuffer* b : buffers) bufs.push_back(b ? b : &dummy_);
-  batch_->dispatch(shader, bufs, push, push_bytes, gx, gy, gz, local_size);
+  VkDeviceBuffer* bufs[16];
+  uint32_t n = 0;
+  for (VkDeviceBuffer* b : buffers) {
+    if (n < 16u) bufs[n] = b ? b : &dummy_;
+    ++n;
+  }
+  if (n <= 16u) {
+    batch_->dispatch(shader, bufs, n, push, push_bytes, gx, gy, gz,
+                     local_size, write_mask);
+  } else {
+    std::vector<VkDeviceBuffer*> vec;
+    vec.reserve(buffers.size());
+    for (VkDeviceBuffer* b : buffers) vec.push_back(b ? b : &dummy_);
+    batch_->dispatch(shader, vec, push, push_bytes, gx, gy, gz, local_size,
+                     write_mask);
+  }
   if (!batch_->ok()) {
     std::string msg = "Vulkan dispatch failed in ";
     msg += shader;
@@ -541,7 +597,8 @@ bool TtsOps::bf16_ops(uint32_t mode, VkDeviceBuffer* a, uint32_t a_off,
   PcBf16Ops pc{n, mode, a_off, b_off, o_off, 0, 0, 0};
   uint32_t pairs = (n + 1u) >> 1u;
   return dispatch("tts_bf16_ops", {a, b, o}, &pc, pc_size<PcBf16Ops>(),
-                  ceil_div(pairs, 256), 1, 1, 256);
+                  ceil_div(pairs, 256), 1, 1, 256,
+                  (mode == 1u || mode == 7u) ? 1u : 4u);
 }
 
 bool TtsOps::f32_ops(uint32_t mode, VkDeviceBuffer* a, uint32_t a_off,
@@ -552,7 +609,7 @@ bool TtsOps::f32_ops(uint32_t mode, VkDeviceBuffer* a, uint32_t a_off,
   if (n == 0) return true;
   PcF32Ops pc{n, mode, a_off, b_off, s_off, o_off, dim, ldc};
   return dispatch("tts_f32_ops", {a, b, s, o}, &pc, pc_size<PcF32Ops>(),
-                  ceil_div(n, 256), 1, 1, 256);
+                  ceil_div(n, 256), 1, 1, 256, mode == 1u ? 1u : 8u);
 }
 
 bool TtsOps::add_bf16(VkDeviceBuffer* a, VkDeviceBuffer* b, VkDeviceBuffer* o,
@@ -644,18 +701,19 @@ bool TtsOps::gemm_bf16(VkDeviceBuffer* a, uint32_t a_off, VkDeviceBuffer* w,
   if (M == 0 || N == 0 || K == 0) return true;
   uint32_t ldc_eff = ldc == 0 ? N : ldc;
   bool has_bias = bias != nullptr;
+  bool fast = (K % 8u) == 0u && (a_off % 8u) == 0u && (w_off % 8u) == 0u;
   PcGemmBf16 pc{M, N, K, has_bias ? 1u : 0u, out_f32 ? 1u : 0u, ldc_eff,
-                a_off, w_off, bias_off, c_off, 0, 0};
+                a_off, w_off, bias_off, c_off, fast ? 1u : 0u, 0};
   VkDeviceBuffer* bb = has_bias ? bias : &dummy_;
   bool gemv_ok = M <= 8 && (N % 2u) == 0 &&
                  (!has_bias || (bias_off % 2u) == 0) &&
                  (out_f32 || ((c_off % 2u) == 0 && (ldc_eff % 2u) == 0));
   if (gemv_ok) {
-    return dispatch("tts_gemv_bf16", {a, w, bb, c}, &pc, pc_size<PcGemmBf16>(),
-                    N / 2u, 1, 1, 64);
+    return dispatch("tts_gemv_bf16", {a, w, bb, c, a, w}, &pc,
+                    pc_size<PcGemmBf16>(), N / 2u, 1, 1, 128, 8u);
   }
   return dispatch("matmul_bf16", {a, w, bb, c}, &pc, pc_size<PcGemmBf16>(),
-                  ceil_div(N, 32), ceil_div(M, 16), 1, 256);
+                  ceil_div(N, 64), ceil_div(M, 32), 1, 256, 8u);
 }
 
 bool TtsOps::gemm_f32(VkDeviceBuffer* a, uint32_t a_off, VkDeviceBuffer* w,
@@ -669,8 +727,13 @@ bool TtsOps::gemm_f32(VkDeviceBuffer* a, uint32_t a_off, VkDeviceBuffer* w,
   PcGemmF32 pc{M, N, K, has_bias ? 1u : 0u, ldc_eff, a_off, w_off, bias_off,
                c_off, 0, 0, 0};
   VkDeviceBuffer* bb = has_bias ? bias : &dummy_;
-  return dispatch("matmul_f32", {a, w, bb, c}, &pc, pc_size<PcGemmF32>(),
-                  ceil_div(N, 32), ceil_div(M, 16), 1, 256);
+  if (M >= 64u && N >= 64u) {
+    return dispatch("matmul_f32_large", {a, w, bb, c, a, w}, &pc,
+                    pc_size<PcGemmF32>(), ceil_div(N, 64),
+                    ceil_div(M, 64), 1, 256, 8u);
+  }
+  return dispatch("matmul_f32", {a, w, bb, c, a, w}, &pc, pc_size<PcGemmF32>(),
+                  ceil_div(N, 64), ceil_div(M, 32), 1, 256, 8u);
 }
 
 bool TtsOps::embed_gather_bf16(VkDeviceBuffer* table, uint32_t table_off,
@@ -688,7 +751,7 @@ bool TtsOps::embed_gather_bf16(VkDeviceBuffer* table, uint32_t table_off,
   PcEmbedGather pc{n_rows, dim, table_off, out_off, ids_off, 0, 0, 0};
   return dispatch("embed_gather_bf16", {table, ids, out}, &pc,
                   pc_size<PcEmbedGather>(),
-                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256);
+                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256, 4u);
 }
 
 bool TtsOps::codebook_lookup(VkDeviceBuffer* tables, VkDeviceBuffer* codes,
@@ -703,7 +766,8 @@ bool TtsOps::codebook_lookup(VkDeviceBuffer* tables, VkDeviceBuffer* codes,
                       codebook_rows, 0, 0};
   return dispatch("codebook_lookup",
                   {tables, codes, has_trail ? trail : &dummy_, out}, &pc,
-                  pc_size<PcCodebookLookup>(), ceil_div(pairs, 256), 1, 1, 256);
+                  pc_size<PcCodebookLookup>(), ceil_div(pairs, 256), 1, 1, 256,
+                  8u);
 }
 
 bool TtsOps::quantizer_sum(VkDeviceBuffer* codebooks, VkDeviceBuffer* codes,
@@ -714,7 +778,7 @@ bool TtsOps::quantizer_sum(VkDeviceBuffer* codebooks, VkDeviceBuffer* codes,
   if (T == 0) return true;
   PcQuantizerSum pc{T, codes_off, first_off, rest_off, 0, 0, 0, 0};
   return dispatch("quantizer_sum", {codebooks, codes, first, rest}, &pc,
-                  pc_size<PcQuantizerSum>(), T, 1, 1, 256);
+                  pc_size<PcQuantizerSum>(), T, 1, 1, 256, 12u);
 }
 
 bool TtsOps::snake(VkDeviceBuffer* x, VkDeviceBuffer* alpha, VkDeviceBuffer* beta,
@@ -725,7 +789,7 @@ bool TtsOps::snake(VkDeviceBuffer* x, VkDeviceBuffer* alpha, VkDeviceBuffer* bet
   if (n == 0) return true;
   PcSnake pc{n, dim, x_off, alpha_off, beta_off, out_off};
   return dispatch("snake", {x, alpha, beta, out}, &pc, pc_size<PcSnake>(),
-                  ceil_div(n, 256), 1, 1, 256);
+                  ceil_div(n, 256), 1, 1, 256, 8u);
 }
 
 bool TtsOps::conv_im2col(VkDeviceBuffer* x, VkDeviceBuffer* col, uint32_t t0,
@@ -740,7 +804,7 @@ bool TtsOps::conv_im2col(VkDeviceBuffer* x, VkDeviceBuffer* col, uint32_t t0,
   }
   PcConvIm2col pc{t0, band, T, Cin, K, dil, x_off, col_off};
   return dispatch("conv_im2col", {x, col}, &pc, pc_size<PcConvIm2col>(),
-                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256);
+                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256, 2u);
 }
 
 bool TtsOps::conv_depthwise(VkDeviceBuffer* x, VkDeviceBuffer* w,
@@ -758,7 +822,7 @@ bool TtsOps::conv_depthwise(VkDeviceBuffer* x, VkDeviceBuffer* w,
   PcConvDepthwise pc{T, C, K, x_off, w_off, bias_off, out_off, 0};
   return dispatch("conv_depthwise", {x, w, bias, out}, &pc,
                   pc_size<PcConvDepthwise>(),
-                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256);
+                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256, 8u);
 }
 
 bool TtsOps::transconv_prepare(VkDeviceBuffer* x, VkDeviceBuffer* a, uint32_t q0,
@@ -774,7 +838,7 @@ bool TtsOps::transconv_prepare(VkDeviceBuffer* x, VkDeviceBuffer* a, uint32_t q0
   PcTransconvPrepare pc{q0, band, T, Cin, M, x_off, a_off, 0};
   return dispatch("transconv_prepare", {x, a}, &pc,
                   pc_size<PcTransconvPrepare>(),
-                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256);
+                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256, 2u);
 }
 
 bool TtsOps::conv1d(VkDeviceBuffer* x, VkDeviceBuffer* w, VkDeviceBuffer* bias,
@@ -795,7 +859,7 @@ bool TtsOps::conv1d(VkDeviceBuffer* x, VkDeviceBuffer* w, VkDeviceBuffer* bias,
               pad_left, pad_right, has_bias ? 1u : 0u};
   return dispatch("conv1d", {x, w, has_bias ? bias : &dummy_, out}, &pc,
                   pc_size<PcConv1d>(), ceil_div(static_cast<uint32_t>(total), 256),
-                  1, 1, 256);
+                  1, 1, 256, 8u);
 }
 
 bool TtsOps::conv_transpose1d(VkDeviceBuffer* x, VkDeviceBuffer* w,
@@ -815,7 +879,7 @@ bool TtsOps::conv_transpose1d(VkDeviceBuffer* x, VkDeviceBuffer* w,
                        groups, has_bias ? 1u : 0u, 0, 0};
   return dispatch("conv_transpose1d", {x, w, has_bias ? bias : &dummy_, out},
                   &pc, pc_size<PcConvTranspose1d>(),
-                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256);
+                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256, 8u);
 }
 
 bool TtsOps::upsample4_linear(VkDeviceBuffer* x, VkDeviceBuffer* out,
@@ -830,7 +894,7 @@ bool TtsOps::upsample4_linear(VkDeviceBuffer* x, VkDeviceBuffer* out,
   }
   PcUpsample4 pc{in_tokens, channels, x_off, out_off};
   return dispatch("upsample4_linear", {x, out}, &pc, pc_size<PcUpsample4>(),
-                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256);
+                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256, 2u);
 }
 
 bool TtsOps::cfg_euler_update(VkDeviceBuffer* pred, VkDeviceBuffer* y,
@@ -839,7 +903,7 @@ bool TtsOps::cfg_euler_update(VkDeviceBuffer* pred, VkDeviceBuffer* y,
   if (dim == 0) return true;
   PcCfgEuler pc{dim, dt, cfg_scale, 0};
   return dispatch("cfg_euler_update", {pred, y}, &pc, pc_size<PcCfgEuler>(),
-                  ceil_div((dim + 1u) / 2u, 64), 1, 1, 64);
+                  ceil_div((dim + 1u) / 2u, 64), 1, 1, 64, 2u);
 }
 
 bool TtsOps::rope_bf16(VkDeviceBuffer* x, VkDeviceBuffer* inv, uint32_t tokens,
@@ -858,7 +922,7 @@ bool TtsOps::rope_bf16(VkDeviceBuffer* x, VkDeviceBuffer* inv, uint32_t tokens,
   PcRopeBf16 pc{tokens, heads, head_dim, pos_start, theta, mode, x_off, inv_off,
                 batch, 0, 0, 0};
   return dispatch("rope_bf16", {x, inv}, &pc, pc_size<PcRopeBf16>(),
-                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256);
+                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256, 1u);
 }
 
 bool TtsOps::rope_f32(VkDeviceBuffer* x, uint32_t tokens, uint32_t heads,
@@ -873,7 +937,7 @@ bool TtsOps::rope_f32(VkDeviceBuffer* x, uint32_t tokens, uint32_t heads,
   }
   PcRopeF32 pc{tokens, heads, head_dim, pos_start, theta, x_off, 0, 0};
   return dispatch("rope_f32", {x}, &pc, pc_size<PcRopeF32>(),
-                  ceil_div(static_cast<uint32_t>(total), 64), 1, 1, 64);
+                  ceil_div(static_cast<uint32_t>(total), 64), 1, 1, 64, 1u);
 }
 
 bool TtsOps::attention_bf16(VkDeviceBuffer* q, VkDeviceBuffer* k,
@@ -888,7 +952,8 @@ bool TtsOps::attention_bf16(VkDeviceBuffer* q, VkDeviceBuffer* k,
   PcAttentionBf16 pc{tokens, q_heads, kv_heads, head_dim, past, batch, window,
                      flags, scale, max_keys, scores_off, 0};
   return dispatch("attention_bf16", {q, k, v, o, scores}, &pc,
-                  pc_size<PcAttentionBf16>(), tokens * q_heads, batch, 1, 64);
+                  pc_size<PcAttentionBf16>(), tokens * q_heads, batch, 1, 64,
+                  24u);
 }
 
 bool TtsOps::attention_f32(VkDeviceBuffer* q, VkDeviceBuffer* k,
@@ -903,7 +968,7 @@ bool TtsOps::attention_f32(VkDeviceBuffer* q, VkDeviceBuffer* k,
   PcAttentionF32 pc{tokens, heads, head_dim, window, scale, q_off, k_off,
                     v_off, o_off, scores_off, max_keys, 0};
   return dispatch("attention_f32", {q, k, v, o, scores}, &pc,
-                  pc_size<PcAttentionF32>(), tokens * heads, 1, 1, 64);
+                  pc_size<PcAttentionF32>(), tokens * heads, 1, 1, 64, 24u);
 }
 
 bool TtsOps::rmsnorm_bf16(VkDeviceBuffer* x, VkDeviceBuffer* w, VkDeviceBuffer* o,
@@ -914,7 +979,22 @@ bool TtsOps::rmsnorm_bf16(VkDeviceBuffer* x, VkDeviceBuffer* w, VkDeviceBuffer* 
   if (n_rows == 0 || dim == 0) return true;
   PcRmsnormBf16 pc{n_rows, dim, mode, eps, x_off, w_off, out_off, 0};
   return dispatch("rmsnorm_bf16", {x, w, o}, &pc, pc_size<PcRmsnormBf16>(),
-                  n_rows, 1, 1, 128);
+                  n_rows, 1, 1, 128, 4u);
+}
+
+bool TtsOps::rmsnorm_rope_bf16(VkDeviceBuffer* x, VkDeviceBuffer* w,
+                               VkDeviceBuffer* o, uint32_t tokens,
+                               uint32_t heads, uint32_t head_dim,
+                               uint32_t pos_start, float theta, float eps,
+                               uint32_t x_off, uint32_t w_off,
+                               uint32_t out_off) {
+  if (failed_) return false;
+  if (tokens == 0 || heads == 0 || head_dim == 0) return true;
+  uint32_t n_rows = tokens * heads;
+  PcRmsnormRopeBf16 pc{n_rows, heads, head_dim, pos_start, theta, eps,
+                       x_off,  w_off, out_off, 0};
+  return dispatch("rmsnorm_rope_bf16", {x, w, o}, &pc,
+                  pc_size<PcRmsnormRopeBf16>(), n_rows, 1, 1, 128, 4u);
 }
 
 bool TtsOps::rmsnorm_f32(VkDeviceBuffer* x, VkDeviceBuffer* w,
@@ -925,7 +1005,7 @@ bool TtsOps::rmsnorm_f32(VkDeviceBuffer* x, VkDeviceBuffer* w,
   if (n_rows == 0 || dim == 0) return true;
   PcRmsnormF32 pc{n_rows, dim, eps, x_off, w_off, out_off, 0, 0};
   return dispatch("rmsnorm_f32", {x, w, o}, &pc, pc_size<PcRmsnormF32>(),
-                  n_rows, 1, 1, 128);
+                  n_rows, 1, 1, 128, 4u);
 }
 
 bool TtsOps::layernorm(VkDeviceBuffer* x, VkDeviceBuffer* w, VkDeviceBuffer* b,
@@ -936,7 +1016,7 @@ bool TtsOps::layernorm(VkDeviceBuffer* x, VkDeviceBuffer* w, VkDeviceBuffer* b,
   if (n_rows == 0 || dim == 0) return true;
   PcLayernorm pc{n_rows, dim, eps, x_off, w_off, b_off, out_off, 0};
   return dispatch("layernorm", {x, w, b, o}, &pc, pc_size<PcLayernorm>(),
-                  n_rows, 1, 1, 128);
+                  n_rows, 1, 1, 128, 8u);
 }
 
 bool TtsOps::head_spectrum(VkDeviceBuffer* head, VkDeviceBuffer* spec,
@@ -952,7 +1032,7 @@ bool TtsOps::head_spectrum(VkDeviceBuffer* head, VkDeviceBuffer* spec,
   }
   return dispatch("head_spectrum", {head, spec}, &pc,
                   pc_size<PcHeadSpectrum>(),
-                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256);
+                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256, 2u);
 }
 
 bool TtsOps::audio_head_fft(VkDeviceBuffer* spec, VkDeviceBuffer* tmp,
@@ -970,7 +1050,7 @@ bool TtsOps::audio_head_fft(VkDeviceBuffer* spec, VkDeviceBuffer* tmp,
   }
   return dispatch("audio_head_fft", {spec, tmp, out, tw}, &pc,
                   pc_size<PcAudioHeadFft>(),
-                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256);
+                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256, 6u);
 }
 
 bool TtsOps::head_istft_fold(VkDeviceBuffer* ifft, VkDeviceBuffer* window,
@@ -987,7 +1067,7 @@ bool TtsOps::head_istft_fold(VkDeviceBuffer* ifft, VkDeviceBuffer* window,
   }
   return dispatch("head_istft_fold", {ifft, window, out}, &pc,
                   pc_size<PcIstftFold>(),
-                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256);
+                  ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256, 4u);
 }
 
 bool TtsOps::leaky_relu(VkDeviceBuffer* x, VkDeviceBuffer* o, uint32_t n,
@@ -996,7 +1076,7 @@ bool TtsOps::leaky_relu(VkDeviceBuffer* x, VkDeviceBuffer* o, uint32_t n,
   if (n == 0) return true;
   PcLeakyRelu pc{n, x_off, out_off, slope};
   return dispatch("leaky_relu", {x, o}, &pc, pc_size<PcLeakyRelu>(),
-                  ceil_div(n, 256), 1, 1, 256);
+                  ceil_div(n, 256), 1, 1, 256, 2u);
 }
 
 bool TtsOps::clamp_f32(VkDeviceBuffer* x, uint32_t n, uint32_t x_off, float lo,
@@ -1005,7 +1085,7 @@ bool TtsOps::clamp_f32(VkDeviceBuffer* x, uint32_t n, uint32_t x_off, float lo,
   if (n == 0) return true;
   PcClampF32 pc{n, x_off, lo, hi};
   return dispatch("clamp_f32", {x}, &pc, pc_size<PcClampF32>(),
-                  ceil_div(n, 256), 1, 1, 256);
+                  ceil_div(n, 256), 1, 1, 256, 1u);
 }
 
 bool TtsOps::tanh_f32(VkDeviceBuffer* x, VkDeviceBuffer* o, uint32_t n,
@@ -1014,7 +1094,7 @@ bool TtsOps::tanh_f32(VkDeviceBuffer* x, VkDeviceBuffer* o, uint32_t n,
   if (n == 0) return true;
   PcTanhF32 pc{n, x_off, out_off, 0};
   return dispatch("tanh_f32", {x, o}, &pc, pc_size<PcTanhF32>(),
-                  ceil_div(n, 256), 1, 1, 256);
+                  ceil_div(n, 256), 1, 1, 256, 2u);
 }
 
 }  // namespace sonicboom::vulkan

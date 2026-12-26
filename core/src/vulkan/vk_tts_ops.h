@@ -40,6 +40,7 @@ class TtsOps {
   bool upload(VkDeviceBuffer* buf, const void* data, size_t bytes);
   bool download(const VkDeviceBuffer* buf, void* data, size_t bytes);
   bool create_buffer(VkDeviceBuffer* buf, size_t bytes, const char* what);
+  bool create_host_buffer(VkDeviceBuffer* buf, size_t bytes, const char* what);
   bool release_buffer(VkDeviceBuffer* buf);
 
   // Copy/zero raw 32-bit words through tts_copy (safe while batching).
@@ -179,6 +180,11 @@ class TtsOps {
                     uint32_t n_rows, uint32_t dim, uint32_t mode, float eps,
                     uint32_t x_off = 0, uint32_t w_off = 0,
                     uint32_t out_off = 0);
+  bool rmsnorm_rope_bf16(VkDeviceBuffer* x, VkDeviceBuffer* w,
+                         VkDeviceBuffer* o, uint32_t tokens, uint32_t heads,
+                         uint32_t head_dim, uint32_t pos_start, float theta,
+                         float eps, uint32_t x_off = 0, uint32_t w_off = 0,
+                         uint32_t out_off = 0);
   bool rmsnorm_f32(VkDeviceBuffer* x, VkDeviceBuffer* w, VkDeviceBuffer* o,
                    uint32_t n_rows, uint32_t dim, float eps,
                    uint32_t x_off = 0, uint32_t w_off = 0,
@@ -215,7 +221,7 @@ class TtsOps {
                 std::initializer_list<VkDeviceBuffer*> buffers,
                 const void* push, size_t push_bytes, uint32_t gx,
                 uint32_t gy = 1, uint32_t gz = 1,
-                uint32_t local_size = 64);
+                uint32_t local_size = 64, uint32_t write_mask = 0);
   void record_error(const std::string& msg);
   VkDeviceBuffer* nonnull(VkDeviceBuffer* b) { return b ? b : &dummy_; }
 
@@ -259,6 +265,15 @@ class TtsBuf {
     if (buf_.valid() && buf_.size() >= bytes) return true;
     if (!ops_) return false;
     return ops_->create_buffer(&buf_, bytes, "");
+  }
+  bool reset_host(size_t bytes) {
+    if (bytes == 0) {
+      clear();
+      return true;
+    }
+    if (buf_.valid() && buf_.mapped() && buf_.size() >= bytes) return true;
+    if (!ops_) return false;
+    return ops_->create_host_buffer(&buf_, bytes, "");
   }
   void clear() {
     if (buf_.valid()) {
