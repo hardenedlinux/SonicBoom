@@ -69,7 +69,7 @@ void main() {
   float b1 = 0.0f;
   if (pc.has_bias != 0u) {
     b0 = bias[pc.bias_off + col0];
-    b1 = bias[pc.bias_off + col1];
+    if (has1) b1 = bias[pc.bias_off + col1];
   }
   uint crow = pc.c_off + row * pc.ldc;
   c[crow + col0] = acc0 + b0;

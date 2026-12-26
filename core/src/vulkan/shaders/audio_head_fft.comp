@@ -84,6 +84,8 @@ void main() {
     acc_im += cr * vi + ci * vr;
   }
   uint out_pos = frame * 3528u + n1 * 56u + n2;
-  outv[pc.out_off + out_pos] = acc_re * (1.0f / 3528.0f);
+  // Unnormalized inverse transform: k_istft_fold applies the 1/3528 factor,
+  // matching cuFFT's C2R output convention.
+  outv[pc.out_off + out_pos] = acc_re;
   // acc_im is mathematically zero for a Hermitian spectrum and discarded.
 }

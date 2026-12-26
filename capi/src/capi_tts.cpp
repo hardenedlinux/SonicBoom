@@ -38,15 +38,19 @@
 #define BOOM_BUILD_CUDA_ENABLED 0
 #endif
 
-#if BOOM_BUILD_CUDA_ENABLED
 #include <sonicboom/model/ming_tts.h>
 #include <sonicboom/model/qwen3_tts.h>
-#endif
 #include <sonicboom/vocab/vocab.h>
 
 #include "capi_private.h"
 #include "safetensors/json.h"
 #include "tts_embedded.h"
+
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+#include "planner/vulkan_backend.h"
+#include "vulkan/vk_ming_tts.h"
+#include "vulkan/vk_qwen3_tts.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -256,12 +260,19 @@ struct TtsVoice {
 
 struct boom_tts_model {
   fs::path dir;
-  // Model family selected at load time (CUDA-only native backends).
-#if BOOM_BUILD_CUDA_ENABLED
+  // Model family selected at load time. Native neural TTS families (Qwen3-TTS,
+  // Ming-3.0-TTS) run on whichever backend SONICBOOM_BACKEND selected at load:
+  // 1 = CUDA, 2 = Vulkan; 0 = none (CosyVoice3 device-graph pipeline).
   bool is_qwen3 = false;
   bool is_ming = false;
+  int native_backend = 0;
+#if BOOM_BUILD_CUDA_ENABLED
   std::unique_ptr<sonicboom::model::Qwen3Tts> qwen3;
   std::unique_ptr<sonicboom::model::MingTts> ming;
+#endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  std::unique_ptr<sonicboom::vulkan::VkQwen3Tts> vk_qwen3;
+  std::unique_ptr<sonicboom::vulkan::VkMingTts> vk_ming;
 #endif
   sonicboom::vocab::Vocab vocab;
   std::unique_ptr<WeightsHandle> flow_w;
@@ -284,6 +295,53 @@ struct boom_tts_model {
 };
 
 namespace {
+
+int tts_native_sample_rate(const boom_tts_model *m) {
+  if (!m) return 0;
+#if BOOM_BUILD_CUDA_ENABLED
+  if (m->native_backend == 1) {
+    if (m->is_qwen3 && m->qwen3) return m->qwen3->sample_rate();
+    if (m->is_ming && m->ming) return m->ming->sample_rate();
+  }
+#endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  if (m->native_backend == 2) {
+    if (m->is_qwen3 && m->vk_qwen3) return m->vk_qwen3->sample_rate();
+    if (m->is_ming && m->vk_ming) return m->vk_ming->sample_rate();
+  }
+#endif
+  return kSampleRate;
+}
+
+bool tts_native_synthesize_qwen3(boom_tts_model *m,
+                                 const sonicboom::model::Qwen3TtsOptions &qo,
+                                 std::vector<float> *wav, std::string *err) {
+#if BOOM_BUILD_CUDA_ENABLED
+  if (m->native_backend == 1 && m->qwen3)
+    return m->qwen3->synthesize(qo, wav, err);
+#endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  if (m->native_backend == 2 && m->vk_qwen3)
+    return m->vk_qwen3->synthesize(qo, wav, err);
+#endif
+  if (err) *err = "no Qwen3-TTS backend loaded";
+  return false;
+}
+
+bool tts_native_synthesize_ming(boom_tts_model *m,
+                                const sonicboom::model::MingTtsOptions &mo,
+                                std::vector<float> *wav, std::string *err) {
+#if BOOM_BUILD_CUDA_ENABLED
+  if (m->native_backend == 1 && m->ming)
+    return m->ming->synthesize(mo, wav, err);
+#endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  if (m->native_backend == 2 && m->vk_ming)
+    return m->vk_ming->synthesize(mo, wav, err);
+#endif
+  if (err) *err = "no Ming-3.0-TTS backend loaded";
+  return false;
+}
 
 std::mutex g_tts_models_mu;
 std::condition_variable g_tts_models_cv;
@@ -998,52 +1056,143 @@ boom_status boom_tts_model_load(const char *model_dir,
       [&]() -> boom_status {
         if (!model_dir || !model_out) return fail_arg(err_out);
         *model_out = nullptr;
-        if (!BOOM_BUILD_CUDA_ENABLED) return fail_unsupported(err_out);
 
         const fs::path dir(model_dir);
         std::error_code ec;
         if (!fs::is_directory(dir, ec))
           return fail_binding(err_out,
                               std::string(model_dir) + " is not a directory");
+
+        // Native neural TTS families: Qwen3-TTS and Ming-3.0-TTS.
+        bool want_qwen3 = false;
+        bool want_ming = false;
 #if BOOM_BUILD_CUDA_ENABLED
-        if (sonicboom::model::is_qwen3_tts_model_dir(model_dir)) {
-          auto model = std::make_unique<boom_tts_model>();
-          model->dir = dir;
-          model->is_qwen3 = true;
-          std::string qerr;
-          model->qwen3 =
-              sonicboom::model::Qwen3Tts::load(model_dir, &qerr);
-          if (!model->qwen3)
-            return fail_binding(err_out,
-                                "cannot load Qwen3-TTS model " +
-                                    std::string(model_dir) +
-                                    (qerr.empty() ? "" : ": " + qerr));
-          {
-            std::lock_guard<std::mutex> lk(g_tts_models_mu);
-            g_tts_models.insert(model.get());
-          }
-          *model_out = model.release();
-          return BOOM_OK;
-        }
-        if (sonicboom::model::is_ming_tts_model_dir(model_dir)) {
-          auto model = std::make_unique<boom_tts_model>();
-          model->dir = dir;
-          model->is_ming = true;
-          std::string merr;
-          model->ming = sonicboom::model::MingTts::load(model_dir, &merr);
-          if (!model->ming)
-            return fail_binding(err_out,
-                                "cannot load Ming-3.0-TTS model " +
-                                    std::string(model_dir) +
-                                    (merr.empty() ? "" : ": " + merr));
-          {
-            std::lock_guard<std::mutex> lk(g_tts_models_mu);
-            g_tts_models.insert(model.get());
-          }
-          *model_out = model.release();
-          return BOOM_OK;
-        }
+        want_qwen3 =
+            want_qwen3 || sonicboom::model::is_qwen3_tts_model_dir(model_dir);
+        want_ming =
+            want_ming || sonicboom::model::is_ming_tts_model_dir(model_dir);
 #endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+        want_qwen3 = want_qwen3 ||
+                     sonicboom::vulkan::vk_is_qwen3_tts_model_dir(model_dir);
+        want_ming = want_ming ||
+                    sonicboom::vulkan::vk_is_ming_tts_model_dir(model_dir);
+#endif
+        if (want_qwen3 || want_ming) {
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+          // Resolve SONICBOOM_BACKEND with the same rules as the LLM session:
+          // auto -> CUDA -> Vulkan -> CPU, forced values fail loudly.
+          sonicboom::vulkan::BackendChoice choice =
+              sonicboom::vulkan::BackendChoice::Cpu;
+          std::string berr;
+          if (!sonicboom::vulkan::selected_backend(&choice, &berr))
+            return fail_binding(err_out, berr);
+          if (choice == sonicboom::vulkan::BackendChoice::Cpu)
+            return fail_binding(
+                err_out,
+                std::string(want_qwen3 ? "Qwen3-TTS" : "Ming-3.0-TTS") +
+                    " has no CPU execution path; select the CUDA or Vulkan "
+                    "backend with SONICBOOM_BACKEND=auto|cuda|vulkan");
+#if BOOM_BUILD_CUDA_ENABLED
+          if (choice == sonicboom::vulkan::BackendChoice::Cuda) {
+            auto model = std::make_unique<boom_tts_model>();
+            model->dir = dir;
+            model->native_backend = 1;
+            if (want_qwen3) {
+              model->is_qwen3 = true;
+              std::string qerr;
+              model->qwen3 =
+                  sonicboom::model::Qwen3Tts::load(model_dir, &qerr);
+              if (!model->qwen3)
+                return fail_binding(err_out,
+                                    "cannot load Qwen3-TTS model " +
+                                        std::string(model_dir) +
+                                        (qerr.empty() ? "" : ": " + qerr));
+            } else {
+              model->is_ming = true;
+              std::string merr;
+              model->ming = sonicboom::model::MingTts::load(model_dir, &merr);
+              if (!model->ming)
+                return fail_binding(err_out,
+                                    "cannot load Ming-3.0-TTS model " +
+                                        std::string(model_dir) +
+                                        (merr.empty() ? "" : ": " + merr));
+            }
+            {
+              std::lock_guard<std::mutex> lk(g_tts_models_mu);
+              g_tts_models.insert(model.get());
+            }
+            *model_out = model.release();
+            return BOOM_OK;
+          }
+#else
+          if (choice == sonicboom::vulkan::BackendChoice::Cuda)
+            return fail_binding(err_out,
+                                "SONICBOOM_BACKEND selected CUDA, but "
+                                "SonicBoom was built without CUDA");
+#endif
+          auto model = std::make_unique<boom_tts_model>();
+          model->dir = dir;
+          model->native_backend = 2;
+          if (want_qwen3) {
+            model->is_qwen3 = true;
+            std::string qerr;
+            model->vk_qwen3 =
+                sonicboom::vulkan::VkQwen3Tts::load(model_dir, &qerr);
+            if (!model->vk_qwen3)
+              return fail_binding(err_out,
+                                  "cannot load Qwen3-TTS model " +
+                                      std::string(model_dir) +
+                                      (qerr.empty() ? "" : ": " + qerr));
+          } else {
+            model->is_ming = true;
+            std::string merr;
+            model->vk_ming =
+                sonicboom::vulkan::VkMingTts::load(model_dir, &merr);
+            if (!model->vk_ming)
+              return fail_binding(err_out,
+                                  "cannot load Ming-3.0-TTS model " +
+                                      std::string(model_dir) +
+                                      (merr.empty() ? "" : ": " + merr));
+          }
+          {
+            std::lock_guard<std::mutex> lk(g_tts_models_mu);
+            g_tts_models.insert(model.get());
+          }
+          *model_out = model.release();
+          return BOOM_OK;
+#elif BOOM_BUILD_CUDA_ENABLED
+          auto model = std::make_unique<boom_tts_model>();
+          model->dir = dir;
+          model->native_backend = 1;
+          if (want_qwen3) {
+            model->is_qwen3 = true;
+            std::string qerr;
+            model->qwen3 = sonicboom::model::Qwen3Tts::load(model_dir, &qerr);
+            if (!model->qwen3)
+              return fail_binding(err_out,
+                                  "cannot load Qwen3-TTS model " +
+                                      std::string(model_dir) +
+                                      (qerr.empty() ? "" : ": " + qerr));
+          } else {
+            model->is_ming = true;
+            std::string merr;
+            model->ming = sonicboom::model::MingTts::load(model_dir, &merr);
+            if (!model->ming)
+              return fail_binding(err_out,
+                                  "cannot load Ming-3.0-TTS model " +
+                                      std::string(model_dir) +
+                                      (merr.empty() ? "" : ": " + merr));
+          }
+          {
+            std::lock_guard<std::mutex> lk(g_tts_models_mu);
+            g_tts_models.insert(model.get());
+          }
+          *model_out = model.release();
+          return BOOM_OK;
+#endif
+        }
+        if (!BOOM_BUILD_CUDA_ENABLED) return fail_unsupported(err_out);
         std::string why;
         if (!check_tts_configuration(dir, &why))
           return fail_binding(err_out,
@@ -1199,7 +1348,6 @@ boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
   return guard(
       [&]() -> boom_status {
         if (!model || !text || !wav_path) return fail_arg(err_out);
-        if (!BOOM_BUILD_CUDA_ENABLED) return fail_unsupported(err_out);
         const char *instruct = nullptr;
         const char *prompt_dir = nullptr;
         const char *speaker = nullptr;
@@ -1227,7 +1375,6 @@ boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
         if (text[0] == '\0')
           return fail_runtime(err_out, "text is empty");
 
-#if BOOM_BUILD_CUDA_ENABLED
         if (model->is_qwen3) {
           if (prompt_wav != nullptr && prompt_wav[0] != '\0')
             return fail_binding(
@@ -1242,9 +1389,9 @@ boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
           qo.seed = static_cast<uint64_t>(seed);
           std::vector<float> wav;
           std::string qerr;
-          if (!model->qwen3->synthesize(qo, &wav, &qerr))
+          if (!tts_native_synthesize_qwen3(model, qo, &wav, &qerr))
             return fail_runtime(err_out, "Qwen3-TTS synthesis failed: " + qerr);
-          if (!write_wav(wav_path, wav, model->qwen3->sample_rate()))
+          if (!write_wav(wav_path, wav, tts_native_sample_rate(model)))
             return fail_runtime(err_out,
                                 "cannot write " + std::string(wav_path));
           if (samples_out) *samples_out = wav.size();
@@ -1269,16 +1416,16 @@ boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
           mo.seed = static_cast<uint64_t>(seed);
           std::vector<float> wav;
           std::string merr;
-          if (!model->ming->synthesize(mo, &wav, &merr))
+          if (!tts_native_synthesize_ming(model, mo, &wav, &merr))
             return fail_runtime(err_out,
                                 "Ming-3.0-TTS synthesis failed: " + merr);
-          if (!write_wav(wav_path, wav, model->ming->sample_rate()))
+          if (!write_wav(wav_path, wav, tts_native_sample_rate(model)))
             return fail_runtime(err_out,
                                 "cannot write " + std::string(wav_path));
           if (samples_out) *samples_out = wav.size();
           return BOOM_OK;
         }
-#endif
+        if (!BOOM_BUILD_CUDA_ENABLED) return fail_unsupported(err_out);
         if ((speaker != nullptr && speaker[0] != '\0') ||
             (language != nullptr && language[0] != '\0') ||
             (prompt_wav != nullptr && prompt_wav[0] != '\0'))
@@ -1375,11 +1522,7 @@ boom_status boom_tts_synthesize_wav_ex(boom_tts_model *model, const char *text,
 
 int boom_tts_model_sample_rate(const boom_tts_model *model) {
   if (!model) return 0;
-#if BOOM_BUILD_CUDA_ENABLED
-  if (model->is_qwen3 && model->qwen3) return model->qwen3->sample_rate();
-  if (model->is_ming && model->ming) return model->ming->sample_rate();
-#endif
-  return kSampleRate;
+  return tts_native_sample_rate(model);
 }
 
 boom_status boom_tts_synthesize_segments_wav(
@@ -1390,11 +1533,13 @@ boom_status boom_tts_synthesize_segments_wav(
       [&]() -> boom_status {
         if (!model || !segments_json || !wav_path) return fail_arg(err_out);
 #if !BOOM_BUILD_CUDA_ENABLED
-        (void)seed;
-        (void)options;
-        (void)samples_out;
-        return fail_unsupported(err_out);
-#else
+        if (!model->is_qwen3 && !model->is_ming) {
+          (void)seed;
+          (void)options;
+          (void)samples_out;
+          return fail_unsupported(err_out);
+        }
+#endif
         const char *instruct = nullptr;
         const char *prompt_dir = nullptr;
         const char *speaker = nullptr;
@@ -1462,8 +1607,7 @@ boom_status boom_tts_synthesize_segments_wav(
         const std::string base_speaker = speaker ? speaker : "";
         const std::string base_language = language ? language : "";
         const std::string base_prompt_wav = prompt_wav ? prompt_wav : "";
-        const int rate = model->is_ming ? model->ming->sample_rate()
-                                        : model->qwen3->sample_rate();
+        const int rate = tts_native_sample_rate(model);
         std::lock_guard<std::mutex> lk(model->mu);
         std::vector<float> all;
         for (size_t i = 0; i < arr->array.size(); ++i) {
@@ -1532,7 +1676,7 @@ boom_status boom_tts_synthesize_segments_wav(
             if (!seg_language.empty()) mo.language = seg_language;
             mo.seed = seg_seed;
             std::string merr;
-            if (!model->ming->synthesize(mo, &wav, &merr))
+            if (!tts_native_synthesize_ming(model, mo, &wav, &merr))
               return fail_runtime(err_out, "Ming-3.0-TTS synthesis failed: " +
                                                merr);
           } else {
@@ -1543,7 +1687,7 @@ boom_status boom_tts_synthesize_segments_wav(
             qo.instruct = seg_instruct;
             qo.seed = seg_seed;
             std::string qerr;
-            if (!model->qwen3->synthesize(qo, &wav, &qerr))
+            if (!tts_native_synthesize_qwen3(model, qo, &wav, &qerr))
               return fail_runtime(err_out, "Qwen3-TTS synthesis failed: " +
                                                qerr);
           }
@@ -1559,7 +1703,6 @@ boom_status boom_tts_synthesize_segments_wav(
                               "cannot write " + std::string(wav_path));
         if (samples_out) *samples_out = all.size();
         return BOOM_OK;
-#endif
       },
       err_out);
 }
