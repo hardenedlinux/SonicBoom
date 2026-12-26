@@ -42,6 +42,8 @@ sonicboom_sanitize(sonicboom_capi)
 
 # capi.h is the public header for C consumers; the sx:: core headers are a
 # private implementation dependency (never re-exposed).
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/include/sonicboom/capi.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/sonicboom)
 target_include_directories(sonicboom_capi
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
   # core/src is private internal state (the decision registry, printed by
