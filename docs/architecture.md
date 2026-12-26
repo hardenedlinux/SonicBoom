@@ -6,7 +6,7 @@ Four layers, with dependencies pointing strictly downward:
 Layer 3    C ABI / Guile / other bindings
 Layer 2    SonicBoom stable runtime interface
 Layer 1    pure C++23 runtime + adapter
-Layer 0    CPU / CUDA
+Layer 0    CPU / CUDA / Vulkan
 ```
 
 `libsonicboom.so` is the published core library. MLIR is statically linked
@@ -18,31 +18,43 @@ interface is source-level only. Layer 2 public headers expose no
 implementation-specific tensor type, and generated code and the JIT live
 behind Layer 2.
 
+The Vulkan 1.2+ compute runtime lives in `core/src/vulkan/`, private behind
+Layer 2 and the C ABI: no Vulkan header or type appears in
+`core/include/sonicboom/` or `capi/include/`. It compiles GLSL compute shaders
+to SPIR-V at build time and embeds them in the library; dense LLM and native
+TTS sessions drive it from the C API. A stripped Vulkan-only build
+(`SONICBOOM_USE_VULKAN=ON`, `SONICBOOM_USE_CUDA=OFF`) is about 15 MiB; the
+CUDA build is about 94 MiB. Both keep full MLIR and CLO compiler support
+linked. With `SONICBOOM_BUILD_GUILE=OFF` the build is a pure C ABI SDK
+(`libsonicboom.so` plus `include/sonicboom/capi.h`) that embeds without Guile;
+the Guile binding is a separate Layer 3 consumer.
+
 Two routes share this core:
 
 - **Production inference:** model architectures are defined in the C++ core.
   The execution planner and the Boom IR compiler lower them into a fused plan;
   generated GPU kernels are JIT-compiled for the detected device, and the
-  decode step is captured as CUDA Graphs. The host language loads weights and
-  drives sessions.
+  decode step is captured as CUDA Graphs on CUDA or replayed as a pre-recorded
+  Vulkan command buffer. The host language loads weights and drives sessions.
 - **Research and training:** `(sonicboom nn)`, `(sonicboom model)` and
   `(sonicboom train)` give a minimal PyTorch/Keras-like API with native
   reverse-mode autograd. Models can be exported as an S-Expr graph plus
   weights (`model-export!`) and run by the standalone C++ loader through the
-  S-Expr → MLIR path, with no Guile or Python involved.
+  S-Expr -> MLIR path, with no Guile or Python involved.
 
 ## Why another runtime?
 
 **For people who need to know what they are running.** The core is
-hand-written C++/CUDA. It is GPL-3.0-or-later, and the boundary is a plain C
-ABI that you can audit, pin and link against. It has no Python dependency chain
-to vet, and nothing is downloaded at run time. Python is not needed to build
-it either.
+hand-written C++/CUDA and open-standard Vulkan. It is GPL-3.0-or-later, and the
+boundary is a plain C ABI that you can audit, pin and link against. It has no
+Python dependency chain to vet, and nothing is downloaded at run time. Python
+is not needed to build it either.
 
 **Fast because of the runtime, not only the kernels.** Each decode step runs
-as a single CUDA Graph replay. The KV cache stays on the device. Planner passes
-fuse norm, activation and quantization. Prefix-cache reuse is exact: a
-continuation is token-identical to a full recompute.
+as a single CUDA Graph replay on CUDA, or a pre-recorded command-buffer replay
+on Vulkan. The KV cache stays on the device. Planner passes fuse norm,
+activation and quantization. Prefix-cache reuse is exact: a continuation is
+token-identical to a full recompute.
 
 **More than an LLM runner.** SonicBoom is a general tensor framework: a
 better PyTorch, with no Python in it. You write models in Scheme, as eagerly as
@@ -59,9 +71,9 @@ this order of preference:
 
 | Tier | What it does | Status |
 |---|---|---|
-| **1. MLIR compiler** | Model graphs become Boom IR, which is rewritten and lowered to MLIR. GPU kernels are generated through `linalg → gpu → nvvm` and JIT-compiled by shape signature; S-Expr graphs still run on the CPU JIT, and ONNX-imported ResNet-18 matches the ONNX reference. | **Shipped**: fused glue, attention and a bf16 dense GEMM are generated on CUDA. |
-| **2. Graph planner** | Rewrites the whole model before it runs: quantize-once, norm→quantize and activation→quantize fusion, dead-computation elimination, layout selection and CUDA Graph capture of the full decode step. | **Shipped**: this tier produces the decode lead measured in the README. |
-| **3. Hand-written kernels** | Used where the other tiers are not yet faster, for example the ported ggml MMQ/MMVQ kernels and the `boom_fattn` prefill attention kernel. | **Shipped** |
+| **1. MLIR compiler** | Model graphs become Boom IR, which is rewritten and lowered to MLIR. GPU kernels are generated through `linalg -> gpu -> nvvm` and JIT-compiled by shape signature; S-Expr graphs still run on the CPU JIT, and ONNX-imported ResNet-18 matches the ONNX reference. | **Shipped**: fused glue, attention and a bf16 dense GEMM are generated on CUDA. The Vulkan runtime uses hand-written GLSL/SPIR-V shaders; MLIR SPIR-V lowering is not wired yet. |
+| **2. Graph planner** | Rewrites the whole model before it runs: quantize-once, norm->quantize and activation->quantize fusion, dead-computation elimination, layout selection and CUDA Graph capture of the full decode step. | **Shipped**: this tier produces the decode lead measured in the README. |
+| **3. Hand-written kernels** | Used where the other tiers are not yet faster, for example the ported ggml MMQ/MMVQ kernels, the `boom_fattn` prefill attention kernel, and the Vulkan compute shaders. | **Shipped** |
 
 What follows from this design:
 
@@ -76,14 +88,14 @@ What follows from this design:
   rollback, with a token stream bit-identical to greedy decoding.
 - **MLIR provides new hardware targets.** NVPTX is already built into the
   pinned LLVM. MLIR's GPU, SPIR-V/Vulkan and accelerator back ends are
-  available to SonicBoom through the same S-Expr graphs, without a separate
-  rewrite for each target.
+  available to SonicBoom through the same S-Expr graphs; the Vulkan compute
+  runtime is currently hand-written GLSL/SPIR-V behind the C ABI.
 
 ## MLIR migration: a staged plan
 
 MLIR is linked into `libsonicboom.so` and carries the production graphs: model
 plans become Boom IR, the compiler's rewrite passes run on it, and CUDA kernels
-are generated from it through `linalg → gpu → nvvm` and JIT-compiled. S-Expr
+are generated from it through `linalg -> gpu -> nvvm` and JIT-compiled. S-Expr
 documents still lower to `arith`/`func`/`linalg` and run on the CPU through the
 LLVM JIT, which is how ONNX-imported ResNet-18 runs. The migration is staged so
 that each step is independently verifiable, and so that a generated kernel can
@@ -91,18 +103,18 @@ always be checked against the hand-written one it replaces.
 
 | stage | what lands | status |
 |---|---|---|
-| **0. Lowering** | S-Expr → `arith`/`func`/`linalg`, executed on CPU through the LLVM JIT; ONNX ResNet-18 matches the ONNX reference | **shipped** |
-| **1. One GPU glue kernel** | A single fused region — norm + quantize — lowered `linalg → gpu → nvvm → cubin`, JIT-compiled at load and cached by shape signature | **shipped** |
-| **2. The glue set** | The rest of the between-kernel glue: activation→quantize, residual add, RoPE | **shipped** |
+| **0. Lowering** | S-Expr -> `arith`/`func`/`linalg`, executed on CPU through the LLVM JIT; ONNX ResNet-18 matches the ONNX reference | **shipped** |
+| **1. One GPU glue kernel** | A single fused region - norm + quantize - lowered `linalg -> gpu -> nvvm -> cubin`, JIT-compiled at load and cached by shape signature | **shipped** |
+| **2. The glue set** | The rest of the between-kernel glue: activation->quantize, residual add, RoPE | **shipped** |
 | **2b. Attention and dense GEMM** | Generated split-KV decode attention and a bf16 dense GEMM with an mma m16n8k16 core, selected per shape class by the runtime tuner; prefill attention is served by the hand-written `boom_fattn` kernel | **shipped**; generated decode attention is token-identical to the hand-written pair and is the default |
-| **3. GPU-independent targeting** | The same lowering for a GPU the binary was not built for (compute capability discovered at run time), and for a second vendor through SPIR-V | not started |
+| **3. GPU-independent targeting** | The same lowering for a GPU the binary was not built for (compute capability discovered at run time), and for a second vendor through SPIR-V (the Vulkan 1.2+ runtime is separately hand-written GLSL/SPIR-V; MLIR SPIR-V lowering is not started) | not started |
 | **4. Beyond LLM glue** | Whole-model lowering for the research route's traced graphs | not started |
 
 Ground rules that hold at every stage: generated code and the JIT live **behind**
 Layer 2 (no MLIR, LLVM or CUDA type crosses the C ABI); the
 hand-written kernel remains the numerical and performance reference; and the
 gate is the canonical benchmark plus the existing test suite, because "it
-compiles" and "it is faster" are not the same claim. The pinned LLVM is 23 —
+compiles" and "it is faster" are not the same claim. The pinned LLVM is 23 -
 a different major is a warning, not an error (see `CMakeLists.txt`).
 
 ## Scheme: write it eagerly, run it compiled
@@ -127,7 +139,7 @@ backends as the production route; the binding never links the core directly.
 - **A whole training step is one graph.** Reverse-mode autodiff appends the
   backward pass to the traced forward pass, so the forward pass, loss,
   gradients and optimizer update compile together and replay as one graph.
-  The native trainer builds on this graph: LoRA/QLoRA fine-tunes of 7B–9B
+  The native trainer builds on this graph: LoRA/QLoRA fine-tunes of 7B-9B
   decoders fit an 8 GB card, and multi-head XLM-R classification trains through
   the same step machinery (see [Training and fine-tuning](training.md)).
 - **PyTorch-compatible at the op level.** Every emitted node carries its Core
@@ -162,7 +174,9 @@ plus the Unicode classes and byte maps they split on).
 
 **SonicBoom's own:** everything else. That includes the planner and Boom IR
 compiler passes, operator fusion, the generated GPU kernels (glue, attention
-and bf16 dense GEMM), per-GPU runtime autotuning, CUDA Graph capture and
+and bf16 dense GEMM), the Vulkan 1.2+ compute runtime (embedded SPIR-V, dynamic
+`gl_SubgroupSize` reduction, UMA zero-copy storage, discrete `host`/`stream`
+expert modes), per-GPU runtime autotuning, CUDA Graph capture and
 replay, the device-resident KV cache, split-KV flash decoding, the `boom_fattn`
 tiled flash attention for prefill, chunked prefill, prefix-cache reuse,
 batch-invariant dense GEMM, and speculative decoding (long-match drafter,
@@ -177,9 +191,9 @@ difference comes from the runtime, not from the kernels.
 One core and one C ABI, with a growing set of front ends:
 
 ```
- Scheme (eager, traced)  ─┐
- ONNX / PyTorch export   ─┼─→  S-Expr graph  ─→  planner  ─→  MLIR / kernels  ─→  CPU · CUDA · …
- GGUF models (C++ core)  ─┘
+ Scheme (eager, traced)  -+
+ ONNX / PyTorch export   -+->  S-Expr graph  ->  planner  ->  MLIR / kernels  ->  CPU / CUDA / Vulkan
+ GGUF models (C++ core)  -+
 ```
 
 A model written once, by tracing, by import, or as a native definition, gets

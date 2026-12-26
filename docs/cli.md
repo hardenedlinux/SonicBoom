@@ -8,8 +8,8 @@ formats the runtime reads; nothing about a particular dataset or model is
 built in.
 
 The launcher resolves the Scheme modules and `libsonicboom.so` from its own
-location — `<prefix>/share/guile/site/3.0` and `<prefix>/lib` when installed,
-the source and build trees when run from a checkout — so it needs no
+location - `<prefix>/share/guile/site/3.0` and `<prefix>/lib` when installed,
+the source and build trees when run from a checkout - so it needs no
 `GUILE_LOAD_PATH` and no `LD_LIBRARY_PATH`.
 
 ```
@@ -58,8 +58,8 @@ GGUF is what `chat`, `serve` and `eval` load.
 
 ## `boom prep`
 
-Tokenizes ChatML JSONL rows — each row an object with a `messages` array of
-`role`/`content` objects — into deterministic, length-bucketed binary shards
+Tokenizes ChatML JSONL rows - each row an object with a `messages` array of
+`role`/`content` objects - into deterministic, length-bucketed binary shards
 for `boom train`. System and user turns and padding are masked with -100; only
 the assistant reply and the end-of-sequence token are labels. A row longer than
 the largest bucket is left out whole and reported, never truncated.
@@ -151,7 +151,7 @@ or both. At least one of `--merged` and `--adapter` is required.
 | `--ckpt FILE` | checkpoint from `boom train` (required) |
 | `--merged DIR` | write `model.safetensors`, the description and the tokenizer files, after a logits check |
 | `--adapter DIR` | write `adapter_model.safetensors` and `adapter_config.json` |
-| `--lora r=N,alpha=M` | rank/alpha (default: the checkpoint's rank, alpha = 2·rank) |
+| `--lora r=N,alpha=M` | rank/alpha (default: the checkpoint's rank, alpha = 2*rank) |
 | `--dtype TYPE` | storage for `--merged`: default the base model's dtype, or `f32` / `bf16` |
 
 `--dtype bf16` stores the merged weights as BF16 with IEEE round-to-nearest-even
@@ -202,7 +202,7 @@ Quantizes a float32 safetensors model into a complete GGUF v3 file. `--in` is
 a merged model directory (`model.safetensors` or `merged.safetensors`) or a
 safetensors file; `--template` is a base GGUF of the same architecture, whose
 metadata and tensor names the output follows. Every template tensor must map
-to a checkpoint tensor — an unknown name is an error, not a guess.
+to a checkpoint tensor - an unknown name is an error, not a guess.
 
 When `--in` is a directory written by `boom prune`, the `vocab_remap.json`
 beside the safetensors renumbers the template's tokenizer: `tokens`,
@@ -295,7 +295,7 @@ Paths are classified from authoritative metadata, never from a file name:
 | Path | Kind |
 |------|------|
 | directory with `model_index.json`, or both `transformer/` and `vae/` | `image` (architecture recognized through `boom_image_model_arch`; must be `moss-image`) |
-| directory recognized as a Wan2.2 model — TI2V-5B (`WanModel`/`ti2v` with DiT shard index, UMT5 encoder, VAE and tokenizer) or A14B (`high_noise_model/` and `low_noise_model/` naming `t2v`/`i2v`, `HighNoise/`/`LowNoise/` GGUF experts, `Wan2.1_VAE.pth` or `Wan2.2_VAE.pth`, UMT5 encoder and tokenizer) | `video` |
+| directory recognized as a Wan2.2 model - TI2V-5B (`WanModel`/`ti2v` with DiT shard index, UMT5 encoder, VAE and tokenizer) or A14B (`high_noise_model/` and `low_noise_model/` naming `t2v`/`i2v`, `HighNoise/`/`LowNoise/` GGUF experts, `Wan2.1_VAE.pth` or `Wan2.2_VAE.pth`, UMT5 encoder and tokenizer) | `video` |
 | directory whose `configuration.json` records the `text-to-speech` task | `tts` |
 | `.gguf` file | `llm` (its `general.architecture` header is read) |
 | directory with `model.safetensors` and `config.json` | `llm-weights` |
@@ -313,11 +313,11 @@ the stable C ABI (`boom_tts_*`); no external tool is launched. The family is
 recognized from its metadata (see above), never from its name:
 
 - **CosyVoice3** (`configuration.json`, `flow.safetensors`, `hift.safetensors`,
-  `llm.safetensors`, `CosyVoice-BlankEN/` tokenizer) — 24 kHz, `--prompt-dir`
+  `llm.safetensors`, `CosyVoice-BlankEN/` tokenizer) - 24 kHz, `--prompt-dir`
   and `--instruct`;
-- **Qwen3-TTS-12Hz-1.7B-CustomVoice** — 24 kHz mono, `--speaker`,
+- **Qwen3-TTS-12Hz-1.7B-CustomVoice** - 24 kHz mono, `--speaker`,
   `--language`, `--instruct`;
-- **Ming-3.0-tts-0.5B** — 44.1 kHz mono, native C++ CAM++ speaker encoder,
+- **Ming-3.0-tts-0.5B** - 44.1 kHz mono, native C++ CAM++ speaker encoder,
   optional `--prompt-wav`, `--instruct`.
 
 | Option | Meaning |
@@ -334,7 +334,7 @@ recognized from its metadata (see above), never from its name:
 | `--prompt-wav PATH` | reference WAV for prompt-conditioned synthesis (Ming) |
 
 ```
-boom tts --model models/Fun-CosyVoice3-0.5B --text "你好，世界。" \
+boom tts --model models/Fun-CosyVoice3-0.5B --text "Hello, world." \
          --seed 0 --out hello.wav
 
 boom tts --model models/Ming-3.0-tts-0.5B \
@@ -344,8 +344,11 @@ boom tts --model models/Ming-3.0-tts-0.5B \
 ```
 
 The output is deterministic: the same text, seed and options produce
-byte-identical WAV files. Synthesis runs on a CUDA device; a CPU-only library
-reports the unsupported status.
+byte-identical WAV files. Synthesis runs on CUDA or Vulkan. Ming-3.0-tts-0.5B
+and Qwen3-TTS-12Hz-1.7B-CustomVoice have both CUDA and Vulkan execution paths;
+CosyVoice3 is CUDA-only. `SONICBOOM_BACKEND=auto|cuda|vulkan|cpu` selects the
+backend, and a CPU backend has no TTS execution path and reports the
+unsupported status.
 
 ## `boom video`
 
@@ -365,7 +368,7 @@ above), never from its name.
 | `--negative TEXT` | negative prompt (default: the pipeline's reference negative prompt) |
 | `--image PATH` | I2V input image (PNG, JPEG, WebP, PPM P6 or PGM P5); omit for T2V |
 | `--refine-video PATH` | pure-video refinement input decoded by ffmpeg: Lanczos-3 pixel upscale to `--size`, VAE encode, partial FlowMatch denoise; conflicts with `--image` |
-| `--strength X` | refinement starting sigma in `(0, 1]` (default 0.45; recommended 0.40–0.60) |
+| `--strength X` | refinement starting sigma in `(0, 1]` (default 0.45; recommended 0.40-0.60) |
 | `--size WxH` | output size, both multiples of 32 (default `832x480`; alias `480p`) |
 | `--frames N` | number of frames, 1 mod 4 (default 33; e.g. 17, 33, 49) |
 | `--steps N` | denoising steps (default 20) |
@@ -445,7 +448,7 @@ and produces one S-expression line in the same order:
 | `--labels FILE` | `labels.scm` override (default `<model>/labels.scm`) |
 | `--input FILE` | input JSONL file (required) |
 | `--output FILE` | S-expression output file (required) |
-| `--embed FILE` | optional raw little-endian float32 embeddings (N × 1024 × 4 bytes) |
+| `--embed FILE` | optional raw little-endian float32 embeddings (N x 1024 x 4 bytes) |
 | `--batch N` | records per encoder batch (default 32) |
 | `--device cuda\|cpu` | inference device (default `cuda` when available) |
 | `--min-free-vram MB` | require at least MB MiB free CUDA memory before model load; exits 75 (`EX_TEMPFAIL`) without touching outputs |
@@ -456,8 +459,8 @@ Same-device repeated runs are byte-identical.
 
 ## `boom eval`
 
-Answers every validation row greedily — there is no sampling and the row
-order is fixed — and writes a JSONL of replies and parsed verdicts plus an
+Answers every validation row greedily - there is no sampling and the row
+order is fixed - and writes a JSONL of replies and parsed verdicts plus an
 accuracy report.
 
 | Option | Meaning |
@@ -476,8 +479,8 @@ accuracy report.
 Both `eval` and `chat` decode through the LLM engine by default: its KV cache,
 graph captures and speculative decode are what make a full validation sweep
 fast. A GGUF model is loaded as is. A merged safetensors model is not, so the
-engine route converts it once to a q8_0 GGUF — with the tokenizer GGUF (a full
-model of the same architecture) supplying the metadata and tensor names — and
+engine route converts it once to a q8_0 GGUF - with the tokenizer GGUF (a full
+model of the same architecture) supplying the metadata and tensor names - and
 caches it under `$SONICBOOM_ENGINE_CACHE`, `$XDG_CACHE_HOME/sonicboom/engine`
 or `~/.cache/sonicboom/engine`. The conversion is deterministic, so a cache hit
 and a fresh conversion are the same bytes. `boom eval --engine graph` instead
@@ -486,10 +489,13 @@ traced path.
 
 ## `boom chat` and `boom serve`
 
-`chat` is an interactive session against a model — a GGUF file, or a merged
+`chat` is an interactive session against a model - a GGUF file, or a merged
 safetensors directory decoded through the engine as above; the conversation is
 re-rendered with the model family's chat template each turn, and `/exit` or
-`/quit` ends it. `serve` runs the OpenAI-compatible HTTP server; `--model`
+`/quit` ends it. A reply ends at the model's declared EOS ids and at the
+template's end-of-turn markers (Qwen's `<|im_end|>` and `<|endoftext|>`, Gemma's
+`<turn|>` and `<eos>`); a Qwen2.5 EOS or `<|im_end|>` token stops the turn
+cleanly with no trailing garbage. `serve` runs the OpenAI-compatible HTTP server; `--model`
 auto-detects the model kind from its metadata: a `.gguf` file mounts the chat
 endpoints, an image model directory mounts the image endpoint
 (`/v1/images/generations`, `/sonicboom/models`, ...) alone. `--image-model DIR`
@@ -501,16 +507,16 @@ request format are described in [serve-openai.md](serve-openai.md).
 | Option | `chat` | `serve` |
 |--------|--------|---------|
 | `--model PATH` | GGUF or merged directory (required) | GGUF file or image model directory (auto-detected) |
-| `--image-model DIR` | — | image model served alongside a chat model |
-| `--models-dir DIR` | — | auto-discover all supported model kinds under `DIR` |
-| `--tokenizer FILE` | tokenizer GGUF for a merged model | — |
+| `--image-model DIR` | - | image model served alongside a chat model |
+| `--models-dir DIR` | - | auto-discover all supported model kinds under `DIR` |
+| `--tokenizer FILE` | tokenizer GGUF for a merged model | - |
 | `--n-ctx N` | default 2048 | default 16384 |
-| `--temp X` / `--seed N` | sampling | — |
-| `--max-tokens N` | per reply, default 512 | — |
-| `--system TEXT` | system message | — |
-| `--host ADDR` / `--port N` | — | default 127.0.0.1:8000 |
-| `--model-id ID` | — | name clients ask for (default: GGUF basename sans `.gguf`) |
-| `--backend NAME` | — | `real` (default) or `mock` |
+| `--temp X` / `--seed N` | sampling | - |
+| `--max-tokens N` | per reply, default 512 | - |
+| `--system TEXT` | system message | - |
+| `--host ADDR` / `--port N` | - | default 127.0.0.1:8000 |
+| `--model-id ID` | - | name clients ask for (default: GGUF basename sans `.gguf`) |
+| `--backend NAME` | - | `real` (default) or `mock` |
 
 `boom --remote URL COMMAND` is the thin client for a running server. It needs
 only Guile and speaks plain HTTP/JSON; the local library is never loaded.
@@ -526,14 +532,14 @@ with its arguments unchanged; `sb-tune --help` lists the autotuning options.
 runtime's own memory-budget plan for `FILE` on a device with `M` MiB free (the
 live device when `--free-mib` is absent), at context length `N` (the file's
 `context_length` when absent). The plan is the one the load and every request
-boundary use — not an estimate of it — and prints one `[mem-plan]` line per
+boundary use - not an estimate of it - and prints one `[mem-plan]` line per
 tier:
 
 | Tier | Contents |
 |------|----------|
 | 1 | non-expert weights plus a 1 GiB safety margin |
 | 2 | KV cache for the configured `n_ctx` plus the verify runtime's reserve |
-| 3 | prefill chunk workspace, with the chunk auto-downgraded (4096 → 2048 → 1024 → 512) when memory is tight |
+| 3 | prefill chunk workspace, with the chunk auto-downgraded (4096 -> 2048 -> 1024 -> 512) when memory is tight |
 | 4 | the expert pool, in whole 64-slot blocks; `resident` when the device holds every expert |
 
 The same lines are logged to stderr by the runtime when a model loads and when
@@ -554,6 +560,32 @@ present on one machine.
 run inline and dispatched to the pool, the total time the callers spent waiting
 for the workers to finish (handshake) and the summed worker slice time (work).
 Unset, nothing is timed or printed.
+
+### Backend selection and Vulkan runtime
+
+`SONICBOOM_BACKEND` selects the backend for dense LLM sessions and native TTS
+sessions. The value is trimmed, case-insensitive, and defaults to `auto`:
+
+| value | behavior |
+|---|---|
+| `auto` | CUDA if built and available, else Vulkan if built and available, else CPU |
+| `cuda` | require CUDA; fail with an error when this build or machine has no CUDA |
+| `vulkan` | require Vulkan; fail with the Vulkan initialization reason when unavailable |
+| `cpu` | use the CPU reference; LLM sessions run, TTS reports the unsupported status |
+
+Any other value is an error naming the expected values. The Vulkan runtime is
+configured by the `SONICBOOM_VK_*` variables below:
+
+| variable | values | meaning |
+|---|---|---|
+| `SONICBOOM_VK_DEVICE` | physical device index | Select a Vulkan device by index; an out-of-range value reports the device count. |
+| `SONICBOOM_VK_ALLOW_CPU` | `1` | Allow a CPU-type Vulkan device when no explicit index is given; CPU-type Vulkan devices are otherwise skipped. An explicit `SONICBOOM_VK_DEVICE` index also allows one. |
+| `SONICBOOM_VK_UMA` | `auto`, `0`, `1` | Override UMA detection. `auto` marks the device UMA when the combined `DEVICE_LOCAL` and `HOST_VISIBLE` heap exceeds half of system RAM; `1` requires a `DEVICE_LOCAL`, `HOST_VISIBLE`, `HOST_COHERENT` memory type and enables zero-copy storage. Other values error. |
+| `SONICBOOM_VK_WG_GEMV` | `32`, `64`, `128`, `256` | Workgroup size for GEMV shaders; default `128`. Invalid values warn and use 128. |
+| `SONICBOOM_VK_BATCH_SUBMIT` | `0`, `1` | Batch shader dispatches into one command-buffer submit and enable the replay path; default `1`. Invalid values warn and use 1; `0` disables batching. |
+| `SONICBOOM_VK_EXPERT_MODE` | `auto`, `device`, `host`, `stream` | MoE routed-expert placement; default `auto`. `device` keeps expert weights in device-local memory; `host` uses host-pinned mapped storage on discrete GPUs with enough RAM; `stream` copies each selected expert into a small per-slot device slab. Invalid values warn and fall back to `auto`. |
+| `SONICBOOM_VK_PROFILE` | `1` | Enable timestamp-query profiling; prints `[vulkan-profile]` lines to stderr. A device without timestamp queries warns and disables profiling. |
+| `SONICBOOM_VK_VALIDATION` | `1` | Enable `VK_LAYER_KHRONOS_validation` when installed; warns and continues without validation when it is missing. |
 
 ### Routed experts
 
@@ -596,5 +628,5 @@ host only when that is cheaper at the observed miss rate. The host path uses
 the same q8_1 activation quantization and the same per-expert dot-product
 order as the device kernel, and within one node the host-computed experts and
 the device ones mix; a stream therefore does not depend on where an expert
-ran. The switch applies to decode only — prefill and the verify step stay
+ran. The switch applies to decode only - prefill and the verify step stay
 grouped on the device.

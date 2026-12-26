@@ -8,22 +8,29 @@ needed at run time.
 
 - Linux x86-64, g++-13, CMake, Ninja (optional), libyaml-dev. The CPU
   quantized-matmul kernels are AVX2 (with a scalar fallback); an aarch64 build
-  is not wired up yet — the AVX2 translation unit has no architecture guard, so
+  is not wired up yet - the AVX2 translation unit has no architecture guard, so
   it does not compile there as it stands. The port is a guard plus a NEON
   sibling of the same fixed-point kernel.
 - CUDA toolkit 13.0 (the default and tested version) and an NVIDIA GPU,
-  compute capability 6.1 or newer (`__dp4a`) — 7.5 or newer for the
+  compute capability 6.1 or newer (`__dp4a`) - 7.5 or newer for the
   tensor-core MMQ path. CUDA 12.0 is the minimum supported toolkit; it is kept
   buildable for comparisons against older libraries but is no longer the
   default. The default build targets the build machine's GPU as SASS only (see
   *CUDA architecture*); the release is built and tested for **sm_86**
   (RTX 30-series).
-- GNU Guile 3.0 and
+- GNU Guile 3.0.9+ and
   [guile-json](https://github.com/aconchillo/guile-json) 4.7.3+ (the `(json)`
-  module, used by the Guile binding for build info and by the serve front end).
-  Install Guile with `apt install guile-3.0` on Debian/Ubuntu; build guile-json
-  from its upstream source and do **not** install the distribution's
-  `guile-json` package.
+  module, used by the Guile binding for build info and by the serve front end),
+  required when `SONICBOOM_BUILD_GUILE=ON` (the default). Install Guile with
+  `apt install guile-3.0` on Debian/Ubuntu; build guile-json from its upstream
+  source and do **not** install the distribution's `guile-json` package.
+  `-DSONICBOOM_BUILD_GUILE=OFF` builds a pure C ABI SDK (`libsonicboom.so` plus
+  `include/sonicboom/capi.h`) with no Guile discovery.
+- Vulkan 1.2+ loader and headers (`libvulkan-dev` on Debian/Ubuntu) and `glslc`
+  (shaderc) when `-DSONICBOOM_USE_VULKAN=ON`. The default OFF build requires
+  neither. The GLSL compute shaders are compiled at build time and embedded as
+  SPIR-V; no shader files are loaded at run time. No optional 8/16-bit storage,
+  float16-int8 or cooperative-matrix extensions are required.
 - LLVM/MLIR 23, either built by the in-tree script or installed elsewhere
 
 ## Build
@@ -59,7 +66,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSONICBOOM_USE_CUDA=ON 
 
 The LLVM submodule is large, so the first clone and build take a while.
 
-An LLVM/MLIR already installed elsewhere can be used instead — the submodule
+An LLVM/MLIR already installed elsewhere can be used instead - the submodule
 stays empty and is not needed at all:
 
 ```sh
@@ -68,8 +75,8 @@ cmake -S . -B build -DSONICBOOM_USE_CUDA=ON \
 ```
 
 A different LLVM major is accepted with a warning, naming the version SonicBoom
-is tested against (23). MLIR is required — the compiler library it carries is
-the only rewrite path the runtime has — and the error message when it is missing
+is tested against (23). MLIR is required - the compiler library it carries is
+the only rewrite path the runtime has - and the error message when it is missing
 lists both routes.
 
 ### CUDA architecture
@@ -81,7 +88,7 @@ that architecture, as SASS: `8.6` becomes `86-real`. No PTX is embedded, so
 build machine's GPU only.
 
 A value given on the command line is used as is. To build for another GPU,
-name its architecture — one, or several separated by `;`:
+name its architecture - one, or several separated by `;`:
 
 | value | what nvcc emits |
 |---|---|
@@ -93,9 +100,58 @@ name its architecture — one, or several separated by `;`:
 A build machine without a GPU must pass the value; otherwise configure stops
 with an error naming the option.
 
+### Vulkan build (no CUDA)
+
+The Vulkan 1.2+ compute backend builds without the CUDA toolkit or an NVIDIA
+GPU. It requires `libvulkan-dev` and `glslc`; the shaders are compiled and
+embedded into `libsonicboom.so` by the build:
+
+```sh
+cmake -S . -B build-vk -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DMLIR_INSTALL_PREFIX="$PWD/build/llvm-mlir-install" \
+      -DSONICBOOM_USE_CUDA=OFF -DSONICBOOM_USE_VULKAN=ON \
+      -DSONICBOOM_BUILD_GUILE=ON
+cmake --build build-vk
+```
+
+The resulting `libsonicboom.so` depends on `libvulkan.so.1` and no CUDA
+library. It provides the Vulkan dense LLM path (Qwen2.5, Gemma 4,
+Qwen3.6-35B-A3B MoE with GDN) and Vulkan native TTS (Ming-3.0-tts-0.5B,
+Qwen3-TTS-12Hz-1.7B-CustomVoice) through the same C ABI. Image, video, matting,
+foley, classification and QLoRA training remain CUDA-first.
+
+### Pure C ABI SDK build (no Guile)
+
+Set `SONICBOOM_BUILD_GUILE=OFF` to skip Guile discovery and build only the
+shared library and its C header:
+
+```sh
+cmake -S . -B build-capi -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DMLIR_INSTALL_PREFIX="$PWD/build/llvm-mlir-install" \
+      -DSONICBOOM_USE_CUDA=OFF -DSONICBOOM_USE_VULKAN=ON \
+      -DSONICBOOM_BUILD_GUILE=OFF
+cmake --build build-capi
+cmake --install build-capi --prefix /opt/sonicboom
+```
+
+The install tree carries `lib/libsonicboom.so` and
+`include/sonicboom/capi.h` (and no `bin/boom` or Guile modules). Embedders link
+the `.so` and include the single C header; nothing in the public tree depends
+on Guile or Layer 1 headers.
+
+### Shared library size
+
+Release builds link `libsonicboom.so` with `-Wl,-s`. Non-sanitize
+Release/RelWithDebInfo builds also compile with
+`-ffunction-sections -fdata-sections` and link with
+`-Wl,--gc-sections -Wl,--exclude-libs,ALL` (`core/CMakeLists.txt`). A stripped
+Vulkan-only build is about 14.5 MiB; the CUDA build is about 94 MiB. Full
+MLIR and CLO compiler support stay linked in both; the compiler path is not
+trimmed by the size options.
+
 ### Build information
 
-Whatever was configured is compiled into the library and can be read back —
+Whatever was configured is compiled into the library and can be read back -
 from C with `boom_build_info()` ([`capi/include/sonicboom/capi.h`](../capi/include/sonicboom/capi.h)),
 from Guile with `(build-info)` ([`bindings/guile/README.md`](../bindings/guile/README.md)),
 and from the command line with
@@ -117,7 +173,7 @@ curl -L -o models/gemma-4-E4B-it-Q5_K_M.gguf \
 echo "a5d6e634db151368d2caa4270fd32ab604d96c2d1291950586989f46d8e17d36  models/gemma-4-E4B-it-Q5_K_M.gguf" | sha256sum -c
 ```
 
-Any GGUF the runtime supports runs the same way — for instance the other
+Any GGUF the runtime supports runs the same way - for instance the other
 benchmarked files (`qwen2.5-7b-instruct-1m-q4_k_m.gguf` and
 `Qwen3.6-35B-A3B-Q4_K_M.gguf`); every file and checksum is in
 [Scope](scope.md).
@@ -151,8 +207,8 @@ To serve an OpenAI-compatible API, see
 
 ## Test
 
-Every test carries one cost label: `quick` (163 tests, about 145 s on the CUDA
-build), `slow` (focused attention suites), `model` (loads a test model) or
+Every test carries one cost label: `quick` (the fast per-change suite),
+`slow` (focused attention suites), `model` (loads a test model) or
 `long` (over five minutes), plus the `docs` label for documentation checks and
 the `cpu`/`gpu` execution labels.
 
@@ -181,7 +237,7 @@ LLAMA_BENCH=/path/to/llama-bench tools/sb-report.sh --model your-model.gguf
 ```
 
 `bench.sh` runs the canonical bench (3 process runs) for any GGUF the runtime
-loads; `--long` adds the 4K–32K decode and prefill tiers. `sb-report.sh` runs
+loads; `--long` adds the 4K-32K decode and prefill tiers. `sb-report.sh` runs
 the canonical bench and prints the hardware and the build behind the numbers;
 `--gemma` / `--qwen` also run the golden checks, while `--model`
 is for a benchmark-only file with no golden tag.
@@ -211,8 +267,8 @@ device and hosted reduction verdicts, and the JIT candidate cache
 `SONICBOOM_TUNE=canonical` fixes every tuner whose pick changes arithmetic to
 its documented reference default and makes it read and write no such tune
 record, so the same model and prompt produce the same tokens on an empty and a
-populated tune directory. Numerics-neutral picks — the MMQ tile configuration
-and grouping, the verify GEMV work partition, the speculative length — are
+populated tune directory. Numerics-neutral picks - the MMQ tile configuration
+and grouping, the verify GEMV work partition, the speculative length - are
 still measured; canonical mode re-measures them rather than reading them from
 an imported table. Use canonical mode when comparing token streams across
 machines, and the default mode with a full imported table when a fixed plan is

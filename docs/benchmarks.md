@@ -26,8 +26,8 @@ from different harnesses cannot separate the engine from the workload shape.
 
 The code-edit row is the single-turn one: ten stateless edit requests, each
 pasting one repository file and generating the file back. The agent multi-turn
-trace is a different metric — a session of requests with prefix reuse between
-them — and is not comparable to the code-edit rate. It used to print a
+trace is a different metric - a session of requests with prefix reuse between
+them - and is not comparable to the code-edit rate. It used to print a
 "code-edit trace" heading; it now prints "agent multi-turn trace" so the two
 are not confused. The trace is engine-internal and is listed here so its
 numbers are never mistaken for the cross-engine code-edit row.
@@ -40,9 +40,64 @@ bytes; the sha256 values were computed from those local files.
 
 | model | file | size | sha256 |
 |---|---|---:|---|
-| Gemma 4 E4B-it | `unsloth/gemma-4-e4b-it-GGUF` → `gemma-4-E4B-it-Q5_K_M.gguf` | 5,481,798,784 | `a5d6e634db151368d2caa4270fd32ab604d96c2d1291950586989f46d8e17d36` |
-| Qwen2.5-7B-Instruct-1M | `ngxson/Qwen2.5-7B-Instruct-1M-Q4_K_M-GGUF` → `qwen2.5-7b-instruct-1m-q4_k_m.gguf` | 4,683,073,888 | `6dba997502a27b5f0c840346f45d9d62c0a04e6eb3cf72adc6c7ceb18804f380` |
-| Qwen3.6-35B-A3B (MoE) | `ggml-org/Qwen3.6-35B-A3B-GGUF` → `Qwen3.6-35B-A3B-Q4_K_M.gguf` | 20,542,732,576 | `f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8` |
+| Gemma 4 E4B-it | `unsloth/gemma-4-e4b-it-GGUF` -> `gemma-4-E4B-it-Q5_K_M.gguf` | 5,481,798,784 | `a5d6e634db151368d2caa4270fd32ab604d96c2d1291950586989f46d8e17d36` |
+| Qwen2.5-7B-Instruct-1M | `ngxson/Qwen2.5-7B-Instruct-1M-Q4_K_M-GGUF` -> `qwen2.5-7b-instruct-1m-q4_k_m.gguf` | 4,683,073,888 | `6dba997502a27b5f0c840346f45d9d62c0a04e6eb3cf72adc6c7ceb18804f380` |
+| Qwen3.6-35B-A3B (MoE) | `ggml-org/Qwen3.6-35B-A3B-GGUF` -> `Qwen3.6-35B-A3B-Q4_K_M.gguf` | 20,542,732,576 | `f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8` |
+
+## Vulkan backend (R54 and R57)
+
+These numbers are measured on the Vulkan runtime through the C ABI and
+`boom tts`. They are not mixed with the llama.cpp cross-engine rows: the LLM
+figures are greedy decode (temperature 0, seed 42, `n_ctx` 512, 64 generated
+tokens) and real 256/512-token prefill from position 0; TTS figures use
+`Ming-3.0-tts-0.5B` and `Qwen3-TTS-12Hz-1.7B-CustomVoice` with the fixed text
+`"Hello, welcome to SonicBoom running locally on Vulkan."` and seed 42.
+
+### Dense LLM decode and prefill
+
+RTX 3050 8 GB, 224 GB/s nominal memory bandwidth. Effective bandwidth is the
+model bytes read per decode step divided by decode time.
+
+| workload | R54 Vulkan | R56 Vulkan | R57 Vulkan | R57 CUDA |
+|---|---:|---:|---:|---:|
+| `Qwen2.5-7B Q4_K_M` decode (tok/s) | 35.2 | - | 38.4 | 41.8 |
+| `Qwen2.5-7B Q4_K_M` decode effective BW | 154 GB/s (68.7%) | - | 168 GB/s (75.0%) | - |
+| `Gemma-4-E4B Q5_K_M` decode (tok/s) | 39.7 | - | 48.4 | 64.9 |
+| `Gemma-4-E4B Q5_K_M` decode effective BW | 122 GB/s (54.3%) | - | 149 GB/s (66.5%) | - |
+| `Qwen2.5-7B Q4_K_M` prefill, 256 tok (tok/s) | - | 60.80 | 107.98 | 336.77 |
+| `Qwen2.5-7B Q4_K_M` prefill, 512 tok (tok/s) | - | 59.51 | 103.85 | 585.98 |
+| `Gemma-4-E4B Q5_K_M` prefill, 256 tok (tok/s) | - | 93.72 | 148.71 | 295.57 |
+| `Gemma-4-E4B Q5_K_M` prefill, 512 tok (tok/s) | - | 90.69 | 141.46 | 574.57 |
+| `Qwen3.6-35B-A3B Q5_K` decode, `host` mode (tok/s) | 6.75 | - | 6.74 | - |
+
+The `Qwen3.6-35B-A3B` run uses `SONICBOOM_VK_EXPERT_MODE=host` and about
+2.2 GiB of device memory; R57 adds no regression. R57 dense decode repeats
+produce bit-identical token streams; the 512-token prefill profile is
+dominated by the tiled K-quant GEMV (about 66% of profiled time on Gemma
+and 90% on Qwen2.5), with attention prefill about 13% and 9%.
+
+ThinkPad Intel Arc MTL (`uma=1`, Mesa 25.2.8): R54 verified
+`Qwen2.5-7B Q4_K_M` at `10.5 tok/s` with UMA zero-copy; R57 uses the same
+shader and UMA path and was not re-measured on that machine.
+
+### Native TTS
+
+RTX 3050 8 GB, `SONICBOOM_VK_PROFILE=1`. RTF is synthesis total over the
+output WAV duration; `total` is the Vulkan profile total.
+
+| model | R56 Vulkan total / RTF | R57 Vulkan total / RTF | R57 CUDA RTF | R57 peak VRAM | repeated WAV SHA-256 |
+|---|---:|---:|---:|---:|---|
+| `Ming-3.0-tts-0.5B` | 3.514 s / 1.14 | 1.205 s / 0.47 | 0.36 | 2044 MiB | `1c5df5c82d96cc72e1cd9f5179dc8a38f5572632f266cfce117194f7fddacafd` |
+| `Qwen3-TTS-12Hz-1.7B-CustomVoice` | 4.370 s / 1.40 | 2.180 s / 0.63 | 0.49 | 4318 MiB | `f88c281f407d4cb3f60c16f59fba176c265c23cf5d8dd5804d20cded0716f514` |
+
+R57 profile totals by op on RTX 3050:
+
+- `Ming-3.0-tts-0.5B`: `tts_gemv_bf16` 24,189 calls / 0.774 s (was 28,623 /
+  2.852 s), `matmul_bf16` 0.091 s, `attention_bf16` 0.065 s,
+  `rmsnorm_bf16` 0.037 s.
+- `Qwen3-TTS-12Hz-1.7B-CustomVoice`: `tts_gemv_bf16` 32,341 calls / 1.151 s,
+  `attention_bf16` 0.087 s, `matmul_f32_large` 71 calls / 0.068 s,
+  `matmul_bf16` 0.067 s, `rmsnorm_bf16` 0.054 s.
 
 ## Running a cross-engine row
 
