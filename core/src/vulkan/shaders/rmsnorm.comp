@@ -47,6 +47,6 @@ void main() {
       if (pc.has_weight != 0u) v = v * weight[pc.weight_offset + i];
       outv[base + i] = v;
     }
-    barrier();
+    if (row + gl_NumWorkGroups.x < pc.n_rows) barrier();
   }
 }

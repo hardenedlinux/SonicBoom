@@ -433,16 +433,31 @@ bool VkContext::create_staging() {
   staging_size_ = 16u * 1024u * 1024u;
   VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  VkMemoryPropertyFlags preferred = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
   bool mapped = false;
   VkResult r = create_raw_buffer(
       staging_size_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                          VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-      required, 0, &staging_buffer_, &staging_memory_, &staging_mapped_,
-      &mapped);
+      required, preferred, &staging_buffer_, &staging_memory_,
+      &staging_mapped_, &mapped);
   if (r != VK_SUCCESS || !staging_mapped_) {
     set_error("failed to allocate the reusable Vulkan staging buffer");
     return false;
   }
+  return true;
+}
+
+bool VkContext::read_staging(void* dst, size_t bytes) {
+  if (bytes > staging_size_ || (bytes > 0 && !dst)) {
+    set_error("Vulkan staging read request exceeds staging buffer");
+    return false;
+  }
+  if (bytes == 0) return true;
+  if (!staging_mapped_) {
+    set_error("Vulkan staging buffer is not mapped");
+    return false;
+  }
+  std::memcpy(dst, staging_mapped_, bytes);
   return true;
 }
 
@@ -867,9 +882,21 @@ VkPipeline VkContext::get_pipeline(const char* shader,
                                    uint32_t local_size) {
   if (!available_ || !shader) return VK_NULL_HANDLE;
   if (local_size == 0) local_size = 64;
+  if (last_pipeline_ != VK_NULL_HANDLE &&
+      binding_count == last_pipeline_bindings_ &&
+      local_size == last_pipeline_local_ &&
+      last_pipeline_shader_ == shader) {
+    return last_pipeline_;
+  }
   PipelineKey key{shader, binding_count, local_size};
   for (const auto& kv : pipelines_) {
-    if (!(kv.first < key) && !(key < kv.first)) return kv.second;
+    if (!(kv.first < key) && !(key < kv.first)) {
+      last_pipeline_shader_ = shader;
+      last_pipeline_bindings_ = binding_count;
+      last_pipeline_local_ = local_size;
+      last_pipeline_ = kv.second;
+      return kv.second;
+    }
   }
   const shaders::ShaderEntry* entry = nullptr;
   for (uint32_t i = 0; i < shaders::kShaderTableSize; ++i) {
@@ -929,6 +956,10 @@ VkPipeline VkContext::get_pipeline(const char* shader,
     return VK_NULL_HANDLE;
   }
   pipelines_.emplace_back(std::move(key), pipeline);
+  last_pipeline_shader_ = shader;
+  last_pipeline_bindings_ = binding_count;
+  last_pipeline_local_ = local_size;
+  last_pipeline_ = pipeline;
   return pipeline;
 }
 
@@ -1139,8 +1170,18 @@ void VkContext::Batch::dispatch(const char* shader,
                                 const void* push, size_t push_bytes,
                                 uint32_t gx, uint32_t gy, uint32_t gz,
                                 uint32_t local_size) {
-  std::vector<VkDeviceBuffer*> list(buffers.begin(), buffers.end());
-  dispatch(shader, list, push, push_bytes, gx, gy, gz, local_size);
+  VkDeviceBuffer* list[16];
+  uint32_t n = 0;
+  for (VkDeviceBuffer* b : buffers) {
+    if (n < 16u) list[n] = b;
+    ++n;
+  }
+  if (n <= 16u)
+    dispatch_impl(shader, list, n, push, push_bytes, gx, gy, gz, local_size);
+  else
+    dispatch(shader,
+             std::vector<VkDeviceBuffer*>(buffers.begin(), buffers.end()),
+             push, push_bytes, gx, gy, gz, local_size);
 }
 
 void VkContext::Batch::dispatch(const char* shader,
@@ -1148,6 +1189,16 @@ void VkContext::Batch::dispatch(const char* shader,
                                 const void* push, size_t push_bytes,
                                 uint32_t gx, uint32_t gy, uint32_t gz,
                                 uint32_t local_size) {
+  dispatch_impl(shader, buffers.data(),
+                static_cast<uint32_t>(buffers.size()), push, push_bytes, gx, gy,
+                gz, local_size);
+}
+
+void VkContext::Batch::dispatch_impl(const char* shader,
+                                     VkDeviceBuffer* const* buffers, uint32_t n,
+                                     const void* push, size_t push_bytes,
+                                     uint32_t gx, uint32_t gy, uint32_t gz,
+                                     uint32_t local_size) {
   if (!active_ || failed_) return;
   if (!shader) {
     ctx_->set_error("Vulkan dispatch called without a shader");
@@ -1160,13 +1211,13 @@ void VkContext::Batch::dispatch(const char* shader,
     failed_ = true;
     return;
   }
-  const uint32_t n = static_cast<uint32_t>(buffers.size());
   if (n == 0 || n >= 17) {
     ctx_->set_error("Vulkan dispatch requires 1..16 storage buffers");
     failed_ = true;
     return;
   }
-  for (VkDeviceBuffer* b : buffers) {
+  for (uint32_t i = 0; i < n; ++i) {
+    VkDeviceBuffer* b = buffers[i];
     if (!b || !b->valid()) {
       ctx_->set_error("Vulkan dispatch received an invalid buffer");
       failed_ = true;
@@ -1215,6 +1266,40 @@ void VkContext::Batch::dispatch(const char* shader,
       q1 != std::numeric_limits<uint32_t>::max()) {
     ctx_->profile_record(shader, q0, q1);
   }
+}
+
+void VkContext::Batch::copy_to_staging(VkBuffer src, size_t bytes) {
+  if (!active_ || failed_) return;
+  if (!src || bytes == 0 || bytes > ctx_->staging_size_ ||
+      ctx_->staging_buffer_ == VK_NULL_HANDLE || !ctx_->staging_mapped_) {
+    ctx_->set_error("Vulkan staging copy request exceeds staging buffer");
+    failed_ = true;
+    return;
+  }
+  VkMemoryBarrier before{};
+  before.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  before.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT |
+                         VK_ACCESS_TRANSFER_WRITE_BIT |
+                         VK_ACCESS_HOST_WRITE_BIT;
+  before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  vkCmdPipelineBarrier(cmd_,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                           VK_PIPELINE_STAGE_TRANSFER_BIT |
+                           VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0,
+                       nullptr, 0, nullptr);
+  VkBufferCopy region{};
+  region.srcOffset = 0;
+  region.dstOffset = 0;
+  region.size = bytes;
+  vkCmdCopyBuffer(cmd_, src, ctx_->staging_buffer_, 1, &region);
+  VkMemoryBarrier after{};
+  after.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  after.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+  vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, nullptr,
+                       0, nullptr);
 }
 
 bool VkContext::Batch::submit() {

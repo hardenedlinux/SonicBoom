@@ -26,9 +26,9 @@ class VkDeviceBuffer {
   VkDeviceBuffer(const VkDeviceBuffer&) = delete;
   VkDeviceBuffer& operator=(const VkDeviceBuffer&) = delete;
 
-  // Allocate at least `bytes` of storage (rounded up to 4 bytes so shaders can
-  // safely read 32-bit words). `tracked` counts the allocation in the context
-  // memory stats.
+  // Allocate at least `bytes` of storage (padded to 16 bytes with a few extra
+  // readable bytes so shaders can use 128-bit and unaligned-safe 32-bit
+  // reads). `tracked` counts the allocation in the context memory stats.
   bool create(size_t bytes, bool tracked = true);
   // Host-visible coherent persistently mapped buffer (discrete-GPU fallback
   // for routed expert weights that do not fit in device-local memory).
@@ -52,6 +52,7 @@ class VkDeviceBuffer {
   ::VkBuffer buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory memory_ = VK_NULL_HANDLE;
   size_t size_ = 0;
+  size_t alloc_size_ = 0;
   void* mapped_ = nullptr;
   bool tracked_ = true;
   bool owns_ = false;

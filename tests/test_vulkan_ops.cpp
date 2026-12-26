@@ -249,8 +249,9 @@ constexpr uint32_t format_code(const std::string& f) {
   return 8;
 }
 
-void test_gemv(const std::string& fmt, uint32_t M, uint32_t wg) {
-  const uint32_t n_out = 8, n_in = 256;
+void test_gemv(const std::string& fmt, uint32_t M, uint32_t wg,
+               uint32_t n_in = 256) {
+  const uint32_t n_out = 8;
   std::mt19937 rng(1234 + M + format_code(fmt) * 17);
   auto wbytes = gen_quant_bytes(fmt, n_out, n_in, rng);
   auto wref = ref_dequant(fmt, wbytes, size_t(n_out) * n_in);
@@ -274,10 +275,12 @@ void test_gemv(const std::string& fmt, uint32_t M, uint32_t wg) {
   auto run = [&]() {
     auto batch = ctx().begin_batch();
     const char* shader = nullptr;
-    std::string name = "gemv_" + fmt;
+    std::string name = (M == 1 ? "gemv_" : "gemv_tile_") + fmt;
     shader = name.c_str();
-    batch->dispatch(shader, {&W, &X, &O}, &pc, sizeof(pc), n_out, (M + 3) / 4,
-                    1, wg);
+    const uint32_t gx = M == 1 ? (n_out + 3) / 4 : n_out;
+    const uint32_t gy = M == 1 ? 1 : (M + 3) / 4;
+    batch->dispatch(shader, {&W, &W, &X, &O, &W}, &pc, sizeof(pc), gx, gy,
+                                1, wg);
     return batch->submit();
   };
   check(run(), "gemv " + fmt + " M=" + std::to_string(M) + " submit");
@@ -480,6 +483,38 @@ void test_gated_ops() {
   check(bits_equal(r1, out), "gelu_mul determinism");
 }
 
+void test_softcap() {
+  std::mt19937 rng(91);
+  std::uniform_real_distribution<float> dist(-80.0f, 80.0f);
+  for (float cap : {30.0f, 50.0f}) {
+    const size_t n = 777;
+    std::vector<float> x(n), ref(n);
+    for (size_t i = 0; i < n; ++i) {
+      x[i] = dist(rng);
+      ref[i] = cap * std::tanh(x[i] / cap);
+    }
+    vk::VkDeviceBuffer X;
+    check(upload(X, x), "softcap upload X");
+    struct { uint32_t n; float cap; uint32_t pad0, pad1; } pc{
+        uint32_t(n), cap, 0, 0};
+    auto run = [&]() {
+      auto b = ctx().begin_batch();
+      b->dispatch("softcap", {&X}, &pc, sizeof(pc), (uint32_t(n) + 255) / 256,
+                  1, 1, 256);
+      return b->submit();
+    };
+    check(run(), "softcap submit");
+    std::vector<float> out(n);
+    check(download(X, out), "softcap download");
+    auto r1 = out;
+    check(upload(X, x), "softcap reupload X");
+    check(run(), "softcap submit 2");
+    check(download(X, out), "softcap download 2");
+    compare_f32("softcap", "cap=" + std::to_string(cap), r1, ref, 1e-5, 1e-5);
+    check(bits_equal(r1, out), "softcap determinism");
+  }
+}
+
 void test_elementwise() {
   std::mt19937 rng(321);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
@@ -661,7 +696,8 @@ void test_attention() {
       AttnPC pc{n_q, n_kv, hd, pos, slots, sliding, 0, 0, scale, 0.0f, 0, 0};
       auto run = [&]() {
         auto b = ctx().begin_batch();
-        b->dispatch("attention_decode", {&Q, &K, &V, &O}, &pc, sizeof(pc), n_q,
+        b->dispatch("attention_decode",
+                    {&Q, &K, &V, &O, &Q, &K, &V}, &pc, sizeof(pc), n_q,
                     1, 1, 64);
         return b->submit();
       };
@@ -714,7 +750,8 @@ void test_attention() {
     }
     AttnPC pc{n_q, n_kv, hd, pos, slots, 0, 0, 0, 0.125f, softcap, 0, 0};
     auto b = ctx().begin_batch();
-    b->dispatch("attention_decode", {&Q, &K, &V, &O}, &pc, sizeof(pc), n_q, 1,
+    b->dispatch("attention_decode",
+                {&Q, &K, &V, &O, &Q, &K, &V}, &pc, sizeof(pc), n_q, 1,
                 1, 64);
     check(b->submit(), "attention_decode softcap submit");
     check(download(O, out), "attention_decode softcap download");
@@ -1516,9 +1553,17 @@ int main() {
   // Exercise a different workgroup size for portability.
   test_gemv("q4_k", 7, 32);
   test_gemv("f16", 7, 256);
+  // Exercise multi-block subgroup pair paths (full, tail, and partial-group).
+  for (const char* fmt : {"q4_k", "q5_k", "q6_k"}) {
+    test_gemv(fmt, 1, 128, 2048);
+    test_gemv(fmt, 1, 128, 2560);
+    test_gemv(fmt, 1, 128, 3584);
+    test_gemv(fmt, 1, 64, 2560);
+  }
   test_rmsnorm();
   test_rope();
   test_gated_ops();
+  test_softcap();
   test_elementwise();
   for (const char* fmt :
        {"f32", "f16", "bf16", "q8_0", "q4_0", "q5_0", "q4_k", "q5_k", "q6_k"})

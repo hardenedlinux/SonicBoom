@@ -10,6 +10,9 @@ layout(set = 0, binding = 0) readonly buffer Q { float qbuf[]; };
 layout(set = 0, binding = 1) readonly buffer K { float kbuf[]; };
 layout(set = 0, binding = 2) readonly buffer V { float vbuf[]; };
 layout(set = 0, binding = 3) writeonly buffer O { float obuf[]; };
+layout(set = 0, binding = 4) readonly buffer Q4 { vec4 q4[]; };
+layout(set = 0, binding = 5) readonly buffer K4 { vec4 k4[]; };
+layout(set = 0, binding = 6) readonly buffer V4 { vec4 v4[]; };
 layout(push_constant) uniform PC {
   uint n_heads_q;
   uint n_heads_kv;
@@ -26,6 +29,7 @@ layout(push_constant) uniform PC {
 } pc;
 shared float s_q[1024];
 shared float s_w[256];
+shared uint s_slot[256];
 shared float s_max[256];
 shared float s_sum[256];
 shared float s_state[3]; // m_global, l_global, alpha
@@ -59,9 +63,22 @@ void main() {
     if (j <= pos) {
       float dot = 0.0;
       uint slot = j % pc.n_slots;
+      s_slot[tid] = slot;
       uint koff = (slot * pc.n_heads_kv + kv_h) * pc.head_dim;
-      for (uint d = 0; d < pc.head_dim; ++d)
-        dot += s_q[d] * kbuf[koff + d];
+      if ((pc.head_dim & 3u) == 0u) {
+        uint nd4 = pc.head_dim >> 2u;
+        uint k4base = koff >> 2u;
+        vec4 acc4 = vec4(0.0);
+        for (uint d4 = 0; d4 < nd4; ++d4) {
+          uint d = d4 << 2u;
+          acc4 += k4[k4base + d4] *
+                  vec4(s_q[d], s_q[d + 1u], s_q[d + 2u], s_q[d + 3u]);
+        }
+        dot = acc4.x + acc4.y + acc4.z + acc4.w;
+      } else {
+        for (uint d = 0; d < pc.head_dim; ++d)
+          dot += s_q[d] * kbuf[koff + d];
+      }
       sc = dot * pc.scale;
       if (pc.softcap > 0.0) sc = pc.softcap * tanh(sc / pc.softcap);
     }
@@ -99,7 +116,7 @@ void main() {
       if (d >= pc.head_dim) break;
       float a = acc[idx] * alpha;
       for (uint kk = 0; kk < chunk_len; ++kk) {
-        uint slot = (base + kk) % pc.n_slots;
+        uint slot = s_slot[kk];
         uint voff = (slot * pc.n_heads_kv + kv_h) * pc.head_dim + d;
         a += s_w[kk] * vbuf[voff];
       }

@@ -113,6 +113,7 @@ class VkContext {
   void record_batch_barriers();
   bool send_immediate_copy(VkBuffer src, VkBuffer dst, size_t src_offset,
                            size_t dst_offset, size_t bytes);
+  bool read_staging(void* dst, size_t bytes);
   void profile_begin_batch();
   uint32_t profile_write_begin();
   uint32_t profile_write_end(uint32_t start);
@@ -175,6 +176,10 @@ class VkContext {
     }
   };
   std::vector<std::pair<PipelineKey, VkPipeline>> pipelines_;
+  std::string last_pipeline_shader_;
+  uint32_t last_pipeline_bindings_ = 0;
+  uint32_t last_pipeline_local_ = 0;
+  VkPipeline last_pipeline_ = VK_NULL_HANDLE;
 
   std::atomic<uint64_t> used_bytes_{0};
   std::atomic<uint64_t> peak_bytes_{0};
@@ -206,9 +211,14 @@ class VkContext::Batch {
                 const void* push, size_t push_bytes, uint32_t gx,
                 uint32_t gy = 1, uint32_t gz = 1, uint32_t local_size = 64);
   void barrier();
+  void copy_to_staging(VkBuffer src, size_t bytes);
   bool submit();
 
  private:
+  void dispatch_impl(const char* shader, VkDeviceBuffer* const* buffers,
+                     uint32_t n, const void* push, size_t push_bytes,
+                     uint32_t gx, uint32_t gy, uint32_t gz,
+                     uint32_t local_size);
   VkContext* ctx_ = nullptr;
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
   bool active_ = false;

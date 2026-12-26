@@ -17,6 +17,7 @@ VkDeviceBuffer::VkDeviceBuffer(VkDeviceBuffer&& other) noexcept
       buffer_(other.buffer_),
       memory_(other.memory_),
       size_(other.size_),
+      alloc_size_(other.alloc_size_),
       mapped_(other.mapped_),
       tracked_(other.tracked_),
       owns_(other.owns_) {
@@ -24,6 +25,7 @@ VkDeviceBuffer::VkDeviceBuffer(VkDeviceBuffer&& other) noexcept
   other.buffer_ = VK_NULL_HANDLE;
   other.memory_ = VK_NULL_HANDLE;
   other.size_ = 0;
+  other.alloc_size_ = 0;
   other.mapped_ = nullptr;
   other.owns_ = false;
 }
@@ -35,6 +37,7 @@ VkDeviceBuffer& VkDeviceBuffer::operator=(VkDeviceBuffer&& other) noexcept {
     buffer_ = other.buffer_;
     memory_ = other.memory_;
     size_ = other.size_;
+    alloc_size_ = other.alloc_size_;
     mapped_ = other.mapped_;
     tracked_ = other.tracked_;
     owns_ = other.owns_;
@@ -42,6 +45,7 @@ VkDeviceBuffer& VkDeviceBuffer::operator=(VkDeviceBuffer&& other) noexcept {
     other.buffer_ = VK_NULL_HANDLE;
     other.memory_ = VK_NULL_HANDLE;
     other.size_ = 0;
+    other.alloc_size_ = 0;
     other.mapped_ = nullptr;
     other.owns_ = false;
   }
@@ -52,7 +56,9 @@ bool VkDeviceBuffer::create(size_t bytes, bool tracked) {
   reset();
   VkContext& ctx = VkContext::get();
   if (!ctx.ok()) return false;
-  const size_t padded = std::max<size_t>(4, (bytes + 3u) & ~size_t(3u));
+  // Pad to 16 bytes so shaders may use 128-bit loads and 32-bit word reads
+  // with a little readable slack beyond the logical end of the buffer.
+  const size_t padded = std::max<size_t>(16, (bytes + 4u + 15u) & ~size_t(15u));
   int memory_type = -1;
   if (!ctx.allocate_buffer(padded, &memory_type, &buffer_, &memory_,
                            &mapped_)) {
@@ -62,7 +68,8 @@ bool VkDeviceBuffer::create(size_t bytes, bool tracked) {
     return false;
   }
   ctx_ = &ctx;
-  size_ = padded;
+  size_ = bytes;
+  alloc_size_ = padded;
   tracked_ = tracked;
   owns_ = true;
   return true;
@@ -72,7 +79,7 @@ bool VkDeviceBuffer::create_host_pinned(size_t bytes, bool tracked) {
   reset();
   VkContext& ctx = VkContext::get();
   if (!ctx.ok()) return false;
-  const size_t padded = std::max<size_t>(4, (bytes + 3u) & ~size_t(3u));
+  const size_t padded = std::max<size_t>(16, (bytes + 4u + 15u) & ~size_t(15u));
   if (!ctx.allocate_host_buffer(padded, &buffer_, &memory_, &mapped_)) {
     buffer_ = VK_NULL_HANDLE;
     memory_ = VK_NULL_HANDLE;
@@ -80,7 +87,8 @@ bool VkDeviceBuffer::create_host_pinned(size_t bytes, bool tracked) {
     return false;
   }
   ctx_ = &ctx;
-  size_ = padded;
+  size_ = bytes;
+  alloc_size_ = padded;
   tracked_ = tracked;
   owns_ = true;
   return true;
@@ -88,13 +96,14 @@ bool VkDeviceBuffer::create_host_pinned(size_t bytes, bool tracked) {
 
 void VkDeviceBuffer::reset() {
   if (owns_ && ctx_ && (buffer_ != VK_NULL_HANDLE || memory_ != VK_NULL_HANDLE)) {
-    ctx_->release_buffer(buffer_, memory_, tracked_ ? size_ : 0,
+    ctx_->release_buffer(buffer_, memory_, tracked_ ? alloc_size_ : 0,
                          mapped_ != nullptr);
   }
   ctx_ = nullptr;
   buffer_ = VK_NULL_HANDLE;
   memory_ = VK_NULL_HANDLE;
   size_ = 0;
+  alloc_size_ = 0;
   mapped_ = nullptr;
   owns_ = false;
 }
@@ -105,17 +114,18 @@ bool VkDeviceBuffer::upload(const void* data, size_t bytes) {
   if (!data) return false;
   if (mapped_) {
     std::memcpy(mapped_, data, bytes);
-    if (bytes < size_) {
-      unsigned char pad[4] = {0, 0, 0, 0};
-      std::memcpy(static_cast<unsigned char*>(mapped_) + bytes, pad,
-                  size_ - bytes);
+    if (bytes == size_ && alloc_size_ > size_) {
+      std::memset(static_cast<unsigned char*>(mapped_) + size_, 0,
+                  alloc_size_ - size_);
     }
     return true;
   }
   if (!ctx_->upload_buffer(buffer_, 0, data, bytes)) return false;
-  if (bytes < size_) {
-    unsigned char pad[4] = {0, 0, 0, 0};
-    if (!ctx_->upload_buffer(buffer_, bytes, pad, size_ - bytes)) return false;
+  if (bytes == size_ && alloc_size_ > size_) {
+    unsigned char pad[32] = {0};
+    const size_t extra = alloc_size_ - size_;
+    if (extra > sizeof(pad)) return false;
+    if (!ctx_->upload_buffer(buffer_, size_, pad, extra)) return false;
   }
   return true;
 }

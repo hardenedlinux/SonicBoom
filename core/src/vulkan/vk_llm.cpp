@@ -99,6 +99,12 @@ struct Bf16RoundPc {
   uint32_t pad1;
   uint32_t pad2;
 };
+
+struct SoftcapPc {
+  uint32_t n;
+  float cap;
+  uint32_t pad0, pad1;
+};
 static_assert(sizeof(Bf16RoundPc) == 16);
 
 struct RmsNormPc {
@@ -328,6 +334,21 @@ const char* gemv_shader_name(uint32_t format) {
   }
 }
 
+const char* gemv_tile_shader_name(uint32_t format) {
+  switch (format) {
+    case 0: return "gemv_tile_f32";
+    case 1: return "gemv_tile_f16";
+    case 2: return "gemv_tile_bf16";
+    case 3: return "gemv_tile_q8_0";
+    case 4: return "gemv_tile_q4_0";
+    case 5: return "gemv_tile_q5_0";
+    case 6: return "gemv_tile_q4_k";
+    case 7: return "gemv_tile_q5_k";
+    case 8: return "gemv_tile_q6_k";
+    default: return nullptr;
+  }
+}
+
 bool quant_format_of(quant::QuantType type, uint32_t* out) {
   switch (type) {
     case quant::QuantType::Q4_K: *out = 6; return true;
@@ -487,6 +508,21 @@ class Dispatcher {
     return true;
   }
 
+  bool stage_download(VkDeviceBuffer& src, size_t bytes) {
+    if (!batch_mode_) return false;
+    if (!batch_ || !batch_->ok()) {
+      if (error_->empty()) *error_ = "Vulkan batch failed before staging copy";
+      return false;
+    }
+    batch_->copy_to_staging(src.handle(), bytes);
+    if (!batch_->ok()) {
+      if (error_->empty()) *error_ = "Vulkan staging copy failed: " +
+                                     ctx_->last_error();
+      return false;
+    }
+    return true;
+  }
+
   bool end() {
     if (!batch_mode_) return true;
     if (!batch_) {
@@ -550,7 +586,7 @@ struct VkLlmSession::Impl {
   uint64_t n_ctx_ = 0;
   uint64_t position_ = 0;
   uint32_t chunk_ = 0;
-  uint32_t wg_gemv_ = 64;
+  uint32_t wg_gemv_ = 128;
   bool batch_submit_ = true;
 
   float rms_eps_ = 0.0f;
@@ -1142,7 +1178,7 @@ struct VkLlmSession::Impl {
     chunk_ = static_cast<uint32_t>(std::min<uint64_t>(64, n_ctx_));
 
     // Environment tuning knobs.
-    wg_gemv_ = 64;
+    wg_gemv_ = 128;
     if (const char* v = std::getenv("SONICBOOM_VK_WG_GEMV"); v && *v) {
       char* end = nullptr;
       const unsigned long n = std::strtoul(v, &end, 10);
@@ -1152,7 +1188,7 @@ struct VkLlmSession::Impl {
       } else {
         std::fprintf(stderr,
                      "[vulkan] invalid SONICBOOM_VK_WG_GEMV='%s' (expected "
-                     "32/64/128/256); using 64\n",
+                     "32/64/128/256); using 128\n",
                      v);
       }
     }
@@ -1646,6 +1682,12 @@ struct VkLlmSession::Impl {
                       (n + 63u) / 64u);
   }
 
+  bool op_softcap(Dispatcher& d, VkDeviceBuffer& x, uint32_t n, float cap) {
+    SoftcapPc pc{n, cap, 0, 0};
+    return d.dispatch("softcap", {&x}, &pc, sizeof(pc), (n + 255u) / 256u,
+                      1, 1, 256u);
+  }
+
   bool op_embed_slice(Dispatcher& d, VkDeviceBuffer& wbuf,
                       VkDeviceBuffer& ids, VkDeviceBuffer& o, uint32_t n_tokens,
                       uint32_t row_width, uint32_t offset, uint32_t dim,
@@ -1663,18 +1705,28 @@ struct VkLlmSession::Impl {
                VkDeviceBuffer& o, uint32_t M, uint32_t n_in, uint32_t n_out) {
     if (!w.present || !w.buf.valid())
       return fail("gemv called with missing weight");
-    const char* shader = gemv_shader_name(w.format);
-    if (!shader) return fail("gemv called with unsupported weight format");
     if (M == 0 || n_in == 0 || n_out == 0)
       return fail("gemv called with zero dimension");
+    GemvPc pc{n_out, n_in, M, 0, 0, 0, 0, 0};
+    if (M == 1u) {
+      const char* shader = gemv_shader_name(w.format);
+      if (!shader) return fail("gemv called with unsupported weight format");
+      const uint32_t row_tiles = (n_out + 3u) / 4u;
+      const uint32_t gx = std::min<uint32_t>(row_tiles, 65535u);
+      const uint32_t gz = (row_tiles + gx - 1u) / gx;
+      if (gz > 65535u) return fail("gemv dispatch grid exceeds device limits");
+      return d.dispatch(shader, {&w.buf, &w.buf, &x, &o, &w.buf}, &pc,
+                        sizeof(pc), gx, 1u, gz, wg_gemv_);
+    }
+    const char* shader = gemv_tile_shader_name(w.format);
+    if (!shader) return fail("gemv called with unsupported weight format");
     const uint32_t gx = std::min<uint32_t>(n_out, 65535u);
     const uint32_t gz = (n_out + gx - 1u) / gx;
     const uint32_t gy = (M + 3u) / 4u;
     if (gz > 65535u || gy > 65535u)
       return fail("gemv dispatch grid exceeds device limits");
-    GemvPc pc{n_out, n_in, M, 0, 0, 0, 0, 0};
-    return d.dispatch(shader, {&w.buf, &x, &o}, &pc, sizeof(pc), gx, gy, gz,
-                      wg_gemv_);
+    return d.dispatch(shader, {&w.buf, &w.buf, &x, &o, &w.buf}, &pc,
+                      sizeof(pc), gx, gy, gz, wg_gemv_);
   }
 
   bool op_rmsnorm(Dispatcher& d, VkDeviceBuffer& x, VkDeviceBuffer* weight,
@@ -1686,7 +1738,9 @@ struct VkLlmSession::Impl {
       return fail("rmsnorm row count exceeds dispatch grid limit");
     VkDeviceBuffer& wb = (has_weight && weight) ? *weight : dummy_f32_;
     RmsNormPc pc{n_rows, dim, 0, has_weight ? 1u : 0u, eps, 0, 0, 0};
-    return d.dispatch("rmsnorm", {&x, &wb, &o}, &pc, sizeof(pc), n_rows);
+    const uint32_t wg = dim >= 8192u ? 1024u : (dim >= 1024u ? 512u : 256u);
+    return d.dispatch("rmsnorm", {&x, &wb, &o}, &pc, sizeof(pc), n_rows, 1u,
+                      1u, wg);
   }
 
   bool op_rope(Dispatcher& d, VkDeviceBuffer& x, VkDeviceBuffer& o,
@@ -1768,8 +1822,8 @@ struct VkLlmSession::Impl {
       AttentionDecodePc pc{nq, nkv, hd, static_cast<uint32_t>(position_),
                            static_cast<uint32_t>(n_ctx_), sw, 0, 0,
                            ld.attn_scale, 0.0f, 0, 0};
-      return d.dispatch("attention_decode", {&q, &kc, &vc, &o}, &pc,
-                        sizeof(pc), nq);
+      return d.dispatch("attention_decode", {&q, &kc, &vc, &o, &q, &kc, &vc},
+                        &pc, sizeof(pc), nq, 1u, 1u, 256u);
     }
     AttentionPrefillPc pc{nq, nkv, hd, static_cast<uint32_t>(position_),
                           static_cast<uint32_t>(n_ctx_), sw, M, 0,
@@ -2242,7 +2296,11 @@ struct VkLlmSession::Impl {
         return false;
     }
     WeightRef& head = has_output_ ? output_ : token_embd_;
-    return op_gemv(d, head, head_norm_, logits_dev_, 1, d_, vocab_);
+    if (!op_gemv(d, head, head_norm_, logits_dev_, 1, d_, vocab_))
+      return false;
+    if (softcap_ > 0.0f)
+      return op_softcap(d, logits_dev_, vocab_, softcap_);
+    return true;
   }
 
   bool forward_chunk(uint32_t M, bool want_logits) {
@@ -2264,16 +2322,20 @@ struct VkLlmSession::Impl {
     if (want_logits) {
       if (!run_head(d, M, *x_cur)) return false;
     }
+    bool staged_logits = false;
+    const size_t logits_bytes = logits_host_.size() * sizeof(float);
+    if (want_logits && use_batch && !ctx_->uma_active()) {
+      if (!d.stage_download(logits_dev_, logits_bytes)) return false;
+      staged_logits = true;
+    }
     if (!d.end()) return false;
     logits_valid_ = false;
     if (want_logits) {
-      if (!logits_dev_.download(logits_host_.data(),
-                                logits_host_.size() * sizeof(float)))
+      if (staged_logits) {
+        if (!ctx_->read_staging(logits_host_.data(), logits_bytes))
+          return fail("logits staging read failed");
+      } else if (!logits_dev_.download(logits_host_.data(), logits_bytes)) {
         return fail("logits download failed: " + ctx_->last_error());
-      if (softcap_ > 0.0f) {
-        for (float& v : logits_host_) {
-          v = softcap_ * std::tanh(v / softcap_);
-        }
       }
       logits_valid_ = true;
     }
