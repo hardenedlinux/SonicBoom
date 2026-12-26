@@ -669,6 +669,27 @@ bool VkContext::allocate_host_buffer(size_t bytes, VkBuffer* out_buffer,
 void VkContext::release_buffer(VkBuffer buffer, VkDeviceMemory memory,
                                size_t bytes, bool mapped) {
   if (buffer == VK_NULL_HANDLE && memory == VK_NULL_HANDLE) return;
+  if (buffer != VK_NULL_HANDLE && !descriptor_cache_.empty()) {
+    for (auto it = descriptor_cache_.begin();
+         it != descriptor_cache_.end();) {
+      const DescCacheKey& key = it->first;
+      bool hit = false;
+      for (uint32_t i = 0; i < key.n; ++i) {
+        if (key.h[i] == buffer) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) {
+        for (auto& fe : desc_fast_) {
+          if (fe.key == &it->first) fe = DescFastEnt{};
+        }
+        it = descriptor_cache_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   if (memory != VK_NULL_HANDLE &&
       (mapped || info_.uma_active) && device_ != VK_NULL_HANDLE) {
     vkUnmapMemory(device_, memory);
@@ -804,7 +825,7 @@ bool VkContext::send_immediate_copy(VkBuffer src, VkBuffer dst,
   return true;
 }
 
-void VkContext::record_batch_barriers() {
+void VkContext::record_batch_barriers(VkCommandBuffer cmd) {
   VkMemoryBarrier mb{};
   mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
   mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT |
@@ -813,7 +834,7 @@ void VkContext::record_batch_barriers() {
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                      VK_ACCESS_TRANSFER_READ_BIT |
                      VK_ACCESS_TRANSFER_WRITE_BIT;
-  vkCmdPipelineBarrier(command_buffer_,
+  vkCmdPipelineBarrier(cmd,
                        VK_PIPELINE_STAGE_HOST_BIT |
                            VK_PIPELINE_STAGE_TRANSFER_BIT |
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -890,14 +911,43 @@ VkPipeline VkContext::get_pipeline(const char* shader,
       last_pipeline_shader_ == shader) {
     return last_pipeline_;
   }
-  PipelineKey key{shader, binding_count, local_size};
-  for (const auto& kv : pipelines_) {
-    if (!(kv.first < key) && !(key < kv.first)) {
-      last_pipeline_shader_ = shader;
+  const size_t slen = std::strlen(shader);
+  uint64_t phash = 1469598103934665603ull;
+  for (size_t i = 0; i < slen; ++i) {
+    phash ^= static_cast<unsigned char>(shader[i]);
+    phash *= 1099511628211ull;
+  }
+  if (slen < sizeof(pipe_fast_[0].name)) {
+    phash ^= (uint64_t(binding_count) << 32) ^ local_size;
+    PipeFastEnt& fe = pipe_fast_[phash & (kPipeFast - 1u)];
+    if (fe.pipeline != VK_NULL_HANDLE && fe.hash == phash &&
+        fe.bindings == binding_count && fe.local_size == local_size &&
+        std::strcmp(fe.name, shader) == 0) {
+      last_pipeline_shader_.assign(shader);
       last_pipeline_bindings_ = binding_count;
       last_pipeline_local_ = local_size;
-      last_pipeline_ = kv.second;
-      return kv.second;
+      last_pipeline_ = fe.pipeline;
+      return fe.pipeline;
+    }
+  }
+  auto found = pipelines_.find(std::string_view(shader));
+  if (found != pipelines_.end()) {
+    for (const PipelineRec& rec : found->second) {
+      if (rec.bindings == binding_count && rec.local_size == local_size) {
+        last_pipeline_shader_.assign(shader);
+        last_pipeline_bindings_ = binding_count;
+        last_pipeline_local_ = local_size;
+        last_pipeline_ = rec.pipeline;
+        if (slen < sizeof(pipe_fast_[0].name)) {
+          PipeFastEnt& fe = pipe_fast_[phash & (kPipeFast - 1u)];
+          fe.hash = phash;
+          std::memcpy(fe.name, shader, slen + 1u);
+          fe.bindings = binding_count;
+          fe.local_size = local_size;
+          fe.pipeline = rec.pipeline;
+        }
+        return rec.pipeline;
+      }
     }
   }
   const shaders::ShaderEntry* entry = nullptr;
@@ -957,11 +1007,20 @@ VkPipeline VkContext::get_pipeline(const char* shader,
               " (VkResult " + std::to_string(r) + ")");
     return VK_NULL_HANDLE;
   }
-  pipelines_.emplace_back(std::move(key), pipeline);
-  last_pipeline_shader_ = shader;
+  pipelines_[std::string(shader)].push_back(
+      PipelineRec{binding_count, local_size, pipeline});
+  last_pipeline_shader_.assign(shader);
   last_pipeline_bindings_ = binding_count;
   last_pipeline_local_ = local_size;
   last_pipeline_ = pipeline;
+  if (slen < sizeof(pipe_fast_[0].name)) {
+    PipeFastEnt& fe = pipe_fast_[phash & (kPipeFast - 1u)];
+    fe.hash = phash;
+    std::memcpy(fe.name, shader, slen + 1u);
+    fe.bindings = binding_count;
+    fe.local_size = local_size;
+    fe.pipeline = pipeline;
+  }
   return pipeline;
 }
 
@@ -1036,6 +1095,116 @@ void VkContext::reset_descriptor_pools() {
     descriptor_chunk_next_[i] = 0;
     descriptor_chunk_left_[i] = 0;
   }
+}
+
+VkDescriptorSet VkContext::allocate_cached_descriptor_set(
+    VkDescriptorSetLayout layout, uint32_t binding_count) {
+  if (!available_ || layout == VK_NULL_HANDLE || binding_count == 0u ||
+      binding_count > 16u) {
+    return VK_NULL_HANDLE;
+  }
+  if (cache_chunk_left_[binding_count] > 0u) {
+    --cache_chunk_left_[binding_count];
+    return cache_chunks_[binding_count][cache_chunk_next_[binding_count]++];
+  }
+  auto make_pool = [&]() -> bool {
+    VkDescriptorPoolSize size{};
+    size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    size.descriptorCount = kSetChunk * 16u;
+    VkDescriptorPoolCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    ci.maxSets = kSetChunk;
+    ci.poolSizeCount = 1;
+    ci.pPoolSizes = &size;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkResult r = vkCreateDescriptorPool(device_, &ci, nullptr, &pool);
+    if (r != VK_SUCCESS) {
+      set_error("vkCreateDescriptorPool failed (VkResult " +
+                std::to_string(r) + ")");
+      return false;
+    }
+    cache_pools_.push_back(pool);
+    return true;
+  };
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (cache_pools_.empty() && !make_pool()) return VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = cache_pools_.back();
+    ai.descriptorSetCount = kSetChunk;
+    VkDescriptorSetLayout layouts[kSetChunk];
+    for (uint32_t i = 0; i < kSetChunk; ++i) layouts[i] = layout;
+    ai.pSetLayouts = layouts;
+    VkDescriptorSet sets[kSetChunk]{};
+    VkResult r = vkAllocateDescriptorSets(device_, &ai, sets);
+    if (r == VK_SUCCESS) {
+      std::memcpy(cache_chunks_[binding_count], sets,
+                  sizeof(VkDescriptorSet) * kSetChunk);
+      cache_chunk_next_[binding_count] = 1u;
+      cache_chunk_left_[binding_count] = kSetChunk - 1u;
+      return sets[0];
+    }
+    if (r == VK_ERROR_OUT_OF_POOL_MEMORY || r == VK_ERROR_FRAGMENTED_POOL ||
+        r == VK_ERROR_OUT_OF_HOST_MEMORY) {
+      if (!make_pool()) return VK_NULL_HANDLE;
+      continue;
+    }
+    set_error("vkAllocateDescriptorSets failed (VkResult " +
+              std::to_string(r) + ")");
+    return VK_NULL_HANDLE;
+  }
+  return VK_NULL_HANDLE;
+}
+
+VkDescriptorSet VkContext::cached_descriptor_set(const VkBuffer* handles,
+                                                 uint32_t n) {
+  if (!handles || n == 0u || n > 16u) return VK_NULL_HANDLE;
+  DescCacheKey key{};
+  key.n = n;
+  for (uint32_t i = 0; i < n; ++i) key.h[i] = handles[i];
+  const uint64_t dhash = DescCacheHash{}(key);
+  DescFastEnt& fe = desc_fast_[dhash & (kDescFast - 1u)];
+  if (fe.set != VK_NULL_HANDLE && fe.hash == dhash && fe.key &&
+      fe.key->n == n) {
+    bool same = true;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (fe.key->h[i] != handles[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return fe.set;
+  }
+  auto it = descriptor_cache_.find(key);
+  if (it != descriptor_cache_.end()) {
+    fe.hash = dhash;
+    fe.key = &it->first;
+    fe.set = it->second;
+    return it->second;
+  }
+  VkDescriptorSetLayout layout = descriptor_set_layout(n);
+  if (layout == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+  VkDescriptorSet set = allocate_cached_descriptor_set(layout, n);
+  if (set == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+  VkDescriptorBufferInfo infos[16]{};
+  VkWriteDescriptorSet writes[16]{};
+  for (uint32_t i = 0; i < n; ++i) {
+    infos[i].buffer = handles[i];
+    infos[i].offset = 0;
+    infos[i].range = VK_WHOLE_SIZE;
+    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[i].dstSet = set;
+    writes[i].dstBinding = i;
+    writes[i].descriptorCount = 1;
+    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[i].pBufferInfo = &infos[i];
+  }
+  vkUpdateDescriptorSets(device_, n, writes, 0, nullptr);
+  auto ins = descriptor_cache_.emplace(key, set);
+  fe.hash = dhash;
+  fe.key = &ins.first->first;
+  fe.set = set;
+  return set;
 }
 
 void VkContext::profile_begin_batch() {
@@ -1149,12 +1318,86 @@ std::unique_ptr<VkContext::Batch> VkContext::begin_batch() {
   return std::make_unique<Batch>(this);
 }
 
-VkContext::Batch::Batch(VkContext* ctx) : ctx_(ctx) {
-  if (!ctx_ || !ctx_->available_ || ctx_->in_batch_) {
+VkCommandBuffer VkContext::allocate_secondary_command_buffer() {
+  if (!available_ || device_ == VK_NULL_HANDLE ||
+      command_pool_ == VK_NULL_HANDLE)
+    return VK_NULL_HANDLE;
+  VkCommandBufferAllocateInfo ai{};
+  ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  ai.commandPool = command_pool_;
+  ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  ai.commandBufferCount = 1;
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
+  VkResult r = vkAllocateCommandBuffers(device_, &ai, &cmd);
+  if (r != VK_SUCCESS) {
+    set_error("vkAllocateCommandBuffers (secondary) failed (VkResult " +
+              std::to_string(r) + ")");
+    return VK_NULL_HANDLE;
+  }
+  return cmd;
+}
+
+void VkContext::free_secondary_command_buffer(VkCommandBuffer cmd) {
+  if (!cmd || device_ == VK_NULL_HANDLE || command_pool_ == VK_NULL_HANDLE)
+    return;
+  vkFreeCommandBuffers(device_, command_pool_, 1, &cmd);
+}
+
+std::unique_ptr<VkContext::Batch> VkContext::begin_replay_batch(
+    VkCommandBuffer cmd) {
+  return std::make_unique<Batch>(this, cmd, true);
+}
+
+bool VkContext::submit_replay(VkCommandBuffer cmd) {
+  if (!cmd || !available_ || in_batch_) {
+    set_error("Vulkan replay submit called without a recorded command buffer");
+    return false;
+  }
+  VkSubmitInfo si{};
+  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd;
+  vkResetFences(device_, 1, &batch_fence_);
+  VkResult r = vkQueueSubmit(queue_, 1, &si, batch_fence_);
+  if (r != VK_SUCCESS) {
+    set_error("vkQueueSubmit (replay) failed (VkResult " +
+              std::to_string(r) + ")");
+    return false;
+  }
+  r = vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE,
+                      std::numeric_limits<uint64_t>::max());
+  if (r != VK_SUCCESS) {
+    set_error("vkWaitForFences (replay) failed (VkResult " +
+              std::to_string(r) + ")");
+    return false;
+  }
+  return true;
+}
+
+bool VkContext::write_staging(size_t offset, const void* src, size_t bytes) {
+  if (staging_buffer_ == VK_NULL_HANDLE || !staging_mapped_) {
+    set_error("Vulkan staging buffer is not available");
+    return false;
+  }
+  if ((bytes > 0 && !src) || offset > staging_size_ ||
+      bytes > staging_size_ - offset) {
+    set_error("Vulkan staging write exceeds staging buffer");
+    return false;
+  }
+  if (bytes > 0)
+    std::memcpy(static_cast<uint8_t*>(staging_mapped_) + offset, src, bytes);
+  return true;
+}
+
+VkContext::Batch::Batch(VkContext* ctx) : Batch(ctx, ctx ? ctx->command_buffer_ : VK_NULL_HANDLE, false) {}
+
+VkContext::Batch::Batch(VkContext* ctx, VkCommandBuffer cmd, bool reusable)
+    : ctx_(ctx), cmd_(cmd) {
+  if (!ctx_ || !ctx_->available_ || ctx_->in_batch_ ||
+      cmd_ == VK_NULL_HANDLE) {
     failed_ = true;
     return;
   }
-  cmd_ = ctx_->command_buffer_;
   VkResult r = vkResetCommandBuffer(cmd_, 0);
   if (r != VK_SUCCESS) {
     ctx_->set_error("vkResetCommandBuffer failed (VkResult " +
@@ -1164,7 +1407,7 @@ VkContext::Batch::Batch(VkContext* ctx) : ctx_(ctx) {
   }
   VkCommandBufferBeginInfo bi{};
   bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  bi.flags = reusable ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   r = vkBeginCommandBuffer(cmd_, &bi);
   if (r != VK_SUCCESS) {
     ctx_->set_error("vkBeginCommandBuffer failed (VkResult " +
@@ -1173,8 +1416,9 @@ VkContext::Batch::Batch(VkContext* ctx) : ctx_(ctx) {
     return;
   }
   active_ = true;
+  staging_upload_off_ = 0;
   ctx_->set_in_batch(true);
-  ctx_->record_batch_barriers();
+  ctx_->record_batch_barriers(cmd_);
   profiled_ = ctx_->profile_enabled();
   if (profiled_) ctx_->profile_begin_batch();
 }
@@ -1330,26 +1574,13 @@ void VkContext::Batch::dispatch_impl(const char* shader,
     failed_ = true;
     return;
   }
-  VkDescriptorSetLayout layout = ctx_->descriptor_set_layout(n);
-  VkDescriptorSet set = ctx_->allocate_descriptor_set(layout, n);
+  VkBuffer handles[16]{};
+  for (uint32_t i = 0; i < n; ++i) handles[i] = buffers[i]->handle();
+  VkDescriptorSet set = ctx_->cached_descriptor_set(handles, n);
   if (set == VK_NULL_HANDLE) {
     failed_ = true;
     return;
   }
-  VkDescriptorBufferInfo infos[16]{};
-  VkWriteDescriptorSet writes[16]{};
-  for (uint32_t i = 0; i < n; ++i) {
-    infos[i].buffer = buffers[i]->handle();
-    infos[i].offset = 0;
-    infos[i].range = VK_WHOLE_SIZE;
-    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[i].dstSet = set;
-    writes[i].dstBinding = i;
-    writes[i].descriptorCount = 1;
-    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[i].pBufferInfo = &infos[i];
-  }
-  vkUpdateDescriptorSets(ctx_->device_, n, writes, 0, nullptr);
   const uint32_t q0 = ctx_->profile_write_begin();
   const VkPipelineLayout pl = ctx_->pipeline_layout(n);
   vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -1365,6 +1596,60 @@ void VkContext::Batch::dispatch_impl(const char* shader,
       q1 != std::numeric_limits<uint32_t>::max()) {
     ctx_->profile_record(shader, q0, q1);
   }
+}
+
+bool VkContext::Batch::upload_bytes(VkBuffer dst, size_t dst_offset,
+                                    const void* src, size_t bytes) {
+  if (!active_ || failed_) return false;
+  if (!dst || (bytes > 0 && !src)) {
+    ctx_->set_error("invalid Vulkan batch upload arguments");
+    failed_ = true;
+    return false;
+  }
+  if (bytes == 0) return true;
+  if (ctx_->staging_buffer_ == VK_NULL_HANDLE ||
+      ctx_->staging_mapped_ == nullptr) {
+    ctx_->set_error("Vulkan batch upload requires a staging buffer");
+    failed_ = true;
+    return false;
+  }
+  staging_upload_off_ = (staging_upload_off_ + 15u) & ~size_t(15u);
+  if (staging_upload_off_ > ctx_->staging_size_ ||
+      bytes > ctx_->staging_size_ - staging_upload_off_) {
+    ctx_->set_error("Vulkan batch upload exceeds staging buffer");
+    failed_ = true;
+    return false;
+  }
+  size_t off = staging_upload_off_;
+  staging_upload_off_ += bytes;
+  std::memcpy(static_cast<uint8_t*>(ctx_->staging_mapped_) + off, src, bytes);
+  VkMemoryBarrier host{};
+  host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  host.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+  host.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &host, 0, nullptr,
+                       0, nullptr);
+  VkBufferCopy region{};
+  region.srcOffset = off;
+  region.dstOffset = dst_offset;
+  region.size = bytes;
+  vkCmdCopyBuffer(cmd_, ctx_->staging_buffer_, dst, 1, &region);
+  VkMemoryBarrier after{};
+  after.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                        VK_ACCESS_SHADER_WRITE_BIT |
+                        VK_ACCESS_TRANSFER_READ_BIT |
+                        VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT |
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       0, 1, &after, 0, nullptr, 0, nullptr);
+  tracked_write_count_ = 0;
+  tracked_read_count_ = 0;
+  tracked_overflow_ = false;
+  return true;
 }
 
 void VkContext::Batch::copy_to_staging(VkBuffer src, size_t bytes) {
@@ -1439,7 +1724,6 @@ bool VkContext::Batch::submit() {
     }
   }
   if (profiled_) ctx_->profile_end_batch();
-  ctx_->reset_descriptor_pools();
   ctx_->set_in_batch(false);
   active_ = false;
   return !failed_;

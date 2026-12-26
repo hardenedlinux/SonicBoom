@@ -4130,11 +4130,20 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
               mask = session->grammar_mask;
             }
             const uint64_t fed = session->token;
-            if (!session->vk->decode_step(static_cast<uint32_t>(fed))) break;
+            int64_t next = -1;
+            if (mask.empty()) {
+              uint32_t am = 0u;
+              if (!session->vk->decode_step_argmax(static_cast<uint32_t>(fed),
+                                                   &am))
+                break;
+              next = static_cast<int64_t>(am);
+            } else {
+              if (!session->vk->decode_step(static_cast<uint32_t>(fed))) break;
+              next = nn::sample_token(session->vk->logits(), greedy,
+                                      session->pos, {}, mask);
+            }
             session->kv.filled_tokens.push_back(fed);
             ++session->pos;
-            const int64_t next = nn::sample_token(
-                session->vk->logits(), greedy, session->pos, {}, mask);
             if (next < 0 ||
                 static_cast<uint64_t>(next) >= m.config.vocab_size)
               break;

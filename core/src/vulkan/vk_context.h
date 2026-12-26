@@ -18,6 +18,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "vk_buffer.h"
@@ -84,6 +86,7 @@ class VkContext {
   VkPipelineLayout pipeline_layout(uint32_t binding_count);
   VkDescriptorSet allocate_descriptor_set(VkDescriptorSetLayout layout,
                                          uint32_t binding_count = 0);
+  VkDescriptorSet cached_descriptor_set(const VkBuffer* handles, uint32_t n);
   void reset_descriptor_pools();
   VkResult create_raw_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
                              VkMemoryPropertyFlags required,
@@ -109,9 +112,16 @@ class VkContext {
   // Command batching.
   class Batch;
   std::unique_ptr<Batch> begin_batch();
+  // Secondary command buffer for recording a replayable batch, and a batch
+  // that records onto it with reusable-command-buffer semantics.
+  VkCommandBuffer allocate_secondary_command_buffer();
+  void free_secondary_command_buffer(VkCommandBuffer cmd);
+  std::unique_ptr<Batch> begin_replay_batch(VkCommandBuffer cmd);
+  bool submit_replay(VkCommandBuffer cmd);
+  bool write_staging(size_t offset, const void* src, size_t bytes);
   bool in_batch() const { return in_batch_; }
   void set_in_batch(bool v) { in_batch_ = v; }
-  void record_batch_barriers();
+  void record_batch_barriers(VkCommandBuffer cmd);
   bool send_immediate_copy(VkBuffer src, VkBuffer dst, size_t src_offset,
                            size_t dst_offset, size_t bytes);
   bool read_staging(void* dst, size_t bytes);
@@ -170,21 +180,76 @@ class VkContext {
   uint32_t descriptor_chunk_left_[17]{};
   VkDescriptorSetLayout descriptor_layouts_[17]{};
   VkPipelineLayout pipeline_layouts_[17]{};
-  struct PipelineKey {
-    std::string name;
-    uint32_t bindings = 0;
-    uint32_t local_size = 0;
-    bool operator<(const PipelineKey& o) const {
-      if (name != o.name) return name < o.name;
-      if (bindings != o.bindings) return bindings < o.bindings;
-      return local_size < o.local_size;
+  struct StringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view s) const noexcept {
+      return std::hash<std::string_view>{}(s);
     }
   };
-  std::vector<std::pair<PipelineKey, VkPipeline>> pipelines_;
+  struct StringEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+      return a == b;
+    }
+  };
+  struct PipelineRec {
+    uint32_t bindings = 0;
+    uint32_t local_size = 0;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+  };
+  std::unordered_map<std::string, std::vector<PipelineRec>, StringHash,
+                     StringEq>
+      pipelines_;
   std::string last_pipeline_shader_;
   uint32_t last_pipeline_bindings_ = 0;
   uint32_t last_pipeline_local_ = 0;
   VkPipeline last_pipeline_ = VK_NULL_HANDLE;
+  struct PipeFastEnt {
+    uint64_t hash = 0;
+    char name[32]{};
+    uint32_t bindings = 0;
+    uint32_t local_size = 0;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+  };
+  static constexpr uint32_t kPipeFast = 64;
+  PipeFastEnt pipe_fast_[kPipeFast]{};
+
+  struct DescCacheKey {
+    uint32_t n = 0;
+    VkBuffer h[16]{};
+    bool operator==(const DescCacheKey& o) const noexcept {
+      if (n != o.n) return false;
+      for (uint32_t i = 0; i < n; ++i) {
+        if (h[i] != o.h[i]) return false;
+      }
+      return true;
+    }
+  };
+  struct DescCacheHash {
+    size_t operator()(const DescCacheKey& k) const noexcept {
+      uint64_t x = 0x9e3779b97f4a7c15ull ^ k.n;
+      for (uint32_t i = 0; i < k.n; ++i) {
+        uint64_t v = reinterpret_cast<uint64_t>(k.h[i]);
+        x ^= v + 0x9e3779b97f4a7c15ull + (x << 6) + (x >> 2);
+      }
+      return static_cast<size_t>(x);
+    }
+  };
+  std::unordered_map<DescCacheKey, VkDescriptorSet, DescCacheHash>
+      descriptor_cache_;
+  struct DescFastEnt {
+    uint64_t hash = 0;
+    const DescCacheKey* key = nullptr;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+  };
+  static constexpr uint32_t kDescFast = 2048;
+  DescFastEnt desc_fast_[kDescFast]{};
+  std::vector<VkDescriptorPool> cache_pools_;
+  VkDescriptorSet cache_chunks_[17][128]{};
+  uint32_t cache_chunk_next_[17]{};
+  uint32_t cache_chunk_left_[17]{};
+  VkDescriptorSet allocate_cached_descriptor_set(VkDescriptorSetLayout layout,
+                                                 uint32_t binding_count);
 
   std::atomic<uint64_t> used_bytes_{0};
   std::atomic<uint64_t> peak_bytes_{0};
@@ -203,6 +268,7 @@ class VkContext {
 class VkContext::Batch {
  public:
   explicit Batch(VkContext* ctx);
+  Batch(VkContext* ctx, VkCommandBuffer cmd, bool reusable);
   ~Batch();
 
   Batch(const Batch&) = delete;
@@ -223,6 +289,8 @@ class VkContext::Batch {
                 uint32_t local_size = 64, uint32_t write_mask = 0);
   void barrier();
   void copy_to_staging(VkBuffer src, size_t bytes);
+  bool upload_bytes(VkBuffer dst, size_t dst_offset, const void* src,
+                    size_t bytes);
   bool submit();
 
  private:
@@ -241,6 +309,7 @@ class VkContext::Batch {
   uint32_t tracked_write_count_ = 0;
   uint32_t tracked_read_count_ = 0;
   bool tracked_overflow_ = false;
+  size_t staging_upload_off_ = 0;
 };
 
 }  // namespace sonicboom::vulkan

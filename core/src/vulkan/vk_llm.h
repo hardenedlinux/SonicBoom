@@ -61,6 +61,10 @@ class VkLlmSession {
   // leaving next-token logits in logits().
   bool decode_step(uint32_t token);
 
+  // Greedy decode variant: runs the same forward pass but reduces the head
+  // logits to the lowest-id argmax on device (no full-vocab host transfer).
+  bool decode_step_argmax(uint32_t token, uint32_t* token_out);
+
   // Reset the sequence position and zero the Gated DeltaNet conv history and
   // recurrent memory. The KV cache is not zeroed: positions are overwritten
   // before they are read.

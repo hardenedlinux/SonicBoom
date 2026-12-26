@@ -107,6 +107,12 @@ struct SoftcapPc {
 };
 static_assert(sizeof(Bf16RoundPc) == 16);
 
+struct ArgmaxPc {
+  uint32_t n;
+  uint32_t pad0, pad1, pad2;
+};
+static_assert(sizeof(ArgmaxPc) == 16);
+
 struct RmsNormPc {
   uint32_t n_rows;
   uint32_t dim;
@@ -118,6 +124,18 @@ struct RmsNormPc {
   uint32_t pad2;
 };
 static_assert(sizeof(RmsNormPc) == 32);
+
+struct RmsNormAddPc {
+  uint32_t n_rows;
+  uint32_t dim;
+  uint32_t flags;
+  float eps;
+  float scale_pre;
+  float scale_post;
+  uint32_t pad0;
+  uint32_t pad1;
+};
+static_assert(sizeof(RmsNormAddPc) == 32);
 
 struct RopePc {
   uint32_t n_tokens;
@@ -353,6 +371,15 @@ const char* gemv_shader_name(uint32_t format) {
   }
 }
 
+const char* gemv_pair_shader_name(uint32_t format) {
+  switch (format) {
+    case 6: return "gemv_pair_q4_k";
+    case 7: return "gemv_pair_q5_k";
+    case 8: return "gemv_pair_q6_k";
+    default: return nullptr;
+  }
+}
+
 const char* gemv_tile_shader_name(uint32_t format) {
   switch (format) {
     case 0: return "gemv_tile_f32";
@@ -386,6 +413,11 @@ struct WeightRef {
   uint32_t format = 0;
   bool present = false;
 };
+
+bool can_gemv_pair(const WeightRef& a, const WeightRef& b) {
+  return a.present && b.present && a.format == b.format &&
+         gemv_pair_shader_name(a.format) != nullptr;
+}
 
 struct LayerDevice {
   model::LayerConfig lc;
@@ -464,13 +496,16 @@ class Dispatcher {
   Dispatcher(VkContext* ctx, bool batch_mode, std::string* error)
       : ctx_(ctx), batch_mode_(batch_mode), error_(error) {}
 
+  void use_replay_command_buffer(VkCommandBuffer cmd) { replay_cmd_ = cmd; }
+
   bool begin() {
     if (!batch_mode_) return true;
     if (!ctx_->ok()) {
       *error_ = "Vulkan context unavailable: " + ctx_->last_error();
       return false;
     }
-    batch_ = ctx_->begin_batch();
+    batch_ = replay_cmd_ ? ctx_->begin_replay_batch(replay_cmd_)
+                         : ctx_->begin_batch();
     if (!batch_ || !batch_->ok()) {
       *error_ = "Vulkan batch begin failed: " + ctx_->last_error();
       batch_.reset();
@@ -479,11 +514,15 @@ class Dispatcher {
     return true;
   }
 
+  uint32_t subgroup_size() const {
+    return ctx_ ? ctx_->subgroup_size() : 0u;
+  }
+
   bool dispatch(const char* shader,
                 std::initializer_list<VkDeviceBuffer*> buffers,
                 const void* push, size_t push_bytes, uint32_t gx,
                 uint32_t gy = 1, uint32_t gz = 1,
-                uint32_t local_size = kLocalSize) {
+                uint32_t local_size = kLocalSize, uint32_t write_mask = 0) {
     if (gx == 0 || gy == 0 || gz == 0) {
       *error_ = std::string("invalid Vulkan dispatch grid for ") + shader;
       return false;
@@ -495,7 +534,8 @@ class Dispatcher {
         b.reset();
         return false;
       }
-      b->dispatch(shader, buffers, push, push_bytes, gx, gy, gz, local_size);
+      b->dispatch(shader, buffers, push, push_bytes, gx, gy, gz, local_size,
+                  write_mask);
       bool ok = b->ok();
       if (ok) {
         ok = b->submit();
@@ -517,7 +557,8 @@ class Dispatcher {
                   ctx_->last_error();
       return false;
     }
-    batch_->dispatch(shader, buffers, push, push_bytes, gx, gy, gz, local_size);
+    batch_->dispatch(shader, buffers, push, push_bytes, gx, gy, gz, local_size,
+                     write_mask);
     if (!batch_->ok()) {
       if (error_->empty())
         *error_ = std::string("Vulkan dispatch failed in ") + shader + ": " +
@@ -537,6 +578,22 @@ class Dispatcher {
     if (!batch_->ok()) {
       if (error_->empty()) *error_ = "Vulkan staging copy failed: " +
                                      ctx_->last_error();
+      return false;
+    }
+    return true;
+  }
+
+  bool upload_device(VkDeviceBuffer& dst, const void* src, size_t bytes) {
+    if (!src && bytes > 0) return false;
+    if (!batch_mode_) return dst.upload(src, bytes);
+    if (!batch_ || !batch_->ok()) {
+      if (error_->empty()) *error_ = "Vulkan batch failed before upload";
+      return false;
+    }
+    if (dst.mapped()) return dst.upload(src, bytes);
+    if (!batch_->upload_bytes(dst.handle(), 0, src, bytes)) {
+      if (error_->empty())
+        *error_ = "Vulkan batch upload failed: " + ctx_->last_error();
       return false;
     }
     return true;
@@ -568,6 +625,7 @@ class Dispatcher {
   bool batch_mode_ = true;
   std::string* error_ = nullptr;
   std::unique_ptr<VkContext::Batch> batch_;
+  VkCommandBuffer replay_cmd_ = VK_NULL_HANDLE;
 };
 
 }  // namespace
@@ -576,6 +634,13 @@ struct VkLlmSession::Impl {
   VkContext* ctx_ = nullptr;
   bool initialized_ = false;
   std::string last_error_;
+
+  VkCommandBuffer replay_cmd_ = VK_NULL_HANDLE;
+  bool replay_valid_ = false;
+  ~Impl() {
+    if (ctx_ && replay_cmd_)
+      ctx_->free_secondary_command_buffer(replay_cmd_);
+  }
 
   model::ModelArch arch_ = model::ModelArch::Gemma4;
   bool gemma4_ = false;
@@ -607,6 +672,9 @@ struct VkLlmSession::Impl {
   uint32_t chunk_ = 0;
   uint32_t wg_gemv_ = 128;
   bool batch_submit_ = true;
+  bool pending_inputs_ = false;
+  std::vector<uint32_t> pending_ids_;
+  std::vector<uint32_t> pending_positions_;
 
   float rms_eps_ = 0.0f;
   float softcap_ = 0.0f;
@@ -654,6 +722,7 @@ struct VkLlmSession::Impl {
   VkDeviceBuffer head_in_;
   VkDeviceBuffer head_norm_;
   VkDeviceBuffer logits_dev_;
+  VkDeviceBuffer argmax_out_;
   VkDeviceBuffer dummy_f32_;
   VkDeviceBuffer ple_a_;
   VkDeviceBuffer ple_b_;
@@ -1619,6 +1688,7 @@ struct VkLlmSession::Impl {
     if (!make_f32(head_in_, d_, "head_in")) return false;
     if (!make_f32(head_norm_, d_, "head_norm")) return false;
     if (!make_f32(logits_dev_, vocab_, "logits")) return false;
+    if (!make_u32(argmax_out_, 1u, "argmax")) return false;
     if (!make_f32(dummy_f32_, 4, "dummy")) return false;
     const float zeros[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (!dummy_f32_.upload(zeros, sizeof(zeros)))
@@ -1673,6 +1743,8 @@ struct VkLlmSession::Impl {
     logits_host_.assign(vocab_, 0.0f);
     logits_valid_ = false;
     position_ = 0;
+    if (!ctx_->profile_enabled())
+      replay_cmd_ = ctx_->allocate_secondary_command_buffer();
     initialized_ = true;
     return true;
   }
@@ -1681,7 +1753,7 @@ struct VkLlmSession::Impl {
                      uint32_t n, uint32_t src_off, uint32_t dst_off) {
     CopySlicePc pc{n, src_off, dst_off, 0};
     return d.dispatch("copy_slice", {&src, &dst}, &pc, sizeof(pc),
-                      (n + 63u) / 64u);
+                      (n + 63u) / 64u, 1u, 1u, kLocalSize, 2u);
   }
 
   bool op_embed(Dispatcher& d, uint32_t M) {
@@ -1691,20 +1763,28 @@ struct VkLlmSession::Impl {
     EmbedPc pc{M, d_, token_embd_.format, 0, embed_scale_, 0, 0, 0};
     return d.dispatch("embed_lookup",
                       {&token_embd_.buf, &ids_, &x_a_}, &pc, sizeof(pc),
-                      static_cast<uint32_t>((total + 63) / 64));
+                      static_cast<uint32_t>((total + 63) / 64), 1u, 1u,
+                      kLocalSize, 4u);
   }
 
   bool op_bf16_round(Dispatcher& d, VkDeviceBuffer& a, VkDeviceBuffer& o,
                      uint32_t n) {
     Bf16RoundPc pc{n, 0, 0, 0};
     return d.dispatch("bf16_round", {&a, &o}, &pc, sizeof(pc),
-                      (n + 63u) / 64u);
+                      (n + 63u) / 64u, 1u, 1u, kLocalSize, 2u);
   }
 
   bool op_softcap(Dispatcher& d, VkDeviceBuffer& x, uint32_t n, float cap) {
     SoftcapPc pc{n, cap, 0, 0};
     return d.dispatch("softcap", {&x}, &pc, sizeof(pc), (n + 255u) / 256u,
-                      1, 1, 256u);
+                      1u, 1u, 256u, 1u);
+  }
+
+  bool op_argmax(Dispatcher& d, VkDeviceBuffer& x, VkDeviceBuffer& o,
+                 uint32_t n) {
+    ArgmaxPc pc{n, 0, 0, 0};
+    return d.dispatch("argmax", {&x, &o}, &pc, sizeof(pc), 1u, 1u, 1u, 256u,
+                      2u);
   }
 
   bool op_embed_slice(Dispatcher& d, VkDeviceBuffer& wbuf,
@@ -1717,35 +1797,86 @@ struct VkLlmSession::Impl {
     EmbedSlicePc pc{n_tokens, row_width, offset, dim, format, 0, scale, 0};
     return d.dispatch("embed_lookup_slice", {&wbuf, &ids, &o}, &pc,
                       sizeof(pc),
-                      static_cast<uint32_t>((total + 63) / 64));
+                      static_cast<uint32_t>((total + 63) / 64), 1u, 1u,
+                      kLocalSize, 4u);
   }
 
   bool op_gemv(Dispatcher& d, WeightRef& w, VkDeviceBuffer& x,
-               VkDeviceBuffer& o, uint32_t M, uint32_t n_in, uint32_t n_out) {
+               VkDeviceBuffer& o, uint32_t M, uint32_t n_in, uint32_t n_out,
+               uint32_t epilogue = 0u, VkDeviceBuffer* aux = nullptr) {
     if (!w.present || !w.buf.valid())
       return fail("gemv called with missing weight");
     if (M == 0 || n_in == 0 || n_out == 0)
       return fail("gemv called with zero dimension");
-    GemvPc pc{n_out, n_in, M, 0, 0, 0, 0, 0};
+    if (epilogue != 0u && (M != 1u || !aux || !aux->valid()))
+      return fail("gemv epilogue requires decode M=1 and valid aux buffer");
+    GemvPc pc{n_out, n_in, M, 0, epilogue, 0, 0, 0};
     if (M == 1u) {
       const char* shader = gemv_shader_name(w.format);
       if (!shader) return fail("gemv called with unsupported weight format");
-      const uint32_t row_tiles = (n_out + 3u) / 4u;
+      const uint32_t rows_pw = 4u;
+      pc.pad0 = rows_pw;
+      const uint32_t row_tiles = (n_out + rows_pw - 1u) / rows_pw;
       const uint32_t gx = std::min<uint32_t>(row_tiles, 65535u);
       const uint32_t gz = (row_tiles + gx - 1u) / gx;
       if (gz > 65535u) return fail("gemv dispatch grid exceeds device limits");
-      return d.dispatch(shader, {&w.buf, &w.buf, &x, &o, &w.buf}, &pc,
-                        sizeof(pc), gx, 1u, gz, wg_gemv_);
+      uint32_t local = wg_gemv_;
+      if ((w.format == 6u || w.format == 7u || w.format == 8u) &&
+          wg_gemv_ == 128u)
+        local = 64u;
+      VkDeviceBuffer& auxb = aux ? *aux : w.buf;
+      return d.dispatch(shader, {&w.buf, &w.buf, &x, &o, &auxb}, &pc,
+                        sizeof(pc), gx, 1u, gz, local, 8u);
     }
     const char* shader = gemv_tile_shader_name(w.format);
     if (!shader) return fail("gemv called with unsupported weight format");
+    const bool kquant = (w.format == 6u || w.format == 7u || w.format == 8u);
+    if (kquant && (n_in & 255u) == 0u) {
+      pc.pad0 = 1u;
+      const uint32_t row_tiles = (n_out + 7u) / 8u;
+      const uint32_t gx = std::min<uint32_t>(row_tiles, 65535u);
+      const uint32_t gz = (row_tiles + gx - 1u) / gx;
+      const uint32_t gy = (M + 7u) / 8u;
+      if (gz > 65535u || gy > 65535u)
+        return fail("gemv dispatch grid exceeds device limits");
+      uint32_t local = wg_gemv_;
+      const uint32_t sg = d.subgroup_size();
+      if (sg > 0u) local = 4u * sg;
+      return d.dispatch(shader, {&w.buf, &w.buf, &x, &o, &w.buf}, &pc,
+                        sizeof(pc), gx, gy, gz, local, 8u);
+    }
     const uint32_t gx = std::min<uint32_t>(n_out, 65535u);
     const uint32_t gz = (n_out + gx - 1u) / gx;
     const uint32_t gy = (M + 3u) / 4u;
     if (gz > 65535u || gy > 65535u)
       return fail("gemv dispatch grid exceeds device limits");
     return d.dispatch(shader, {&w.buf, &w.buf, &x, &o, &w.buf}, &pc,
-                      sizeof(pc), gx, gy, gz, wg_gemv_);
+                      sizeof(pc), gx, gy, gz, wg_gemv_, 8u);
+  }
+
+  bool op_gemv_pair(Dispatcher& d, WeightRef& wa, VkDeviceBuffer& oa,
+                    WeightRef& wb, VkDeviceBuffer& ob, VkDeviceBuffer& x,
+                    uint32_t M, uint32_t n_in, uint32_t n_out_a,
+                    uint32_t n_out_b) {
+    if (!can_gemv_pair(wa, wb))
+      return fail("gemv pair called with incompatible weights");
+    if (M != 1u || n_in == 0 || n_out_a == 0 || n_out_b == 0)
+      return fail("gemv pair requires decode M=1 and nonzero dimensions");
+    const char* shader = gemv_pair_shader_name(wa.format);
+    const uint32_t tiles_a = (n_out_a + 3u) / 4u;
+    const uint32_t tiles_b = (n_out_b + 3u) / 4u;
+    const uint32_t total = tiles_a + tiles_b;
+    const uint32_t gx = std::min<uint32_t>(total, 65535u);
+    const uint32_t gz = (total + gx - 1u) / gx;
+    if (gz > 65535u) return fail("gemv pair dispatch grid exceeds device limits");
+    uint32_t local = wg_gemv_;
+    if (wg_gemv_ == 128u) local = 64u;
+    GemvPc pc{n_out_a, n_in, M, 0, 0, n_out_b, 0, 0};
+    return d.dispatch(shader,
+                      {&wa.buf, &wa.buf, &x, &oa, &wa.buf, &wb.buf, &wb.buf,
+                       &ob},
+                      &pc, sizeof(pc), gx, 1u, gz, local,
+                      (1u << 3u) | (1u << 7u));
   }
 
   bool op_rmsnorm(Dispatcher& d, VkDeviceBuffer& x, VkDeviceBuffer* weight,
@@ -1759,7 +1890,26 @@ struct VkLlmSession::Impl {
     RmsNormPc pc{n_rows, dim, 0, has_weight ? 1u : 0u, eps, 0, 0, 0};
     const uint32_t wg = dim >= 8192u ? 1024u : (dim >= 1024u ? 512u : 256u);
     return d.dispatch("rmsnorm", {&x, &wb, &o}, &pc, sizeof(pc), n_rows, 1u,
-                      1u, wg);
+                      1u, wg, 4u);
+  }
+
+  bool op_rmsnorm_add(Dispatcher& d, VkDeviceBuffer& x,
+                      VkDeviceBuffer& w1, VkDeviceBuffer& r,
+                      VkDeviceBuffer& o1, VkDeviceBuffer* w2,
+                      VkDeviceBuffer* o2, uint32_t n_rows, uint32_t dim,
+                      uint32_t flags, float eps, float scale_pre,
+                      float scale_post) {
+    if (n_rows == 0 || dim == 0)
+      return fail("rmsnorm_add called with zero dimension");
+    if (n_rows > 65535u)
+      return fail("rmsnorm_add row count exceeds dispatch grid limit");
+    VkDeviceBuffer& w2b = w2 ? *w2 : dummy_f32_;
+    VkDeviceBuffer& o2b = o2 ? *o2 : dummy_f32_;
+    RmsNormAddPc pc{n_rows, dim, flags, eps, scale_pre, scale_post, 0, 0};
+    const uint32_t wg = dim >= 8192u ? 1024u : (dim >= 1024u ? 512u : 256u);
+    uint32_t wmask = 8u | (o2 ? 32u : 0u);
+    return d.dispatch("rmsnorm_add", {&x, &w1, &r, &o1, &w2b, &o2b}, &pc,
+                      sizeof(pc), n_rows, 1u, 1u, wg, wmask);
   }
 
   bool op_rope(Dispatcher& d, VkDeviceBuffer& x, VkDeviceBuffer& o,
@@ -1774,7 +1924,7 @@ struct VkLlmSession::Impl {
     RopePc pc{n_tokens, n_heads, head_dim, rotary_dim, base, 1.0f,
               mscale,    flags,    0,          0,     0,    0};
     return d.dispatch("rope", {&x, &o, &fb, &pos}, &pc, sizeof(pc), n_tokens,
-                      n_heads);
+                      n_heads, 1u, kLocalSize, 2u);
   }
 
   bool op_add_residual(Dispatcher& d, VkDeviceBuffer& a, VkDeviceBuffer& b,
@@ -1782,7 +1932,7 @@ struct VkLlmSession::Impl {
     if (n == 0) return fail("add_residual called with zero length");
     ElemPc pc{n, 0, 0, 0};
     return d.dispatch("add_residual", {&a, &b, &o}, &pc, sizeof(pc),
-                      (n + 63u) / 64u);
+                      (n + 63u) / 64u, 1u, 1u, kLocalSize, 4u);
   }
 
   bool op_gelu_mul(Dispatcher& d, VkDeviceBuffer& gate, VkDeviceBuffer& up,
@@ -1790,7 +1940,7 @@ struct VkLlmSession::Impl {
     if (n == 0) return fail("gelu_mul called with zero length");
     ElemPc pc{n, 0, 0, 0};
     return d.dispatch("gelu_mul", {&gate, &up, &o}, &pc, sizeof(pc),
-                      (n + 63u) / 64u);
+                      (n + 63u) / 64u, 1u, 1u, kLocalSize, 4u);
   }
 
   bool op_silu_mul(Dispatcher& d, VkDeviceBuffer& gate, VkDeviceBuffer& up,
@@ -1798,7 +1948,7 @@ struct VkLlmSession::Impl {
     if (n == 0) return fail("silu_mul called with zero length");
     ElemPc pc{n, 0, 0, 0};
     return d.dispatch("silu_mul", {&gate, &up, &o}, &pc, sizeof(pc),
-                      (n + 63u) / 64u);
+                      (n + 63u) / 64u, 1u, 1u, kLocalSize, 4u);
   }
 
   bool op_add_bias(Dispatcher& d, VkDeviceBuffer& a, VkDeviceBuffer& bias,
@@ -1806,7 +1956,7 @@ struct VkLlmSession::Impl {
     if (n == 0 || dim == 0) return fail("add_bias called with zero dimension");
     AddBiasPc pc{n, dim, 0, 0};
     return d.dispatch("add_bias", {&a, &bias, &o}, &pc, sizeof(pc),
-                      (n + 63u) / 64u);
+                      (n + 63u) / 64u, 1u, 1u, kLocalSize, 4u);
   }
 
   bool op_scale(Dispatcher& d, VkDeviceBuffer& a, VkDeviceBuffer& o,
@@ -1814,7 +1964,7 @@ struct VkLlmSession::Impl {
     if (n == 0) return fail("scale_mul called with zero length");
     ScalePc pc{n, scale, 0, 0};
     return d.dispatch("scale_mul", {&a, &o}, &pc, sizeof(pc),
-                      (n + 63u) / 64u);
+                      (n + 63u) / 64u, 1u, 1u, kLocalSize, 2u);
   }
 
   bool op_kv_update(Dispatcher& d, VkDeviceBuffer& k, VkDeviceBuffer& v,
@@ -1825,8 +1975,9 @@ struct VkLlmSession::Impl {
       return fail("kv_update size out of range");
     KvUpdatePc pc{n_new, n_heads, head_dim, static_cast<uint32_t>(n_ctx_),
                   static_cast<uint32_t>(position_), flags, 0, 0};
-    return d.dispatch("kv_update", {&k, &v, &kc, &vc}, &pc, sizeof(pc),
-                      static_cast<uint32_t>((total + 63) / 64));
+    return d.dispatch("kv_update", {&k, &v, &kc, &vc, &pos_buf_}, &pc,
+                      sizeof(pc), static_cast<uint32_t>((total + 63) / 64),
+                      1u, 1u, kLocalSize, 12u);
   }
 
   bool op_attention(Dispatcher& d, VkDeviceBuffer& q, VkDeviceBuffer& kc,
@@ -1841,14 +1992,16 @@ struct VkLlmSession::Impl {
       AttentionDecodePc pc{nq, nkv, hd, static_cast<uint32_t>(position_),
                            static_cast<uint32_t>(n_ctx_), sw, 0, 0,
                            ld.attn_scale, 0.0f, 0, 0};
-      return d.dispatch("attention_decode", {&q, &kc, &vc, &o, &q, &kc, &vc},
-                        &pc, sizeof(pc), nq, 1u, 1u, 256u);
+      return d.dispatch(
+          "attention_decode",
+          {&q, &kc, &vc, &o, &q, &kc, &vc, &pos_buf_}, &pc, sizeof(pc), nq,
+          1u, 1u, 256u, 8u);
     }
     AttentionPrefillPc pc{nq, nkv, hd, static_cast<uint32_t>(position_),
                           static_cast<uint32_t>(n_ctx_), sw, M, 0,
                           ld.attn_scale, 0.0f, 0, 0};
     return d.dispatch("attention_prefill", {&q, &kc, &vc, &o}, &pc, sizeof(pc),
-                      nq, M);
+                      nq, M, 1u, kLocalSize, 8u);
   }
 
   bool op_moe_route(Dispatcher& d, uint32_t M) {
@@ -1856,7 +2009,7 @@ struct VkLlmSession::Impl {
       return fail("moe_route token count out of range");
     MoeRoutePc pc{M, n_expert_, n_used_, 0, expert_scale_, 0, 0, 0};
     return d.dispatch("moe_route", {&moe_logits_, &moe_ids_, &moe_weights_},
-                      &pc, sizeof(pc), M, 1, 1, 32);
+                      &pc, sizeof(pc), M, 1u, 1u, 32u, 6u);
   }
 
   bool op_moe_gate_up(Dispatcher& d, VkDeviceBuffer& gate_buf,
@@ -1889,7 +2042,7 @@ struct VkLlmSession::Impl {
     std::string shader = moe_gate_up_shader_name(format_g, format_u);
     return d.dispatch(shader.c_str(), {&gate_buf, &up_buf, &x, &ids, &o},
                       &pc, sizeof(pc), gx, static_cast<uint32_t>(gy64), gz,
-                      wg_gemv_);
+                      wg_gemv_, 16u);
   }
 
   bool op_moe_down_acc(Dispatcher& d, VkDeviceBuffer& w_buf,
@@ -1912,7 +2065,7 @@ struct VkLlmSession::Impl {
     MoeDownAccPc pc{n_out, n_in, M, n_used, format, bytes_per_expert, 0, 0};
     std::string shader = moe_down_acc_shader_name(format);
     return d.dispatch(shader.c_str(), {&w_buf, &h, &weights, &ids, &o}, &pc,
-                      sizeof(pc), gx, M, gz, wg_gemv_);
+                      sizeof(pc), gx, M, gz, wg_gemv_, 16u);
   }
 
   bool op_shared_expert_gate(Dispatcher& d, VkDeviceBuffer& x,
@@ -1925,7 +2078,7 @@ struct VkLlmSession::Impl {
     SharedExpertGatePc pc{M, dim, 0, 0};
     return d.dispatch("shared_expert_gate",
                       {&x, &gate_in, &shared_out, &routed, &o}, &pc,
-                      sizeof(pc), M);
+                      sizeof(pc), M, 1u, 1u, kLocalSize, 16u);
   }
 
   bool op_gdn_conv_silu(Dispatcher& d, VkDeviceBuffer& hist,
@@ -1934,7 +2087,8 @@ struct VkLlmSession::Impl {
     if (M == 0) return fail("gdn_conv_silu called with zero rows");
     GdnConvPc pc{M, ssm_conv_dim_, ssm_k_, 0};
     return d.dispatch("gdn_conv_silu", {&hist, &qkv, &conv, &o}, &pc,
-                      sizeof(pc), (ssm_conv_dim_ + 63u) / 64u);
+                      sizeof(pc), (ssm_conv_dim_ + 63u) / 64u, 1u, 1u,
+                      kLocalSize, 9u);
   }
 
   bool op_gdn_l2_norm(Dispatcher& d, VkDeviceBuffer& x, VkDeviceBuffer& o,
@@ -1945,7 +2099,8 @@ struct VkLlmSession::Impl {
       return fail("gdn_l2_norm size out of range");
     GdnL2NormPc pc{M, ssm_hk_, ssm_hv_, ssm_s_, rms_eps_, 0, 0, 0};
     return d.dispatch("gdn_l2_norm", {&x, &o}, &pc, sizeof(pc),
-                      static_cast<uint32_t>((segs + 63u) / 64u));
+                      static_cast<uint32_t>((segs + 63u) / 64u), 1u, 1u,
+                      kLocalSize, 2u);
   }
 
   bool op_gdn_scan(Dispatcher& d, VkDeviceBuffer& qkv, VkDeviceBuffer& beta,
@@ -1956,7 +2111,7 @@ struct VkLlmSession::Impl {
     GdnScanPc pc{M, ssm_hk_, ssm_hv_, ssm_s_, 0, 0, 0, 0};
     return d.dispatch("gdn_scan",
                       {&qkv, &beta, &alpha, &dt, &a, &mem, &o}, &pc,
-                      sizeof(pc), ssm_hv_);
+                      sizeof(pc), ssm_hv_, 1u, 1u, kLocalSize, 96u);
   }
 
   bool op_gdn_norm_gate(Dispatcher& d, VkDeviceBuffer& x,
@@ -1967,7 +2122,8 @@ struct VkLlmSession::Impl {
       return fail("gdn_norm_gate size out of range");
     GdnNormGatePc pc{M, ssm_hv_, ssm_s_, 0, rms_eps_, 0, 0, 0};
     return d.dispatch("gdn_norm_gate", {&x, &gate, &weight, &o}, &pc,
-                      sizeof(pc), static_cast<uint32_t>((total + 63u) / 64u));
+                      sizeof(pc), static_cast<uint32_t>((total + 63u) / 64u),
+                      1u, 1u, kLocalSize, 8u);
   }
 
   bool op_attn_q_split(Dispatcher& d, VkDeviceBuffer& raw,
@@ -1978,7 +2134,8 @@ struct VkLlmSession::Impl {
       return fail("attn_q_split size out of range");
     AttnQSplitPc pc{M, n_heads, head_dim, 0};
     return d.dispatch("attn_q_split", {&raw, &q, &gate}, &pc, sizeof(pc),
-                      static_cast<uint32_t>((total + 63u) / 64u));
+                      static_cast<uint32_t>((total + 63u) / 64u), 1u, 1u,
+                      kLocalSize, 6u);
   }
 
   bool op_attn_q_gate(Dispatcher& d, VkDeviceBuffer& attn,
@@ -1986,7 +2143,7 @@ struct VkLlmSession::Impl {
     if (n == 0) return fail("attn_q_gate called with zero length");
     AttnQGatePc pc{n, 0, 0, 0};
     return d.dispatch("attn_q_gate", {&attn, &gate, &o}, &pc, sizeof(pc),
-                      (n + 63u) / 64u);
+                      (n + 63u) / 64u, 1u, 1u, kLocalSize, 4u);
   }
 
   bool run_moe_ffn(Dispatcher& d, LayerDevice& ld, uint32_t M,
@@ -2160,9 +2317,21 @@ struct VkLlmSession::Impl {
     if (!op_rmsnorm(d, *x_cur, &ld.attn_norm, norm_h_, M, d_, 1, rms_eps_))
       return false;
 
-    if (!op_gemv(d, ld.attn_q, norm_h_, q_, M, d_, q_width)) return false;
+    const bool fuse_bias = (M == 1u);
+    bool qk_paired = false;
+    if (fuse_bias && ld.has_kv && !ld.has_q_bias && !ld.has_k_bias &&
+        can_gemv_pair(ld.attn_q, ld.attn_k)) {
+      if (!op_gemv_pair(d, ld.attn_q, q_, ld.attn_k, k_, norm_h_, M, d_,
+                        q_width, kv_width))
+        return false;
+      qk_paired = true;
+    } else if (!(fuse_bias && ld.has_q_bias)) {
+      if (!op_gemv(d, ld.attn_q, norm_h_, q_, M, d_, q_width)) return false;
+    } else if (!op_gemv(d, ld.attn_q, norm_h_, q_, M, d_, q_width, 2u,
+                        &ld.q_bias))
+      return false;
     VkDeviceBuffer* qcur = &q_;
-    if (ld.has_q_bias) {
+    if (ld.has_q_bias && !fuse_bias) {
       VkDeviceBuffer* other = (qcur == &q_) ? &q_tmp_ : &q_;
       if (!op_add_bias(d, *qcur, ld.q_bias, *other, M * q_width, q_width))
         return false;
@@ -2180,9 +2349,16 @@ struct VkLlmSession::Impl {
       return false;
 
     if (ld.has_kv) {
-      if (!op_gemv(d, ld.attn_k, norm_h_, k_, M, d_, kv_width)) return false;
+      if (qk_paired) {
+        // attn_k was produced with attn_q in the paired decode dispatch.
+      } else if (!(fuse_bias && ld.has_k_bias)) {
+        if (!op_gemv(d, ld.attn_k, norm_h_, k_, M, d_, kv_width))
+          return false;
+      } else if (!op_gemv(d, ld.attn_k, norm_h_, k_, M, d_, kv_width, 2u,
+                          &ld.k_bias))
+        return false;
       VkDeviceBuffer* kcur = &k_;
-      if (ld.has_k_bias) {
+      if (ld.has_k_bias && !fuse_bias) {
         VkDeviceBuffer* other = (kcur == &k_) ? &k_tmp_ : &k_;
         if (!op_add_bias(d, *kcur, ld.k_bias, *other, M * kv_width, kv_width))
           return false;
@@ -2200,9 +2376,14 @@ struct VkLlmSession::Impl {
                    rope_freqs_))
         return false;
 
-      if (!op_gemv(d, ld.attn_v, norm_h_, v_, M, d_, kv_width)) return false;
+      if (!(fuse_bias && ld.has_v_bias)) {
+        if (!op_gemv(d, ld.attn_v, norm_h_, v_, M, d_, kv_width))
+          return false;
+      } else if (!op_gemv(d, ld.attn_v, norm_h_, v_, M, d_, kv_width, 2u,
+                          &ld.v_bias))
+        return false;
       VkDeviceBuffer* vcur = &v_;
-      if (ld.has_v_bias) {
+      if (ld.has_v_bias && !fuse_bias) {
         VkDeviceBuffer* other = (vcur == &v_) ? &v_tmp_ : &v_;
         if (!op_add_bias(d, *vcur, ld.v_bias, *other, M * kv_width, kv_width))
           return false;
@@ -2226,18 +2407,25 @@ struct VkLlmSession::Impl {
 
     if (!op_gemv(d, ld.attn_output, attn_out_, attn_proj_, M, q_width, d_))
       return false;
-    VkDeviceBuffer* o_cur = &attn_proj_;
     if (gemma4_) {
-      if (!op_rmsnorm(d, attn_proj_, &ld.post_attn, o_, M, d_, 1, rms_eps_))
+      if (!op_rmsnorm_add(d, attn_proj_, ld.post_attn, *x_cur, x1_,
+                          &ld.ffn_norm, &norm_h_, M, d_, 1u | 2u, rms_eps_,
+                          1.0f, 1.0f))
         return false;
-      o_cur = &o_;
+    } else {
+      if (!op_rmsnorm_add(d, attn_proj_, ld.ffn_norm, *x_cur, x1_,
+                          &ld.ffn_norm, &norm_h_, M, d_, 32u | 1u | 2u,
+                          rms_eps_, 1.0f, 1.0f))
+        return false;
     }
-    if (!op_add_residual(d, *o_cur, *x_cur, x1_, md)) return false;
-
-    if (!op_rmsnorm(d, x1_, &ld.ffn_norm, norm_h_, M, d_, 1, rms_eps_))
-      return false;
-    if (!op_gemv(d, ld.ffn_up, norm_h_, ff_up_, M, d_, ff_)) return false;
-    if (!op_gemv(d, ld.ffn_gate, norm_h_, ff_gate_, M, d_, ff_)) return false;
+    if (M == 1u && can_gemv_pair(ld.ffn_up, ld.ffn_gate)) {
+      if (!op_gemv_pair(d, ld.ffn_up, ff_up_, ld.ffn_gate, ff_gate_, norm_h_,
+                        M, d_, ff_, ff_))
+        return false;
+    } else {
+      if (!op_gemv(d, ld.ffn_up, norm_h_, ff_up_, M, d_, ff_)) return false;
+      if (!op_gemv(d, ld.ffn_gate, norm_h_, ff_gate_, M, d_, ff_)) return false;
+    }
     if (gemma4_) {
       if (!op_gelu_mul(d, ff_gate_, ff_up_, ff_hidden_, M * ff_))
         return false;
@@ -2247,47 +2435,51 @@ struct VkLlmSession::Impl {
     }
     if (!op_gemv(d, ld.ffn_down, ff_hidden_, ffn_out_, M, ff_, d_))
       return false;
-    VkDeviceBuffer* fcur = &ffn_out_;
-    if (gemma4_) {
-      if (!op_rmsnorm(d, ffn_out_, &ld.post_ffn, f2_, M, d_, 1, rms_eps_))
-        return false;
-      fcur = &f2_;
-    }
     // x_alt = x1 + ffn output (the block's x2).
-    if (!op_add_residual(d, *fcur, x1_, *x_alt, md)) return false;
+    if (gemma4_) {
+      if (!op_rmsnorm_add(d, ffn_out_, ld.post_ffn, x1_, *x_alt, nullptr,
+                          nullptr, M, d_, 1u, rms_eps_, 1.0f, 1.0f))
+        return false;
+    } else {
+      if (!op_add_residual(d, ffn_out_, x1_, *x_alt, md)) return false;
+    }
 
     if (gemma4_ && per_ > 0) {
       if (!op_gemv(d, ld.per_proj, emb_bf16_, ple_a_, M, d_, per_))
-        return false;
-      if (!op_scale(d, ple_a_, ple_b_, M * per_,
-                    static_cast<float>(1.0 / std::sqrt(double(d_)))))
-        return false;
-      if (!op_rmsnorm(d, ple_b_, &ple_proj_norm_, ple_a_, M, per_, 1,
-                      rms_eps_))
         return false;
       if (!op_embed_slice(d, per_layer_token_embd_.buf, ids_, ple_tok_, M,
                           block_count_ * per_, l * per_, per_,
                           per_layer_token_embd_.format,
                           static_cast<float>(std::sqrt(double(per_)))))
         return false;
-      if (!op_add_residual(d, ple_a_, ple_tok_, ple_b_, M * per_))
+      if (!op_rmsnorm_add(d, ple_a_, ple_proj_norm_, ple_tok_, ple_b_,
+                          nullptr, nullptr, M, per_, 8u | 1u | 4u, rms_eps_,
+                          static_cast<float>(1.0 / std::sqrt(double(d_))),
+                          static_cast<float>(1.0 / std::sqrt(2.0))))
         return false;
-      if (!op_scale(d, ple_b_, ple_a_, M * per_,
-                    static_cast<float>(1.0 / std::sqrt(2.0))))
-        return false;
-      if (!op_gemv(d, ld.inp_gate, *x_alt, ple_g0_, M, d_, per_))
-        return false;
-      if (!op_gelu_mul(d, ple_g0_, ple_a_, ple_gated_, M * per_))
-        return false;
+      if (M == 1u) {
+        if (!op_gemv(d, ld.inp_gate, *x_alt, ple_gated_, M, d_, per_, 1u,
+                     &ple_b_))
+          return false;
+      } else {
+        if (!op_gemv(d, ld.inp_gate, *x_alt, ple_g0_, M, d_, per_))
+          return false;
+        if (!op_gelu_mul(d, ple_g0_, ple_b_, ple_gated_, M * per_))
+          return false;
+      }
       if (!op_gemv(d, ld.proj, ple_gated_, ple_g1_, M, per_, d_))
         return false;
-      if (!op_rmsnorm(d, ple_g1_, &ld.post_norm, ple_g2_, M, d_, 1, rms_eps_))
-        return false;
       // x3 = x2 + g2 into the old residual buffer (dead since x1 was built).
-      if (!op_add_residual(d, *x_alt, ple_g2_, *x_cur, md)) return false;
       if (ld.has_scale) {
-        if (!op_scale(d, *x_cur, *x_alt, md, ld.scale)) return false;
-        x_cur = x_alt;
+        if (!op_rmsnorm_add(d, ple_g1_, ld.post_norm, *x_alt, ple_g2_,
+                            nullptr, x_cur, M, d_, 1u | 16u, rms_eps_,
+                            1.0f, ld.scale))
+          return false;
+      } else {
+        if (!op_rmsnorm_add(d, ple_g1_, ld.post_norm, *x_alt, *x_cur,
+                            nullptr, nullptr, M, d_, 1u, rms_eps_, 1.0f,
+                            1.0f))
+          return false;
       }
     } else if (gemma4_ && ld.has_scale) {
       // x2 is in x_alt; scale into the dead x_cur buffer.
@@ -2324,34 +2516,97 @@ struct VkLlmSession::Impl {
     return true;
   }
 
-  bool forward_chunk(uint32_t M, bool want_logits) {
+  bool forward_chunk(uint32_t M, bool want_logits, bool want_argmax = false,
+                     uint32_t* argmax_token = nullptr) {
     if (!ctx_ || !ctx_->ok()) return fail("Vulkan context unavailable");
     if (M == 0 || M > chunk_) return fail("invalid chunk size");
     const bool use_batch =
         batch_submit_ && !(qwen35moe_ && expert_mode_ == ExpertMode::Stream);
-    Dispatcher d(ctx_, use_batch, &last_error_);
-    if (!d.begin()) return false;
-
-    if (!op_embed(d, M)) return false;
-    if (gemma4_ && per_ > 0) {
-      if (!op_bf16_round(d, x_a_, emb_bf16_, M * d_)) return false;
-    }
-    VkDeviceBuffer* x_cur = &x_a_;
-    for (uint32_t l = 0; l < block_count_; ++l) {
-      if (!run_layer(d, l, M, x_cur)) return false;
-    }
-    if (want_logits) {
-      if (!run_head(d, M, *x_cur)) return false;
+    const bool mapped_inputs = ids_.mapped() && pos_buf_.mapped();
+    // The greedy decode graph is replayed from a cached command buffer once
+    // recorded. Only per-step inputs (ids, position in pos_buf_) change; every
+    // push constant and buffer binding is fixed for M=1 argmax decode.
+    const bool replay_mode =
+        use_batch && !ctx_->profile_enabled() && !qwen35moe_ &&
+        replay_cmd_ != VK_NULL_HANDLE && M == 1u && !want_logits &&
+        want_argmax;
+    if (!replay_mode) replay_valid_ = false;
+    if (pending_inputs_ && (!use_batch || mapped_inputs)) {
+      if (pending_ids_.size() != M || pending_positions_.size() != M)
+        return fail("pending input token count mismatch");
+      if (!ids_.upload(pending_ids_.data(),
+                       pending_ids_.size() * sizeof(uint32_t)))
+        return fail("ids upload failed: " + ctx_->last_error());
+      if (!pos_buf_.upload(pending_positions_.data(),
+                           pending_positions_.size() * sizeof(uint32_t)))
+        return fail("position upload failed: " + ctx_->last_error());
     }
     bool staged_logits = false;
-    const size_t logits_bytes = logits_host_.size() * sizeof(float);
-    if (want_logits && use_batch && !ctx_->uma_active()) {
-      if (!d.stage_download(logits_dev_, logits_bytes)) return false;
-      staged_logits = true;
+    bool staged_argmax = false;
+    if (replay_mode && replay_valid_) {
+      if (!pending_inputs_)
+        return fail("Vulkan replay requires pending decode inputs");
+      if (!mapped_inputs) {
+        // upload_bytes lays out the two 4-byte M=1 inputs at fixed 16-byte
+        // aligned staging offsets: ids at 0, positions at 16.
+        constexpr size_t kIdsStagingOff = 0u;
+        constexpr size_t kPosStagingOff = 16u;
+        if (!ctx_->write_staging(kIdsStagingOff, pending_ids_.data(),
+                                 sizeof(uint32_t)) ||
+            !ctx_->write_staging(kPosStagingOff, pending_positions_.data(),
+                                 sizeof(uint32_t)))
+          return fail("Vulkan replay staging write failed: " +
+                      ctx_->last_error());
+      }
+      pending_inputs_ = false;
+      if (!ctx_->submit_replay(replay_cmd_))
+        return fail("Vulkan replay submit failed: " + ctx_->last_error());
+      staged_argmax = !ctx_->uma_active();
+    } else {
+      Dispatcher d(ctx_, use_batch, &last_error_);
+      if (replay_mode) d.use_replay_command_buffer(replay_cmd_);
+      if (!d.begin()) return false;
+      if (pending_inputs_ && use_batch && !mapped_inputs) {
+        if (pending_ids_.size() != M || pending_positions_.size() != M)
+          return fail("pending input token count mismatch");
+        if (!d.upload_device(ids_, pending_ids_.data(),
+                             pending_ids_.size() * sizeof(uint32_t)))
+          return false;
+        if (!d.upload_device(pos_buf_, pending_positions_.data(),
+                             pending_positions_.size() * sizeof(uint32_t)))
+          return false;
+      }
+      pending_inputs_ = false;
+
+      if (!op_embed(d, M)) return false;
+      if (gemma4_ && per_ > 0) {
+        if (!op_bf16_round(d, x_a_, emb_bf16_, M * d_)) return false;
+      }
+      VkDeviceBuffer* x_cur = &x_a_;
+      for (uint32_t l = 0; l < block_count_; ++l) {
+        if (!run_layer(d, l, M, x_cur)) return false;
+      }
+      if (want_logits || want_argmax) {
+        if (!run_head(d, M, *x_cur)) return false;
+      }
+      const size_t logits_bytes = logits_host_.size() * sizeof(float);
+      if (want_logits && use_batch && !ctx_->uma_active()) {
+        if (!d.stage_download(logits_dev_, logits_bytes)) return false;
+        staged_logits = true;
+      }
+      if (want_argmax) {
+        if (!op_argmax(d, logits_dev_, argmax_out_, vocab_)) return false;
+        if (use_batch && !ctx_->uma_active()) {
+          if (!d.stage_download(argmax_out_, sizeof(uint32_t))) return false;
+          staged_argmax = true;
+        }
+      }
+      if (!d.end()) return false;
+      if (replay_mode) replay_valid_ = true;
     }
-    if (!d.end()) return false;
     logits_valid_ = false;
     if (want_logits) {
+      const size_t logits_bytes = logits_host_.size() * sizeof(float);
       if (staged_logits) {
         if (!ctx_->read_staging(logits_host_.data(), logits_bytes))
           return fail("logits staging read failed");
@@ -2359,6 +2614,17 @@ struct VkLlmSession::Impl {
         return fail("logits download failed: " + ctx_->last_error());
       }
       logits_valid_ = true;
+    }
+    if (want_argmax) {
+      uint32_t tok = 0u;
+      if (staged_argmax) {
+        if (!ctx_->read_staging(&tok, sizeof(uint32_t)))
+          return fail("argmax staging read failed");
+      } else if (!argmax_out_.download(&tok, sizeof(uint32_t))) {
+        return fail("argmax download failed: " + ctx_->last_error());
+      }
+      if (!argmax_token) return fail("argmax output pointer missing");
+      *argmax_token = tok;
     }
     return true;
   }
@@ -2381,12 +2647,11 @@ struct VkLlmSession::Impl {
     while (off < tokens.size()) {
       const uint32_t M =
           static_cast<uint32_t>(std::min<size_t>(chunk_, tokens.size() - off));
-      if (!ids_.upload(tokens.data() + off, size_t(M) * sizeof(uint32_t)))
-        return fail("ids upload failed: " + ctx_->last_error());
-      std::vector<uint32_t> positions(M);
-      for (uint32_t i = 0; i < M; ++i) positions[i] = static_cast<uint32_t>(position_ + i);
-      if (!pos_buf_.upload(positions.data(), size_t(M) * sizeof(uint32_t)))
-        return fail("position upload failed: " + ctx_->last_error());
+      pending_ids_.assign(tokens.begin() + off, tokens.begin() + off + M);
+      pending_positions_.resize(M);
+      for (uint32_t i = 0; i < M; ++i)
+        pending_positions_[i] = static_cast<uint32_t>(position_ + i);
+      pending_inputs_ = true;
       const bool last = (off + M == tokens.size());
       if (!forward_chunk(M, last)) return false;
       position_ += M;
@@ -2406,12 +2671,32 @@ struct VkLlmSession::Impl {
     if (token >= vocab_)
       return fail("decode_step token id out of range: " +
                   std::to_string(token));
-    if (!ids_.upload(&token, sizeof(token)))
-      return fail("ids upload failed: " + ctx_->last_error());
     const uint32_t p = static_cast<uint32_t>(position_);
-    if (!pos_buf_.upload(&p, sizeof(p)))
-      return fail("position upload failed: " + ctx_->last_error());
+    pending_ids_.assign(1, token);
+    pending_positions_.assign(1, p);
+    pending_inputs_ = true;
     if (!forward_chunk(1, true)) return false;
+    position_ += 1;
+    if (ctx_->profile_enabled()) ctx_->dump_profile("vk-decode", true);
+    return true;
+  }
+
+  bool decode_step_argmax(uint32_t token, uint32_t* token_out) {
+    last_error_.clear();
+    if (!initialized_) return fail("VkLlmSession is not initialized");
+    if (!token_out) return fail("argmax token output pointer missing");
+    if (position_ >= n_ctx_)
+      return fail("decode_step exceeds context length (" +
+                  std::to_string(position_) + " >= " +
+                  std::to_string(n_ctx_) + ")");
+    if (token >= vocab_)
+      return fail("decode_step token id out of range: " +
+                  std::to_string(token));
+    const uint32_t p = static_cast<uint32_t>(position_);
+    pending_ids_.assign(1, token);
+    pending_positions_.assign(1, p);
+    pending_inputs_ = true;
+    if (!forward_chunk(1, false, true, token_out)) return false;
     position_ += 1;
     if (ctx_->profile_enabled()) ctx_->dump_profile("vk-decode", true);
     return true;
@@ -2448,6 +2733,11 @@ bool VkLlmSession::prefill(std::span<const uint32_t> tokens) {
 bool VkLlmSession::decode_step(uint32_t token) {
   if (!impl_) return false;
   return impl_->decode_step(token);
+}
+
+bool VkLlmSession::decode_step_argmax(uint32_t token, uint32_t* token_out) {
+  if (!impl_) return false;
+  return impl_->decode_step_argmax(token, token_out);
 }
 
 void VkLlmSession::reset() {

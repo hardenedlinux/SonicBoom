@@ -13,6 +13,7 @@ layout(set = 0, binding = 3) writeonly buffer O { float obuf[]; };
 layout(set = 0, binding = 4) readonly buffer Q4 { vec4 q4[]; };
 layout(set = 0, binding = 5) readonly buffer K4 { vec4 k4[]; };
 layout(set = 0, binding = 6) readonly buffer V4 { vec4 v4[]; };
+layout(set = 0, binding = 7) readonly buffer Pos { uint posv[]; };
 layout(push_constant) uniform PC {
   uint n_heads_q;
   uint n_heads_kv;
@@ -27,7 +28,7 @@ layout(push_constant) uniform PC {
   uint pad2;
   uint pad3;
 } pc;
-shared float s_q[1024];
+shared float s_scratch[2048];
 shared float s_w[256];
 shared uint s_slot[256];
 shared float s_max[256];
@@ -44,19 +45,84 @@ void main() {
   uint kv_h = h / group;
   uint qoff = (tok * pc.n_heads_q + h) * pc.head_dim;
   for (uint d = tid; d < pc.head_dim; d += lsize)
-    s_q[d] = qbuf[qoff + d];
+    s_scratch[d] = qbuf[qoff + d];
   if (tid == 0) {
     s_state[0] = NEG_INF;
     s_state[1] = 0.0;
     s_state[2] = 0.0;
   }
   barrier();
-  float acc[16];
-  for (int i = 0; i < 16; ++i) acc[i] = 0.0;
-  uint pos = pc.pos;
+  uint pos = posv[0];
   uint lower = (pc.sliding_window > 0u && pos >= pc.sliding_window)
                    ? pos - pc.sliding_window + 1u
                    : 0u;
+  uint lanes = gl_SubgroupSize;
+  if (lanes > 0u && pc.head_dim <= lanes * 8u) {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint nsub = uint(gl_NumSubgroups);
+    float qv[8];
+    float ac[8];
+    for (uint idx = 0u; idx < 8u; ++idx) {
+      uint d = lane + idx * lanes;
+      qv[idx] = (d < pc.head_dim) ? s_scratch[d] : 0.0;
+      ac[idx] = 0.0;
+    }
+    float m = NEG_INF;
+    float l = 0.0;
+    for (uint j = lower + sg; j <= pos; j += nsub) {
+      uint slot = j % pc.n_slots;
+      uint koff = (slot * pc.n_heads_kv + kv_h) * pc.head_dim;
+      float dot = 0.0;
+      for (uint idx = 0u; idx < 8u; ++idx) {
+        uint d = lane + idx * lanes;
+        if (d < pc.head_dim) dot += qv[idx] * kbuf[koff + d];
+      }
+      float sc = subgroupAdd(dot) * pc.scale;
+      if (pc.softcap > 0.0) sc = pc.softcap * tanh(sc / pc.softcap);
+      float newm = max(m, sc);
+      float alpha = (m == NEG_INF) ? 0.0 : exp(m - newm);
+      float w = exp(sc - newm);
+      l = l * alpha + w;
+      uint voff = (slot * pc.n_heads_kv + kv_h) * pc.head_dim;
+      for (uint idx = 0u; idx < 8u; ++idx) {
+        uint d = lane + idx * lanes;
+        if (d < pc.head_dim) ac[idx] = ac[idx] * alpha + w * vbuf[voff + d];
+      }
+      m = newm;
+    }
+    // Publish each subgroup's partial output in shared scratch (indexed by
+    // subgroup block). A single barrier makes all partials visible; the final
+    // reduction adds them in ascending subgroup order, matching the previous
+    // sequential accumulation for bit-identical results.
+    for (uint idx = 0u; idx < 8u; ++idx) {
+      uint d = lane + idx * lanes;
+      if (d < pc.head_dim)
+        s_scratch[sg * pc.head_dim + d] = ac[idx];
+    }
+    if (lane == 0u) {
+      s_max[sg] = m;
+      s_sum[sg] = l;
+    }
+    barrier();
+    float gmax = NEG_INF;
+    for (uint s = 0u; s < nsub; ++s) gmax = max(gmax, s_max[s]);
+    float gl = 0.0;
+    for (uint s = 0u; s < nsub; ++s)
+      gl += s_sum[s] * ((s_sum[s] > 0.0) ? exp(s_max[s] - gmax) : 0.0);
+    float inv = (gl > 0.0) ? (1.0 / gl) : 0.0;
+    for (uint d = tid; d < pc.head_dim; d += lsize) {
+      float acc = 0.0;
+      for (uint s = 0u; s < nsub; ++s) {
+        float fs = (s_sum[s] > 0.0) ? exp(s_max[s] - gmax) : 0.0;
+        acc += s_scratch[s * pc.head_dim + d] * fs;
+      }
+      obuf[qoff + d] = acc * inv;
+    }
+    return;
+  }
+  float acc[16];
+  for (int i = 0; i < 16; ++i) acc[i] = 0.0;
   for (uint base = lower; base <= pos; base += lsize) {
     uint j = base + tid;
     float sc = NEG_INF;
@@ -72,12 +138,12 @@ void main() {
         for (uint d4 = 0; d4 < nd4; ++d4) {
           uint d = d4 << 2u;
           acc4 += k4[k4base + d4] *
-                  vec4(s_q[d], s_q[d + 1u], s_q[d + 2u], s_q[d + 3u]);
+                  vec4(s_scratch[d], s_scratch[d + 1u], s_scratch[d + 2u], s_scratch[d + 3u]);
         }
         dot = acc4.x + acc4.y + acc4.z + acc4.w;
       } else {
         for (uint d = 0; d < pc.head_dim; ++d)
-          dot += s_q[d] * kbuf[koff + d];
+          dot += s_scratch[d] * kbuf[koff + d];
       }
       sc = dot * pc.scale;
       if (pc.softcap > 0.0) sc = pc.softcap * tanh(sc / pc.softcap);

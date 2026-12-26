@@ -1,0 +1,10 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Format-specialized dense GEMV for two same-format weight matrices in one
+// dispatch (decode); implementation in gemv_impl.glsl.
+#define GEMV_FMT 8
+#define GEMV_PAIR 1
+#include "gemv_impl.glsl"

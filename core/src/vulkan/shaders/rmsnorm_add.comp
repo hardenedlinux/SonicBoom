@@ -1,0 +1,149 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+//
+// Fused RMSNorm with optional residual add, pre/post scaling, a second fused
+// RMSNorm, and an optional scaled copy of the first output. The reduction and
+// element order match rmsnorm.comp exactly so the result is bit-identical to
+// the unfused op sequence.
+//
+// flags:
+//   bit0: O1 = norm1(X) + R (otherwise O1 = norm1(X))
+//   bit1: O2 = norm2(O1) * W2 (second norm over O1)
+//   bit2: O1 *= scale_post (after the residual add)
+//   bit3: X *= scale_pre before norm1
+//   bit4: O2 = O1 * scale_post (scaled copy of O1)
+//   bit5: pre-add mode: O1 = X (+ R if bit0); no first norm; bit1 norms O1
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W1 { float weight1[]; };
+layout(set = 0, binding = 2) readonly buffer R { float r[]; };
+layout(set = 0, binding = 3) writeonly buffer O1 { float out1[]; };
+layout(set = 0, binding = 4) readonly buffer W2 { float weight2[]; };
+layout(set = 0, binding = 5) writeonly buffer O2 { float out2[]; };
+layout(push_constant) uniform PC {
+  uint n_rows;
+  uint dim;
+  uint flags;
+  float eps;
+  float scale_pre;
+  float scale_post;
+  uint pad0;
+  uint pad1;
+} pc;
+shared float s_part[256];
+shared float s_inv;
+
+float norm_value(uint idx, uint base, float inv) {
+  float v = x[base + idx];
+  if ((pc.flags & 8u) != 0u) v = v * pc.scale_pre;
+  v = v * inv;
+  v = v * weight1[idx];
+  return v;
+}
+
+void main() {
+  uint lsize = gl_WorkGroupSize.x;
+  uint tid = gl_LocalInvocationID.x;
+  const uint flags = pc.flags;
+  for (uint row = gl_WorkGroupID.x; row < pc.n_rows; row += gl_NumWorkGroups.x) {
+    uint base = row * pc.dim;
+    if ((flags & 32u) != 0u) {
+      if ((flags & 2u) == 0u) {
+        for (uint i = tid; i < pc.dim; i += lsize) {
+          float v = x[base + i];
+          if ((flags & 1u) != 0u) v = v + r[base + i];
+          out1[base + i] = v;
+        }
+      } else {
+        float acc2 = 0.0;
+        for (uint i = tid; i < pc.dim; i += lsize) {
+          float v = x[base + i];
+          if ((flags & 1u) != 0u) v = v + r[base + i];
+          out1[base + i] = v;
+          acc2 += v * v;
+        }
+        float sub2 = subgroupAdd(acc2);
+        uint sid = gl_SubgroupID;
+        if (gl_SubgroupInvocationID == 0) s_part[sid] = sub2;
+        barrier();
+        if (tid == 0) {
+          float total = 0.0;
+          for (uint i = 0; i < uint(gl_NumSubgroups); ++i) total += s_part[i];
+          s_inv = inversesqrt(total / float(pc.dim) + pc.eps);
+        }
+        barrier();
+        float inv2 = s_inv;
+        for (uint i = tid; i < pc.dim; i += lsize) {
+          float v = x[base + i];
+          if ((flags & 1u) != 0u) v = v + r[base + i];
+          v = v * inv2;
+          v = v * weight2[i];
+          out2[base + i] = v;
+        }
+      }
+      if (row + gl_NumWorkGroups.x < pc.n_rows) barrier();
+      continue;
+    }
+    float acc = 0.0;
+    for (uint i = tid; i < pc.dim; i += lsize) {
+      float v = x[base + i];
+      if ((flags & 8u) != 0u) v = v * pc.scale_pre;
+      acc += v * v;
+    }
+    float sub = subgroupAdd(acc);
+    uint sid = gl_SubgroupID;
+    if (gl_SubgroupInvocationID == 0) s_part[sid] = sub;
+    barrier();
+    if (tid == 0) {
+      float total = 0.0;
+      for (uint i = 0; i < uint(gl_NumSubgroups); ++i) total += s_part[i];
+      s_inv = inversesqrt(total / float(pc.dim) + pc.eps);
+    }
+    barrier();
+    float inv = s_inv;
+    if ((flags & 2u) == 0u) {
+      for (uint i = tid; i < pc.dim; i += lsize) {
+        float v = norm_value(i, base, inv);
+        if ((flags & 1u) != 0u) v = v + r[base + i];
+        if ((flags & 4u) != 0u) v = v * pc.scale_post;
+        out1[base + i] = v;
+        if ((flags & 16u) != 0u) out2[base + i] = v * pc.scale_post;
+      }
+    } else {
+      float acc2 = 0.0;
+      for (uint i = tid; i < pc.dim; i += lsize) {
+        float v = norm_value(i, base, inv);
+        if ((flags & 1u) != 0u) v = v + r[base + i];
+        if ((flags & 4u) != 0u) v = v * pc.scale_post;
+        out1[base + i] = v;
+        acc2 += v * v;
+      }
+      // All threads have read s_inv into a local before reusing shared state.
+      barrier();
+      float sub2 = subgroupAdd(acc2);
+      if (gl_SubgroupInvocationID == 0) s_part[sid] = sub2;
+      barrier();
+      if (tid == 0) {
+        float total = 0.0;
+        for (uint i = 0; i < uint(gl_NumSubgroups); ++i) total += s_part[i];
+        s_inv = inversesqrt(total / float(pc.dim) + pc.eps);
+      }
+      barrier();
+      float inv2 = s_inv;
+      for (uint i = tid; i < pc.dim; i += lsize) {
+        float v = norm_value(i, base, inv);
+        if ((flags & 1u) != 0u) v = v + r[base + i];
+        if ((flags & 4u) != 0u) v = v * pc.scale_post;
+        v = v * inv2;
+        v = v * weight2[i];
+        out2[base + i] = v;
+      }
+    }
+    if (row + gl_NumWorkGroups.x < pc.n_rows) barrier();
+  }
+}

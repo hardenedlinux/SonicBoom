@@ -8,6 +8,7 @@ layout(set = 0, binding = 0) readonly buffer K { float k[]; };
 layout(set = 0, binding = 1) readonly buffer V { float v[]; };
 layout(set = 0, binding = 2) buffer Kc { float kc[]; };
 layout(set = 0, binding = 3) buffer Vc { float vc[]; };
+layout(set = 0, binding = 4) readonly buffer Pos { uint posv[]; };
 layout(push_constant) uniform PC {
   uint n_new;
   uint n_heads;
@@ -66,7 +67,7 @@ void main() {
     uint d = idx % pc.head_dim;
     uint h = (idx / pc.head_dim) % pc.n_heads;
     uint tok = idx / (pc.head_dim * pc.n_heads);
-    uint pos = pc.start_pos + tok;
+    uint pos = posv[tok];
     uint slot = pos % pc.cache_slots;
     uint dst = (slot * pc.n_heads + h) * pc.head_dim + d;
     float kv = k[idx];

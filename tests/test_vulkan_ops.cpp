@@ -622,16 +622,19 @@ void test_kv_update() {
       vc(kc.size(), -8.0f);
   for (float& x : k) x = dist(rng);
   for (float& x : v) x = dist(rng);
-  vk::VkDeviceBuffer K, V, KC, VC;
+  std::vector<uint32_t> pos(n_new);
+  for (uint32_t i = 0; i < n_new; ++i) pos[i] = start + i;
+  vk::VkDeviceBuffer K, V, KC, VC, P;
   check(upload(K, k), "kv upload K");
   check(upload(V, v), "kv upload V");
   check(upload(KC, kc), "kv upload KC");
   check(upload(VC, vc), "kv upload VC");
+  check(upload(P, pos), "kv upload pos");
   struct { uint32_t n_new, n_heads, head_dim, cache_slots, start_pos, flags,
                      pad[2]; } pc{n_new, n_heads, hd, slots, start, 3u, {0, 0}};
   auto run = [&]() {
     auto b = ctx().begin_batch();
-    b->dispatch("kv_update", {&K, &V, &KC, &VC}, &pc, sizeof(pc),
+    b->dispatch("kv_update", {&K, &V, &KC, &VC, &P}, &pc, sizeof(pc),
                 (uint32_t(kvn) + 63) / 64, 1, 1, 64);
     return b->submit();
   };
@@ -683,10 +686,12 @@ void test_attention() {
   for (float& x : q) x = dist(rng);
   for (float& x : kc) x = dist(rng);
   for (float& x : vc) x = dist(rng);
-  vk::VkDeviceBuffer Q, K, V, O;
+  std::vector<uint32_t> posv(1, pos);
+  vk::VkDeviceBuffer Q, K, V, O, P;
   check(upload(Q, q), "attn upload Q");
   check(upload(K, kc), "attn upload K");
   check(upload(V, vc), "attn upload V");
+  check(upload(P, posv), "attn upload pos");
   std::vector<float> out(q.size());
   check(upload(O, out), "attn upload O");
 
@@ -700,7 +705,7 @@ void test_attention() {
       auto run = [&]() {
         auto b = ctx().begin_batch();
         b->dispatch("attention_decode",
-                    {&Q, &K, &V, &O, &Q, &K, &V}, &pc, sizeof(pc), n_q,
+                    {&Q, &K, &V, &O, &Q, &K, &V, &P}, &pc, sizeof(pc), n_q,
                     1, 1, 64);
         return b->submit();
       };
@@ -754,7 +759,7 @@ void test_attention() {
     AttnPC pc{n_q, n_kv, hd, pos, slots, 0, 0, 0, 0.125f, softcap, 0, 0};
     auto b = ctx().begin_batch();
     b->dispatch("attention_decode",
-                {&Q, &K, &V, &O, &Q, &K, &V}, &pc, sizeof(pc), n_q, 1,
+                {&Q, &K, &V, &O, &Q, &K, &V, &P}, &pc, sizeof(pc), n_q, 1,
                 1, 64);
     check(b->submit(), "attention_decode softcap submit");
     check(download(O, out), "attention_decode softcap download");
