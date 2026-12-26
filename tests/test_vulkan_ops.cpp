@@ -7,6 +7,7 @@
 
 #include "vk_buffer.h"
 #include "vk_context.h"
+#include "vk_tts_ops.h"
 
 #include <sonicboom/nn/activation.h>
 #include <sonicboom/nn/attention.h>
@@ -18,12 +19,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <random>
 #include <span>
 #include <string>
@@ -1533,6 +1536,1758 @@ void test_shared_expert_gate() {
   check(bits_equal(r1, out), "shared_expert_gate determinism");
 }
 
+// --------------------------------------------------------------------------
+// Portable TTS / vocoder shader parity and determinism tests.
+// --------------------------------------------------------------------------
+
+struct TtsHarness {
+  vk::TtsOps ops;
+  std::mt19937 rng{0x545453u};
+
+  float rnd(float lo = -1.0f, float hi = 1.0f) {
+    return std::uniform_real_distribution<float>(lo, hi)(rng);
+  }
+  std::vector<float> rand_f32(size_t n, float lo = -1.0f, float hi = 1.0f) {
+    std::vector<float> v(n);
+    for (auto& x : v) x = rnd(lo, hi);
+    return v;
+  }
+  static float bfq(float x) {
+    return vk::TtsOps::bf16_bits_to_f32(vk::TtsOps::f32_to_bf16_bits(x));
+  }
+  static std::vector<uint8_t> to_bf16(const std::vector<float>& v) {
+    std::vector<uint16_t> h(v.size());
+    vk::TtsOps::host_f32_to_bf16(v.data(), h.data(), v.size());
+    std::vector<uint8_t> b(h.size() * 2);
+    if (!b.empty()) std::memcpy(b.data(), h.data(), b.size());
+    return b;
+  }
+  static std::vector<float> from_bf16(const std::vector<uint8_t>& b,
+                                      size_t n = 0) {
+    size_t count = n ? n : b.size() / 2;
+    std::vector<uint16_t> h(count);
+    if (count) std::memcpy(h.data(), b.data(), count * 2);
+    std::vector<float> f(count);
+    vk::TtsOps::host_bf16_to_f32(h.data(), f.data(), count);
+    return f;
+  }
+  static std::vector<float> quant_bf16(const std::vector<float>& v) {
+    return from_bf16(to_bf16(v), v.size());
+  }
+  static std::vector<uint8_t> to_f32(const std::vector<float>& v) {
+    std::vector<uint8_t> b(v.size() * 4);
+    if (!b.empty()) std::memcpy(b.data(), v.data(), b.size());
+    return b;
+  }
+  std::unique_ptr<vk::TtsBuf> make(const std::vector<uint8_t>& data) {
+    auto b = std::make_unique<vk::TtsBuf>(&ops);
+    check(b->reset(data.size()), "tts buffer create: " + ops.error());
+    if (!data.empty()) {
+      check(ops.upload(b->buf(), data.data(), data.size()),
+            "tts buffer upload: " + ops.error());
+    }
+    return b;
+  }
+  std::unique_ptr<vk::TtsBuf> make_zero(size_t bytes) {
+    return make(std::vector<uint8_t>(bytes, 0));
+  }
+  void dl_f32(vk::TtsBuf& b, size_t n, std::vector<float>& out,
+              const char* what) {
+    out.resize(n);
+    check(ops.download(b.buf(), out.data(), n * 4),
+          std::string("tts download ") + what + ": " + ops.error());
+  }
+  void dl_bf16(vk::TtsBuf& b, size_t n, std::vector<float>& out,
+               const char* what) {
+    std::vector<uint8_t> bytes(n * 2);
+    check(ops.download(b.buf(), bytes.data(), bytes.size()),
+          std::string("tts download ") + what + ": " + ops.error());
+    out = from_bf16(bytes, n);
+  }
+  void ok(bool ret, const char* what) {
+    check(ret, std::string(what) + ": " + ops.error());
+  }
+};
+
+void test_tts_elementwise(TtsHarness& h) {
+  auto& ops = h.ops;
+  // tts_copy + tts_copy zero fill.
+  {
+    std::vector<uint32_t> src(32);
+    for (auto& v : src) v = h.rng();
+    std::vector<uint8_t> sb(src.size() * 4);
+    std::memcpy(sb.data(), src.data(), sb.size());
+    auto s = h.make(sb);
+    auto d1 = h.make_zero(32 * 4);
+    auto d2 = h.make_zero(32 * 4);
+    for (auto* d : {d1.get(), d2.get()}) {
+      h.ok(ops.copy_words(s->buf(), 4, d->buf(), 2, 20), "tts_copy copy");
+      h.ok(ops.zero_words(d->buf(), 0, 5), "tts_copy zero head");
+      h.ok(ops.zero_words(d->buf(), 25, 5), "tts_copy zero tail");
+    }
+    std::vector<uint32_t> got(32);
+    check(ops.download(d1->buf(), got.data(), got.size() * 4),
+          "tts_copy download: " + ops.error());
+    std::vector<uint32_t> ref(32, 0u);
+    for (uint32_t i = 0; i < 20; ++i) ref[2 + i] = src[4 + i];
+    for (uint32_t i = 0; i < 5; ++i) ref[i] = 0u;
+    for (uint32_t i = 25; i < 30; ++i) ref[i] = 0u;
+    bool eq = true;
+    for (size_t i = 0; i < 32; ++i) eq = eq && got[i] == ref[i];
+    check(eq, "tts_copy parity");
+    std::vector<uint32_t> got2(32);
+    check(ops.download(d2->buf(), got2.data(), got2.size() * 4),
+          "tts_copy download 2: " + ops.error());
+    check(got == got2, "tts_copy determinism");
+  }
+  // tts_bf16_ops: add (mode 0), add_inplace (mode 1), silu (2), swiglu (3),
+  // gelu_tanh (4), cast_bf16_to_f32 (5), cast_f32_to_bf16 (6),
+  // add_f32_bf16 in place (7).
+  {
+    const uint32_t n = 13;
+    auto a_f = h.quant_bf16(h.rand_f32(n));
+    auto b_f = h.quant_bf16(h.rand_f32(n));
+    size_t pair_bytes = ((n + 1u) / 2u) * 4u;
+    // mode 0 add
+    {
+      auto a = h.make(TtsHarness::to_bf16(a_f));
+      auto b = h.make(TtsHarness::to_bf16(b_f));
+      auto o1 = h.make_zero(pair_bytes);
+      auto o2 = h.make_zero(pair_bytes);
+      h.ok(ops.add_bf16(a->buf(), b->buf(), o1->buf(), n), "tts_bf16 add");
+      h.ok(ops.add_bf16(a->buf(), b->buf(), o2->buf(), n), "tts_bf16 add 2");
+      std::vector<float> g1, g2;
+      h.dl_bf16(*o1, n, g1, "tts_bf16 add");
+      h.dl_bf16(*o2, n, g2, "tts_bf16 add 2");
+      std::vector<float> ref(n);
+      for (uint32_t i = 0; i < n; ++i) ref[i] = TtsHarness::bfq(a_f[i] + b_f[i]);
+      compare_f32("tts_bf16_ops", "add", g1, ref, 1e-6, 0.0);
+      check(bits_equal(g1, g2), "tts_bf16_ops add determinism");
+    }
+    // mode 1 add_inplace
+    {
+      auto a1 = h.make(TtsHarness::to_bf16(a_f));
+      auto a2 = h.make(TtsHarness::to_bf16(a_f));
+      auto b = h.make(TtsHarness::to_bf16(b_f));
+      h.ok(ops.add_bf16_inplace(a1->buf(), b->buf(), n), "tts_bf16 add_inplace");
+      h.ok(ops.add_bf16_inplace(a2->buf(), b->buf(), n),
+           "tts_bf16 add_inplace 2");
+      std::vector<float> g1, g2;
+      h.dl_bf16(*a1, n, g1, "tts_bf16 add_inplace");
+      h.dl_bf16(*a2, n, g2, "tts_bf16 add_inplace 2");
+      std::vector<float> ref(n);
+      for (uint32_t i = 0; i < n; ++i) ref[i] = TtsHarness::bfq(a_f[i] + b_f[i]);
+      compare_f32("tts_bf16_ops", "add_inplace", g1, ref, 1e-6, 0.0);
+      check(bits_equal(g1, g2), "tts_bf16_ops add_inplace determinism");
+    }
+    // mode 2 silu
+    {
+      auto a = h.make(TtsHarness::to_bf16(a_f));
+      auto o1 = h.make_zero(pair_bytes);
+      h.ok(ops.silu_bf16(a->buf(), o1->buf(), n), "tts_bf16 silu");
+      std::vector<float> g1;
+      h.dl_bf16(*o1, n, g1, "tts_bf16 silu");
+      std::vector<float> ref(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        float v = a_f[i];
+        ref[i] = TtsHarness::bfq(v / (1.0f + std::exp(-v)));
+      }
+      compare_f32("tts_bf16_ops", "silu", g1, ref, 0.02, 0.01);
+      // repeat
+      h.ok(ops.silu_bf16(a->buf(), o1->buf(), n), "tts_bf16 silu 2");
+      std::vector<float> g2;
+      h.dl_bf16(*o1, n, g2, "tts_bf16 silu 2");
+      check(bits_equal(g1, g2), "tts_bf16_ops silu determinism");
+    }
+    // mode 3 swiglu
+    {
+      auto a = h.make(TtsHarness::to_bf16(a_f));
+      auto b = h.make(TtsHarness::to_bf16(b_f));
+      auto o1 = h.make_zero(pair_bytes);
+      h.ok(ops.swiglu_bf16(a->buf(), b->buf(), o1->buf(), n), "tts_bf16 swiglu");
+      std::vector<float> g1;
+      h.dl_bf16(*o1, n, g1, "tts_bf16 swiglu");
+      std::vector<float> ref(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        float g = a_f[i];
+        float s = TtsHarness::bfq(g / (1.0f + std::exp(-g)));
+        ref[i] = TtsHarness::bfq(s * b_f[i]);
+      }
+      compare_f32("tts_bf16_ops", "swiglu", g1, ref, 0.02, 0.01);
+      h.ok(ops.swiglu_bf16(a->buf(), b->buf(), o1->buf(), n),
+           "tts_bf16 swiglu 2");
+      std::vector<float> g2;
+      h.dl_bf16(*o1, n, g2, "tts_bf16 swiglu 2");
+      check(bits_equal(g1, g2), "tts_bf16_ops swiglu determinism");
+    }
+    // mode 4 gelu_tanh
+    {
+      auto a = h.make(TtsHarness::to_bf16(a_f));
+      auto o1 = h.make_zero(pair_bytes);
+      h.ok(ops.gelu_tanh_bf16(a->buf(), o1->buf(), n), "tts_bf16 gelu_tanh");
+      std::vector<float> g1;
+      h.dl_bf16(*o1, n, g1, "tts_bf16 gelu_tanh");
+      std::vector<float> ref(n);
+      const float k = 0.7978845608028654f;
+      for (uint32_t i = 0; i < n; ++i) {
+        float v = a_f[i];
+        ref[i] = TtsHarness::bfq(
+            0.5f * v * (1.0f + std::tanh(k * (v + 0.044715f * v * v * v))));
+      }
+      compare_f32("tts_bf16_ops", "gelu_tanh", g1, ref, 0.02, 0.01);
+      h.ok(ops.gelu_tanh_bf16(a->buf(), o1->buf(), n), "tts_bf16 gelu_tanh 2");
+      std::vector<float> g2;
+      h.dl_bf16(*o1, n, g2, "tts_bf16 gelu_tanh 2");
+      check(bits_equal(g1, g2), "tts_bf16_ops gelu_tanh determinism");
+    }
+    // mode 5 cast_bf16_to_f32
+    {
+      auto a = h.make(TtsHarness::to_bf16(a_f));
+      auto o1 = h.make_zero(n * 4);
+      h.ok(ops.cast_bf16_to_f32(a->buf(), 0, o1->buf(), 0, n),
+           "tts_bf16 cast_bf16_to_f32");
+      std::vector<float> g1;
+      h.dl_f32(*o1, n, g1, "cast_bf16_to_f32");
+      compare_f32("tts_bf16_ops", "cast_bf16_to_f32", g1, a_f, 1e-7, 0.0);
+      h.ok(ops.cast_bf16_to_f32(a->buf(), 0, o1->buf(), 0, n),
+           "tts_bf16 cast_bf16_to_f32 2");
+      std::vector<float> g2;
+      h.dl_f32(*o1, n, g2, "cast_bf16_to_f32 2");
+      check(bits_equal(g1, g2), "tts_bf16_ops cast_bf16_to_f32 determinism");
+    }
+    // mode 6 cast_f32_to_bf16
+    {
+      auto raw = h.rand_f32(n);
+      auto a = h.make(TtsHarness::to_f32(raw));
+      auto o1 = h.make_zero(pair_bytes);
+      h.ok(ops.cast_f32_to_bf16(a->buf(), 0, o1->buf(), 0, n),
+           "tts_bf16 cast_f32_to_bf16");
+      std::vector<float> g1;
+      h.dl_bf16(*o1, n, g1, "cast_f32_to_bf16");
+      std::vector<float> ref(n);
+      for (uint32_t i = 0; i < n; ++i) ref[i] = TtsHarness::bfq(raw[i]);
+      compare_f32("tts_bf16_ops", "cast_f32_to_bf16", g1, ref, 1e-7, 0.0);
+      h.ok(ops.cast_f32_to_bf16(a->buf(), 0, o1->buf(), 0, n),
+           "tts_bf16 cast_f32_to_bf16 2");
+      std::vector<float> g2;
+      h.dl_bf16(*o1, n, g2, "cast_f32_to_bf16 2");
+      check(bits_equal(g1, g2), "tts_bf16_ops cast_f32_to_bf16 determinism");
+    }
+    // mode 7 add_f32_bf16 in place
+    {
+      auto af = h.rand_f32(n);
+      auto a1 = h.make(TtsHarness::to_f32(af));
+      auto a2 = h.make(TtsHarness::to_f32(af));
+      auto b = h.make(TtsHarness::to_bf16(b_f));
+      h.ok(ops.add_f32_bf16_inplace(a1->buf(), 0, b->buf(), 0, n),
+           "tts_bf16 add_f32_bf16");
+      h.ok(ops.add_f32_bf16_inplace(a2->buf(), 0, b->buf(), 0, n),
+           "tts_bf16 add_f32_bf16 2");
+      std::vector<float> g1, g2;
+      h.dl_f32(*a1, n, g1, "add_f32_bf16");
+      h.dl_f32(*a2, n, g2, "add_f32_bf16 2");
+      std::vector<float> ref(n);
+      for (uint32_t i = 0; i < n; ++i) ref[i] = af[i] + b_f[i];
+      compare_f32("tts_bf16_ops", "add_f32_bf16", g1, ref, 1e-7, 0.0);
+      check(bits_equal(g1, g2), "tts_bf16_ops add_f32_bf16 determinism");
+    }
+  }
+  // tts_f32_ops modes 0..5.
+  {
+    const uint32_t n = 17;
+    auto a_f = h.rand_f32(n), b_f = h.rand_f32(n);
+    // mode 0 add
+    {
+      auto a = h.make(TtsHarness::to_f32(a_f));
+      auto b = h.make(TtsHarness::to_f32(b_f));
+      auto o = h.make_zero(n * 4);
+      h.ok(ops.add_f32(a->buf(), b->buf(), o->buf(), n), "tts_f32 add");
+      std::vector<float> g1, g2;
+      h.dl_f32(*o, n, g1, "tts_f32 add");
+      std::vector<float> ref(n);
+      for (uint32_t i = 0; i < n; ++i) ref[i] = a_f[i] + b_f[i];
+      compare_f32("tts_f32_ops", "add", g1, ref, 1e-7, 0.0);
+      h.ok(ops.add_f32(a->buf(), b->buf(), o->buf(), n), "tts_f32 add 2");
+      h.dl_f32(*o, n, g2, "tts_f32 add 2");
+      check(bits_equal(g1, g2), "tts_f32_ops add determinism");
+    }
+    // mode 1 add_inplace
+    {
+      auto a1 = h.make(TtsHarness::to_f32(a_f));
+      auto a2 = h.make(TtsHarness::to_f32(a_f));
+      auto b = h.make(TtsHarness::to_f32(b_f));
+      h.ok(ops.add_f32_inplace(a1->buf(), b->buf(), n), "tts_f32 add_inplace");
+      h.ok(ops.add_f32_inplace(a2->buf(), b->buf(), n),
+           "tts_f32 add_inplace 2");
+      std::vector<float> g1, g2;
+      h.dl_f32(*a1, n, g1, "tts_f32 add_inplace");
+      h.dl_f32(*a2, n, g2, "tts_f32 add_inplace 2");
+      std::vector<float> ref(n);
+      for (uint32_t i = 0; i < n; ++i) ref[i] = a_f[i] + b_f[i];
+      compare_f32("tts_f32_ops", "add_inplace", g1, ref, 1e-7, 0.0);
+      check(bits_equal(g1, g2), "tts_f32_ops add_inplace determinism");
+    }
+    // mode 2 swiglu
+    {
+      auto a = h.make(TtsHarness::to_f32(a_f));
+      auto b = h.make(TtsHarness::to_f32(b_f));
+      auto o = h.make_zero(n * 4);
+      h.ok(ops.swiglu_f32(a->buf(), b->buf(), o->buf(), n), "tts_f32 swiglu");
+      std::vector<float> g1, g2;
+      h.dl_f32(*o, n, g1, "tts_f32 swiglu");
+      std::vector<float> ref(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        float g = a_f[i];
+        ref[i] = (g / (1.0f + std::exp(-g))) * b_f[i];
+      }
+      compare_f32("tts_f32_ops", "swiglu", g1, ref, 2e-5, 2e-5);
+      h.ok(ops.swiglu_f32(a->buf(), b->buf(), o->buf(), n), "tts_f32 swiglu 2");
+      h.dl_f32(*o, n, g2, "tts_f32 swiglu 2");
+      check(bits_equal(g1, g2), "tts_f32_ops swiglu determinism");
+    }
+    // mode 3 gelu
+    {
+      auto a = h.make(TtsHarness::to_f32(a_f));
+      auto o = h.make_zero(n * 4);
+      h.ok(ops.gelu_f32(a->buf(), o->buf(), n), "tts_f32 gelu");
+      std::vector<float> g1, g2;
+      h.dl_f32(*o, n, g1, "tts_f32 gelu");
+      std::vector<float> ref(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        float v = a_f[i];
+        ref[i] = 0.5f * v * (1.0f + std::erf(v * 0.70710678118654752440f));
+      }
+      compare_f32("tts_f32_ops", "gelu", g1, ref, 2e-5, 2e-5);
+      h.ok(ops.gelu_f32(a->buf(), o->buf(), n), "tts_f32 gelu 2");
+      h.dl_f32(*o, n, g2, "tts_f32 gelu 2");
+      check(bits_equal(g1, g2), "tts_f32_ops gelu determinism");
+    }
+    // mode 4 scale_add (rows=3, dim=5, ldc=8)
+    {
+      const uint32_t rows = 3, dim = 5, ldc = 8;
+      auto af = h.rand_f32(rows * ldc), bf = h.rand_f32(rows * ldc);
+      auto sf = h.rand_f32(dim);
+      auto a = h.make(TtsHarness::to_f32(af));
+      auto b = h.make(TtsHarness::to_f32(bf));
+      auto s = h.make(TtsHarness::to_f32(sf));
+      auto o = h.make_zero(rows * ldc * 4);
+      h.ok(ops.scale_add_f32(a->buf(), b->buf(), s->buf(), o->buf(), rows, dim,
+                             ldc),
+           "tts_f32 scale_add");
+      std::vector<float> g1, g2;
+      h.dl_f32(*o, rows * ldc, g1, "tts_f32 scale_add");
+      std::vector<float> ref(rows * ldc, 0.0f);
+      for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t c = 0; c < dim; ++c)
+          ref[r * ldc + c] = af[r * ldc + c] + sf[c] * bf[r * ldc + c];
+      compare_f32("tts_f32_ops", "scale_add", g1, ref, 1e-6, 0.0);
+      h.ok(ops.scale_add_f32(a->buf(), b->buf(), s->buf(), o->buf(), rows, dim,
+                             ldc),
+           "tts_f32 scale_add 2");
+      h.dl_f32(*o, rows * ldc, g2, "tts_f32 scale_add 2");
+      check(bits_equal(g1, g2), "tts_f32_ops scale_add determinism");
+    }
+    // mode 5 add_bias_rows with offsets (rows=2, dim=3, ldc=4)
+    {
+      const uint32_t rows = 2, dim = 3, ldc = 4, a_off = 2, s_off = 1,
+                     o_off = 3;
+      std::vector<float> af(a_off + rows * ldc);
+      for (auto& x : af) x = h.rnd();
+      std::vector<float> sf(s_off + dim);
+      for (auto& x : sf) x = h.rnd();
+      auto a = h.make(TtsHarness::to_f32(af));
+      auto s = h.make(TtsHarness::to_f32(sf));
+      auto o1 = h.make_zero((o_off + rows * ldc + 2) * 4);
+      auto o2 = h.make_zero((o_off + rows * ldc + 2) * 4);
+      h.ok(ops.add_bias_rows_f32(a->buf(), s->buf(), o1->buf(), rows, dim, ldc,
+                                 a_off, s_off, o_off),
+           "tts_f32 add_bias_rows");
+      h.ok(ops.add_bias_rows_f32(a->buf(), s->buf(), o2->buf(), rows, dim, ldc,
+                                 a_off, s_off, o_off),
+           "tts_f32 add_bias_rows 2");
+      std::vector<float> g1, g2;
+      h.dl_f32(*o1, o_off + rows * ldc + 2, g1, "tts_f32 add_bias_rows");
+      h.dl_f32(*o2, o_off + rows * ldc + 2, g2, "tts_f32 add_bias_rows 2");
+      std::vector<float> ref(o_off + rows * ldc + 2, 0.0f);
+      for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t c = 0; c < dim; ++c)
+          ref[o_off + r * ldc + c] =
+              af[a_off + r * ldc + c] + sf[s_off + c];
+      compare_f32("tts_f32_ops", "add_bias_rows", g1, ref, 1e-6, 0.0);
+      check(bits_equal(g1, g2), "tts_f32_ops add_bias_rows determinism");
+    }
+  }
+}
+
+void test_tts_gemm(TtsHarness& h) {
+  auto& ops = h.ops;
+  auto ref_gemm_bf16 = [&](const std::vector<float>& a,
+                           const std::vector<float>& w,
+                           const std::vector<float>* bias, uint32_t M,
+                           uint32_t N, uint32_t K, uint32_t ldc,
+                           bool out_f32) {
+    std::vector<float> ref(M * ldc, 0.0f);
+    for (uint32_t m = 0; m < M; ++m)
+      for (uint32_t n = 0; n < N; ++n) {
+        float acc = 0.0f;
+        for (uint32_t k = 0; k < K; ++k) acc += a[m * K + k] * w[n * K + k];
+        if (bias) acc += (*bias)[n];
+        ref[m * ldc + n] = out_f32 ? acc : TtsHarness::bfq(acc);
+      }
+    return ref;
+  };
+  // gemv path, BF16 output.
+  {
+    const uint32_t M = 3, N = 8, K = 17;
+    auto a = h.quant_bf16(h.rand_f32(M * K));
+    auto w = h.quant_bf16(h.rand_f32(N * K));
+    auto ab = h.make(TtsHarness::to_bf16(a));
+    auto wb = h.make(TtsHarness::to_bf16(w));
+    auto c1 = h.make_zero(M * N * 2);
+    auto c2 = h.make_zero(M * N * 2);
+    h.ok(ops.gemm_bf16(ab->buf(), 0, wb->buf(), 0, nullptr, 0, c1->buf(), 0, M,
+                       N, K, false, 0),
+         "tts_gemv_bf16");
+    h.ok(ops.gemm_bf16(ab->buf(), 0, wb->buf(), 0, nullptr, 0, c2->buf(), 0, M,
+                       N, K, false, 0),
+         "tts_gemv_bf16 2");
+    std::vector<float> g1, g2;
+    h.dl_bf16(*c1, M * N, g1, "tts_gemv_bf16");
+    h.dl_bf16(*c2, M * N, g2, "tts_gemv_bf16 2");
+    auto ref = ref_gemm_bf16(a, w, nullptr, M, N, K, N, false);
+    compare_f32("tts_gemv_bf16", "bf16 out", g1, ref, 0.02, 0.008);
+    check(bits_equal(g1, g2), "tts_gemv_bf16 determinism");
+  }
+  // gemv path, F32 output, bias and a_off.
+  {
+    const uint32_t M = 2, N = 6, K = 9, a_off = 2;
+    auto a = h.quant_bf16(h.rand_f32(M * K));
+    auto w = h.quant_bf16(h.rand_f32(N * K));
+    auto bias = h.quant_bf16(h.rand_f32(N));
+    std::vector<uint8_t> a_pad(4, 0);
+    auto a_bytes = TtsHarness::to_bf16(a);
+    a_pad.insert(a_pad.end(), a_bytes.begin(), a_bytes.end());
+    auto ab = h.make(a_pad);
+    auto wb = h.make(TtsHarness::to_bf16(w));
+    auto bb = h.make(TtsHarness::to_bf16(bias));
+    auto c1 = h.make_zero(M * N * 4);
+    auto c2 = h.make_zero(M * N * 4);
+    h.ok(ops.gemm_bf16(ab->buf(), a_off, wb->buf(), 0, bb->buf(), 0, c1->buf(),
+                       0, M, N, K, true, 0),
+         "tts_gemv_bf16 f32");
+    h.ok(ops.gemm_bf16(ab->buf(), a_off, wb->buf(), 0, bb->buf(), 0, c2->buf(),
+                       0, M, N, K, true, 0),
+         "tts_gemv_bf16 f32 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*c1, M * N, g1, "tts_gemv_bf16 f32");
+    h.dl_f32(*c2, M * N, g2, "tts_gemv_bf16 f32 2");
+    auto ref = ref_gemm_bf16(a, w, &bias, M, N, K, N, true);
+    compare_f32("tts_gemv_bf16", "f32 out bias a_off", g1, ref, 2e-4, 2e-5);
+    check(bits_equal(g1, g2), "tts_gemv_bf16 f32 bias determinism");
+  }
+  // matmul path, BF16 output with ldc padding and bias.
+  {
+    const uint32_t M = 17, N = 7, K = 35, ldc = 8;
+    std::vector<float> bias_raw(N);
+    for (auto& x : bias_raw) x = h.rnd();
+    bias_raw.push_back(0.0f);  // keep the pair read in bounds (N odd)
+    auto a = h.quant_bf16(h.rand_f32(M * K));
+    auto w = h.quant_bf16(h.rand_f32(N * K));
+    auto bias = h.quant_bf16(bias_raw);
+    auto ab = h.make(TtsHarness::to_bf16(a));
+    auto wb = h.make(TtsHarness::to_bf16(w));
+    auto bb = h.make(TtsHarness::to_bf16(bias));
+    auto c1 = h.make_zero(M * ldc * 2);
+    auto c2 = h.make_zero(M * ldc * 2);
+    h.ok(ops.gemm_bf16(ab->buf(), 0, wb->buf(), 0, bb->buf(), 0, c1->buf(), 0,
+                       M, N, K, false, ldc),
+         "matmul_bf16");
+    h.ok(ops.gemm_bf16(ab->buf(), 0, wb->buf(), 0, bb->buf(), 0, c2->buf(), 0,
+                       M, N, K, false, ldc),
+         "matmul_bf16 2");
+    std::vector<float> g1, g2;
+    h.dl_bf16(*c1, M * ldc, g1, "matmul_bf16");
+    h.dl_bf16(*c2, M * ldc, g2, "matmul_bf16 2");
+    auto ref = ref_gemm_bf16(a, w, &bias, M, N, K, ldc, false);
+    compare_f32("matmul_bf16", "bf16 out ldc", g1, ref, 0.02, 0.008);
+    check(bits_equal(g1, g2), "matmul_bf16 determinism");
+  }
+  // matmul path, F32 output with bias.
+  {
+    const uint32_t M = 17, N = 9, K = 11;
+    std::vector<float> bias_raw(N);
+    for (auto& x : bias_raw) x = h.rnd();
+    auto a = h.quant_bf16(h.rand_f32(M * K));
+    auto w = h.quant_bf16(h.rand_f32(N * K));
+    auto bias = h.quant_bf16(bias_raw);
+    auto ab = h.make(TtsHarness::to_bf16(a));
+    auto wb = h.make(TtsHarness::to_bf16(w));
+    auto bb = h.make(TtsHarness::to_bf16(bias));
+    auto c1 = h.make_zero(M * N * 4);
+    auto c2 = h.make_zero(M * N * 4);
+    h.ok(ops.gemm_bf16(ab->buf(), 0, wb->buf(), 0, bb->buf(), 0, c1->buf(), 0,
+                       M, N, K, true, 0),
+         "matmul_bf16 f32");
+    h.ok(ops.gemm_bf16(ab->buf(), 0, wb->buf(), 0, bb->buf(), 0, c2->buf(), 0,
+                       M, N, K, true, 0),
+         "matmul_bf16 f32 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*c1, M * N, g1, "matmul_bf16 f32");
+    h.dl_f32(*c2, M * N, g2, "matmul_bf16 f32 2");
+    auto ref = ref_gemm_bf16(a, w, &bias, M, N, K, N, true);
+    compare_f32("matmul_bf16", "f32 out bias", g1, ref, 2e-4, 2e-5);
+    check(bits_equal(g1, g2), "matmul_bf16 f32 determinism");
+  }
+  // matmul_f32 with bias and ldc.
+  {
+    const uint32_t M = 5, N = 7, K = 11, ldc = 10;
+    auto a = h.rand_f32(M * K), w = h.rand_f32(N * K), bias = h.rand_f32(N);
+    auto ab = h.make(TtsHarness::to_f32(a));
+    auto wb = h.make(TtsHarness::to_f32(w));
+    auto bb = h.make(TtsHarness::to_f32(bias));
+    auto c1 = h.make_zero(M * ldc * 4);
+    auto c2 = h.make_zero(M * ldc * 4);
+    h.ok(ops.gemm_f32(ab->buf(), 0, wb->buf(), 0, bb->buf(), 0, c1->buf(), 0, M,
+                      N, K, ldc),
+         "matmul_f32");
+    h.ok(ops.gemm_f32(ab->buf(), 0, wb->buf(), 0, bb->buf(), 0, c2->buf(), 0, M,
+                      N, K, ldc),
+         "matmul_f32 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*c1, M * ldc, g1, "matmul_f32");
+    h.dl_f32(*c2, M * ldc, g2, "matmul_f32 2");
+    std::vector<float> ref(M * ldc, 0.0f);
+    for (uint32_t m = 0; m < M; ++m)
+      for (uint32_t n = 0; n < N; ++n) {
+        float acc = bias[n];
+        for (uint32_t k = 0; k < K; ++k) acc += a[m * K + k] * w[n * K + k];
+        ref[m * ldc + n] = acc;
+      }
+    compare_f32("matmul_f32", "bias ldc", g1, ref, 2e-5, 2e-5);
+    check(bits_equal(g1, g2), "matmul_f32 determinism");
+  }
+  // embed_gather_bf16
+  {
+    const uint32_t rows = 6, dim = 8;
+    auto table = h.quant_bf16(h.rand_f32(rows * dim));
+    std::vector<int32_t> ids = {0, 5, 2, 2, 1, 3};
+    auto tb = h.make(TtsHarness::to_bf16(table));
+    std::vector<uint8_t> idb(ids.size() * 4);
+    std::memcpy(idb.data(), ids.data(), idb.size());
+    auto ib = h.make(idb);
+    auto o1 = h.make_zero(rows * dim * 2);
+    auto o2 = h.make_zero(rows * dim * 2);
+    h.ok(ops.embed_gather_bf16(tb->buf(), 0, ib->buf(), 0, o1->buf(), 0, rows,
+                               dim),
+         "embed_gather_bf16");
+    h.ok(ops.embed_gather_bf16(tb->buf(), 0, ib->buf(), 0, o2->buf(), 0, rows,
+                               dim),
+         "embed_gather_bf16 2");
+    std::vector<float> g1, g2;
+    h.dl_bf16(*o1, rows * dim, g1, "embed_gather_bf16");
+    h.dl_bf16(*o2, rows * dim, g2, "embed_gather_bf16 2");
+    std::vector<float> ref(rows * dim);
+    for (uint32_t r = 0; r < rows; ++r)
+      for (uint32_t d = 0; d < dim; ++d)
+        ref[r * dim + d] = table[size_t(ids[r]) * dim + d];
+    compare_f32("embed_gather_bf16", "rows=6 dim=8", g1, ref, 1e-7, 0.0);
+    check(bits_equal(g1, g2), "embed_gather_bf16 determinism");
+  }
+  // codebook_lookup with trail and offsets.
+  {
+    const uint32_t dim = 6, cb_rows = 4;
+    auto tables = h.quant_bf16(h.rand_f32(16 * cb_rows * dim));
+    std::vector<int32_t> codes = {0, 3, 1, 2, 3, 0, 1, 3,
+                                  2, 0, 3, 1, 2, 1, 0, 3};
+    std::vector<uint8_t> cdb(codes.size() * 4);
+    std::memcpy(cdb.data(), codes.data(), cdb.size());
+    auto trail = h.quant_bf16(h.rand_f32(dim));
+    std::vector<uint8_t> trail_pad(4, 0);
+    auto trail_bytes = TtsHarness::to_bf16(trail);
+    trail_pad.insert(trail_pad.end(), trail_bytes.begin(), trail_bytes.end());
+    auto tb = h.make(TtsHarness::to_bf16(tables));
+    auto cb = h.make(cdb);
+    auto trb = h.make(trail_pad);
+    const uint32_t out_off = 2;
+    auto o1 = h.make_zero((out_off + dim) * 2);
+    auto o2 = h.make_zero((out_off + dim) * 2);
+    h.ok(ops.codebook_lookup(tb->buf(), cb->buf(), trb->buf(), o1->buf(), dim,
+                             true, 0, 2, out_off, cb_rows),
+         "codebook_lookup");
+    h.ok(ops.codebook_lookup(tb->buf(), cb->buf(), trb->buf(), o2->buf(), dim,
+                             true, 0, 2, out_off, cb_rows),
+         "codebook_lookup 2");
+    std::vector<float> g1, g2;
+    h.dl_bf16(*o1, out_off + dim, g1, "codebook_lookup");
+    h.dl_bf16(*o2, out_off + dim, g2, "codebook_lookup 2");
+    std::vector<float> ref(out_off + dim, 0.0f);
+    for (uint32_t d = 0; d < dim; ++d) {
+      float acc = 0.0f;
+      for (uint32_t i = 0; i < 16; ++i) {
+        uint32_t row = i * cb_rows + uint32_t(codes[i]);
+        acc += tables[row * dim + d];
+      }
+      float hval = TtsHarness::bfq(acc);
+      hval = TtsHarness::bfq(hval + trail[d]);
+      ref[out_off + d] = hval;
+    }
+    compare_f32("codebook_lookup", "trail offsets", g1, ref, 1e-6, 0.0);
+    check(bits_equal(g1, g2), "codebook_lookup determinism");
+    // no-trail variant
+    auto o3 = h.make_zero((out_off + dim) * 2);
+    h.ok(ops.codebook_lookup(tb->buf(), cb->buf(), nullptr, o3->buf(), dim,
+                             false, 0, 0, out_off, cb_rows),
+         "codebook_lookup no trail");
+    std::vector<float> g3;
+    h.dl_bf16(*o3, out_off + dim, g3, "codebook_lookup no trail");
+    std::vector<float> ref3(out_off + dim, 0.0f);
+    for (uint32_t d = 0; d < dim; ++d) {
+      float acc = 0.0f;
+      for (uint32_t i = 0; i < 16; ++i) {
+        uint32_t row = i * cb_rows + uint32_t(codes[i]);
+        acc += tables[row * dim + d];
+      }
+      ref3[out_off + d] = TtsHarness::bfq(acc);
+    }
+    compare_f32("codebook_lookup", "no trail", g3, ref3, 1e-6, 0.0);
+  }
+  // quantizer_sum (16 codebooks x 2048 rows x 256, FP32)
+  {
+    const uint32_t T = 2;
+    std::vector<int32_t> codes(16 * T, -1);
+    codes[0 * T + 0] = 3;    // first codebook row
+    codes[1 * T + 0] = 7;
+    codes[2 * T + 0] = 2047;
+    codes[5 * T + 0] = 19;
+    codes[15 * T + 0] = 100;
+    codes[0 * T + 1] = -1;   // invalid first code
+    codes[3 * T + 1] = 12;
+    codes[4 * T + 1] = 0;
+    codes[15 * T + 1] = 2046;
+    std::vector<float> cb(size_t(16) * 2048 * 256, 0.0f);
+    for (uint32_t q = 0; q < 16; ++q)
+      for (uint32_t t = 0; t < T; ++t) {
+        int32_t c = codes[q * T + t];
+        if (c < 0) continue;
+        size_t base = (size_t(q) * 2048 + size_t(c)) * 256;
+        for (uint32_t d = 0; d < 256; ++d) cb[base + d] = h.rnd();
+      }
+    std::vector<uint8_t> cdb(codes.size() * 4);
+    std::memcpy(cdb.data(), codes.data(), cdb.size());
+    auto cbb = h.make(TtsHarness::to_f32(cb));
+    auto cdbuf = h.make(cdb);
+    auto first1 = h.make_zero(T * 256 * 4);
+    auto rest1 = h.make_zero(T * 256 * 4);
+    auto first2 = h.make_zero(T * 256 * 4);
+    auto rest2 = h.make_zero(T * 256 * 4);
+    h.ok(ops.quantizer_sum(cbb->buf(), cdbuf->buf(), first1->buf(), rest1->buf(),
+                           T, 0, 0, 0),
+         "quantizer_sum");
+    h.ok(ops.quantizer_sum(cbb->buf(), cdbuf->buf(), first2->buf(), rest2->buf(),
+                           T, 0, 0, 0),
+         "quantizer_sum 2");
+    std::vector<float> f1, f2, r1, r2;
+    h.dl_f32(*first1, T * 256, f1, "quantizer_sum first");
+    h.dl_f32(*rest1, T * 256, r1, "quantizer_sum rest");
+    h.dl_f32(*first2, T * 256, f2, "quantizer_sum first 2");
+    h.dl_f32(*rest2, T * 256, r2, "quantizer_sum rest 2");
+    std::vector<float> ref_first(T * 256, 0.0f), ref_rest(T * 256, 0.0f);
+    for (uint32_t t = 0; t < T; ++t)
+      for (uint32_t d = 0; d < 256; ++d) {
+        int32_t c0 = codes[0 * T + t];
+        if (c0 >= 0)
+          ref_first[t * 256 + d] = cb[(size_t(c0)) * 256 + d];
+        float acc = 0.0f;
+        for (uint32_t q = 1; q < 16; ++q) {
+          int32_t c = codes[q * T + t];
+          if (c >= 0)
+            acc += cb[(size_t(q) * 2048 + size_t(c)) * 256 + d];
+        }
+        ref_rest[t * 256 + d] = acc;
+      }
+    compare_f32("quantizer_sum", "first", f1, ref_first, 1e-5, 1e-6);
+    compare_f32("quantizer_sum", "rest", r1, ref_rest, 1e-4, 1e-5);
+    check(bits_equal(f1, f2) && bits_equal(r1, r2),
+          "quantizer_sum determinism");
+  }
+}
+
+void test_tts_conv_vocoder(TtsHarness& h) {
+  auto& ops = h.ops;
+  // snake activation
+  {
+    const uint32_t n = 10, dim = 5;
+    auto xf = h.rand_f32(n, -2.0f, 2.0f);
+    auto alpha = h.rand_f32(dim, 0.2f, 2.0f);
+    auto beta = h.rand_f32(dim, 0.2f, 2.0f);
+    auto xb = h.make(TtsHarness::to_f32(xf));
+    auto ab = h.make(TtsHarness::to_f32(alpha));
+    auto bb = h.make(TtsHarness::to_f32(beta));
+    auto o1 = h.make_zero(n * 4);
+    auto o2 = h.make_zero(n * 4);
+    h.ok(ops.snake(xb->buf(), ab->buf(), bb->buf(), o1->buf(), n, dim),
+         "snake");
+    h.ok(ops.snake(xb->buf(), ab->buf(), bb->buf(), o2->buf(), n, dim),
+         "snake 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*o1, n, g1, "snake");
+    h.dl_f32(*o2, n, g2, "snake 2");
+    std::vector<float> ref(n);
+    for (uint32_t i = 0; i < n; ++i) {
+      uint32_t c = i % dim;
+      float s = std::sin(xf[i] * alpha[c]);
+      ref[i] = xf[i] + (1.0f / (beta[c] + 1e-9f)) * (s * s);
+    }
+    compare_f32("snake", "n=10 dim=5", g1, ref, 1e-4, 1e-5);
+    check(bits_equal(g1, g2), "snake determinism");
+  }
+  // conv_im2col with offsets
+  {
+    const uint32_t T = 5, Cin = 2, K = 3, dil = 2, t0 = 1, band = 3;
+    const uint32_t x_off = 2, col_off = 4;
+    std::vector<float> xf(x_off + T * Cin);
+    for (auto& v : xf) v = h.rnd();
+    std::vector<float> x_payload(xf.begin() + x_off, xf.end());
+    auto xb = h.make(TtsHarness::to_f32(xf));
+    const size_t col_n = col_off + band * K * Cin;
+    auto c1 = h.make_zero(col_n * 4);
+    auto c2 = h.make_zero(col_n * 4);
+    h.ok(ops.conv_im2col(xb->buf(), c1->buf(), t0, band, T, Cin, K, dil, x_off,
+                         col_off),
+         "conv_im2col");
+    h.ok(ops.conv_im2col(xb->buf(), c2->buf(), t0, band, T, Cin, K, dil, x_off,
+                         col_off),
+         "conv_im2col 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*c1, col_n, g1, "conv_im2col");
+    h.dl_f32(*c2, col_n, g2, "conv_im2col 2");
+    std::vector<float> ref(col_n, 0.0f);
+    for (uint32_t m = 0; m < band; ++m)
+      for (uint32_t kk = 0; kk < K; ++kk)
+        for (uint32_t ic = 0; ic < Cin; ++ic) {
+          int src = int(t0 + m) + (int(kk) - int(K - 1u)) * int(dil);
+          float v = 0.0f;
+          if (src >= 0 && uint32_t(src) < T)
+            v = x_payload[size_t(src) * Cin + ic];
+          ref[col_off + (m * K + kk) * Cin + ic] = v;
+        }
+    compare_f32("conv_im2col", "T=5 K=3 dil=2", g1, ref, 1e-7, 0.0);
+    check(bits_equal(g1, g2), "conv_im2col determinism");
+  }
+  // conv_depthwise causal
+  {
+    const uint32_t T = 6, C = 3, K = 4;
+    auto xf = h.rand_f32(T * C);
+    auto wf = h.rand_f32(C * K);
+    auto bf = h.rand_f32(C);
+    auto xb = h.make(TtsHarness::to_f32(xf));
+    auto wb = h.make(TtsHarness::to_f32(wf));
+    auto bb = h.make(TtsHarness::to_f32(bf));
+    auto o1 = h.make_zero(T * C * 4);
+    auto o2 = h.make_zero(T * C * 4);
+    h.ok(ops.conv_depthwise(xb->buf(), wb->buf(), bb->buf(), o1->buf(), T, C,
+                            K),
+         "conv_depthwise");
+    h.ok(ops.conv_depthwise(xb->buf(), wb->buf(), bb->buf(), o2->buf(), T, C,
+                            K),
+         "conv_depthwise 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*o1, T * C, g1, "conv_depthwise");
+    h.dl_f32(*o2, T * C, g2, "conv_depthwise 2");
+    std::vector<float> ref(T * C);
+    for (uint32_t t = 0; t < T; ++t)
+      for (uint32_t c = 0; c < C; ++c) {
+        float acc = bf[c];
+        for (uint32_t k = 0; k < K; ++k) {
+          int src = int(t) + int(k) - int(K - 1u);
+          if (src >= 0)
+            acc += xf[size_t(src) * C + c] * wf[c * K + k];
+        }
+        ref[t * C + c] = acc;
+      }
+    compare_f32("conv_depthwise", "T=6 C=3 K=4", g1, ref, 1e-5, 1e-6);
+    check(bits_equal(g1, g2), "conv_depthwise determinism");
+  }
+  // transconv_prepare with offsets
+  {
+    const uint32_t T = 5, Cin = 2, M = 3, band = 4, q0 = 1;
+    const uint32_t x_off = 1, a_off = 2;
+    std::vector<float> xf(x_off + T * Cin);
+    for (auto& v : xf) v = h.rnd();
+    std::vector<float> x_payload(xf.begin() + x_off, xf.end());
+    auto xb = h.make(TtsHarness::to_f32(xf));
+    const size_t a_n = a_off + band * M * Cin;
+    auto a1 = h.make_zero(a_n * 4);
+    auto a2 = h.make_zero(a_n * 4);
+    h.ok(ops.transconv_prepare(xb->buf(), a1->buf(), q0, band, T, Cin, M, x_off,
+                               a_off),
+         "transconv_prepare");
+    h.ok(ops.transconv_prepare(xb->buf(), a2->buf(), q0, band, T, Cin, M, x_off,
+                               a_off),
+         "transconv_prepare 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*a1, a_n, g1, "transconv_prepare");
+    h.dl_f32(*a2, a_n, g2, "transconv_prepare 2");
+    std::vector<float> ref(a_n, 0.0f);
+    for (uint32_t row = 0; row < band; ++row)
+      for (uint32_t m = 0; m < M; ++m)
+        for (uint32_t ic = 0; ic < Cin; ++ic) {
+          int src = int(q0 + row) - int(m);
+          float v = 0.0f;
+          if (src >= 0 && uint32_t(src) < T)
+            v = x_payload[size_t(src) * Cin + ic];
+          ref[a_off + (row * M + m) * Cin + ic] = v;
+        }
+    compare_f32("transconv_prepare", "T=5 M=3", g1, ref, 1e-7, 0.0);
+    check(bits_equal(g1, g2), "transconv_prepare determinism");
+  }
+  // conv1d: causal, grouped/dilated/strided, same padding.
+  auto run_conv1d = [&](const char* label, uint32_t T_in, uint32_t T_out,
+                        uint32_t Cin, uint32_t Cout, uint32_t K,
+                        uint32_t stride, uint32_t dilation, uint32_t groups,
+                        uint32_t pad_mode, int32_t pad_left, int32_t pad_right,
+                        bool has_bias) {
+    auto xf = h.rand_f32(T_in * Cin);
+    auto wf = h.rand_f32(Cout * (Cin / groups) * K);
+    auto bf = h.rand_f32(Cout);
+    auto xb = h.make(TtsHarness::to_f32(xf));
+    auto wb = h.make(TtsHarness::to_f32(wf));
+    auto bb = h.make(TtsHarness::to_f32(bf));
+    const size_t out_n = T_out * Cout;
+    auto o1 = h.make_zero(out_n * 4);
+    auto o2 = h.make_zero(out_n * 4);
+    h.ok(ops.conv1d(xb->buf(), wb->buf(), has_bias ? bb->buf() : nullptr,
+                    o1->buf(), T_in, T_out, Cin, Cout, K, stride, dilation,
+                    groups, pad_mode, pad_left, pad_right, has_bias),
+         label);
+    h.ok(ops.conv1d(xb->buf(), wb->buf(), has_bias ? bb->buf() : nullptr,
+                    o2->buf(), T_in, T_out, Cin, Cout, K, stride, dilation,
+                    groups, pad_mode, pad_left, pad_right, has_bias),
+         label);
+    std::vector<float> g1, g2;
+    h.dl_f32(*o1, out_n, g1, label);
+    h.dl_f32(*o2, out_n, g2, label);
+    std::vector<float> ref(out_n, 0.0f);
+    int32_t pl = pad_left;
+    if (pad_mode == 1) pl = int32_t((K - 1u) * dilation);
+    else if (pad_mode == 2) pl = int32_t(((K - 1u) * dilation) / 2u);
+    uint32_t cin_g = Cin / groups, cout_g = Cout / groups;
+    for (uint32_t t = 0; t < T_out; ++t)
+      for (uint32_t oc = 0; oc < Cout; ++oc) {
+        uint32_t g = oc / cout_g;
+        float acc = has_bias ? bf[oc] : 0.0f;
+        for (uint32_t icg = 0; icg < cin_g; ++icg) {
+          uint32_t ic = g * cin_g + icg;
+          uint32_t wbase = (oc * cin_g + icg) * K;
+          for (uint32_t k = 0; k < K; ++k) {
+            int im = int(t * stride) + int(k * dilation) - pl;
+            if (im >= 0 && im < int(T_in))
+              acc += xf[size_t(im) * Cin + ic] * wf[wbase + k];
+          }
+        }
+        ref[t * Cout + oc] = acc;
+      }
+    compare_f32("conv1d", label, g1, ref, 2e-5, 2e-5);
+    check(bits_equal(g1, g2), std::string("conv1d ") + label + " determinism");
+  };
+  run_conv1d("causal", 5, 5, 3, 2, 3, 1, 1, 1, 1, 0, 0, true);
+  run_conv1d("grouped dilated strided", 7, 6, 4, 4, 3, 2, 2, 2, 0, 1, 1, true);
+  run_conv1d("same no bias", 4, 4, 2, 3, 5, 1, 1, 1, 2, 0, 0, false);
+  // conv_transpose1d
+  auto run_transconv = [&](const char* label, uint32_t T_in, uint32_t T_out,
+                           uint32_t Cin, uint32_t Cout, uint32_t K,
+                           uint32_t stride, uint32_t dilation,
+                           uint32_t padding, uint32_t groups, bool has_bias) {
+    auto xf = h.rand_f32(T_in * Cin);
+    auto wf = h.rand_f32(Cin * (Cout / groups) * K);
+    auto bf = h.rand_f32(Cout);
+    auto xb = h.make(TtsHarness::to_f32(xf));
+    auto wb = h.make(TtsHarness::to_f32(wf));
+    auto bb = h.make(TtsHarness::to_f32(bf));
+    const size_t out_n = T_out * Cout;
+    auto o1 = h.make_zero(out_n * 4);
+    auto o2 = h.make_zero(out_n * 4);
+    h.ok(ops.conv_transpose1d(xb->buf(), wb->buf(),
+                              has_bias ? bb->buf() : nullptr, o1->buf(), T_in,
+                              T_out, Cin, Cout, K, stride, dilation, padding,
+                              groups, has_bias),
+         label);
+    h.ok(ops.conv_transpose1d(xb->buf(), wb->buf(),
+                              has_bias ? bb->buf() : nullptr, o2->buf(), T_in,
+                              T_out, Cin, Cout, K, stride, dilation, padding,
+                              groups, has_bias),
+         label);
+    std::vector<float> g1, g2;
+    h.dl_f32(*o1, out_n, g1, label);
+    h.dl_f32(*o2, out_n, g2, label);
+    std::vector<float> ref(out_n, 0.0f);
+    uint32_t cin_g = Cin / groups, cout_g = Cout / groups;
+    for (uint32_t t = 0; t < T_out; ++t)
+      for (uint32_t oc = 0; oc < Cout; ++oc) {
+        uint32_t g = oc / cout_g, ocg = oc % cout_g;
+        float acc = has_bias ? bf[oc] : 0.0f;
+        for (uint32_t ig = 0; ig < cin_g; ++ig) {
+          uint32_t ic = g * cin_g + ig;
+          uint32_t wbase = (ic * cout_g + ocg) * K;
+          for (uint32_t k = 0; k < K; ++k) {
+            int pos = int(t) + int(padding) - int(k * dilation);
+            if (pos >= 0 && (pos % int(stride)) == 0) {
+              int i = pos / int(stride);
+              if (i < int(T_in))
+                acc += xf[size_t(i) * Cin + ic] * wf[wbase + k];
+            }
+          }
+        }
+        ref[t * Cout + oc] = acc;
+      }
+    compare_f32("conv_transpose1d", label, g1, ref, 2e-5, 2e-5);
+    check(bits_equal(g1, g2),
+          std::string("conv_transpose1d ") + label + " determinism");
+  };
+  run_transconv("stride2 pad1 bias", 3, 6, 2, 3, 4, 2, 1, 1, 1, true);
+  run_transconv("grouped no bias", 4, 8, 4, 4, 3, 2, 1, 1, 2, false);
+  // upsample4_linear (BF16 input, F32 output)
+  {
+    const uint32_t in_tokens = 3, channels = 2;
+    auto xf = h.quant_bf16(h.rand_f32(in_tokens * channels));
+    auto xb = h.make(TtsHarness::to_bf16(xf));
+    const uint32_t out_n = in_tokens * 4 * channels;
+    auto o1 = h.make_zero(out_n * 4);
+    auto o2 = h.make_zero(out_n * 4);
+    h.ok(ops.upsample4_linear(xb->buf(), o1->buf(), in_tokens, channels),
+         "upsample4_linear");
+    h.ok(ops.upsample4_linear(xb->buf(), o2->buf(), in_tokens, channels),
+         "upsample4_linear 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*o1, out_n, g1, "upsample4_linear");
+    h.dl_f32(*o2, out_n, g2, "upsample4_linear 2");
+    std::vector<float> ref(out_n);
+    const float maxpos = float(in_tokens - 1u);
+    for (uint32_t idx = 0; idx < out_n; ++idx) {
+      uint32_t c = idx % channels;
+      uint32_t j = idx / channels;
+      float real = (float(j) + 0.5f) * 0.25f - 0.5f;
+      if (real < 0.0f) real = 0.0f;
+      if (real > maxpos) real = maxpos;
+      uint32_t l = uint32_t(std::floor(real));
+      uint32_t r = (l + 1u < in_tokens) ? (l + 1u) : (in_tokens - 1u);
+      if (l >= in_tokens) l = in_tokens - 1u;
+      float lam = real - float(l);
+      float x0 = xf[l * channels + c];
+      float x1 = xf[r * channels + c];
+      ref[idx] = (1.0f - lam) * x0 + lam * x1;
+    }
+    compare_f32("upsample4_linear", "3x2", g1, ref, 1e-6, 0.0);
+    check(bits_equal(g1, g2), "upsample4_linear determinism");
+  }
+  // cfg_euler_update (BF16 in place on y)
+  {
+    const uint32_t dim = 10;
+    auto pred = h.quant_bf16(h.rand_f32(2 * dim));
+    auto y0 = h.quant_bf16(h.rand_f32(dim));
+    auto pb = h.make(TtsHarness::to_bf16(pred));
+    auto yb1 = h.make(TtsHarness::to_bf16(y0));
+    auto yb2 = h.make(TtsHarness::to_bf16(y0));
+    const float dt = 0.25f, cfg_scale = 1.5f;
+    h.ok(ops.cfg_euler_update(pb->buf(), yb1->buf(), dim, dt, cfg_scale),
+         "cfg_euler_update");
+    h.ok(ops.cfg_euler_update(pb->buf(), yb2->buf(), dim, dt, cfg_scale),
+         "cfg_euler_update 2");
+    std::vector<float> g1, g2;
+    h.dl_bf16(*yb1, dim, g1, "cfg_euler_update");
+    h.dl_bf16(*yb2, dim, g2, "cfg_euler_update 2");
+    std::vector<float> ref(dim);
+    for (uint32_t i = 0; i < dim; ++i) {
+      float pv = pred[i], nv = pred[dim + i], yv = y0[i];
+      float d = TtsHarness::bfq(pv - nv);
+      float dcfg = TtsHarness::bfq(d * cfg_scale);
+      float fn = TtsHarness::bfq(pv + dcfg);
+      float prod = TtsHarness::bfq(fn * dt);
+      ref[i] = TtsHarness::bfq(yv + prod);
+    }
+    compare_f32("cfg_euler_update", "dim=10", g1, ref, 1e-6, 0.0);
+    check(bits_equal(g1, g2), "cfg_euler_update determinism");
+  }
+  // leaky_relu with offsets
+  {
+    const uint32_t n = 17, x_off = 2, out_off = 3;
+    std::vector<float> xf(x_off + n);
+    for (auto& v : xf) v = h.rnd();
+    auto xb = h.make(TtsHarness::to_f32(xf));
+    const size_t out_n = out_off + n;
+    auto o1 = h.make_zero(out_n * 4);
+    auto o2 = h.make_zero(out_n * 4);
+    const float slope = 0.1f;
+    h.ok(ops.leaky_relu(xb->buf(), o1->buf(), n, x_off, out_off, slope),
+         "leaky_relu");
+    h.ok(ops.leaky_relu(xb->buf(), o2->buf(), n, x_off, out_off, slope),
+         "leaky_relu 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*o1, out_n, g1, "leaky_relu");
+    h.dl_f32(*o2, out_n, g2, "leaky_relu 2");
+    std::vector<float> ref(out_n, 0.0f);
+    for (uint32_t i = 0; i < n; ++i) {
+      float v = xf[x_off + i];
+      ref[out_off + i] = (v < 0.0f) ? (v * slope) : v;
+    }
+    compare_f32("leaky_relu", "offsets", g1, ref, 1e-7, 0.0);
+    check(bits_equal(g1, g2), "leaky_relu determinism");
+  }
+  // clamp_f32 in place with offset
+  {
+    const uint32_t n = 10, x_off = 2;
+    std::vector<float> xf(x_off + n);
+    for (auto& v : xf) v = h.rnd(-2.0f, 2.0f);
+    auto x1 = h.make(TtsHarness::to_f32(xf));
+    auto x2 = h.make(TtsHarness::to_f32(xf));
+    h.ok(ops.clamp_f32(x1->buf(), n, x_off, -1.0f, 1.0f), "clamp_f32");
+    h.ok(ops.clamp_f32(x2->buf(), n, x_off, -1.0f, 1.0f), "clamp_f32 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*x1, x_off + n, g1, "clamp_f32");
+    h.dl_f32(*x2, x_off + n, g2, "clamp_f32 2");
+    std::vector<float> ref = xf;
+    for (uint32_t i = 0; i < n; ++i) {
+      float& v = ref[x_off + i];
+      if (v < -1.0f) v = -1.0f;
+      if (v > 1.0f) v = 1.0f;
+    }
+    compare_f32("clamp_f32", "offset", g1, ref, 1e-7, 0.0);
+    check(bits_equal(g1, g2), "clamp_f32 determinism");
+  }
+  // tanh_f32 with offsets
+  {
+    const uint32_t n = 13, x_off = 1, out_off = 2;
+    std::vector<float> xf(x_off + n);
+    for (auto& v : xf) v = h.rnd(-3.0f, 3.0f);
+    auto xb = h.make(TtsHarness::to_f32(xf));
+    const size_t out_n = out_off + n;
+    auto o1 = h.make_zero(out_n * 4);
+    auto o2 = h.make_zero(out_n * 4);
+    h.ok(ops.tanh_f32(xb->buf(), o1->buf(), n, x_off, out_off), "tanh_f32");
+    h.ok(ops.tanh_f32(xb->buf(), o2->buf(), n, x_off, out_off), "tanh_f32 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*o1, out_n, g1, "tanh_f32");
+    h.dl_f32(*o2, out_n, g2, "tanh_f32 2");
+    std::vector<float> ref(out_n, 0.0f);
+    for (uint32_t i = 0; i < n; ++i)
+      ref[out_off + i] = std::tanh(xf[x_off + i]);
+    compare_f32("tanh_f32", "offsets", g1, ref, 1e-5, 1e-5);
+    check(bits_equal(g1, g2), "tanh_f32 determinism");
+  }
+}
+
+void test_tts_norm_rope_attn(TtsHarness& h) {
+  auto& ops = h.ops;
+  const auto bfq = [](float x) { return TtsHarness::bfq(x); };
+  // rope_bf16 modes 0, 1, 2 (half-split, in place)
+  for (uint32_t mode = 0; mode < 3; ++mode) {
+    const uint32_t tokens = 2, heads = 2, head_dim = 8;
+    const uint32_t pos_start = 1;
+    const float theta = 10000.0f;
+    auto x0 = h.quant_bf16(h.rand_f32(tokens * heads * head_dim));
+    auto xb1 = h.make(TtsHarness::to_bf16(x0));
+    auto xb2 = h.make(TtsHarness::to_bf16(x0));
+    char label[48];
+    std::snprintf(label, sizeof(label), "mode=%u", mode);
+    h.ok(ops.rope_bf16(xb1->buf(), nullptr, tokens, heads, head_dim, pos_start,
+                       theta, mode),
+         (std::string("rope_bf16 ") + label).c_str());
+    h.ok(ops.rope_bf16(xb2->buf(), nullptr, tokens, heads, head_dim, pos_start,
+                       theta, mode),
+         (std::string("rope_bf16 ") + label + " 2").c_str());
+    std::vector<float> g1, g2;
+    h.dl_bf16(*xb1, tokens * heads * head_dim, g1, "rope_bf16");
+    h.dl_bf16(*xb2, tokens * heads * head_dim, g2, "rope_bf16 2");
+    auto ref = x0;
+    const uint32_t half_d = head_dim / 2;
+    for (uint32_t t = 0; t < tokens; ++t)
+      for (uint32_t hh = 0; hh < heads; ++hh) {
+        uint32_t base = (t * heads + hh) * head_dim;
+        int pos = int(pos_start + t);
+        for (uint32_t pp = 0; pp < half_d / 2; ++pp) {
+          uint32_t i0 = 2 * pp, i1 = i0 + 1;
+          float xa0 = x0[base + i0], xa1 = x0[base + i1];
+          float xb0 = x0[base + i0 + half_d], xb1 = x0[base + i1 + half_d];
+          float inv0 = 1.0f / std::pow(theta, float(2 * i0) / float(head_dim));
+          float inv1 = 1.0f / std::pow(theta, float(2 * i1) / float(head_dim));
+          if (mode == 0 || mode == 2) {
+            inv0 = bfq(inv0);
+            inv1 = bfq(inv1);
+          }
+          float ang0 = float(pos) * inv0;
+          float ang1 = float(pos) * inv1;
+          if (mode == 2) {
+            float co0 = std::cos(ang0), si0 = std::sin(ang0);
+            float co1 = std::cos(ang1), si1 = std::sin(ang1);
+            ref[base + i0] = bfq(xa0 * co0 + (-xb0) * si0);
+            ref[base + i0 + half_d] = bfq(xb0 * co0 + xa0 * si0);
+            ref[base + i1] = bfq(xa1 * co1 + (-xb1) * si1);
+            ref[base + i1 + half_d] = bfq(xb1 * co1 + xa1 * si1);
+          } else {
+            float co0 = bfq(std::cos(ang0)), si0 = bfq(std::sin(ang0));
+            float co1 = bfq(std::cos(ang1)), si1 = bfq(std::sin(ang1));
+            float mi1 = bfq(xa0 * co0), mi2 = bfq(-xb0 * si0);
+            float mj1 = bfq(xb0 * co0), mj2 = bfq(xa0 * si0);
+            float ni1 = bfq(xa1 * co1), ni2 = bfq(-xb1 * si1);
+            float nj1 = bfq(xb1 * co1), nj2 = bfq(xa1 * si1);
+            ref[base + i0] = bfq(mi1 + mi2);
+            ref[base + i0 + half_d] = bfq(mj1 + mj2);
+            ref[base + i1] = bfq(ni1 + ni2);
+            ref[base + i1 + half_d] = bfq(nj1 + nj2);
+          }
+        }
+      }
+    compare_f32("rope_bf16", label, g1, ref, 0.02, 0.01);
+    check(bits_equal(g1, g2),
+          std::string("rope_bf16 ") + label + " determinism");
+  }
+  // rope_bf16 mode 3 (interleaved, batched, BF16 inv table with offset)
+  {
+    const uint32_t batch = 2, tokens = 2, heads = 2, head_dim = 8;
+    const uint32_t pos_start = 1, inv_off = 2;
+    const float theta = 10000.0f;
+    auto x0 = h.quant_bf16(h.rand_f32(batch * tokens * heads * head_dim));
+    std::vector<float> inv_raw(inv_off + head_dim / 2, 0.0f);
+    for (uint32_t i = 0; i < head_dim / 2; ++i)
+      inv_raw[inv_off + i] = 1.0f / std::pow(theta, float(2 * i) / head_dim);
+    inv_raw = h.quant_bf16(inv_raw);
+    auto xb1 = h.make(TtsHarness::to_bf16(x0));
+    auto xb2 = h.make(TtsHarness::to_bf16(x0));
+    auto invb = h.make(TtsHarness::to_bf16(inv_raw));
+    h.ok(ops.rope_bf16(xb1->buf(), invb->buf(), tokens, heads, head_dim,
+                       pos_start, theta, 3, 0, inv_off, batch),
+         "rope_bf16 mode=3");
+    h.ok(ops.rope_bf16(xb2->buf(), invb->buf(), tokens, heads, head_dim,
+                       pos_start, theta, 3, 0, inv_off, batch),
+         "rope_bf16 mode=3 2");
+    std::vector<float> g1, g2;
+    h.dl_bf16(*xb1, batch * tokens * heads * head_dim, g1, "rope_bf16 mode=3");
+    h.dl_bf16(*xb2, batch * tokens * heads * head_dim, g2,
+              "rope_bf16 mode=3 2");
+    auto ref = x0;
+    for (uint32_t b = 0; b < batch; ++b)
+      for (uint32_t t = 0; t < tokens; ++t)
+        for (uint32_t hh = 0; hh < heads; ++hh) {
+          uint32_t base =
+              ((b * tokens + t) * heads + hh) * head_dim;
+          int pos = int(pos_start + t);
+          for (uint32_t i = 0; i < head_dim / 2; ++i) {
+            float tval = bfq(float(pos));
+            float inv = inv_raw[inv_off + i];
+            float freq = bfq(tval * inv);
+            float co = bfq(std::cos(freq));
+            float si = bfq(std::sin(freq));
+            float x0v = x0[base + 2 * i], x1v = x0[base + 2 * i + 1];
+            float a0 = bfq(x0v * co), b0 = bfq(-x1v * si);
+            float a1 = bfq(x1v * co), b1 = bfq(x0v * si);
+            ref[base + 2 * i] = bfq(a0 + b0);
+            ref[base + 2 * i + 1] = bfq(a1 + b1);
+          }
+        }
+    compare_f32("rope_bf16", "mode=3", g1, ref, 0.02, 0.01);
+    check(bits_equal(g1, g2), "rope_bf16 mode=3 determinism");
+  }
+  // rope_f32 in place
+  {
+    const uint32_t tokens = 2, heads = 2, head_dim = 8, pos_start = 3;
+    const float theta = 10000.0f;
+    auto x0 = h.rand_f32(tokens * heads * head_dim);
+    auto x1 = h.make(TtsHarness::to_f32(x0));
+    auto x2 = h.make(TtsHarness::to_f32(x0));
+    h.ok(ops.rope_f32(x1->buf(), tokens, heads, head_dim, pos_start, theta),
+         "rope_f32");
+    h.ok(ops.rope_f32(x2->buf(), tokens, heads, head_dim, pos_start, theta),
+         "rope_f32 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*x1, tokens * heads * head_dim, g1, "rope_f32");
+    h.dl_f32(*x2, tokens * heads * head_dim, g2, "rope_f32 2");
+    auto ref = x0;
+    const uint32_t half_d = head_dim / 2;
+    for (uint32_t t = 0; t < tokens; ++t)
+      for (uint32_t hh = 0; hh < heads; ++hh) {
+        uint32_t base = (t * heads + hh) * head_dim;
+        int pos = int(pos_start + t);
+        for (uint32_t i = 0; i < half_d; ++i) {
+          float inv =
+              1.0f / std::pow(theta, float(2 * i) / float(head_dim));
+          float ang = float(pos) * inv;
+          float co = std::cos(ang), si = std::sin(ang);
+          float xa = x0[base + i], xb = x0[base + i + half_d];
+          ref[base + i] = xa * co - xb * si;
+          ref[base + i + half_d] = xb * co + xa * si;
+        }
+      }
+    compare_f32("rope_f32", "tokens=2 heads=2", g1, ref, 1e-5, 1e-5);
+    check(bits_equal(g1, g2), "rope_f32 determinism");
+  }
+  // attention_bf16: cached (flags 1/5), batched DiT (flags 2), window (flags 0)
+  auto run_attn_bf16 = [&](const char* label, uint32_t tokens,
+                           uint32_t q_heads, uint32_t kv_heads,
+                           uint32_t head_dim, uint32_t past, uint32_t batch,
+                           uint32_t window, uint32_t flags, float scale,
+                           uint32_t max_keys) {
+    bool cached = (flags & 1u) != 0u;
+    bool batched = (flags & 2u) != 0u;
+    bool bf16q = (flags & 4u) != 0u;
+    size_t q_rows = (batched ? batch * tokens : tokens) * q_heads * head_dim;
+    size_t kv_rows =
+        (cached ? (past + tokens)
+                : (batched ? batch * tokens : tokens)) *
+        kv_heads * head_dim;
+    auto q = h.quant_bf16(h.rand_f32(q_rows));
+    auto k = h.quant_bf16(h.rand_f32(kv_rows));
+    auto v = h.quant_bf16(h.rand_f32(kv_rows));
+    auto qb = h.make(TtsHarness::to_bf16(q));
+    auto kb = h.make(TtsHarness::to_bf16(k));
+    auto vb = h.make(TtsHarness::to_bf16(v));
+    size_t out_n = q_rows;
+    size_t scores_n = size_t(tokens) * q_heads * batch * max_keys;
+    auto o1 = h.make_zero(out_n * 2);
+    auto o2 = h.make_zero(out_n * 2);
+    auto s1 = h.make_zero(scores_n * 4);
+    auto s2 = h.make_zero(scores_n * 4);
+    h.ok(ops.attention_bf16(qb->buf(), kb->buf(), vb->buf(), o1->buf(),
+                            s1->buf(), tokens, q_heads, kv_heads, head_dim,
+                            past, batch, window, flags, scale, max_keys),
+         label);
+    h.ok(ops.attention_bf16(qb->buf(), kb->buf(), vb->buf(), o2->buf(),
+                            s2->buf(), tokens, q_heads, kv_heads, head_dim,
+                            past, batch, window, flags, scale, max_keys),
+         label);
+    std::vector<float> g1, g2;
+    h.dl_bf16(*o1, out_n, g1, label);
+    h.dl_bf16(*o2, out_n, g2, label);
+    std::vector<float> ref(out_n, 0.0f);
+    const uint32_t group = q_heads / kv_heads;
+    for (uint32_t b = 0; b < batch; ++b)
+      for (uint32_t t = 0; t < tokens; ++t)
+        for (uint32_t hh = 0; hh < q_heads; ++hh) {
+          uint32_t kvh = hh / group;
+          int start, allowed;
+          if (cached) {
+            start = 0;
+            allowed = int(past) + int(t);
+          } else if (batched) {
+            start = 0;
+            allowed = int(tokens) - 1;
+          } else {
+            start = (window > 0u && int(t) >= int(window))
+                        ? (int(t) - int(window) + 1)
+                        : 0;
+            allowed = int(t);
+          }
+          int count = allowed - start + 1;
+          uint32_t qbase =
+              batched ? ((b * tokens + t) * q_heads + hh) * head_dim
+                      : ((t * q_heads + hh) * head_dim);
+          std::vector<float> sc(count);
+          std::vector<float> p(count);
+          for (int j = start; j <= allowed; ++j) {
+            uint32_t kbase =
+                batched ? ((b * tokens + uint32_t(j)) * kv_heads + kvh) *
+                              head_dim
+                        : (uint32_t(j) * kv_heads + kvh) * head_dim;
+            float full = 0.0f;
+            for (uint32_t d = 0; d < head_dim; ++d)
+              full += q[qbase + d] * k[kbase + d];
+            float s = full * scale;
+            if (bf16q) {
+              float sb = bfq(full);
+              s = bfq(sb * scale);
+            }
+            sc[j - start] = s;
+          }
+          float maxv = -3.402823466e38f;
+          for (int jj = 0; jj < count; ++jj)
+            if (sc[jj] > maxv) maxv = sc[jj];
+          float denom = 0.0f;
+          for (int jj = 0; jj < count; ++jj)
+            denom += std::exp(sc[jj] - maxv);
+          for (int jj = 0; jj < count; ++jj) {
+            float pv = std::exp(sc[jj] - maxv) / denom;
+            if (bf16q) pv = bfq(pv);
+            p[jj] = pv;
+          }
+          for (uint32_t d = 0; d < head_dim; ++d) {
+            float a = 0.0f;
+            for (int j = start; j <= allowed; ++j) {
+              uint32_t vbase =
+                  batched ? ((b * tokens + uint32_t(j)) * kv_heads + kvh) *
+                                head_dim
+                          : (uint32_t(j) * kv_heads + kvh) * head_dim;
+              a += p[j - start] * v[vbase + d];
+            }
+            ref[qbase + d] = bfq(a);
+          }
+        }
+    compare_f32("attention_bf16", label, g1, ref, 0.02, 0.01);
+    check(bits_equal(g1, g2),
+          std::string("attention_bf16 ") + label + " determinism");
+  };
+  run_attn_bf16("cached flags=1", 2, 2, 1, 8, 2, 1, 0, 1, 0.35355339f, 4);
+  run_attn_bf16("cached flags=5", 2, 2, 1, 8, 2, 1, 0, 5, 0.35355339f, 4);
+  run_attn_bf16("batched flags=2", 3, 2, 1, 8, 0, 2, 0, 2, 0.35355339f, 3);
+  run_attn_bf16("window flags=0", 4, 1, 1, 8, 0, 1, 2, 0, 0.35355339f, 4);
+  // attention_f32 with sliding window
+  {
+    const uint32_t tokens = 4, heads = 2, head_dim = 8, window = 3;
+    const float scale = 0.35355339f;
+    const uint32_t max_keys = 3;
+    auto q = h.rand_f32(tokens * heads * head_dim);
+    auto k = h.rand_f32(tokens * heads * head_dim);
+    auto v = h.rand_f32(tokens * heads * head_dim);
+    auto qb = h.make(TtsHarness::to_f32(q));
+    auto kb = h.make(TtsHarness::to_f32(k));
+    auto vb = h.make(TtsHarness::to_f32(v));
+    const size_t out_n = tokens * heads * head_dim;
+    const size_t scores_n = tokens * heads * max_keys;
+    auto o1 = h.make_zero(out_n * 4);
+    auto o2 = h.make_zero(out_n * 4);
+    auto s1 = h.make_zero(scores_n * 4);
+    auto s2 = h.make_zero(scores_n * 4);
+    h.ok(ops.attention_f32(qb->buf(), kb->buf(), vb->buf(), o1->buf(),
+                           s1->buf(), tokens, heads, head_dim, window, scale,
+                           0, 0, 0, 0, 0, max_keys),
+         "attention_f32");
+    h.ok(ops.attention_f32(qb->buf(), kb->buf(), vb->buf(), o2->buf(),
+                           s2->buf(), tokens, heads, head_dim, window, scale,
+                           0, 0, 0, 0, 0, max_keys),
+         "attention_f32 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*o1, out_n, g1, "attention_f32");
+    h.dl_f32(*o2, out_n, g2, "attention_f32 2");
+    std::vector<float> ref(out_n, 0.0f);
+    for (uint32_t t = 0; t < tokens; ++t)
+      for (uint32_t hh = 0; hh < heads; ++hh) {
+        int start = (window > 0u && int(t) >= int(window))
+                        ? (int(t) - int(window) + 1)
+                        : 0;
+        int allowed = int(t);
+        int count = allowed - start + 1;
+        uint32_t qbase = (t * heads + hh) * head_dim;
+        std::vector<float> sc(count), p(count);
+        for (int j = start; j <= allowed; ++j) {
+          uint32_t kbase = (uint32_t(j) * heads + hh) * head_dim;
+          float full = 0.0f;
+          for (uint32_t d = 0; d < head_dim; ++d)
+            full += q[qbase + d] * k[kbase + d];
+          sc[j - start] = full * scale;
+        }
+        float maxv = -3.402823466e38f;
+        for (int jj = 0; jj < count; ++jj)
+          if (sc[jj] > maxv) maxv = sc[jj];
+        float denom = 0.0f;
+        for (int jj = 0; jj < count; ++jj)
+          denom += std::exp(sc[jj] - maxv);
+        for (int jj = 0; jj < count; ++jj)
+          p[jj] = std::exp(sc[jj] - maxv) / denom;
+        for (uint32_t d = 0; d < head_dim; ++d) {
+          float a = 0.0f;
+          for (int j = start; j <= allowed; ++j) {
+            uint32_t vbase = (uint32_t(j) * heads + hh) * head_dim;
+            a += p[j - start] * v[vbase + d];
+          }
+          ref[qbase + d] = a;
+        }
+        (void)qbase;
+      }
+    compare_f32("attention_f32", "window=3", g1, ref, 1e-4, 1e-5);
+    check(bits_equal(g1, g2), "attention_f32 determinism");
+  }
+  // rmsnorm_bf16 modes 0..3
+  for (uint32_t mode = 0; mode < 4; ++mode) {
+    const uint32_t n_rows = 3, dim = 8;
+    const float eps = 1e-5f;
+    auto w = h.quant_bf16(h.rand_f32(dim));
+    std::vector<float> x;
+    std::unique_ptr<vk::TtsBuf> xb;
+    if (mode <= 1) {
+      x = h.quant_bf16(h.rand_f32(n_rows * dim));
+      xb = h.make(TtsHarness::to_bf16(x));
+    } else {
+      x = h.rand_f32(n_rows * dim);
+      xb = h.make(TtsHarness::to_f32(x));
+    }
+    auto wb = h.make(TtsHarness::to_bf16(w));
+    const bool out_bf16 = mode <= 2;
+    const size_t out_bytes = out_bf16 ? n_rows * dim * 2 : n_rows * dim * 4;
+    auto o1 = h.make_zero(out_bytes);
+    auto o2 = h.make_zero(out_bytes);
+    char label[32];
+    std::snprintf(label, sizeof(label), "mode=%u", mode);
+    h.ok(ops.rmsnorm_bf16(xb->buf(), wb->buf(), o1->buf(), n_rows, dim, mode,
+                          eps),
+         (std::string("rmsnorm_bf16 ") + label).c_str());
+    h.ok(ops.rmsnorm_bf16(xb->buf(), wb->buf(), o2->buf(), n_rows, dim, mode,
+                          eps),
+         (std::string("rmsnorm_bf16 ") + label + " 2").c_str());
+    std::vector<float> g1, g2;
+    if (out_bf16) {
+      h.dl_bf16(*o1, n_rows * dim, g1, "rmsnorm_bf16");
+      h.dl_bf16(*o2, n_rows * dim, g2, "rmsnorm_bf16 2");
+    } else {
+      h.dl_f32(*o1, n_rows * dim, g1, "rmsnorm_bf16");
+      h.dl_f32(*o2, n_rows * dim, g2, "rmsnorm_bf16 2");
+    }
+    std::vector<float> ref(n_rows * dim, 0.0f);
+    for (uint32_t r = 0; r < n_rows; ++r) {
+      float sum = 0.0f;
+      for (uint32_t i = 0; i < dim; ++i) {
+        float v = x[r * dim + i];
+        sum += v * v;
+      }
+      float inv = 1.0f / std::sqrt(sum / float(dim) + eps);
+      for (uint32_t i = 0; i < dim; ++i) {
+        float v = x[r * dim + i] * inv;
+        float wv = w[i];
+        if (out_bf16) {
+          if (mode == 0) {
+            float hv = bfq(v);
+            ref[r * dim + i] = bfq(hv * wv);
+          } else {
+            ref[r * dim + i] = bfq(v * wv);
+          }
+        } else {
+          ref[r * dim + i] = v * wv;
+        }
+      }
+    }
+    if (out_bf16) {
+      compare_f32("rmsnorm_bf16", label, g1, ref, 0.02, 0.01);
+    } else {
+      compare_f32("rmsnorm_bf16", label, g1, ref, 2e-4, 2e-4);
+    }
+    check(bits_equal(g1, g2),
+          std::string("rmsnorm_bf16 ") + label + " determinism");
+  }
+  // rmsnorm_f32
+  {
+    const uint32_t n_rows = 2, dim = 8;
+    const float eps = 1e-5f;
+    auto x = h.rand_f32(n_rows * dim);
+    auto w = h.rand_f32(dim);
+    auto xb = h.make(TtsHarness::to_f32(x));
+    auto wb = h.make(TtsHarness::to_f32(w));
+    auto o1 = h.make_zero(n_rows * dim * 4);
+    auto o2 = h.make_zero(n_rows * dim * 4);
+    h.ok(ops.rmsnorm_f32(xb->buf(), wb->buf(), o1->buf(), n_rows, dim, eps),
+         "rmsnorm_f32");
+    h.ok(ops.rmsnorm_f32(xb->buf(), wb->buf(), o2->buf(), n_rows, dim, eps),
+         "rmsnorm_f32 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*o1, n_rows * dim, g1, "rmsnorm_f32");
+    h.dl_f32(*o2, n_rows * dim, g2, "rmsnorm_f32 2");
+    std::vector<float> ref(n_rows * dim, 0.0f);
+    for (uint32_t r = 0; r < n_rows; ++r) {
+      float sum = 0.0f;
+      for (uint32_t i = 0; i < dim; ++i) sum += x[r * dim + i] * x[r * dim + i];
+      float inv = 1.0f / std::sqrt(sum / float(dim) + eps);
+      for (uint32_t i = 0; i < dim; ++i)
+        ref[r * dim + i] = w[i] * (x[r * dim + i] * inv);
+    }
+    compare_f32("rmsnorm_f32", "rows=2 dim=8", g1, ref, 1e-4, 1e-4);
+    check(bits_equal(g1, g2), "rmsnorm_f32 determinism");
+  }
+  // layernorm
+  {
+    const uint32_t n_rows = 2, dim = 8;
+    const float eps = 1e-5f;
+    auto x = h.rand_f32(n_rows * dim);
+    auto w = h.rand_f32(dim);
+    auto b = h.rand_f32(dim);
+    auto xb = h.make(TtsHarness::to_f32(x));
+    auto wb = h.make(TtsHarness::to_f32(w));
+    auto bb = h.make(TtsHarness::to_f32(b));
+    auto o1 = h.make_zero(n_rows * dim * 4);
+    auto o2 = h.make_zero(n_rows * dim * 4);
+    h.ok(ops.layernorm(xb->buf(), wb->buf(), bb->buf(), o1->buf(), n_rows, dim,
+                       eps),
+         "layernorm");
+    h.ok(ops.layernorm(xb->buf(), wb->buf(), bb->buf(), o2->buf(), n_rows, dim,
+                       eps),
+         "layernorm 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*o1, n_rows * dim, g1, "layernorm");
+    h.dl_f32(*o2, n_rows * dim, g2, "layernorm 2");
+    std::vector<float> ref(n_rows * dim, 0.0f);
+    for (uint32_t r = 0; r < n_rows; ++r) {
+      float sum = 0.0f;
+      for (uint32_t i = 0; i < dim; ++i) sum += x[r * dim + i];
+      float mean = sum / float(dim);
+      float vs = 0.0f;
+      for (uint32_t i = 0; i < dim; ++i) {
+        float d = x[r * dim + i] - mean;
+        vs += d * d;
+      }
+      float inv = 1.0f / std::sqrt(vs / float(dim) + eps);
+      for (uint32_t i = 0; i < dim; ++i)
+        ref[r * dim + i] =
+            (x[r * dim + i] - mean) * inv * w[i] + b[i];
+    }
+    compare_f32("layernorm", "rows=2 dim=8", g1, ref, 1e-4, 1e-4);
+    check(bits_equal(g1, g2), "layernorm determinism");
+  }
+}
+
+void test_tts_audio(TtsHarness& h) {
+  auto& ops = h.ops;
+  const auto bfq = [](float x) { return TtsHarness::bfq(x); };
+  // head_spectrum: log-mag clamp at 100, BF16-rounded cos/sin, offsets.
+  {
+    const uint32_t frames = 2;
+    const uint32_t head_off = 4;   // BF16 element offset
+    const uint32_t spec_off = 8;   // float offset
+    std::vector<float> logmag(frames * 1765);
+    std::vector<float> phase(frames * 1765);
+    for (size_t i = 0; i < logmag.size(); ++i) {
+      logmag[i] = h.rnd(-1.0f, 4.0f);
+      phase[i] = h.rnd(-3.14159f, 3.14159f);
+    }
+    // Force one bin over the clamp threshold with an exact phase (0) so the
+    // test isolates clamping from trig rounding.
+    logmag[17] = 10.0f;
+    phase[17] = 0.0f;
+    logmag = h.quant_bf16(logmag);
+    phase = h.quant_bf16(phase);
+    std::vector<float> head(frames * 3530, 0.0f);
+    for (uint32_t f = 0; f < frames; ++f)
+      for (uint32_t b = 0; b < 1765; ++b) {
+        head[f * 3530 + b] = logmag[f * 1765 + b];
+        head[f * 3530 + 1765 + b] = phase[f * 1765 + b];
+      }
+    std::vector<uint8_t> head_bytes(head_off * 2 + head.size() * 2, 0);
+    {
+      auto qb = TtsHarness::to_bf16(head);
+      std::memcpy(head_bytes.data() + head_off * 2, qb.data(), qb.size());
+    }
+    auto hb = h.make(head_bytes);
+    const size_t spec_words = spec_off + frames * 1765 * 2;
+    const size_t spec_bytes = spec_words * 4;
+    auto s1 = h.make_zero(spec_bytes);
+    auto s2 = h.make_zero(spec_bytes);
+    h.ok(ops.head_spectrum(hb->buf(), s1->buf(), frames, head_off, spec_off),
+         "head_spectrum");
+    h.ok(ops.head_spectrum(hb->buf(), s2->buf(), frames, head_off, spec_off),
+         "head_spectrum 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*s1, spec_words, g1, "head_spectrum");
+    h.dl_f32(*s2, spec_words, g2, "head_spectrum 2");
+    std::vector<float> ref(spec_words, 0.0f);
+    for (uint32_t f = 0; f < frames; ++f)
+      for (uint32_t b = 0; b < 1765; ++b) {
+        float mag = std::exp(logmag[f * 1765 + b]);
+        if (mag > 100.0f) mag = 100.0f;
+        float p = phase[f * 1765 + b];
+        float co = bfq(std::cos(p));
+        float si = bfq(std::sin(p));
+        size_t o = spec_off + 2 * (size_t(f) * 1765 + b);
+        ref[o] = mag * co;
+        ref[o + 1] = mag * si;
+      }
+    compare_f32("head_spectrum", "frames=2 offsets", g1, ref, 1e-3, 5e-3);
+    check(bits_equal(g1, g2), "head_spectrum determinism");
+  }
+  // audio_head_fft: two-stage N=3528 inverse real FFT (mode 0 then mode 1)
+  // plus a direct DFT semantic check.
+  {
+    const uint32_t frames = 2;
+    const int kTwComplex = 10633;
+    const uint32_t tw_off = 8;    // float offset
+    const uint32_t spec_off = 4;  // float offset
+    const uint32_t tmp_off = 2;   // float offset
+    const uint32_t out_off = 6;   // float offset
+    const double kPi = 3.14159265358979323846;
+    std::vector<float> tw(tw_off + 2 * kTwComplex, 0.0f);
+    auto fill = [&](int base, int rows, int cols, int denom) {
+      for (int n = 0; n < rows; ++n)
+        for (int m = 0; m < cols; ++m) {
+          double ang = 2.0 * kPi * (double(n) * m / denom);
+          size_t idx = size_t(tw_off) + size_t(2 * (base + n * cols + m));
+          tw[idx] = float(std::cos(ang));
+          tw[idx + 1] = float(std::sin(ang));
+        }
+    };
+    fill(0, 56, 56, 56);
+    fill(3136, 63, 63, 63);
+    fill(7105, 56, 63, 3528);
+    const size_t spec_words = spec_off + frames * 1765 * 2;
+    std::vector<float> spec(spec_words, 0.0f);
+    for (uint32_t f = 0; f < frames; ++f)
+      for (uint32_t i = 0; i < 1765 * 2; ++i)
+        spec[spec_off + f * 1765 * 2 + i] = h.rnd(-2.0f, 2.0f);
+    const size_t tmp_words = tmp_off + frames * 3528 * 2;
+    const size_t out_words = out_off + frames * 3528;
+    auto specb = h.make(TtsHarness::to_f32(spec));
+    auto twb = h.make(TtsHarness::to_f32(tw));
+    auto tmp1 = h.make_zero(tmp_words * 4);
+    auto tmp2 = h.make_zero(tmp_words * 4);
+    auto out1 = h.make_zero(out_words * 4);
+    auto out2 = h.make_zero(out_words * 4);
+    auto run_fft = [&](vk::TtsBuf& tmp, vk::TtsBuf& out, const char* tag) {
+      h.ok(ops.audio_head_fft(specb->buf(), tmp.buf(), out.buf(), twb->buf(),
+                              frames, 0, spec_off, tmp_off, out_off, tw_off),
+           (std::string("audio_head_fft mode0 ") + tag).c_str());
+      h.ok(ops.audio_head_fft(specb->buf(), tmp.buf(), out.buf(), twb->buf(),
+                              frames, 1, spec_off, tmp_off, out_off, tw_off),
+           (std::string("audio_head_fft mode1 ") + tag).c_str());
+    };
+    run_fft(*tmp1, *out1, "run1");
+    run_fft(*tmp2, *out2, "run2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*out1, out_words, g1, "audio_head_fft");
+    h.dl_f32(*out2, out_words, g2, "audio_head_fft 2");
+    // CPU two-stage reference mirroring the shader loops.
+    std::vector<std::complex<float>> tmp_ref(frames * 3528);
+    for (uint32_t f = 0; f < frames; ++f) {
+      for (uint32_t rem = 0; rem < 3528; ++rem) {
+        uint32_t m1 = rem / 56;
+        uint32_t n2 = rem % 56;
+        uint32_t spec_row = spec_off + f * 2 * 1765;
+        float re = 0.0f, im = 0.0f;
+        for (uint32_t m2 = 0; m2 < 56; ++m2) {
+          uint32_t m = m1 + 63 * m2;
+          float xr, xi;
+          if (m <= 1764) {
+            size_t si = spec_row + 2 * m;
+            xr = spec[si];
+            xi = (m == 0 || m == 1764) ? 0.0f : spec[si + 1];
+          } else {
+            uint32_t k = 3528 - m;
+            size_t si = spec_row + 2 * k;
+            xr = spec[si];
+            xi = -spec[si + 1];
+          }
+          size_t ti = size_t(tw_off) + 2 * (n2 * 56 + m2);
+          float wr = tw[ti], wi = tw[ti + 1];
+          re += xr * wr - xi * wi;
+          im += xr * wi + xi * wr;
+        }
+        tmp_ref[f * 3528 + rem] = {re, im};
+      }
+    }
+    std::vector<float> ref(out_words, 0.0f);
+    for (uint32_t f = 0; f < frames; ++f)
+      for (uint32_t n1 = 0; n1 < 63; ++n1)
+        for (uint32_t n2 = 0; n2 < 56; ++n2) {
+          float acc_re = 0.0f, acc_im = 0.0f;
+          for (uint32_t m1 = 0; m1 < 63; ++m1) {
+            auto b = tmp_ref[f * 3528 + m1 * 56 + n2];
+            size_t tni = size_t(tw_off) + 2 * (7105 + n2 * 63 + m1);
+            float wr = tw[tni], wi = tw[tni + 1];
+            float cr = b.real() * wr - b.imag() * wi;
+            float ci = b.real() * wi + b.imag() * wr;
+            size_t t6i = size_t(tw_off) + 2 * (3136 + n1 * 63 + m1);
+            float vr = tw[t6i], vi = tw[t6i + 1];
+            acc_re += cr * vr - ci * vi;
+            acc_im += cr * vi + ci * vr;
+          }
+          ref[out_off + f * 3528 + n1 * 56 + n2] = acc_re;
+          (void)acc_im;
+        }
+    compare_f32("audio_head_fft", "two-stage frames=2", g1, ref, 0.02, 1e-4);
+    check(bits_equal(g1, g2), "audio_head_fft determinism");
+    // Direct DFT check on frame 0: out[n] = Re sum_m X[m] e^{+i 2pi n m/N}.
+    std::vector<double> ct(3528), st(3528);
+    for (int k = 0; k < 3528; ++k) {
+      double a = 2.0 * kPi * k / 3528.0;
+      ct[k] = std::cos(a);
+      st[k] = std::sin(a);
+    }
+    std::vector<float> dft_ref(3528, 0.0f);
+    for (int n = 0; n < 3528; ++n) {
+      double acc = 0.0;
+      for (int m = 0; m < 3528; ++m) {
+        float xr, xi;
+        if (m <= 1764) {
+          size_t si = spec_off + 2 * m;
+          xr = spec[si];
+          xi = (m == 0 || m == 1764) ? 0.0f : spec[si + 1];
+        } else {
+          int k = 3528 - m;
+          size_t si = spec_off + 2 * k;
+          xr = spec[si];
+          xi = -spec[si + 1];
+        }
+        int idx = (n * m) % 3528;
+        acc += double(xr) * ct[idx] - double(xi) * st[idx];
+      }
+      dft_ref[n] = float(acc);
+    }
+    std::vector<float> frame0(g1.begin() + out_off,
+                              g1.begin() + out_off + 3528);
+    compare_f32("audio_head_fft", "direct DFT frame0", frame0, dft_ref, 0.05,
+                1e-4);
+  }
+  // head_istft_fold: Hann-window overlap-add with 1/3528 normalization.
+  {
+    const uint32_t frames = 3;
+    const uint32_t window_off = 2;  // BF16 element offset
+    const uint32_t ifft_off = 4;    // float offset
+    const uint32_t out_off = 8;     // float offset
+    const double kPi = 3.14159265358979323846;
+    std::vector<float> win(3528);
+    for (uint32_t s = 0; s < 3528; ++s)
+      win[s] = float(0.5 - 0.5 * std::cos(2.0 * kPi * s / 3528.0));
+    win = h.quant_bf16(win);
+    std::vector<uint8_t> win_bytes(window_off * 2 + win.size() * 2, 0);
+    {
+      auto qb = TtsHarness::to_bf16(win);
+      std::memcpy(win_bytes.data() + window_off * 2, qb.data(), qb.size());
+    }
+    auto wb = h.make(win_bytes);
+    std::vector<float> ifft(ifft_off + frames * 3528, 0.0f);
+    for (size_t i = 0; i < frames * 3528; ++i)
+      ifft[ifft_off + i] = h.rnd(-1.0f, 1.0f);
+    auto ib = h.make(TtsHarness::to_f32(ifft));
+    const size_t out_words = out_off + frames * 882;
+    auto o1 = h.make_zero(out_words * 4);
+    auto o2 = h.make_zero(out_words * 4);
+    h.ok(ops.head_istft_fold(ib->buf(), wb->buf(), o1->buf(), frames,
+                             window_off, ifft_off, out_off),
+         "head_istft_fold");
+    h.ok(ops.head_istft_fold(ib->buf(), wb->buf(), o2->buf(), frames,
+                             window_off, ifft_off, out_off),
+         "head_istft_fold 2");
+    std::vector<float> g1, g2;
+    h.dl_f32(*o1, out_words, g1, "head_istft_fold");
+    h.dl_f32(*o2, out_words, g2, "head_istft_fold 2");
+    std::vector<float> ref(out_words, 0.0f);
+    for (uint32_t o = 0; o < frames * 882; ++o) {
+      uint32_t i = o + 1323;
+      int num = int(i) - 2646;
+      uint32_t t0 = (num > 0) ? (uint32_t(num) / 882u) : 0u;
+      uint32_t t1 = i / 882u;
+      if (t1 >= frames) t1 = frames - 1u;
+      float y = 0.0f, env = 0.0f;
+      if (t0 <= t1) {
+        for (uint32_t t = t0; t <= t1; ++t) {
+          uint32_t s = i - t * 882u;
+          if (s < 3528u) {
+            float w = win[s];
+            float v = ifft[ifft_off + t * 3528u + s] * (1.0f / 3528.0f);
+            y += v * w;
+            env += w * w;
+          }
+        }
+      }
+      ref[out_off + o] = (env > 0.0f) ? (y / env) : 0.0f;
+    }
+    compare_f32("head_istft_fold", "frames=3 offsets", g1, ref, 2e-6, 1e-5);
+    check(bits_equal(g1, g2), "head_istft_fold determinism");
+  }
+}
+
+void test_tts_ops(TtsHarness& h) {
+  check(h.ops.initialized(), "TtsOps initialized: " + h.ops.error());
+  if (!h.ops.initialized()) return;
+  test_tts_elementwise(h);
+  test_tts_gemm(h);
+  test_tts_conv_vocoder(h);
+  test_tts_norm_rope_attn(h);
+  test_tts_audio(h);
+  h.ok(h.ops.flush(), "TtsOps flush");
+}
+
 
 }  // namespace
 
@@ -1589,6 +3344,10 @@ int main() {
   for (const char* fmt : {"q4_k", "q5_k", "q6_k", "q8_0"})
     test_moe_down_acc(fmt);
   test_shared_expert_gate();
+  {
+    TtsHarness h;
+    test_tts_ops(h);
+  }
 
   for (const auto& s : g_stats) {
     std::cout << "[vulkan-test] op=" << s.name << " checks=" << s.checks
