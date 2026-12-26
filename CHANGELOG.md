@@ -4,6 +4,38 @@ All notable changes to SonicBoom are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] — 2026-12-26
+
+### Added
+
+- **Initial cross-vendor Vulkan 1.2+ compute backend (LLM inference).**
+  Dense `Qwen2.5` and `Gemma-4`, plus `Qwen3.6-35B-A3B` MoE + Gated
+  DeltaNet, with dynamic `gl_SubgroupSize`, UMA zero-copy, discrete
+  `host`/`stream` expert modes, embedded SPIR-V shaders (no runtime shader
+  files), and same-device bit-identical determinism.
+- **Block-level vectorized K-quant/Q8_0 GEMV** and compile-time
+  format-specialized MoE shaders:
+  - `Qwen2.5-7B`: `5.0 -> 35.2 tok/s` on RTX 3050, `3.95 -> 10.5 tok/s`
+    on Intel Arc MTL (Mesa 25.2.8, UMA zero-copy).
+  - `Gemma-4-E4B`: `6.5 -> 39.7 tok/s` on RTX 3050.
+  - `Qwen3.6-35B-A3B`: `4.4 -> 6.75 tok/s` in `host` mode on 2.2 GiB VRAM.
+- **Zero-CUDA Vulkan release tarball** (`linux-x86_64`).
+- **`test_vulkan_ops`**: 1,094/1,094 checks passing on both NVIDIA RTX 3050
+  and Intel Arc MTL (Mesa 25.2.8).
+
+### Changed
+
+- **Binary slimming with full MLIR + CLO retained**
+  (`-ffunction-sections -fdata-sections -Wl,--gc-sections
+  -Wl,--exclude-libs,ALL`): CUDA `libsonicboom.so` `131 -> 94 MiB` (-28%,
+  dynamic symbols `105,171 -> 6,183`); Vulkan-only `libsonicboom.so`
+  `14.5 MiB` (tarball `6.1 MiB`, Zero CUDA).
+
+### Fixed
+
+- Qwen2.5 `boom chat` EOS stop handling (`<|im_end|>` / `<|endoftext|>`).
+  Zero trailing artifacts.
+
 ## [0.1.5] — 2026-12-25
 
 ### Added

@@ -214,24 +214,60 @@ Details: [docs/reproducibility.md](docs/reproducibility.md).
 
 Linux x86-64 packages are published with every release; no build step and no
 environment variables are needed. Pick the build for your GPU from
-[v0.1.5](https://github.com/hardenedlinux/SonicBoom/releases/tag/v0.1.5) —
-`sm86` (RTX 30-series), `sm89`, `sm120`, or `all`.
+[v0.2.0](https://github.com/hardenedlinux/SonicBoom/releases/tag/v0.2.0) —
+`sm86` (RTX 30-series), `sm89`, `sm120`, `all`, or `vulkan` (Zero CUDA).
+Read the [v0.2.0 release announcement](https://hardenedvault.com/articles/sonicboom-v0-2-0.html).
 
 ```sh
 # tarball: bin/, lib/, include/, share/guile/, INSTALL.md
-tar xzf sonicboom-0.1.5-linux-x86_64-cuda13-sm86.tar.gz
-sonicboom-0.1.5-linux-x86_64-cuda13-sm86/bin/boom version
+tar xzf sonicboom-0.2.0-linux-x86_64-cuda13-sm86.tar.gz
+sonicboom-0.2.0-linux-x86_64-cuda13-sm86/bin/boom version
 
 # Debian package: /usr/bin/boom, /usr/lib/x86_64-linux-gnu/libsonicboom.so
-sudo apt install ./sonicboom-sm86_0.1.5-1_amd64.deb
+sudo apt install ./sonicboom-sm86_0.2.0-1_amd64.deb
 ```
+
+### Vulkan (Zero CUDA)
+
+**Zero CUDA. Zero Python. Zero PyTorch.** End-to-end free-software runtime
+and driver stack on Vulkan + Mesa (Intel / AMD), advancing toward a verifiable
+**Libre SBOM**, individual sovereignty, and compute democracy.
+
+```sh
+tar xzf sonicboom-0.2.0-linux-x86_64-vulkan.tar.gz
+SONICBOOM_BACKEND=vulkan \
+  sonicboom-0.2.0-linux-x86_64-vulkan/bin/boom chat --model /path/to/model.gguf
+```
+
+- **Scope.** Vulkan `v0.2.0` covers LLM inference (dense `Qwen2.5`,
+  `Gemma-4`, and `Qwen3.6-35B-A3B` MoE + Gated DeltaNet); first-pass tuning
+  only. The other 6 modalities (image, video, TTS, matting, foley, classify)
+  and QLoRA training remain CUDA-first.
+- **Verified (greedy decode, first-pass tuning).** RTX 3050 8 GB:
+  `Qwen2.5-7B Q4_K_M` `35.2 tok/s`, `Gemma-4-E4B Q5_K_M` `39.7 tok/s`,
+  `Qwen3.6-35B-A3B Q5_K` `6.75 tok/s` in `host` mode on `2.2 GiB` VRAM.
+  ThinkPad Intel Arc MTL (`uma=1`, Mesa 25.2.8): `Qwen2.5-7B Q4_K_M`
+  `10.5 tok/s`. `test_vulkan_ops`: `1,094 / 1,094` PASS.
+- **Embeddable single `.so` & mobile/edge ready.** `14.5 MiB` Vulkan-only
+  (or `94 MiB` full-CUDA) with full MLIR + CLO retained and a stable pure C
+  ABI (`boom_*`). Embed complete LLM inference — and 7-modality AI on CUDA —
+  directly into any existing C/C++/Guile application: Zero Python, Zero
+  PyTorch, Zero containers. Official binaries currently ship for
+  `linux-x86_64`; portable Vulkan 1.2 shaders (dynamic `gl_SubgroupSize`, no
+  warp-32 lock-in, no 8/16-bit storage extensions) plus UMA zero-copy are
+  designed to be linked or ported directly to Android/ARM64 mobile GPUs
+  (Adreno/Mali).
+- **Toward a fully free-software stack & Libre SBOM.** On Vulkan + Mesa
+  (Intel / AMD), SonicBoom runs end-to-end on a 100% free-software runtime
+  and driver stack toward a verifiable Libre SBOM, individual sovereignty,
+  and compute democracy.
 
 ### Docker (GHCR)
 
 ```sh
 docker run --rm --gpus all -p 8000:8000 \
   -v /path/to/models:/models \
-  ghcr.io/hardenedlinux/sonicboom:v0.1.5-cuda13-all
+  ghcr.io/hardenedlinux/sonicboom:v0.2.0-cuda13-all
 ```
 
 Starts `boom serve --host 0.0.0.0 --port 8000 --models-dir /models` with the
