@@ -521,3 +521,8 @@ your hardware, and hardened, auditable inference stacks. Contact
 
 GPL-3.0-or-later (see [`LICENSE`](LICENSE)). ggml/llama.cpp-derived code
 keeps its MIT notice (see [`NOTICE`](NOTICE)).
+
+For closed-source commercial embedding (desktop, server, mobile/Android, or game
+engines) without GPLv3 copyleft obligations, commercial dual licensing is
+available from HardenedVault — contact
+[consulting@hardenedvault.com](mailto:consulting@hardenedvault.com).
