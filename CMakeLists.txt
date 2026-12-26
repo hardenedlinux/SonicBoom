@@ -44,6 +44,10 @@ option(SONICBOOM_USE_CUDA "Enable CUDA support" OFF)
 # OFF build requires neither the Vulkan loader nor glslc.
 option(SONICBOOM_USE_VULKAN "Enable the Vulkan 1.2+ compute backend" OFF)
 
+# Guile Scheme binding (Layer 3) and the boom CLI. ON by default; OFF produces a
+# zero-Guile C ABI build (libsonicboom.so + capi.h only, no Guile discovery).
+option(SONICBOOM_BUILD_GUILE "Build Guile Scheme bindings and boom CLI" ON)
+
 # Optional out-of-tree test suites. Empty by default: the public build and its
 # tests reference no path outside this repository. When a developer points this
 # at an out-of-tree tests/ directory, that directory's suites are built and
@@ -425,8 +429,10 @@ add_subdirectory(tools/output-decay)
 add_subdirectory(tests/core)
 
 # Guile binding (Layer 3): Scheme sources + tests. The binding targets Guile
-# 3.0.9+.
-add_subdirectory(bindings/guile)
+# 3.0.9+. Skipped entirely when SONICBOOM_BUILD_GUILE is OFF.
+if(SONICBOOM_BUILD_GUILE)
+  add_subdirectory(bindings/guile)
+endif()
 
 # Python proof of concept (Layer 3): a stdlib-only ctypes client showing that
 # the .def format and the C ABI are language-neutral. Not a supported binding.
