@@ -73,6 +73,18 @@ Commands while chatting: /exit or /quit ends the session.
         ((string-prefix? "qwen" arch) 'qwen)
         (else (die "no chat template for architecture ~a" arch))))
 
+;; A turn ends at the model's declared EOS ids and at the template's own
+;; end-of-turn markers (Qwen's <|im_end|>/<|endoftext|>, Gemma's
+;; <turn|>/<eos>), each tokenized as one control token.
+(define (chat-stop-ids model family)
+  (delete-duplicates
+   (append (model-eos model)
+           (filter-map
+            (lambda (s)
+              (let ((ids (tokenize-segments model (list (cons 'special s)))))
+                (and (pair? ids) (last ids))))
+            (template-eos-strings family)))))
+
 ;; A qwen4 reply with thinking on starts inside the open <think> block the
 ;; template wrote: the text up to </think> is the model's reasoning, not the
 ;; answer. Route it to stderr under one [thinking] tag and stream the answer
@@ -209,7 +221,8 @@ PyTorch: none"
                                                (force-output)))))
                                      #:temperature temperature
                                      #:min-p min-p
-                                     #:seed seed)
+                                     #:seed seed
+                                     #:stop-ids (chat-stop-ids model family))
                     (when finish (finish)))
                   (newline)
                   (when (> temperature 0.0)

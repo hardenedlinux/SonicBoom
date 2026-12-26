@@ -340,6 +340,14 @@ tests run examples without loading one)."
 
 ;;; --- session ----------------------------------------------------------------
 
+;; session handle -> the model handle it was created from, so the generation
+;; helpers can read the model's declared EOS ids without the caller repeating
+;; the model argument. Weak: both handles are freed explicitly.
+(define %session-models (make-weak-key-hash-table))
+
+(define (session-model session)
+  (hash-ref %session-models session))
+
 (define (make-session model n-ctx)
   "Create a session over a model.
 
@@ -355,7 +363,9 @@ PyTorch: none"
          (st ((proc 'boom_llm_session_new) model n-ctx
               (slot-ptr session-slot) (slot-ptr err-slot))))
     (sb-check! st err-slot "make-session")
-    (slot-ref session-slot)))
+    (let ((session (slot-ref session-slot)))
+      (hash-set! %session-models session model)
+      session)))
 
 (define (free-session! session)
   "Release a session handle.
@@ -364,6 +374,7 @@ Args:
   session: a session handle from make-session.
 Returns: unspecified.
 PyTorch: none"
+  (when session (hash-remove! %session-models session))
   ((proc 'boom_llm_session_free) session))
 
 ;;; --- device memory ----------------------------------------------------------
@@ -928,7 +939,8 @@ PyTorch: none"
                           (repeat-penalty 1.0)
                           (repeat-last-n 64)
                           (presence-penalty 0.0)
-                          (frequency-penalty 0.0))
+                          (frequency-penalty 0.0)
+                          (stop-ids #f))
   "Generate token ids from a prompt given as token ids.
 
 Args:
@@ -939,13 +951,21 @@ Args:
   temperature, top-k, top-p, min-p, seed, repeat-penalty, repeat-last-n,
   presence-penalty, frequency-penalty: sampling parameters, as in
   make-sampling-bv; the default temperature 0 is greedy.
+  stop-ids: token ids that end generation and are not included in the
+  result; when #f (the default), the session model's declared EOS ids.
 Returns: the list of produced token ids.
 PyTorch: none"
   (when prefill? (prefill! session prompt))
-  (let* ((tokens '())
+  (let* ((model (session-model session))
+         (stops (or stop-ids
+                    (if model (model-eos model) '())))
+         (tokens '())
          (cb (lambda (user token)
-               (set! tokens (cons token tokens))
-               0))                 ; 0 = continue
+               (if (memv token stops)
+                   1                ; stop; the end token is not text
+                   (begin
+                     (set! tokens (cons token tokens))
+                     0))))          ; 0 = continue
          (cb-ptr (procedure->pointer int cb (list '* int32)))
          (smp-bv (make-sampling-bv max-tokens
                                    #:temperature temperature
@@ -1109,7 +1129,8 @@ boundary. Returns the new emitted length."
                           (repeat-penalty 1.0)
                           (repeat-last-n 64)
                           (presence-penalty 0.0)
-                          (frequency-penalty 0.0))
+                          (frequency-penalty 0.0)
+                          (stop-ids #f))
   "Generate tokens while delivering the text as it becomes available.
 
 Calls (proc token chunk) once per produced token, in order, on the calling
@@ -1127,23 +1148,29 @@ Args:
   temperature, top-k, top-p, min-p, seed, repeat-penalty, repeat-last-n,
   presence-penalty, frequency-penalty: sampling parameters, as in
   make-sampling-bv.
+  stop-ids: token ids that end generation and are not emitted; when #f (the
+  default), the model's declared EOS ids.
 Returns: the list of produced token ids.
 PyTorch: none
 Note: An exception raised by proc stops the decode and is re-thrown by
 generate-stream."
   (when prefill? (prefill! session prompt))
-  (let* ((tokens '())          ; reversed: as produced
+  (let* ((stops (or stop-ids (model-eos model)))
+         (tokens '())          ; reversed: as produced
          (emitted 0)           ; bytes of the running text already handed out
          (failure #f)          ; (key . args) from PROC, re-thrown after decode
          (cb (lambda (user token)
-               (set! tokens (cons token tokens))
-               (catch #t
-                 (lambda ()
-                   (set! emitted (emit-upto model (reverse tokens) emitted proc token))
-                   0)                 ; 0 = keep decoding
-                 (lambda (key . args)
-                   (set! failure (cons key args))
-                   1))))              ; non-zero = stop the decode
+               (if (memv token stops)
+                   1                  ; end-of-sequence: stop, do not emit
+                   (begin
+                     (set! tokens (cons token tokens))
+                     (catch #t
+                       (lambda ()
+                         (set! emitted (emit-upto model (reverse tokens) emitted proc token))
+                         0)                 ; 0 = keep decoding
+                       (lambda (key . args)
+                         (set! failure (cons key args))
+                         1))))))           ; non-zero = stop the decode
          (cb-ptr (procedure->pointer int cb (list '* int32)))
          (smp-bv (make-sampling-bv max-tokens
                                    #:temperature temperature
