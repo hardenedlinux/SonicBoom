@@ -1,0 +1,134 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable BF16 rotary embedding variants (all in place, BF16 buffers packed
+// two lanes per uint word). Modes:
+//   0 LLM (Ming): half-split, BF16-rounded inv_freq, BF16-rounded cos/sin,
+//     every product and sum rounded to BF16.
+//   1 Qwen3 talker/predictor: half-split, FP32 inv_freq, BF16-rounded cos/sin,
+//     products and sums rounded to BF16.
+//   2 Ming decoder: half-split, BF16-rounded inv_freq, FP32 cos/sin, single
+//     BF16 rounding of the final F32 sum/difference.
+//   3 DiT/aggregator: interleaved pairs, BF16 inv_freq table, BF16-rounded
+//     positions, cos/sin, products and sums. Layout [batch, tokens, heads,
+//     head_dim].
+#include "tts_common.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer X { uint x[]; };
+layout(set = 0, binding = 1) readonly buffer INV { uint invf[]; };
+layout(push_constant) uniform PC {
+  uint tokens;
+  uint heads;
+  uint head_dim;
+  uint pos_start;
+  float theta;
+  uint mode;
+  uint x_off;
+  uint inv_off;
+  uint batch;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+} pc;
+float bf_round(float v) {
+  return tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(v));
+}
+void main() {
+  uint half_d = pc.head_dim >> 1u;
+  uint pairs_per_head;
+  if (pc.mode == 3u) {
+    pairs_per_head = half_d;
+  } else {
+    pairs_per_head = half_d >> 1u;
+  }
+  uint total = pc.batch * pc.tokens * pc.heads * pairs_per_head;
+  uint gid = gl_GlobalInvocationID.x;
+  if (gid >= total) return;
+  uint pp = gid % pairs_per_head;
+  uint q = gid / pairs_per_head;
+  uint h = q % pc.heads;
+  q /= pc.heads;
+  uint t = q % pc.tokens;
+  uint b = q / pc.tokens;
+  int pos = int(pc.pos_start + t);
+  uint base;
+  if (pc.mode == 3u) {
+    base = pc.x_off + (((b * pc.tokens + t) * pc.heads + h) * pc.head_dim);
+  } else {
+    base = pc.x_off + ((t * pc.heads + h) * pc.head_dim);
+  }
+  if (pc.mode == 3u) {
+    uint i = pp;
+    float tval = bf_round(float(pos));
+    float inv = tts_ld_bf16(invf, pc.inv_off + i);
+    float freq = bf_round(tval * inv);
+    float co = bf_round(cos(freq));
+    float si = bf_round(sin(freq));
+    uint wi = (base + 2u * i) >> 1u;
+    uint word = x[wi];
+    float x0 = tts_bf16_lo(word);
+    float x1 = tts_bf16_hi(word);
+    float a0 = bf_round(x0 * co);
+    float b0 = bf_round(-x1 * si);
+    float a1 = bf_round(x1 * co);
+    float b1 = bf_round(x0 * si);
+    float o0 = bf_round(a0 + b0);
+    float o1 = bf_round(a1 + b1);
+    x[wi] = tts_pack_bf16_pair(o0, o1);
+    return;
+  }
+  uint i0 = 2u * pp;
+  uint i1 = i0 + 1u;
+  uint wa_idx = (base + i0) >> 1u;
+  uint wb_idx = (base + i0 + half_d) >> 1u;
+  uint wa = x[wa_idx];
+  uint wb = x[wb_idx];
+  float xa0 = tts_bf16_lo(wa);
+  float xa1 = tts_bf16_hi(wa);
+  float xb0 = tts_bf16_lo(wb);
+  float xb1 = tts_bf16_hi(wb);
+  float inv0;
+  float inv1;
+  if (pc.mode == 0u || pc.mode == 2u) {
+    inv0 = bf_round(1.0f / pow(pc.theta, float(2u * i0) / float(pc.head_dim)));
+    inv1 = bf_round(1.0f / pow(pc.theta, float(2u * i1) / float(pc.head_dim)));
+  } else {
+    inv0 = 1.0f / pow(pc.theta, float(2u * i0) / float(pc.head_dim));
+    inv1 = 1.0f / pow(pc.theta, float(2u * i1) / float(pc.head_dim));
+  }
+  float ang0 = float(pos) * inv0;
+  float ang1 = float(pos) * inv1;
+  float oi0;
+  float oj0;
+  float oi1;
+  float oj1;
+  if (pc.mode == 2u) {
+    float co0 = cos(ang0);
+    float si0 = sin(ang0);
+    float co1 = cos(ang1);
+    float si1 = sin(ang1);
+    oi0 = bf_round(xa0 * co0 + (-xb0) * si0);
+    oj0 = bf_round(xb0 * co0 + xa0 * si0);
+    oi1 = bf_round(xa1 * co1 + (-xb1) * si1);
+    oj1 = bf_round(xb1 * co1 + xa1 * si1);
+  } else {
+    float co0 = bf_round(cos(ang0));
+    float si0 = bf_round(sin(ang0));
+    float co1 = bf_round(cos(ang1));
+    float si1 = bf_round(sin(ang1));
+    float mi1 = bf_round(xa0 * co0);
+    float mi2 = bf_round(-xb0 * si0);
+    float mj1 = bf_round(xb0 * co0);
+    float mj2 = bf_round(xa0 * si0);
+    oi0 = bf_round(mi1 + mi2);
+    oj0 = bf_round(mj1 + mj2);
+    float ni1 = bf_round(xa1 * co1);
+    float ni2 = bf_round(-xb1 * si1);
+    float nj1 = bf_round(xb1 * co1);
+    float nj2 = bf_round(xa1 * si1);
+    oi1 = bf_round(ni1 + ni2);
+    oj1 = bf_round(nj1 + nj2);
+  }
+  x[wa_idx] = tts_pack_bf16_pair(oi0, oi1);
+  x[wb_idx] = tts_pack_bf16_pair(oj0, oj1);
+}

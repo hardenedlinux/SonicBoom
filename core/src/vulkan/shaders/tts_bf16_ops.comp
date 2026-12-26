@@ -1,0 +1,90 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable BF16 elementwise and cast helpers matching the Ming / Qwen3 TTS
+// CUDA kernels. BF16 lanes are processed two per word (even element offsets
+// required for BF16 operands). Modes:
+//   0 add:              O = bf(A + B)
+//   1 add_inplace:      A = bf(A + B)
+//   2 silu:             O = bf(silu(A))
+//   3 swiglu:           O = bf(bf(silu(A)) * B)
+//   4 gelu_tanh:        O = bf(gelu_tanh(A))
+//   5 cast_bf16_to_f32: O_f32 = f32(A_bf16)
+//   6 cast_f32_to_bf16: O_bf16 = bf(A_f32)
+//   7 add_f32_bf16:     A_f32 = A_f32 + f32(B_bf16)  (in place)
+// Offsets are element offsets in A/B/O.
+#include "tts_common.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer A { uint a[]; };
+layout(set = 0, binding = 1) readonly buffer B { uint b[]; };
+layout(set = 0, binding = 2) buffer O { uint o[]; };
+layout(push_constant) uniform PC {
+  uint n;
+  uint mode;
+  uint a_off;
+  uint b_off;
+  uint o_off;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+} pc;
+float bf_at(uint idx) { return tts_ld_bf16(a, pc.a_off + idx); }
+float bf_b_at(uint idx) { return tts_ld_bf16(b, pc.b_off + idx); }
+float silu_f(float v) { return v / (1.0f + exp(-v)); }
+void main() {
+  uint pairs = (pc.n + 1u) >> 1u;
+  uint p = gl_GlobalInvocationID.x;
+  if (p >= pairs) return;
+  uint i0 = 2u * p;
+  uint i1 = i0 + 1u;
+  bool has1 = i1 < pc.n;
+  float r0 = 0.0f;
+  float r1 = 0.0f;
+  if (pc.mode == 0u) {
+    r0 = bf_at(i0) + bf_b_at(i0);
+    r1 = has1 ? bf_at(i1) + bf_b_at(i1) : 0.0f;
+    o[(pc.o_off + i0) >> 1u] = tts_pack_bf16_pair(r0, r1);
+  } else if (pc.mode == 1u) {
+    r0 = bf_at(i0) + bf_b_at(i0);
+    r1 = has1 ? bf_at(i1) + bf_b_at(i1) : 0.0f;
+    a[(pc.a_off + i0) >> 1u] = tts_pack_bf16_pair(r0, r1);
+  } else if (pc.mode == 2u) {
+    r0 = silu_f(bf_at(i0));
+    r1 = has1 ? silu_f(bf_at(i1)) : 0.0f;
+    o[(pc.o_off + i0) >> 1u] = tts_pack_bf16_pair(r0, r1);
+  } else if (pc.mode == 3u) {
+    float g0 = bf_at(i0);
+    float s0 = tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(silu_f(g0)));
+    r0 = s0 * bf_b_at(i0);
+    if (has1) {
+      float g1 = bf_at(i1);
+      float s1 = tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(silu_f(g1)));
+      r1 = s1 * bf_b_at(i1);
+    }
+    o[(pc.o_off + i0) >> 1u] = tts_pack_bf16_pair(r0, r1);
+  } else if (pc.mode == 4u) {
+    const float kSqrt2OverPi = 0.7978845608028654;
+    float v0 = bf_at(i0);
+    float inner0 = kSqrt2OverPi * (v0 + 0.044715 * v0 * v0 * v0);
+    r0 = 0.5 * v0 * (1.0 + tanh(inner0));
+    if (has1) {
+      float v1 = bf_at(i1);
+      float inner1 = kSqrt2OverPi * (v1 + 0.044715 * v1 * v1 * v1);
+      r1 = 0.5 * v1 * (1.0 + tanh(inner1));
+    }
+    o[(pc.o_off + i0) >> 1u] = tts_pack_bf16_pair(r0, r1);
+  } else if (pc.mode == 5u) {
+    o[pc.o_off + i0] = tts_st_f32(bf_at(i0));
+    if (has1) o[pc.o_off + i1] = tts_st_f32(bf_at(i1));
+  } else if (pc.mode == 6u) {
+    r0 = tts_ld_f32(a, pc.a_off + i0);
+    r1 = has1 ? tts_ld_f32(a, pc.a_off + i1) : 0.0f;
+    o[(pc.o_off + i0) >> 1u] = tts_pack_bf16_pair(r0, r1);
+  } else if (pc.mode == 7u) {
+    uint ai = pc.a_off + i0;
+    float av0 = tts_ld_f32(a, ai);
+    float av1 = has1 ? tts_ld_f32(a, ai + 1u) : 0.0f;
+    a[ai] = tts_st_f32(av0 + bf_b_at(i0));
+    if (has1) a[ai + 1u] = tts_st_f32(av1 + bf_b_at(i1));
+  }
+}

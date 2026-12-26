@@ -1,0 +1,32 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable BF16 embedding row gather (codebook / token lookup). Copies whole
+// 32-bit BF16 word pairs from TABLE rows selected by int32 IDS into OUT.
+#include "tts_common.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer TABLE { uint table[]; };
+layout(set = 0, binding = 1) readonly buffer IDS { int ids[]; };
+layout(set = 0, binding = 2) writeonly buffer OUT { uint outv[]; };
+layout(push_constant) uniform PC {
+  uint n_rows;
+  uint dim;
+  uint table_off;
+  uint out_off;
+  uint ids_off;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+} pc;
+void main() {
+  uint pairs_per_row = pc.dim >> 1u;
+  uint total = pc.n_rows * pairs_per_row;
+  uint p = gl_GlobalInvocationID.x;
+  if (p >= total) return;
+  uint row = p / pairs_per_row;
+  uint cp = p % pairs_per_row;
+  int id = ids[pc.ids_off + row];
+  uint src = (pc.table_off >> 1u) + uint(id) * pairs_per_row + cp;
+  uint dst = (pc.out_off >> 1u) + row * pairs_per_row + cp;
+  outv[dst] = table[src];
+}

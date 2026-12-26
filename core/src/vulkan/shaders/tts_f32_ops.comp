@@ -1,0 +1,63 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable FP32 elementwise helpers for the TTS decoders and vocoders. Modes:
+//   0 add:         O = A + B
+//   1 add_inplace: A = A + B
+//   2 swiglu:      O = silu(A) * B
+//   3 gelu:        O = 0.5*A*(1 + erf(A/sqrt(2)))
+//   4 scale_add:   O[r*ldc+c] = A[r*ldc+c] + S[c] * B[r*ldc+c]
+//   5 add_bias_rows: O[r*ldc+c] = A[r*ldc+c] + S[c]
+// pc.n is the element count for modes 0-3 and rows*dim for modes 4-5.
+#include "tts_common.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer A { uint a[]; };
+layout(set = 0, binding = 1) readonly buffer B { uint b[]; };
+layout(set = 0, binding = 2) readonly buffer S { uint s[]; };
+layout(set = 0, binding = 3) buffer O { uint o[]; };
+layout(push_constant) uniform PC {
+  uint n;
+  uint mode;
+  uint a_off;
+  uint b_off;
+  uint s_off;
+  uint o_off;
+  uint dim;
+  uint ldc;
+} pc;
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (pc.mode == 4u || pc.mode == 5u) {
+    // Stride the grid over the padded output region so row offsets stay exact.
+    if (i >= pc.n) return;
+    uint r = i / pc.dim;
+    uint c = i - r * pc.dim;
+    uint idx = r * pc.ldc + c;
+    float sv = tts_ld_f32(s, pc.s_off + c);
+    if (pc.mode == 4u) {
+      float av = tts_ld_f32(a, pc.a_off + idx);
+      float bv = tts_ld_f32(b, pc.b_off + idx);
+      o[pc.o_off + idx] = tts_st_f32(av + sv * bv);
+    } else {
+      float av = tts_ld_f32(a, pc.a_off + idx);
+      o[pc.o_off + idx] = tts_st_f32(av + sv);
+    }
+    return;
+  }
+  if (i >= pc.n) return;
+  if (pc.mode == 0u) {
+    o[pc.o_off + i] = tts_st_f32(
+        tts_ld_f32(a, pc.a_off + i) + tts_ld_f32(b, pc.b_off + i));
+  } else if (pc.mode == 1u) {
+    uint ai = pc.a_off + i;
+    a[ai] = tts_st_f32(tts_ld_f32(a, ai) + tts_ld_f32(b, pc.b_off + i));
+  } else if (pc.mode == 2u) {
+    float g = tts_ld_f32(a, pc.a_off + i);
+    float u = tts_ld_f32(b, pc.b_off + i);
+    o[pc.o_off + i] = tts_st_f32((g / (1.0f + exp(-g))) * u);
+  } else if (pc.mode == 3u) {
+    float v = tts_ld_f32(a, pc.a_off + i);
+    o[pc.o_off + i] = tts_st_f32(
+        0.5f * v * (1.0f + tts_erf(v * 0.70710678118654752440f)));
+  }
+}

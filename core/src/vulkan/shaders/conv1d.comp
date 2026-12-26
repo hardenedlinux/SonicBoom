@@ -1,0 +1,58 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable FP32 1D convolution: explicit padding, causal or "same" padding,
+// grouping/depthwise, dilation, stride and optional bias. Layouts follow
+// PyTorch: X [T_in, Cin], W [Cout, Cin/groups, K], bias [Cout], OUT [T_out,
+// Cout]. One invocation computes one output element in fixed loop order.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) readonly buffer BIAS { float bias[]; };
+layout(set = 0, binding = 3) writeonly buffer OUT { float outv[]; };
+layout(push_constant) uniform PC {
+  uint T_in;
+  uint T_out;
+  uint Cin;
+  uint Cout;
+  uint K;
+  uint stride;
+  uint dilation;
+  uint groups;
+  uint pad_mode;  // 0 explicit, 1 causal, 2 same
+  int pad_left;
+  int pad_right;
+  uint has_bias;
+} pc;
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint total = pc.T_out * pc.Cout;
+  if (idx >= total) return;
+  uint t = idx / pc.Cout;
+  uint oc = idx % pc.Cout;
+  int pl = pc.pad_left;
+  if (pc.pad_mode == 1u) {
+    pl = int((pc.K - 1u) * pc.dilation);
+  } else if (pc.pad_mode == 2u) {
+    pl = int(((pc.K - 1u) * pc.dilation) / 2u);
+  }
+  uint cin_g = pc.Cin / pc.groups;
+  uint cout_g = pc.Cout / pc.groups;
+  uint g = oc / cout_g;
+  float acc = (pc.has_bias != 0u) ? bias[oc] : 0.0f;
+  if (cin_g == 0u) {
+    outv[idx] = acc;
+    return;
+  }
+  for (uint icg = 0; icg < cin_g; ++icg) {
+    uint ic = g * cin_g + icg;
+    uint wbase = (oc * cin_g + icg) * pc.K;
+    for (uint k = 0; k < pc.K; ++k) {
+      int im = int(t * pc.stride) + int(k * pc.dilation) - pl;
+      if (im >= 0 && im < int(pc.T_in)) {
+        acc += x[uint(im) * pc.Cin + ic] * w[wbase + k];
+      }
+    }
+  }
+  outv[idx] = acc;
+}

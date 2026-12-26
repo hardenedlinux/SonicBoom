@@ -1,0 +1,36 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable causal depthwise conv1d for the Qwen3-TTS speech decoder matching
+// k_conv_depthwise_f32: out[t, c] = bias[c] + sum_k x[t + k - (K-1), c] *
+// w[c, k]. Input and output are [T, C], weights [C, K], bias [C].
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) readonly buffer BIAS { float bias[]; };
+layout(set = 0, binding = 3) writeonly buffer OUT { float outv[]; };
+layout(push_constant) uniform PC {
+  uint T;
+  uint C;
+  uint K;
+  uint x_off;
+  uint w_off;
+  uint bias_off;
+  uint out_off;
+  uint pad0;
+} pc;
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.T * pc.C) return;
+  uint t = idx / pc.C;
+  uint c = idx % pc.C;
+  float acc = bias[pc.bias_off + c];
+  for (uint k = 0u; k < pc.K; ++k) {
+    int src = int(t) + int(k) - int(pc.K - 1u);
+    if (src >= 0) {
+      acc += x[pc.x_off + uint(src) * pc.C + c] *
+             w[pc.w_off + c * pc.K + k];
+    }
+  }
+  outv[pc.out_off + idx] = acc;
+}

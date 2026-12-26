@@ -1,0 +1,20 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable FP32 clamp in place (matches k_clamp_f32).
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(push_constant) uniform PC {
+  uint n;
+  uint x_off;
+  float lo;
+  float hi;
+} pc;
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n) return;
+  float v = x[pc.x_off + i];
+  if (v < pc.lo) v = pc.lo;
+  if (v > pc.hi) v = pc.hi;
+  x[pc.x_off + i] = v;
+}

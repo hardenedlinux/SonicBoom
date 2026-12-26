@@ -1,0 +1,39 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Qwen3-TTS residual vector quantizer sum: first codebook row is
+// copied to SUM_FIRST, codebooks 1..15 are accumulated in order into
+// SUM_REST. CODEBOOKS is [16*2048, 256] FP32; CODES is [16, T] int32.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer CB { float codebooks[]; };
+layout(set = 0, binding = 1) readonly buffer CODES { int codes[]; };
+layout(set = 0, binding = 2) writeonly buffer FIRST { float sum_first[]; };
+layout(set = 0, binding = 3) writeonly buffer REST { float sum_rest[]; };
+layout(push_constant) uniform PC {
+  uint T;
+  uint codes_off;
+  uint first_off;
+  uint rest_off;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+  uint pad3;
+} pc;
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  uint total = pc.T * 256u;
+  if (i >= total) return;
+  uint d = i % 256u;
+  uint t = i / 256u;
+  int c0 = codes[pc.codes_off + t];
+  sum_first[pc.first_off + i] =
+      (c0 >= 0) ? codebooks[uint(c0) * 256u + d] : 0.0f;
+  float acc = 0.0f;
+  for (uint q = 1u; q < 16u; ++q) {
+    int c = codes[pc.codes_off + q * pc.T + t];
+    if (c >= 0) {
+      acc += codebooks[(q * 2048u + uint(c)) * 256u + d];
+    }
+  }
+  sum_rest[pc.rest_off + i] = acc;
+}

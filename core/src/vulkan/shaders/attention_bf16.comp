@@ -1,0 +1,135 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable BF16 attention covering Ming LLM (causal KV cache), Ming decoder
+// (causal sliding window, full sequence), Ming DiT (non-causal batched) and
+// Qwen3 talker/predictor (causal KV cache with BF16-rounded scores and
+// probabilities). One workgroup per (token, query head); deterministic fixed
+// reduction order. head_dim must be <= 128 (local size 64 handles pairs).
+// flags: bit0 cached KV (K/V rows = past+tokens), bit1 batched DiT layout,
+//        bit2 Qwen3 BF16-rounded score/probability chain.
+#include "tts_common.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Q { uint q[]; };
+layout(set = 0, binding = 1) readonly buffer K { uint k[]; };
+layout(set = 0, binding = 2) readonly buffer V { uint v[]; };
+layout(set = 0, binding = 3) writeonly buffer O { uint o[]; };
+layout(set = 0, binding = 4) buffer SCORES { float scores[]; };
+layout(push_constant) uniform PC {
+  uint tokens;
+  uint q_heads;
+  uint kv_heads;
+  uint head_dim;
+  uint past;
+  uint batch;
+  uint window;
+  uint flags;
+  float scale;
+  uint max_keys;
+  uint scores_off;
+  uint pad0;
+} pc;
+shared float s_part[64];
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  uint h = gl_WorkGroupID.x % pc.q_heads;
+  uint t = gl_WorkGroupID.x / pc.q_heads;
+  uint b = gl_WorkGroupID.y;
+  uint group = pc.q_heads / pc.kv_heads;
+  uint kvh = h / group;
+  uint half_d = pc.head_dim >> 1u;
+  bool is_active = tid < half_d;
+  uint d0 = 2u * tid;
+  uint d1 = d0 + 1u;
+  bool cached = (pc.flags & 1u) != 0u;
+  bool batched = (pc.flags & 2u) != 0u;
+  bool bf16q = (pc.flags & 4u) != 0u;
+  int start;
+  int allowed;
+  if (cached) {
+    start = 0;
+    allowed = int(pc.past) + int(t);
+  } else if (batched) {
+    start = 0;
+    allowed = int(pc.tokens) - 1;
+  } else {
+    start = (pc.window > 0u && int(t) >= int(pc.window))
+                ? (int(t) - int(pc.window) + 1)
+                : 0;
+    allowed = int(t);
+  }
+  int count = allowed - start + 1;
+  uint wg_linear = b * pc.tokens * pc.q_heads + gl_WorkGroupID.x;
+  uint sbase = pc.scores_off + wg_linear * pc.max_keys;
+  uint qbase;
+  if (batched) {
+    qbase = ((b * pc.tokens + t) * pc.q_heads + h) * pc.head_dim;
+  } else {
+    qbase = ((t * pc.q_heads + h) * pc.head_dim);
+  }
+  float q0 = is_active ? tts_ld_bf16(q, qbase + d0) : 0.0f;
+  float q1 = is_active ? tts_ld_bf16(q, qbase + d1) : 0.0f;
+  for (int j = start; j <= allowed; ++j) {
+    float partial = 0.0f;
+    if (is_active) {
+      uint kbase;
+      if (batched) {
+        kbase = ((b * pc.tokens + uint(j)) * pc.kv_heads + kvh) * pc.head_dim;
+      } else {
+        kbase = (uint(j) * pc.kv_heads + kvh) * pc.head_dim;
+      }
+      partial = q0 * tts_ld_bf16(k, kbase + d0) +
+                q1 * tts_ld_bf16(k, kbase + d1);
+    }
+    float sub = subgroupAdd(partial);
+    if (gl_SubgroupInvocationID == 0) s_part[gl_SubgroupID] = sub;
+    barrier();
+    if (tid == 0u) {
+      float full = 0.0f;
+      for (uint u = 0u; u < uint(gl_NumSubgroups); ++u) full += s_part[u];
+      float sc = full * pc.scale;
+      if (bf16q) {
+        float sb = tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(full));
+        sc = tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(sb * pc.scale));
+      }
+      scores[sbase + uint(j - start)] = sc;
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    float maxv = TTS_NEG_INF;
+    for (int jj = 0; jj < count; ++jj) {
+      float v = scores[sbase + uint(jj)];
+      if (v > maxv) maxv = v;
+    }
+    float denom = 0.0f;
+    for (int jj = 0; jj < count; ++jj) {
+      denom += exp(scores[sbase + uint(jj)] - maxv);
+    }
+    for (int jj = 0; jj < count; ++jj) {
+      float pv = exp(scores[sbase + uint(jj)] - maxv) / denom;
+      if (bf16q) pv = tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(pv));
+      scores[sbase + uint(jj)] = pv;
+    }
+  }
+  barrier();
+  if (is_active) {
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    for (int j = start; j <= allowed; ++j) {
+      float p = scores[sbase + uint(j - start)];
+      uint vbase;
+      if (batched) {
+        vbase = ((b * pc.tokens + uint(j)) * pc.kv_heads + kvh) * pc.head_dim;
+      } else {
+        vbase = (uint(j) * pc.kv_heads + kvh) * pc.head_dim;
+      }
+      a0 += p * tts_ld_bf16(v, vbase + d0);
+      a1 += p * tts_ld_bf16(v, vbase + d1);
+    }
+    o[(qbase + d0) >> 1u] = tts_pack_bf16_pair(a0, a1);
+  }
+}

@@ -1,0 +1,35 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable transposed-conv gather buffer for the Qwen3-TTS speech decoder
+// matching k_transconv_prepare_f32: A[row, m, ic] = x[q0 + row - m, ic] for
+// row in [0, band), m in [0, M), ic in [0, Cin), zero outside [0, T).
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer A { float a[]; };
+layout(push_constant) uniform PC {
+  uint q0;
+  uint band;
+  uint T;
+  uint Cin;
+  uint M;
+  uint x_off;
+  uint a_off;
+  uint pad0;
+} pc;
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  uint mcin = pc.M * pc.Cin;
+  uint total = pc.band * mcin;
+  if (i >= total) return;
+  uint row = i / mcin;
+  uint r = i % mcin;
+  uint m = r / pc.Cin;
+  uint ic = r % pc.Cin;
+  int src = int(pc.q0 + row) - int(m);
+  float v = 0.0f;
+  if (src >= 0 && uint(src) < pc.T) {
+    v = x[pc.x_off + uint(src) * pc.Cin + ic];
+  }
+  a[pc.a_off + i] = v;
+}

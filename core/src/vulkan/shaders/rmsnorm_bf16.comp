@@ -1,0 +1,87 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable RMSNorm variants used by the TTS models. BF16 storage is packed in
+// uint words; outputs are written two BF16 lanes per word (head dims are even).
+// mode 0: BF16 in, BF16 weight, BF16 out, Qwen2/Qwen3 double rounding
+// mode 1: BF16 in, BF16 weight, BF16 out, single F32 rounding
+// mode 2: F32 in, BF16 weight, BF16 out, single F32 rounding
+// mode 3: F32 in, BF16 weight, F32 out
+#include "tts_common.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { uint x[]; };
+layout(set = 0, binding = 1) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 2) writeonly buffer O { uint outv[]; };
+layout(push_constant) uniform PC {
+  uint n_rows;
+  uint dim;
+  uint mode;
+  float eps;
+  uint x_off;
+  uint w_off;
+  uint out_off;
+  uint pad0;
+} pc;
+shared float s_part[256];
+shared float s_inv;
+float load_x(uint idx) {
+  if (pc.mode <= 1u) return tts_bf16_bits_to_f32((idx & 1u) == 0u
+      ? (x[idx >> 1u] & 0xFFFFu)
+      : (x[idx >> 1u] >> 16u));
+  return tts_ld_f32(x, idx);
+}
+void main() {
+  uint lsize = gl_WorkGroupSize.x;
+  uint tid = gl_LocalInvocationID.x;
+  for (uint row = gl_WorkGroupID.x; row < pc.n_rows;
+       row += gl_NumWorkGroups.x) {
+    uint base = pc.x_off + row * pc.dim;
+    float acc = 0.0f;
+    for (uint i = tid; i < pc.dim; i += lsize) {
+      float v = load_x(base + i);
+      acc += v * v;
+    }
+    float sub = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0) s_part[gl_SubgroupID] = sub;
+    barrier();
+    if (tid == 0) {
+      float total = 0.0f;
+      for (uint u = 0; u < uint(gl_NumSubgroups); ++u) total += s_part[u];
+      s_inv = inversesqrt(total / float(pc.dim) + pc.eps);
+    }
+    barrier();
+    float inv = s_inv;
+    uint obase = pc.out_off + row * pc.dim;
+    uint pairs = (pc.dim + 1u) >> 1u;
+    for (uint p = tid; p < pairs; p += lsize) {
+      uint i0 = 2u * p;
+      uint i1 = i0 + 1u;
+      bool has1 = i1 < pc.dim;
+      float v0 = load_x(base + i0) * inv;
+      float w0 = tts_bf16_bits_to_f32((i0 & 1u) == 0u
+          ? (w[pc.w_off + (i0 >> 1u)] & 0xFFFFu)
+          : (w[pc.w_off + (i0 >> 1u)] >> 16u));
+      float v1 = has1 ? load_x(base + i1) * inv : 0.0f;
+      float w1 = has1 ? tts_bf16_bits_to_f32(((i1 & 1u) == 0u)
+          ? (w[pc.w_off + (i1 >> 1u)] & 0xFFFFu)
+          : (w[pc.w_off + (i1 >> 1u)] >> 16u)) : 0.0f;
+      if (pc.mode == 0u) {
+        float h0 = tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(v0));
+        float h1 = tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(v1));
+        outv[(obase + i0) >> 1u] =
+            (tts_f32_to_bf16_bits(h0 * w0) & 0xFFFFu) |
+            (tts_f32_to_bf16_bits(h1 * w1) << 16u);
+      } else if (pc.mode == 1u || pc.mode == 2u) {
+        outv[(obase + i0) >> 1u] =
+            (tts_f32_to_bf16_bits(v0 * w0) & 0xFFFFu) |
+            (tts_f32_to_bf16_bits(v1 * w1) << 16u);
+      } else {
+        outv[obase + i0] = tts_st_f32(v0 * w0);
+        if (has1) outv[obase + i1] = tts_st_f32(v1 * w1);
+      }
+    }
+    if (row + gl_NumWorkGroups.x < pc.n_rows) barrier();
+  }
+}

@@ -1,0 +1,92 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable FP32 causal attention with optional sliding window (Qwen3-TTS
+// speech decoder): layout [tokens, heads, head_dim], one workgroup per
+// (token, head), deterministic fixed reduction order.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float k[]; };
+layout(set = 0, binding = 2) readonly buffer V { float v[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 4) buffer SCORES { float scores[]; };
+layout(push_constant) uniform PC {
+  uint tokens;
+  uint heads;
+  uint head_dim;
+  uint window;
+  float scale;
+  uint q_off;
+  uint k_off;
+  uint v_off;
+  uint o_off;
+  uint scores_off;
+  uint max_keys;
+  uint pad0;
+} pc;
+shared float s_part[64];
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint h = gl_WorkGroupID.x % pc.heads;
+  uint t = gl_WorkGroupID.x / pc.heads;
+  uint half_d = pc.head_dim >> 1u;
+  bool is_active = tid < half_d;
+  uint d0 = 2u * tid;
+  uint d1 = d0 + 1u;
+  int start = (pc.window > 0u && int(t) >= int(pc.window))
+                  ? (int(t) - int(pc.window) + 1)
+                  : 0;
+  int allowed = int(t);
+  int count = allowed - start + 1;
+  uint sbase = pc.scores_off + gl_WorkGroupID.x * pc.max_keys;
+  uint qbase = pc.q_off + ((t * pc.heads + h) * pc.head_dim);
+  float q0 = is_active ? q[qbase + d0] : 0.0f;
+  float q1 = is_active ? q[qbase + d1] : 0.0f;
+  for (int j = start; j <= allowed; ++j) {
+    float partial = 0.0f;
+    if (is_active) {
+      uint kbase = pc.k_off + ((uint(j) * pc.heads + h) * pc.head_dim);
+      partial = q0 * k[kbase + d0] + q1 * k[kbase + d1];
+    }
+    float sub = subgroupAdd(partial);
+    if (gl_SubgroupInvocationID == 0) s_part[gl_SubgroupID] = sub;
+    barrier();
+    if (tid == 0u) {
+      float full = 0.0f;
+      for (uint u = 0u; u < uint(gl_NumSubgroups); ++u) full += s_part[u];
+      scores[sbase + uint(j - start)] = full * pc.scale;
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    float maxv = -3.402823466e38;
+    for (int jj = 0; jj < count; ++jj) {
+      float v = scores[sbase + uint(jj)];
+      if (v > maxv) maxv = v;
+    }
+    float denom = 0.0f;
+    for (int jj = 0; jj < count; ++jj) {
+      denom += exp(scores[sbase + uint(jj)] - maxv);
+    }
+    for (int jj = 0; jj < count; ++jj) {
+      float pv = exp(scores[sbase + uint(jj)] - maxv) / denom;
+      scores[sbase + uint(jj)] = pv;
+    }
+  }
+  barrier();
+  if (is_active) {
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    for (int j = start; j <= allowed; ++j) {
+      float p = scores[sbase + uint(j - start)];
+      uint vbase = pc.v_off + ((uint(j) * pc.heads + h) * pc.head_dim);
+      a0 += p * v[vbase + d0];
+      a1 += p * v[vbase + d1];
+    }
+    uint obase = pc.o_off + ((t * pc.heads + h) * pc.head_dim);
+    o[obase + d0] = a0;
+    o[obase + d1] = a1;
+  }
+}

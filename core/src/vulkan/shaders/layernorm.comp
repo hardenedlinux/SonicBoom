@@ -1,0 +1,68 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable FP32 layer normalization with weight and bias, fixed deterministic
+// reduction order (strided per-thread sums, subgroup reduction, subgroup
+// partials summed in subgroup order).
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) readonly buffer B { float b[]; };
+layout(set = 0, binding = 3) writeonly buffer OUT { float outv[]; };
+layout(push_constant) uniform PC {
+  uint n_rows;
+  uint dim;
+  float eps;
+  uint x_off;
+  uint w_off;
+  uint b_off;
+  uint out_off;
+  uint pad0;
+} pc;
+shared float s_part[256];
+shared float s_stat;
+void main() {
+  uint lsize = gl_WorkGroupSize.x;
+  uint tid = gl_LocalInvocationID.x;
+  for (uint row = gl_WorkGroupID.x; row < pc.n_rows; row += gl_NumWorkGroups.x) {
+    uint base = pc.x_off + row * pc.dim;
+    float acc = 0.0f;
+    for (uint i = tid; i < pc.dim; i += lsize) {
+      acc += x[base + i];
+    }
+    float sub = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0) s_part[gl_SubgroupID] = sub;
+    barrier();
+    if (tid == 0) {
+      float total = 0.0f;
+      for (uint u = 0; u < uint(gl_NumSubgroups); ++u) total += s_part[u];
+      s_stat = total / float(pc.dim);
+    }
+    barrier();
+    float mean = s_stat;
+    float vs = 0.0f;
+    for (uint i = tid; i < pc.dim; i += lsize) {
+      float d = x[base + i] - mean;
+      vs += d * d;
+    }
+    float subv = subgroupAdd(vs);
+    barrier();
+    if (gl_SubgroupInvocationID == 0) s_part[gl_SubgroupID] = subv;
+    barrier();
+    if (tid == 0) {
+      float total = 0.0f;
+      for (uint u = 0; u < uint(gl_NumSubgroups); ++u) total += s_part[u];
+      s_stat = inversesqrt(total / float(pc.dim) + pc.eps);
+    }
+    barrier();
+    float inv = s_stat;
+    uint obase = pc.out_off + row * pc.dim;
+    for (uint i = tid; i < pc.dim; i += lsize) {
+      outv[obase + i] =
+          (x[base + i] - mean) * inv * w[pc.w_off + i] + b[pc.b_off + i];
+    }
+    if (row + gl_NumWorkGroups.x < pc.n_rows) barrier();
+  }
+}

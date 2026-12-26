@@ -1,0 +1,49 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Qwen3-TTS codebook sum (k_codec_sum_bf16): sums the 16 codebook
+// rows selected by CODES with FP32 accumulation in table order, rounds to
+// BF16 once, optionally adds a BF16 trail row (rounded), and stores BF16.
+// TABLES is the concatenation of 16 codebooks of `codebook_rows` rows = 2048
+// each, width dim.
+#include "tts_common.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer TABLES { uint tables[]; };
+layout(set = 0, binding = 1) readonly buffer CODES { int codes[]; };
+layout(set = 0, binding = 2) readonly buffer TRAIL { uint trail[]; };
+layout(set = 0, binding = 3) writeonly buffer OUT { uint outv[]; };
+layout(push_constant) uniform PC {
+  uint dim;
+  uint has_trail;
+  uint codes_off;
+  uint trail_off;
+  uint out_off;
+  uint codebook_rows;
+  uint pad0;
+  uint pad1;
+} pc;
+void main() {
+  uint p = gl_GlobalInvocationID.x;
+  uint pairs = pc.dim >> 1u;
+  if (p >= pairs) return;
+  uint d0 = 2u * p;
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  for (uint i = 0; i < 16u; ++i) {
+    int c = codes[pc.codes_off + i];
+    uint row = i * pc.codebook_rows + uint(c);
+    uint word = tables[((row * pc.dim + d0) >> 1u)];
+    acc0 += tts_bf16_lo(word);
+    acc1 += tts_bf16_hi(word);
+  }
+  float h0 = tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(acc0));
+  float h1 = tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(acc1));
+  if (pc.has_trail != 0u) {
+    uint tw = trail[(pc.trail_off + d0) >> 1u];
+    h0 = tts_bf16_bits_to_f32(
+        tts_f32_to_bf16_bits(h0 + tts_bf16_lo(tw)));
+    h1 = tts_bf16_bits_to_f32(
+        tts_f32_to_bf16_bits(h1 + tts_bf16_hi(tw)));
+  }
+  outv[(pc.out_off + d0) >> 1u] = tts_pack_bf16_pair(h0, h1);
+}

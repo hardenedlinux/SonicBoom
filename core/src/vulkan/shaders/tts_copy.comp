@@ -1,0 +1,25 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable 32-bit word copy / zero fill used for KV-cache stores and slot
+// copies. mode 0: dst[dst_word_off + i] = src[src_word_off + i];
+// mode 1: dst[dst_word_off + i] = 0.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer SRC { uint src[]; };
+layout(set = 0, binding = 1) buffer DST { uint dst[]; };
+layout(push_constant) uniform PC {
+  uint n_words;
+  uint mode;
+  uint src_word_off;
+  uint dst_word_off;
+} pc;
+void main() {
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  for (uint i = gl_GlobalInvocationID.x; i < pc.n_words; i += stride) {
+    if (pc.mode == 0u) {
+      dst[pc.dst_word_off + i] = src[pc.src_word_off + i];
+    } else {
+      dst[pc.dst_word_off + i] = 0u;
+    }
+  }
+}

@@ -1,0 +1,39 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Ming TTS Hann-window overlap-add fold matching k_istft_fold:
+// kWin = 3528, kHop = 882, kPad = 1323. Output length = frames * 882 samples.
+#include "tts_common.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer IFFT { float ifft[]; };
+layout(set = 0, binding = 1) readonly buffer WINDOW { uint window[]; };
+layout(set = 0, binding = 2) writeonly buffer OUT { float outv[]; };
+layout(push_constant) uniform PC {
+  uint frames;
+  uint window_off;
+  uint ifft_off;
+  uint out_off;
+} pc;
+void main() {
+  uint o = gl_GlobalInvocationID.x;
+  if (o >= pc.frames * 882u) return;
+  uint i = o + 1323u;
+  int num = int(i) - 2646;
+  uint t0 = (num > 0) ? (uint(num) / 882u) : 0u;
+  uint t1 = i / 882u;
+  if (t1 >= pc.frames) t1 = pc.frames - 1u;
+  float y = 0.0f;
+  float env = 0.0f;
+  if (t0 <= t1) {
+    for (uint t = t0; t <= t1; ++t) {
+      uint s = i - t * 882u;
+      if (s < 3528u) {
+        float w = tts_ld_bf16(window, pc.window_off + s);
+        float v = ifft[pc.ifft_off + t * 3528u + s] * (1.0f / 3528.0f);
+        y += v * w;
+        env += w * w;
+      }
+    }
+  }
+  outv[pc.out_off + o] = (env > 0.0f) ? (y / env) : 0.0f;
+}

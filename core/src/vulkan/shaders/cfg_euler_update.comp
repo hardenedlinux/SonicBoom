@@ -1,0 +1,39 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable CFG Euler step from the Ming TTS flow sampler, matching
+// k_cfg_euler_update_bf16 including every BF16 rounding step. PRED holds two
+// rows [2, dim] of BF16 (conditional row first, null row second).
+#include "tts_common.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer PRED { uint pred[]; };
+layout(set = 0, binding = 1) buffer Y { uint y[]; };
+layout(push_constant) uniform PC {
+  uint dim;
+  float dt;
+  float cfg_scale;
+  uint pad0;
+} pc;
+float bf_round(float v) {
+  return tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(v));
+}
+float euler_one(float pv, float nv, float yv) {
+  float d = bf_round(pv - nv);
+  float dcfg = bf_round(d * pc.cfg_scale);
+  float fn = bf_round(pv + dcfg);
+  float prod = bf_round(fn * pc.dt);
+  return bf_round(yv + prod);
+}
+void main() {
+  uint p = gl_GlobalInvocationID.x;
+  uint pairs = pc.dim >> 1u;
+  if (p >= pairs) return;
+  uint i0 = 2u * p;
+  uint i1 = i0 + 1u;
+  uint w_p = pred[i0 >> 1u];
+  uint w_n = pred[(pc.dim + i0) >> 1u];
+  uint w_y = y[i0 >> 1u];
+  float r0 = euler_one(tts_bf16_lo(w_p), tts_bf16_lo(w_n), tts_bf16_lo(w_y));
+  float r1 = euler_one(tts_bf16_hi(w_p), tts_bf16_hi(w_n), tts_bf16_hi(w_y));
+  y[i0 >> 1u] = tts_pack_bf16_pair(r0, r1);
+}

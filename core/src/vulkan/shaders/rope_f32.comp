@@ -1,0 +1,37 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable FP32 rotary embedding in place (Qwen3-TTS speech decoder):
+// half-split, FP32 inv_freq/cos/sin, layout [tokens, heads, head_dim].
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(push_constant) uniform PC {
+  uint tokens;
+  uint heads;
+  uint head_dim;
+  uint pos_start;
+  float theta;
+  uint x_off;
+  uint pad0;
+  uint pad1;
+} pc;
+void main() {
+  uint half_d = pc.head_dim >> 1u;
+  uint gid = gl_GlobalInvocationID.x;
+  uint total = pc.tokens * pc.heads * half_d;
+  if (gid >= total) return;
+  uint i = gid % half_d;
+  uint row = gid / half_d;
+  uint h = row % pc.heads;
+  uint t = row / pc.heads;
+  int pos = int(pc.pos_start + t);
+  float inv = 1.0f / pow(pc.theta, float(2u * i) / float(pc.head_dim));
+  float ang = float(pos) * inv;
+  float co = cos(ang);
+  float si = sin(ang);
+  uint base = pc.x_off + ((t * pc.heads + h) * pc.head_dim);
+  float xa = x[base + i];
+  float xb = x[base + i + half_d];
+  x[base + i] = xa * co - xb * si;
+  x[base + i + half_d] = xb * co + xa * si;
+}

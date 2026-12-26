@@ -1,0 +1,77 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable FP32 GEMM: C[M, ldc] = A[M,K] * W[N,K]^T (+ optional FP32 bias),
+// tile 16x32 with K blocking 32. Supports an output row stride ldc >= N.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) readonly buffer BIAS { float bias[]; };
+layout(set = 0, binding = 3) buffer C { float c[]; };
+layout(push_constant) uniform PC {
+  uint M;
+  uint N;
+  uint K;
+  uint has_bias;
+  uint ldc;
+  uint a_off;
+  uint w_off;
+  uint bias_off;
+  uint c_off;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+} pc;
+shared float s_a[16][32];
+shared float s_w[32][32];
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint tx = tid & 15u;
+  uint ty = tid >> 4u;
+  uint m0 = gl_WorkGroupID.y * 16u;
+  uint n0 = gl_WorkGroupID.x * 32u;
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+    for (uint idx = tid; idx < 512u; idx += 256u) {
+      uint m = idx >> 5u;
+      uint kk = idx & 31u;
+      uint gm = m0 + m;
+      uint gk = k0 + kk;
+      s_a[m][kk] = (gm < pc.M && gk < pc.K)
+                       ? a[pc.a_off + gm * pc.K + gk]
+                       : 0.0f;
+    }
+    for (uint idx = tid; idx < 1024u; idx += 256u) {
+      uint n = idx >> 5u;
+      uint kk = idx & 31u;
+      uint gn = n0 + n;
+      uint gk = k0 + kk;
+      s_w[kk][n] = (gn < pc.N && gk < pc.K)
+                       ? w[pc.w_off + gn * pc.K + gk]
+                       : 0.0f;
+    }
+    barrier();
+    for (uint kk = 0u; kk < 32u; ++kk) {
+      float av = s_a[ty][kk];
+      acc0 += av * s_w[kk][2u * tx];
+      acc1 += av * s_w[kk][2u * tx + 1u];
+    }
+    barrier();
+  }
+  uint row = m0 + ty;
+  if (row >= pc.M) return;
+  uint col0 = n0 + 2u * tx;
+  if (col0 >= pc.N) return;
+  uint col1 = col0 + 1u;
+  bool has1 = col1 < pc.N;
+  float b0 = 0.0f;
+  float b1 = 0.0f;
+  if (pc.has_bias != 0u) {
+    b0 = bias[pc.bias_off + col0];
+    b1 = bias[pc.bias_off + col1];
+  }
+  uint crow = pc.c_off + row * pc.ldc;
+  c[crow + col0] = acc0 + b0;
+  if (has1) c[crow + col1] = acc1 + b1;
+}

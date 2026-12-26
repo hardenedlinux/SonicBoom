@@ -1,0 +1,98 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable BF16 GEMV / small-M GEMM: C[M,N] = A[M,K] * W[N,K]^T (+ optional
+// BF16 bias), M <= 8, FP32 accumulation, one workgroup per adjacent output
+// column pair (weights streamed once for all M rows). Output BF16 (single RNE
+// round) or F32. Deterministic fixed reduction order.
+#include "tts_common.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer A { uint a[]; };
+layout(set = 0, binding = 1) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 2) readonly buffer BIAS { uint bias[]; };
+layout(set = 0, binding = 3) buffer C { uint c[]; };
+layout(push_constant) uniform PC {
+  uint M;
+  uint N;
+  uint K;
+  uint has_bias;
+  uint out_f32;
+  uint ldc;
+  uint a_off;
+  uint w_off;
+  uint bias_off;
+  uint c_off;
+  uint pad0;
+  uint pad1;
+} pc;
+shared float s_part[1024];
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  uint n0 = gl_WorkGroupID.x * 2u;
+  if (n0 >= pc.N) return;
+  uint n1 = n0 + 1u;
+  bool has1 = n1 < pc.N;
+  float acc0[8];
+  float acc1[8];
+  for (uint m = 0u; m < 8u; ++m) {
+    acc0[m] = 0.0f;
+    acc1[m] = 0.0f;
+  }
+  for (uint k = tid; k < pc.K; k += lsize) {
+    float w0 = tts_ld_bf16(w, pc.w_off + n0 * pc.K + k);
+    float w1 = has1 ? tts_ld_bf16(w, pc.w_off + n1 * pc.K + k) : 0.0f;
+    for (uint m = 0u; m < 8u; ++m) {
+      if (m < pc.M) {
+        float av = tts_ld_bf16(a, pc.a_off + m * pc.K + k);
+        acc0[m] += av * w0;
+        acc1[m] += av * w1;
+      }
+    }
+  }
+  float vals[16];
+  for (uint m = 0u; m < 8u; ++m) {
+    vals[2u * m] = (m < pc.M) ? acc0[m] : 0.0f;
+    vals[2u * m + 1u] = (m < pc.M) ? acc1[m] : 0.0f;
+  }
+  for (uint j = 0u; j < 16u; ++j) {
+    float sub = subgroupAdd(vals[j]);
+    if (gl_SubgroupInvocationID == 0) {
+      s_part[gl_SubgroupID * 16u + j] = sub;
+    }
+  }
+  barrier();
+  if (tid == 0u) {
+    float res[16];
+    for (uint j = 0u; j < 16u; ++j) {
+      float total = 0.0f;
+      for (uint u = 0u; u < uint(gl_NumSubgroups); ++u) {
+        total += s_part[u * 16u + j];
+      }
+      res[j] = total;
+    }
+    float b0 = 0.0f;
+    float b1 = 0.0f;
+    if (pc.has_bias != 0u) {
+      uint bw = bias[(pc.bias_off + n0) >> 1u];
+      b0 = tts_bf16_lo(bw);
+      b1 = tts_bf16_hi(bw);
+    }
+    for (uint m = 0u; m < 8u; ++m) {
+      if (m >= pc.M) break;
+      float v0 = res[2u * m] + b0;
+      float v1 = res[2u * m + 1u] + b1;
+      uint crow = pc.c_off + m * pc.ldc;
+      if (pc.out_f32 != 0u) {
+        c[crow + n0] = tts_st_f32(v0);
+        if (has1) c[crow + n1] = tts_st_f32(v1);
+      } else {
+        uint word = (tts_f32_to_bf16_bits(v0) & 0xFFFFu) |
+                    (has1 ? (tts_f32_to_bf16_bits(v1) << 16u) : 0u);
+        c[(crow + n0) >> 1u] = word;
+      }
+    }
+  }
+}

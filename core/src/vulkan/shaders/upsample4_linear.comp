@@ -1,0 +1,35 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable 4x linear upsample (F.interpolate linear, align_corners=False) from
+// BF16 [in_tokens, channels] to FP32 [(in_tokens*4), channels], matching
+// k_upsample4_linear_f32.
+#include "tts_common.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { uint x[]; };
+layout(set = 0, binding = 1) writeonly buffer OUT { uint outb[]; };
+layout(push_constant) uniform PC {
+  uint in_tokens;
+  uint channels;
+  uint x_off;
+  uint out_off;
+} pc;
+void main() {
+  uint total = pc.in_tokens * 4u * pc.channels;
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= total) return;
+  uint c = idx % pc.channels;
+  uint j = idx / pc.channels;
+  float real = (float(j) + 0.5f) * 0.25f - 0.5f;
+  float maxpos = float(pc.in_tokens - 1u);
+  if (real < 0.0f) real = 0.0f;
+  if (real > maxpos) real = maxpos;
+  uint l = uint(floor(real));
+  uint r = (l + 1u < pc.in_tokens) ? (l + 1u) : (pc.in_tokens - 1u);
+  if (l >= pc.in_tokens) l = pc.in_tokens - 1u;
+  float lam = real - float(l);
+  float x0 = tts_ld_bf16(x, pc.x_off + l * pc.channels + c);
+  float x1 = tts_ld_bf16(x, pc.x_off + r * pc.channels + c);
+  float v = (1.0f - lam) * x0 + lam * x1;
+  outb[pc.out_off + idx] = tts_st_f32(v);
+}

@@ -1,0 +1,35 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable causal conv1d im2col for the Qwen3-TTS speech decoder matching
+// k_conv_im2col_f32: output [band, K, Cin] over rows t0..t0+band-1 of an
+// input of T rows. Layout [tokens, channels], transposed conv kernel.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer COL { float col[]; };
+layout(push_constant) uniform PC {
+  uint t0;
+  uint band;
+  uint T;
+  uint Cin;
+  uint K;
+  uint dil;
+  uint x_off;
+  uint col_off;
+} pc;
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  uint kcin = pc.K * pc.Cin;
+  uint total = pc.band * kcin;
+  if (i >= total) return;
+  uint m = i / kcin;
+  uint r = i % kcin;
+  uint kk = r / pc.Cin;
+  uint ic = r % pc.Cin;
+  int src = int(pc.t0 + m) + (int(kk) - int(pc.K - 1u)) * int(pc.dil);
+  float v = 0.0f;
+  if (src >= 0 && uint(src) < pc.T) {
+    v = x[pc.x_off + uint(src) * pc.Cin + ic];
+  }
+  col[pc.col_off + i] = v;
+}

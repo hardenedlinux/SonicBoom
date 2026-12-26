@@ -1,0 +1,51 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable FP32 1D transposed convolution: stride, padding, dilation, groups
+// and optional bias. Layouts follow PyTorch: X [T_in, Cin], W [Cin,
+// Cout/groups, K], bias [Cout], OUT [T_out, Cout].
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) readonly buffer BIAS { float bias[]; };
+layout(set = 0, binding = 3) writeonly buffer OUT { float outv[]; };
+layout(push_constant) uniform PC {
+  uint T_in;
+  uint T_out;
+  uint Cin;
+  uint Cout;
+  uint K;
+  uint stride;
+  uint dilation;
+  uint padding;
+  uint groups;
+  uint has_bias;
+  uint pad0;
+  uint pad1;
+} pc;
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint total = pc.T_out * pc.Cout;
+  if (idx >= total) return;
+  uint t = idx / pc.Cout;
+  uint oc = idx % pc.Cout;
+  uint cin_g = pc.Cin / pc.groups;
+  uint cout_g = pc.Cout / pc.groups;
+  uint g = oc / cout_g;
+  uint ocg = oc % cout_g;
+  float acc = (pc.has_bias != 0u) ? bias[oc] : 0.0f;
+  for (uint ig = 0; ig < cin_g; ++ig) {
+    uint ic = g * cin_g + ig;
+    uint wbase = (ic * cout_g + ocg) * pc.K;
+    for (uint k = 0; k < pc.K; ++k) {
+      int pos = int(t) + int(pc.padding) - int(k * pc.dilation);
+      if (pos >= 0 && (pos % int(pc.stride)) == 0) {
+        int i = pos / int(pc.stride);
+        if (i < int(pc.T_in)) {
+          acc += x[uint(i) * pc.Cin + ic] * w[wbase + k];
+        }
+      }
+    }
+  }
+  outv[idx] = acc;
+}

@@ -1,0 +1,89 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable mixed-radix inverse real FFT of length N = 3528 = 63 * 56 for the
+// Ming TTS audio head. Input is the half spectrum [frames, 1765, 2] (DC and
+// Nyquist imaginary forced to 0, Hermitian extension for bins 1765..3527).
+// Two stages avoid huge shared memory and use a fixed summation order:
+//   mode 0: TMP[m1 + 63*m2] = sum_{m2=0..55} X[m1 + 63*m2] * W56^(n2*m2)
+//           (indexed as TMP[m1*56 + n2])
+//   mode 1: OUT[n1*56 + n2] = (1/3528) Re sum_{m1=0..62}
+//           TMP[m1*56 + n2] * W3528^(n2*m1) * W63^(n1*m1)
+// Twiddle layout (complex float pairs): TW56 at complex offset 0 (n2*56+m2),
+// TW63 at 3136 (n1*63+m1), TWN at 7105 (n2*63+m1), positive angle.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer SPEC { float spec[]; };
+layout(set = 0, binding = 1) buffer TMP { float tmp[]; };
+layout(set = 0, binding = 2) writeonly buffer OUT { float outv[]; };
+layout(set = 0, binding = 3) readonly buffer TW { float tw[]; };
+layout(push_constant) uniform PC {
+  uint frames;
+  uint mode;
+  uint spec_off;
+  uint tmp_off;
+  uint out_off;
+  uint tw_off;
+  uint pad0;
+  uint pad1;
+} pc;
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint total = pc.frames * 3528u;
+  if (idx >= total) return;
+  uint frame = idx / 3528u;
+  if (pc.mode == 0u) {
+    uint rem = idx % 3528u;
+    uint m1 = rem / 56u;
+    uint n2 = rem % 56u;
+    float re = 0.0f;
+    float im = 0.0f;
+    uint spec_row = pc.spec_off + frame * 2u * 1765u;
+    for (uint m2 = 0u; m2 < 56u; ++m2) {
+      uint m = m1 + 63u * m2;
+      float xr;
+      float xi;
+      if (m <= 1764u) {
+        uint si = spec_row + 2u * m;
+        xr = spec[si];
+        xi = (m == 0u || m == 1764u) ? 0.0f : spec[si + 1u];
+      } else {
+        uint k = 3528u - m;
+        uint si = spec_row + 2u * k;
+        xr = spec[si];
+        xi = -spec[si + 1u];
+      }
+      uint ti = pc.tw_off + 2u * (n2 * 56u + m2);
+      float wr = tw[ti];
+      float wi = tw[ti + 1u];
+      re += xr * wr - xi * wi;
+      im += xr * wi + xi * wr;
+    }
+    tmp[pc.tmp_off + 2u * idx] = re;
+    tmp[pc.tmp_off + 2u * idx + 1u] = im;
+    return;
+  }
+  uint rem = idx % 3528u;
+  uint n1 = rem / 56u;
+  uint n2 = rem % 56u;
+  float acc_re = 0.0f;
+  float acc_im = 0.0f;
+  uint tmp_row = pc.tmp_off + frame * 2u * 3528u;
+  for (uint m1 = 0u; m1 < 63u; ++m1) {
+    uint bi = tmp_row + 2u * (m1 * 56u + n2);
+    float br = tmp[bi];
+    float bim = tmp[bi + 1u];
+    uint tni = pc.tw_off + 2u * (7105u + n2 * 63u + m1);
+    float wr = tw[tni];
+    float wi = tw[tni + 1u];
+    float cr = br * wr - bim * wi;
+    float ci = br * wi + bim * wr;
+    uint t6i = pc.tw_off + 2u * (3136u + n1 * 63u + m1);
+    float vr = tw[t6i];
+    float vi = tw[t6i + 1u];
+    acc_re += cr * vr - ci * vi;
+    acc_im += cr * vi + ci * vr;
+  }
+  uint out_pos = frame * 3528u + n1 * 56u + n2;
+  outv[pc.out_off + out_pos] = acc_re * (1.0f / 3528.0f);
+  // acc_im is mathematically zero for a Hermitian spectrum and discarded.
+}

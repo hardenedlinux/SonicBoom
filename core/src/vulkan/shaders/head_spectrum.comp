@@ -1,0 +1,35 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Ming TTS audio head spectrum: HEAD is BF16 [frames, 3530] where
+// row = [log_mag(1765), phase(1765)]. Produces complex FP32 spectrum
+// [frames, 1765, 2] matching k_head_spectrum.
+#include "tts_common.glsl"
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer HEAD { uint head[]; };
+layout(set = 0, binding = 1) writeonly buffer SPEC { float spec[]; };
+layout(push_constant) uniform PC {
+  uint frames;
+  uint head_off;
+  uint spec_off;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+  uint pad3;
+  uint pad4;
+} pc;
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.frames * 1765u) return;
+  uint frame = idx / 1765u;
+  uint bin = idx % 1765u;
+  uint row = pc.head_off + frame * 3530u;
+  float mag = exp(tts_ld_bf16(head, row + bin));
+  if (mag > 100.0f) mag = 100.0f;
+  float p = tts_ld_bf16(head, row + 1765u + bin);
+  float co = tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(cos(p)));
+  float si = tts_bf16_bits_to_f32(tts_f32_to_bf16_bits(sin(p)));
+  uint o = pc.spec_off + 2u * idx;
+  spec[o] = mag * co;
+  spec[o + 1u] = mag * si;
+}
