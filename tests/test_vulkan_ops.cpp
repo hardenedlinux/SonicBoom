@@ -1371,10 +1371,10 @@ void test_moe_gemv_indexed(const std::string& fmt) {
   check(bits_equal(r1, out), "moe_gemv " + fmt + " determinism");
 }
 
-void test_moe_gate_up() {
-  const std::string fg = "q5_k", fu = "q6_k";
+void test_moe_gate_up(const std::string& fg, const std::string& fu,
+                      uint32_t seed) {
   const uint32_t experts = 4, n_out = 8, n_in = 256, M = 3, used = 2;
-  std::mt19937 rng(5501);
+  std::mt19937 rng(seed);
   size_t bg = 0, bu = 0;
   auto wg = gen_expert_stack(fg, experts, n_out, n_in, rng, bg);
   auto wu = gen_expert_stack(fu, experts, n_out, n_in, rng, bu);
@@ -1415,9 +1415,10 @@ void test_moe_gate_up() {
   check(upload(O, out), "moe_gate_up upload O");
   MoeGateUpPC pc{n_out, n_in, M, used, shader_format_code(fg),
                  shader_format_code(fu), uint32_t(bg), uint32_t(bu)};
+  const std::string shader = "moe_gemv_gate_up_" + fg + "_" + fu;
   auto run = [&]() {
     auto b = ctx().begin_batch();
-    b->dispatch("moe_gemv_gate_up", {&Wg, &Wu, &X, &I, &O}, &pc, sizeof(pc),
+    b->dispatch(shader.c_str(), {&Wg, &Wu, &X, &I, &O}, &pc, sizeof(pc),
                 n_out, (M * used + 3u) / 4u, 1, 64);
     return b->submit();
   };
@@ -1428,8 +1429,8 @@ void test_moe_gate_up() {
   check(upload(O, out), "moe_gate_up re-upload O");
   check(run(), "moe_gate_up submit 2");
   check(download(O, out), "moe_gate_up download 2");
-  compare_f32("moe_gemv_gate_up", "q5_k/q6_k M=3 used=2", r1, ref, 2e-4, 2e-4);
-  check(bits_equal(r1, out), "moe_gate_up determinism");
+  compare_f32(shader, fg + "/" + fu + " M=3 used=2", r1, ref, 2e-4, 2e-4);
+  check(bits_equal(r1, out), "moe_gate_up " + fg + "/" + fu + " determinism");
 }
 
 void test_moe_down_acc(const std::string& fmt) {
@@ -1470,9 +1471,10 @@ void test_moe_down_acc(const std::string& fmt) {
   check(upload(O, out), "moe_down_acc " + fmt + " upload O");
   MoeDownAccPC pc{n_out, n_in, M, used, shader_format_code(fmt),
                   uint32_t(bpe), 0, 0};
+  const std::string shader = "moe_gemv_down_acc_" + fmt;
   auto run = [&]() {
     auto b = ctx().begin_batch();
-    b->dispatch("moe_gemv_down_acc", {&W, &H, &Wt, &I, &O}, &pc, sizeof(pc),
+    b->dispatch(shader.c_str(), {&W, &H, &Wt, &I, &O}, &pc, sizeof(pc),
                 n_out, M, 1, 64);
     return b->submit();
   };
@@ -1483,7 +1485,7 @@ void test_moe_down_acc(const std::string& fmt) {
   check(upload(O, out), "moe_down_acc " + fmt + " re-upload O");
   check(run(), "moe_down_acc " + fmt + " submit 2");
   check(download(O, out), "moe_down_acc " + fmt + " download 2");
-  compare_f32("moe_gemv_down_acc", fmt + " M=3 used=2", r1, ref, 2e-4, 2e-4);
+  compare_f32(shader, fmt + " M=3 used=2", r1, ref, 2e-4, 2e-4);
   check(bits_equal(r1, out), "moe_down_acc " + fmt + " determinism");
 }
 
@@ -1577,7 +1579,13 @@ int main() {
   test_moe_route();
   for (const char* fmt : {"q4_k", "q5_k", "q6_k", "q8_0"})
     test_moe_gemv_indexed(fmt);
-  test_moe_gate_up();
+  {
+    const char* gu_fmts[] = {"q4_k", "q5_k", "q6_k", "q8_0"};
+    uint32_t gu_seed = 5501;
+    for (const char* fg : gu_fmts)
+      for (const char* fu : gu_fmts)
+        test_moe_gate_up(fg, fu, gu_seed++);
+  }
   for (const char* fmt : {"q4_k", "q5_k", "q6_k", "q8_0"})
     test_moe_down_acc(fmt);
   test_shared_expert_gate();

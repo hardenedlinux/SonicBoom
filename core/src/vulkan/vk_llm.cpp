@@ -319,6 +319,25 @@ struct AttnQGatePc {
 };
 static_assert(sizeof(AttnQGatePc) == 16);
 
+const char* moe_format_tag(uint32_t format) {
+  switch (format) {
+    case 3: return "q8_0";
+    case 6: return "q4_k";
+    case 7: return "q5_k";
+    case 8: return "q6_k";
+    default: return nullptr;
+  }
+}
+
+std::string moe_gate_up_shader_name(uint32_t format_g, uint32_t format_u) {
+  return std::string("moe_gemv_gate_up_") + moe_format_tag(format_g) + "_" +
+         moe_format_tag(format_u);
+}
+
+std::string moe_down_acc_shader_name(uint32_t format) {
+  return std::string("moe_gemv_down_acc_") + moe_format_tag(format);
+}
+
 const char* gemv_shader_name(uint32_t format) {
   switch (format) {
     case 0: return "gemv_f32";
@@ -1867,9 +1886,10 @@ struct VkLlmSession::Impl {
       return fail("moe_gemv_gate_up dispatch grid exceeds device limits");
     MoeGateUpPc pc{n_out, n_in, M, n_used, format_g, format_u, bytes_g,
                    bytes_u};
-    return d.dispatch("moe_gemv_gate_up",
-                      {&gate_buf, &up_buf, &x, &ids, &o}, &pc, sizeof(pc), gx,
-                      static_cast<uint32_t>(gy64), gz, wg_gemv_);
+    std::string shader = moe_gate_up_shader_name(format_g, format_u);
+    return d.dispatch(shader.c_str(), {&gate_buf, &up_buf, &x, &ids, &o},
+                      &pc, sizeof(pc), gx, static_cast<uint32_t>(gy64), gz,
+                      wg_gemv_);
   }
 
   bool op_moe_down_acc(Dispatcher& d, VkDeviceBuffer& w_buf,
@@ -1890,8 +1910,9 @@ struct VkLlmSession::Impl {
     if (gz > 65535u)
       return fail("moe_gemv_down_acc dispatch grid exceeds device limits");
     MoeDownAccPc pc{n_out, n_in, M, n_used, format, bytes_per_expert, 0, 0};
-    return d.dispatch("moe_gemv_down_acc", {&w_buf, &h, &weights, &ids, &o},
-                      &pc, sizeof(pc), gx, M, gz, wg_gemv_);
+    std::string shader = moe_down_acc_shader_name(format);
+    return d.dispatch(shader.c_str(), {&w_buf, &h, &weights, &ids, &o}, &pc,
+                      sizeof(pc), gx, M, gz, wg_gemv_);
   }
 
   bool op_shared_expert_gate(Dispatcher& d, VkDeviceBuffer& x,
