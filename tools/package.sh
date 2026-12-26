@@ -284,9 +284,16 @@ build_tools() {
   "$CXX" $cxxflags $inc_base -I"$ROOT/core/src" "$ROOT/tools/sb-explain.cpp" \
     -o "$bin/sb-explain" $lib_link $cuda_link "${rpath[@]}"
 
-  # sb-range: also needs the pinned LLVM headers.
+  # sb-range: also needs the pinned LLVM headers. The published library hides
+  # static-archive symbols (--exclude-libs,ALL), so the compiler archive and
+  # the pinned MLIR/LLVM archives are linked directly, as the compiler tests
+  # do.
   "$CXX" $cxxflags $inc_base -I"$ROOT/core/src" -I"$LLVM_INCLUDE" \
-    "$ROOT/tools/sb-range.cpp" -o "$bin/sb-range" $lib_link $cuda_link "${rpath[@]}"
+    "$ROOT/tools/sb-range.cpp" -o "$bin/sb-range" \
+    $lib_link $cuda_link \
+    -Wl,--start-group "$BDIR/core/compiler/libsonicboom_compiler.a" \
+    "$MLIR_PREFIX"/lib/libMLIR*.a "$MLIR_PREFIX"/lib/libLLVM*.a \
+    -Wl,--end-group -lz -lpthread -ldl -ltinfo "${rpath[@]}"
 
   # sb-numerics / sb-moss: generated compiler headers from this build tree.
   local inc_gen="$inc_base -I$BDIR/core/compiler/include"
