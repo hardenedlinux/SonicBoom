@@ -1,0 +1,50 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// C[M,N] (f32) = A[M,K] (f16) * B[N,K]^T (f16) using VK_KHR_cooperative_matrix
+// 16x16x16 f16*f16+f32. Requires VK_KHR_cooperative_matrix,
+// VK_KHR_16bit_storage, shaderFloat16. One subgroup per 16x16 output tile;
+// local_size_x is the device subgroup size. Inputs are zero-padded to
+// multiples of 16 along M, N and K.
+layout(local_size_x_id = 0) in;
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(set = 0, binding = 0) readonly buffer A { float16_t a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float16_t b[]; };
+layout(set = 0, binding = 2) writeonly buffer C { float c[]; };
+layout(push_constant) uniform PC {
+  uint M; uint N; uint K; uint lda; uint ldb;
+  uint pad0; uint pad1; uint pad2;
+} pc;
+shared float Cs[256];
+void main() {
+  uint tile_x = gl_WorkGroupID.x;
+  uint tile_y = gl_WorkGroupID.y;
+  uint m0 = tile_y * 16u;
+  uint n0 = tile_x * 16u;
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mc;
+  mc = coopmat<float, gl_ScopeSubgroup, 16, 16,
+               gl_MatrixUseAccumulator>(0.0);
+  for (uint kk = 0u; kk < pc.K; kk += 16u) {
+    coopMatLoad(ma, a, m0 * pc.lda + kk, pc.lda,
+                gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mb, b, n0 * pc.ldb + kk, pc.ldb,
+                gl_CooperativeMatrixLayoutColumnMajor);
+    mc = coopMatMulAdd(ma, mb, mc);
+  }
+  coopMatStore(mc, Cs, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  barrier();
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  for (uint i = tid; i < 256u; i += lsize) {
+    uint lr = i >> 4u;
+    uint lc = i & 15u;
+    uint gm = m0 + lr;
+    uint gn = n0 + lc;
+    if (gm < pc.M && gn < pc.N)
+      c[gm * pc.N + gn] = Cs[i];
+  }
+}

@@ -1,0 +1,28 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Convert an f32 matrix X[M,K] to f16 X16[Mp,Kp], zero-padding to Mp/Kp.
+// Portable Vulkan 1.2: writes packed uint halves (no 16-bit storage needed).
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { uint x[]; };
+layout(set = 0, binding = 1) writeonly buffer Y { uvec2 y2[]; };
+layout(push_constant) uniform PC {
+  uint M; uint K; uint Mp; uint Kp;
+  uint pad0; uint pad1; uint pad2; uint pad3;
+} pc;
+float x_at(uint row, uint col) {
+  if (row >= pc.M || col >= pc.K) return 0.0;
+  return uintBitsToFloat(x[row * pc.K + col]);
+}
+void main() {
+  uint idx4 = gl_GlobalInvocationID.x * 4u;
+  if (idx4 >= pc.Mp * pc.Kp) return;
+  uint row = idx4 / pc.Kp;
+  uint col = idx4 - row * pc.Kp;
+  float v0 = x_at(row, col);
+  float v1 = x_at(row, col + 1u);
+  float v2 = x_at(row, col + 2u);
+  float v3 = x_at(row, col + 3u);
+  y2[idx4 >> 2u] = uvec2(packHalf2x16(vec2(v0, v1)),
+                         packHalf2x16(vec2(v2, v3)));
+}

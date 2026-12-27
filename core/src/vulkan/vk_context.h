@@ -35,6 +35,8 @@ struct VulkanMemoryStats {
   uint32_t subgroup_size = 0;
 };
 
+enum class VulkanCapsTier { Baseline = 0, F16 = 1, Coop = 2 };
+
 struct VulkanDeviceInfo {
   std::string name;
   uint32_t vendor_id = 0;
@@ -47,6 +49,12 @@ struct VulkanDeviceInfo {
   uint64_t system_ram_bytes = 0;
   bool uma_active = false;
   bool float16_supported = false;
+  bool has_16bit_storage = false;
+  bool has_8bit_storage = false;
+  bool has_shader_f16 = false;
+  bool has_coop_matrix_f16_16x16x16 = false;
+  bool vulkan_memory_model = false;
+  VulkanCapsTier caps_tier = VulkanCapsTier::Baseline;
   bool timestamp_supported = false;
   float timestamp_period_ns = 0.0f;
   int physical_device_index = -1;
@@ -66,12 +74,20 @@ class VkContext {
   const std::string& last_error() const { return error_; }
   const VulkanDeviceInfo& info() const { return info_; }
   std::string summary() const;
+  std::string device_summary() const { return summary(); }
 
   VkDevice device() const { return device_; }
   VkQueue queue() const { return queue_; }
   VkCommandBuffer command_buffer() const { return command_buffer_; }
   uint32_t subgroup_size() const { return info_.subgroup_size; }
   bool uma_active() const { return info_.uma_active; }
+  bool has_16bit_storage() const { return info_.has_16bit_storage; }
+  bool has_8bit_storage() const { return info_.has_8bit_storage; }
+  bool has_shader_f16() const { return info_.has_shader_f16; }
+  bool has_coop_matrix_f16_16x16x16() const {
+    return info_.has_coop_matrix_f16_16x16x16;
+  }
+  VulkanCapsTier caps_tier() const { return info_.caps_tier; }
   bool profile_enabled() const { return profile_enabled_; }
   uint32_t max_profile_queries() const { return kMaxProfileQueries; }
   const VkPhysicalDeviceMemoryProperties& memory_properties() const {

@@ -587,6 +587,7 @@ configured by the `SONICBOOM_VK_*` variables below:
 | `SONICBOOM_VK_PROFILE` | `1` | Enable timestamp-query profiling; prints `[vulkan-profile]` lines to stderr. A device without timestamp queries warns and disables profiling. |
 | `SONICBOOM_VK_VALIDATION` | `1` | Enable `VK_LAYER_KHRONOS_validation` when installed; warns and continues without validation when it is missing. |
 | `SONICBOOM_VK_CLO` | `auto`, `on`, `off` | Cross-backend CLO glue kernels compiled in-process from Boom IR to SPIR-V; default `auto` uses the MLIR SPIR-V kernels and falls back to the embedded GLSL on failure, `off` uses the embedded GLSL only, `on` requires the CLO kernels and reports each active one on stderr. |
+| `SONICBOOM_VK_CAPS` | `auto`, `baseline`, `f16`, `coop` | Optional prefill capability tier; default `auto` picks the highest supported (`coop` > `f16` > `baseline`). `baseline` forces the portable Vulkan 1.2 path; `f16` uses the half-precision tiled prefill GEMM (requires `VK_KHR_16bit_storage` and `shaderFloat16`); `coop` uses the cooperative-matrix prefill GEMM (requires `VK_KHR_cooperative_matrix` 16x16x16 f16*f16+f32, `VK_KHR_16bit_storage`, `shaderFloat16` and `VulkanMemoryModel`). Forcing an unsupported tier errors loudly. |
 
 ### Routed experts
 

@@ -307,15 +307,127 @@ bool VkContext::select_device() {
   }
   info_.uma_active = uma_active;
 
-  // Optional shaderFloat16 feature query (our shaders do not require 16-bit
-  // storage or arithmetic; this is informational).
+  // Optional device extensions and features for the capability-gated prefill
+  // paths. These are queried, never assumed: a device that lacks any of them
+  // stays on the portable Vulkan 1.2 baseline.
+  auto has_device_extension = [&](const char* wanted) {
+    uint32_t n = 0;
+    if (vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &n,
+                                            nullptr) != VK_SUCCESS ||
+        n == 0)
+      return false;
+    std::vector<VkExtensionProperties> exts(n);
+    if (vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &n,
+                                             exts.data()) != VK_SUCCESS)
+      return false;
+    for (const auto& e : exts) {
+      if (std::string_view(e.extensionName) == wanted) return true;
+    }
+    return false;
+  };
+
+  VkPhysicalDevice16BitStorageFeatures f16_store{};
+  f16_store.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+  VkPhysicalDevice8BitStorageFeatures f8_store{};
+  f8_store.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
   VkPhysicalDeviceShaderFloat16Int8Features f16{};
   f16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+  VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_feat{};
+  coop_feat.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+  VkPhysicalDeviceVulkanMemoryModelFeatures vmm{};
+  vmm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+  f16_store.pNext = &f8_store;
+  f8_store.pNext = &f16;
+  f16.pNext = &coop_feat;
+  coop_feat.pNext = &vmm;
   VkPhysicalDeviceFeatures2 features2{};
   features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-  features2.pNext = &f16;
+  features2.pNext = &f16_store;
   vkGetPhysicalDeviceFeatures2(physical_device_, &features2);
+
+  const bool ext_16bit =
+      has_device_extension(VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
+  const bool ext_8bit =
+      has_device_extension(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+  const bool ext_coop =
+      has_device_extension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
   info_.float16_supported = f16.shaderFloat16 == VK_TRUE;
+  info_.has_16bit_storage =
+      ext_16bit && f16_store.storageBuffer16BitAccess == VK_TRUE;
+  info_.has_8bit_storage =
+      ext_8bit && f8_store.storageBuffer8BitAccess == VK_TRUE;
+  info_.has_shader_f16 = f16.shaderFloat16 == VK_TRUE;
+  info_.vulkan_memory_model = vmm.vulkanMemoryModel == VK_TRUE;
+
+  bool coop_has_16x16x16 = false;
+  if (ext_coop && coop_feat.cooperativeMatrix == VK_TRUE) {
+    auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+        vkGetInstanceProcAddr(
+            instance_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+    if (fn) {
+      uint32_t nprops = 0;
+      if (fn(physical_device_, &nprops, nullptr) == VK_SUCCESS &&
+          nprops > 0) {
+        std::vector<VkCooperativeMatrixPropertiesKHR> props(nprops);
+        for (auto& p : props) {
+          p.sType =
+              VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+          p.pNext = nullptr;
+        }
+        if (fn(physical_device_, &nprops, props.data()) == VK_SUCCESS) {
+          for (const auto& p : props) {
+            if (p.MSize == 16u && p.NSize == 16u && p.KSize == 16u &&
+                p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                p.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                p.scope == VK_SCOPE_SUBGROUP_KHR) {
+              coop_has_16x16x16 = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  info_.has_coop_matrix_f16_16x16x16 = coop_has_16x16x16;
+
+  const bool f16_ready = info_.has_16bit_storage && info_.has_shader_f16;
+  const bool coop_ready = coop_has_16x16x16 && f16_ready &&
+                          info_.vulkan_memory_model;
+  const char* caps_env = env_or_null("SONICBOOM_VK_CAPS");
+  const std::string_view caps_mode = caps_env ? caps_env : "auto";
+  if (caps_mode == "baseline") {
+    info_.caps_tier = VulkanCapsTier::Baseline;
+  } else if (caps_mode == "f16") {
+    if (!f16_ready) {
+      set_error(
+          "SONICBOOM_VK_CAPS=f16 requires VK_KHR_16bit_storage "
+          "(storageBuffer16BitAccess) and shaderFloat16 on the selected "
+          "device");
+      return false;
+    }
+    info_.caps_tier = VulkanCapsTier::F16;
+  } else if (caps_mode == "coop") {
+    if (!coop_has_16x16x16 || !f16_ready ||
+        !info_.vulkan_memory_model) {
+      set_error(
+          "SONICBOOM_VK_CAPS=coop requires VK_KHR_cooperative_matrix "
+          "(16x16x16 f16*f16+f32 subgroup), VK_KHR_16bit_storage, "
+          "shaderFloat16 and VulkanMemoryModel on the selected device");
+      return false;
+    }
+    info_.caps_tier = VulkanCapsTier::Coop;
+  } else if (caps_mode == "auto") {
+    if (coop_ready) info_.caps_tier = VulkanCapsTier::Coop;
+    else if (f16_ready) info_.caps_tier = VulkanCapsTier::F16;
+    else info_.caps_tier = VulkanCapsTier::Baseline;
+  } else {
+    set_error(std::string("SONICBOOM_VK_CAPS='") + std::string(caps_mode) +
+              "' must be auto, baseline, f16, or coop");
+    return false;
+  }
 
   return true;
 }
@@ -328,10 +440,67 @@ bool VkContext::create_device() {
   qci.queueCount = 1;
   qci.pQueuePriorities = &priority;
 
+  // Enable only the optional extensions/features the selected capability tier
+  // actually needs and the device advertises; baseline enables none.
+  std::vector<const char*> enabled_exts;
+  std::vector<VkExtensionProperties> avail_exts;
+  {
+    uint32_t n = 0;
+    if (vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &n,
+                                             nullptr) == VK_SUCCESS &&
+        n > 0) {
+      avail_exts.resize(n);
+      if (vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &n,
+                                               avail_exts.data()) != VK_SUCCESS)
+        avail_exts.clear();
+    }
+  }
+  auto avail = [&](const char* name) {
+    for (const auto& e : avail_exts)
+      if (std::string_view(e.extensionName) == name) return true;
+    return false;
+  };
+  VkPhysicalDevice16BitStorageFeatures en_f16_store{};
+  en_f16_store.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+  VkPhysicalDeviceShaderFloat16Int8Features en_f16{};
+  en_f16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+  VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_coop{};
+  en_coop.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+  VkPhysicalDeviceVulkanMemoryModelFeatures en_vmm{};
+  en_vmm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+  VkPhysicalDeviceFeatures2 en_features{};
+  en_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+
+  if (info_.caps_tier != VulkanCapsTier::Baseline) {
+    if (avail(VK_KHR_16BIT_STORAGE_EXTENSION_NAME))
+      enabled_exts.push_back(VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
+    if (avail(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME))
+      enabled_exts.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+    en_f16_store.storageBuffer16BitAccess = VK_TRUE;
+    en_f16.shaderFloat16 = VK_TRUE;
+    if (info_.caps_tier == VulkanCapsTier::Coop) {
+      if (avail(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
+        enabled_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+      en_coop.cooperativeMatrix = VK_TRUE;
+      en_vmm.vulkanMemoryModel = VK_TRUE;
+      en_vmm.pNext = nullptr;
+      en_coop.pNext = &en_vmm;
+      en_f16.pNext = &en_coop;
+    }
+    en_f16_store.pNext = &en_f16;
+    en_features.pNext = &en_f16_store;
+  }
+
   VkDeviceCreateInfo ci{};
   ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
   ci.queueCreateInfoCount = 1;
   ci.pQueueCreateInfos = &qci;
+  ci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
+  ci.ppEnabledExtensionNames =
+      enabled_exts.empty() ? nullptr : enabled_exts.data();
+  if (info_.caps_tier != VulkanCapsTier::Baseline)
+    ci.pNext = &en_features;
 
   VkResult r = vkCreateDevice(physical_device_, &ci, nullptr, &device_);
   if (r != VK_SUCCESS) {
@@ -474,11 +643,15 @@ bool VkContext::init() {
 
 std::string VkContext::summary() const {
   if (!available_) return "Vulkan unavailable: " + error_;
-  char buf[512];
+  const char* tier = info_.caps_tier == VulkanCapsTier::Coop ? "coop"
+                     : info_.caps_tier == VulkanCapsTier::F16 ? "f16"
+                                                              : "baseline";
+  char buf[768];
   std::snprintf(
       buf, sizeof buf,
       "Vulkan device[%d]: %s (type=%s api=%u.%u.%u subgroup=%u UMA=%s "
-      "device_local=%.2f GiB system_ram=%.2f GiB float16=%s timestamps=%s)",
+      "device_local=%.2f GiB system_ram=%.2f GiB float16=%s timestamps=%s "
+      "caps=%s 16bit_storage=%s 8bit_storage=%s shader_f16=%s coop16x16x16=%s)",
       info_.physical_device_index, info_.name.c_str(),
       device_type_name(info_.type), api_major(info_.api_version),
       api_minor(info_.api_version), api_patch(info_.api_version),
@@ -486,7 +659,11 @@ std::string VkContext::summary() const {
       static_cast<double>(info_.device_local_bytes) / (1024.0 * 1024.0 * 1024.0),
       static_cast<double>(info_.system_ram_bytes) / (1024.0 * 1024.0 * 1024.0),
       info_.float16_supported ? "yes" : "no",
-      info_.timestamp_supported ? "yes" : "no");
+      info_.timestamp_supported ? "yes" : "no", tier,
+      info_.has_16bit_storage ? "yes" : "no",
+      info_.has_8bit_storage ? "yes" : "no",
+      info_.has_shader_f16 ? "yes" : "no",
+      info_.has_coop_matrix_f16_16x16x16 ? "yes" : "no");
   return buf;
 }
 

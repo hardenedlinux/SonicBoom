@@ -70,6 +70,54 @@ struct GemvPc {
 };
 static_assert(sizeof(GemvPc) == 32);
 
+struct F32ToF16Pc {
+  uint32_t M;
+  uint32_t K;
+  uint32_t Mp;
+  uint32_t Kp;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+  uint32_t pad3;
+};
+static_assert(sizeof(F32ToF16Pc) == 32);
+
+struct DequantToF16Pc {
+  uint32_t format;
+  uint32_t N;
+  uint32_t K;
+  uint32_t Np;
+  uint32_t Kp;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+};
+static_assert(sizeof(DequantToF16Pc) == 32);
+
+struct GemmF16Pc {
+  uint32_t M;
+  uint32_t N;
+  uint32_t K;
+  uint32_t lda;
+  uint32_t ldb;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+};
+static_assert(sizeof(GemmF16Pc) == 32);
+
+struct GemmCoopQuantPc {
+  uint32_t M;
+  uint32_t N;
+  uint32_t K;
+  uint32_t lda;
+  uint32_t format;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+};
+static_assert(sizeof(GemmCoopQuantPc) == 32);
+
 struct EmbedPc {
   uint32_t n_tokens;
   uint32_t dim;
@@ -726,6 +774,14 @@ struct VkLlmSession::Impl {
   VkDeviceBuffer logits_dev_;
   VkDeviceBuffer argmax_out_;
   VkDeviceBuffer dummy_f32_;
+  // Optional f16 prefill staging scratch, grown lazily to the largest matrix
+  // seen on the capability-gated prefill path.
+  VkDeviceBuffer x16_;
+  VkDeviceBuffer w16_;
+  // Old scratch buffers retired when x16_/w16_ grow mid-batch; they cannot be
+  // destroyed while the command buffer recorded earlier in the same batch
+  // still references them. Cleared once the batch has completed.
+  std::vector<VkDeviceBuffer> retired_scratch_;
   VkDeviceBuffer ple_a_;
   VkDeviceBuffer ple_b_;
   VkDeviceBuffer ple_tok_;
@@ -861,6 +917,30 @@ struct VkLlmSession::Impl {
     if (elems > std::numeric_limits<size_t>::max() / sizeof(float))
       return fail(std::string("scratch size overflow for ") + what);
     if (!b.create(static_cast<size_t>(elems) * sizeof(float))) {
+      return fail(std::string("Vulkan scratch allocation failed for ") +
+                   what + ": " + ctx_->last_error());
+    }
+    return true;
+  }
+
+  bool ensure_f16_scratch(VkDeviceBuffer& b, uint64_t elems,
+                          const char* what) {
+    if (elems == 0) elems = 1;
+    if (elems > std::numeric_limits<size_t>::max() / 2u)
+      return fail(std::string("scratch size overflow for ") + what);
+    const size_t bytes = static_cast<size_t>(elems) * 2u;
+    if (b.valid() && b.size() >= bytes) return true;
+    if (b.valid()) {
+      VkDeviceBuffer fresh;
+      if (!fresh.create(bytes)) {
+        return fail(std::string("Vulkan scratch allocation failed for ") +
+                     what + ": " + ctx_->last_error());
+      }
+      retired_scratch_.push_back(std::move(b));
+      b = std::move(fresh);
+      return true;
+    }
+    if (!b.create(bytes)) {
       return fail(std::string("Vulkan scratch allocation failed for ") +
                    what + ": " + ctx_->last_error());
     }
@@ -1836,6 +1916,67 @@ struct VkLlmSession::Impl {
       return d.dispatch(shader, {&w.buf, &w.buf, &x, &o, &auxb}, &pc,
                         sizeof(pc), gx, 1u, gz, local, 8u);
     }
+    // Capability-gated prefill: f32 activation -> f16, weights dequantized to
+    // f16 scratch, then a GEMM (cooperative matrix or shared-memory tiled).
+    // Only used for batched M >= 16; decode (M == 1) keeps its own path and
+    // baseline devices keep the portable gemv_tile path.
+    if (M >= 16u && ctx_->caps_tier() != VulkanCapsTier::Baseline) {
+      if (w.format > 8u)
+        return fail("gemv called with unsupported weight format");
+      const bool coop = ctx_->caps_tier() == VulkanCapsTier::Coop;
+      const uint32_t Mp = coop ? ((M + 63u) & ~63u) : ((M + 15u) & ~15u);
+      const uint32_t Kp = (n_in + 15u) & ~15u;
+      const uint32_t Np = (n_out + 15u) & ~15u;
+      if (!ensure_f16_scratch(x16_, uint64_t{Mp} * Kp, "x16"))
+        return false;
+      constexpr uint32_t kConvLocal = 512u;
+      auto conv_gx = [&](uint64_t elems, uint32_t* gx) {
+        const uint64_t inv = (elems + 3u) / 4u;
+        const uint64_t grid = (inv + kConvLocal - 1u) / kConvLocal;
+        if (grid > 65535u) return false;
+        *gx = static_cast<uint32_t>(grid ? grid : 1u);
+        return true;
+      };
+      F32ToF16Pc fpc{M, n_in, Mp, Kp, 0, 0, 0, 0};
+      uint32_t gx = 0;
+      if (!conv_gx(uint64_t{Mp} * Kp, &gx))
+        return fail("f32_to_f16 dispatch grid exceeds device limits");
+      if (!d.dispatch("f32_to_f16", {&x, &x16_}, &fpc, sizeof(fpc), gx, 1u,
+                      1u, kConvLocal, 2u))
+        return false;
+      if (coop) {
+        // Dequantize the weight tile inside the cooperative-matrix kernel;
+        // materializing a full f16 weight copy costs more bandwidth than the
+        // GEMM itself and does not fit device memory for 7B+ models.
+        uint32_t sg = ctx_->subgroup_size();
+        if (sg == 0u) sg = 32u;
+        if (sg > 64u)
+          return fail("gemm_coop_quant requires subgroup size <= 64");
+        GemmCoopQuantPc qpc{M, n_out, n_in, Kp, w.format, sg, 0, 0};
+        const uint32_t cgx = (n_out + 63u) / 64u;
+        const uint32_t cgy = (Mp + 63u) / 64u;
+        if (cgx == 0 || cgy == 0 || cgx > 65535u || cgy > 65535u)
+          return fail("gemm_coop_quant dispatch grid exceeds device limits");
+        const uint32_t local = 16u * sg;
+        return d.dispatch("gemm_coop_quant", {&x16_, &w.buf, &o}, &qpc,
+                          sizeof(qpc), cgx, cgy, 1u, local, 4u);
+      }
+      if (!ensure_f16_scratch(w16_, uint64_t{Np} * Kp, "w16"))
+        return false;
+      DequantToF16Pc dpc{w.format, n_out, n_in, Np, Kp, 0, 0, 0};
+      if (!conv_gx(uint64_t{Np} * Kp, &gx))
+        return fail("dequant_to_f16 dispatch grid exceeds device limits");
+      if (!d.dispatch("dequant_to_f16", {&w.buf, &w16_}, &dpc, sizeof(dpc),
+                      gx, 1u, 1u, kConvLocal, 2u))
+        return false;
+      GemmF16Pc gpc{M, n_out, n_in, Kp, Kp, 0, 0, 0};
+      const uint32_t tgx = (n_out + 63u) / 64u;
+      const uint32_t tgy = (M + 63u) / 64u;
+      if (tgx == 0 || tgy == 0 || tgx > 65535u || tgy > 65535u)
+        return fail("gemm_f16_tiled dispatch grid exceeds device limits");
+      return d.dispatch("gemm_f16_tiled", {&x16_, &w16_, &o}, &gpc,
+                        sizeof(gpc), tgx, tgy, 1u, 256u, 4u);
+    }
     const char* shader = gemv_tile_shader_name(w.format);
     if (!shader) return fail("gemv called with unsupported weight format");
     const bool kquant = (w.format == 6u || w.format == 7u || w.format == 8u);
@@ -2528,6 +2669,9 @@ struct VkLlmSession::Impl {
                      uint32_t* argmax_token = nullptr) {
     if (!ctx_ || !ctx_->ok()) return fail("Vulkan context unavailable");
     if (M == 0 || M > chunk_) return fail("invalid chunk size");
+    // Any previous batch has completed and its Dispatcher is gone, so retired
+    // f16 scratch buffers can be released now.
+    retired_scratch_.clear();
     const bool use_batch =
         batch_submit_ && !(qwen35moe_ && expert_mode_ == ExpertMode::Stream);
     const bool mapped_inputs = ids_.mapped() && pos_buf_.mapped();
@@ -2610,6 +2754,7 @@ struct VkLlmSession::Impl {
         }
       }
       if (!d.end()) return false;
+      retired_scratch_.clear();
       if (replay_mode) replay_valid_ = true;
     }
     logits_valid_ = false;

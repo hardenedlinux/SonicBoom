@@ -1,0 +1,246 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Dequantize a packed weight matrix W[N,K] (formats 0..8 matching gemv_impl)
+// to f16 W16[Np,Kp], zero-padding padded rows/columns. Portable Vulkan 1.2:
+// packed uint half writes, decoded math identical to gemv_impl.glsl.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) writeonly buffer Y { uvec2 y2[]; };
+layout(push_constant) uniform PC {
+  uint format; uint N; uint K; uint Np; uint Kp;
+  uint pad0; uint pad1; uint pad2;
+} pc;
+uint rd8_at(uint byte_off) {
+  uint wi = byte_off >> 2u;
+  uint sh = (byte_off & 3u) << 3u;
+  return (w[wi] >> sh) & 0xFFu;
+}
+uint rd_u16_at(uint byte_off) {
+  uint wi = byte_off >> 2u;
+  uint sh = (byte_off & 2u) << 3u;
+  return (w[wi] >> sh) & 0xFFFFu;
+}
+float rd_f16_at(uint byte_off) {
+  uint wi = byte_off >> 2u;
+  uint sh = (byte_off & 2u) << 3u;
+  return unpackHalf2x16(w[wi] >> sh).x;
+}
+uint rd_even32_at(uint byte_off) {
+  uint wi = byte_off >> 2u;
+  if ((byte_off & 2u) == 0u) return w[wi];
+  return (w[wi] >> 16u) | (w[wi + 1u] << 16u);
+}
+int s8_from(uint v) { return int(v) - int((v & 0x80u) << 1u); }
+vec4 bytes4_to_vec4(uint p) {
+  return vec4(float(p & 0xFFu), float((p >> 8u) & 0xFFu),
+              float((p >> 16u) & 0xFFu), float(p >> 24u));
+}
+uint row_bytes_of(uint fmt, uint K) {
+  if (fmt == 0u) return K * 4u;
+  if (fmt == 1u || fmt == 2u) return K * 2u;
+  if (fmt == 3u) return ((K + 31u) >> 5u) * 34u;
+  if (fmt == 4u) return ((K + 31u) >> 5u) * 18u;
+  if (fmt == 5u) return ((K + 31u) >> 5u) * 22u;
+  if (fmt == 6u) return ((K + 255u) >> 8u) * 144u;
+  if (fmt == 7u) return ((K + 255u) >> 8u) * 176u;
+  return ((K + 255u) >> 8u) * 210u;
+}
+void k4_scale_min(uint base, uint j, out uint sc, out uint mn) {
+  if (j < 4u) {
+    sc = rd8_at(base + 4u + j) & 63u;
+    mn = rd8_at(base + 8u + j) & 63u;
+  } else {
+    uint jj = j - 4u;
+    uint a = rd8_at(base + 4u + jj);
+    uint b = rd8_at(base + 8u + jj);
+    uint c = rd8_at(base + 12u + jj);
+    sc = (c & 0xFu) | ((a >> 6u) << 4u);
+    mn = (c >> 4u) | ((b >> 6u) << 4u);
+  }
+}
+float deq_one(uint fmt, uint base, uint k) {
+  if (fmt == 0u) return uintBitsToFloat(w[(base >> 2u) + k]);
+  if (fmt == 1u) return rd_f16_at(base + (k << 1u));
+  if (fmt == 2u) return uintBitsToFloat(rd_u16_at(base + (k << 1u)) << 16u);
+  if (fmt == 3u) {
+    uint blk = k >> 5u, sub = k & 31u, b = base + blk * 34u;
+    return rd_f16_at(b) * float(s8_from(rd8_at(b + 2u + sub)));
+  }
+  if (fmt == 4u) {
+    uint blk = k >> 5u, sub = k & 31u, b = base + blk * 18u;
+    uint j = sub & 15u, qb = rd8_at(b + 2u + j);
+    uint q = (sub < 16u) ? (qb & 0xFu) : (qb >> 4u);
+    return rd_f16_at(b) * float(int(q) - 8);
+  }
+  if (fmt == 5u) {
+    uint blk = k >> 5u, sub = k & 31u, b = base + blk * 22u;
+    uint qh = rd_even32_at(b + 2u);
+    uint j = sub & 15u, qb = rd8_at(b + 6u + j);
+    uint nib = (sub < 16u) ? (qb & 0xFu) : (qb >> 4u);
+    uint bitpos = (sub < 16u) ? j : (j + 16u);
+    uint q = nib | (((qh >> bitpos) & 1u) << 4u);
+    return rd_f16_at(b) * float(int(q) - 16);
+  }
+  if (fmt == 6u) {
+    uint blk = k >> 8u, lp = k & 255u, b = base + blk * 144u;
+    float d = rd_f16_at(b), dm = rd_f16_at(b + 2u);
+    uint g = lp >> 6u, r = lp & 63u;
+    uint sc, mn;
+    k4_scale_min(b, (g << 1u) + ((r >= 32u) ? 1u : 0u), sc, mn);
+    uint qb = rd8_at(b + 16u + (g << 5u) + (r & 31u));
+    uint nib = (r < 32u) ? (qb & 0xFu) : (qb >> 4u);
+    return d * float(sc) * float(nib) - dm * float(mn);
+  }
+  if (fmt == 7u) {
+    uint blk = k >> 8u, lp = k & 255u, b = base + blk * 176u;
+    float d = rd_f16_at(b), dm = rd_f16_at(b + 2u);
+    uint g = lp >> 6u, r = lp & 63u;
+    uint sc, mn;
+    k4_scale_min(b, (g << 1u) + ((r >= 32u) ? 1u : 0u), sc, mn);
+    uint qb = rd8_at(b + 48u + (g << 5u) + (r & 31u));
+    uint qh = rd8_at(b + 16u + (r & 31u));
+    uint bitpos = (g << 1u) + ((r >= 32u) ? 1u : 0u);
+    uint nib = (r < 32u) ? (qb & 0xFu) : (qb >> 4u);
+    float q = float(nib) + (((qh >> bitpos) & 1u) != 0u ? 16.0 : 0.0);
+    return d * float(sc) * q - dm * float(mn);
+  }
+  uint blk = k >> 8u, lp = k & 255u, b = base + blk * 210u;
+  float d = rd_f16_at(b + 208u);
+  uint h = lp >> 7u, r = lp & 127u;
+  uint l = r & 31u, quarter = r >> 5u;
+  uint ql_low = rd8_at(b + (h << 6u) + l);
+  uint ql_high = rd8_at(b + (h << 6u) + l + 32u);
+  uint qh = rd8_at(b + 128u + (h << 5u) + l);
+  uint q;
+  if (quarter == 0u) q = (ql_low & 0xFu) | (((qh >> 0u) & 3u) << 4u);
+  else if (quarter == 1u) q = (ql_high & 0xFu) | (((qh >> 2u) & 3u) << 4u);
+  else if (quarter == 2u) q = (ql_low >> 4u) | (((qh >> 4u) & 3u) << 4u);
+  else q = (ql_high >> 4u) | (((qh >> 6u) & 3u) << 4u);
+  uint sidx = (quarter << 1u) + ((l >= 16u) ? 1u : 0u);
+  int sv = s8_from(rd8_at(b + 192u + (h << 3u) + sidx));
+  return d * float(sv) * float(int(q) - 32);
+}
+vec4 deq4(uint fmt, uint base, uint k) {
+  if (fmt == 0u) {
+    uint wi = (base >> 2u) + k;
+    return vec4(uintBitsToFloat(w[wi]), uintBitsToFloat(w[wi + 1u]),
+                uintBitsToFloat(w[wi + 2u]), uintBitsToFloat(w[wi + 3u]));
+  }
+  if (fmt == 1u) {
+    uint p0 = rd_u16_at(base + (k << 1u)) |
+              (rd_u16_at(base + (k << 1u) + 2u) << 16u);
+    uint p1 = rd_u16_at(base + (k << 1u) + 4u) |
+              (rd_u16_at(base + (k << 1u) + 6u) << 16u);
+    vec2 h0 = unpackHalf2x16(p0), h1 = unpackHalf2x16(p1);
+    return vec4(h0.x, h0.y, h1.x, h1.y);
+  }
+  if (fmt == 2u) {
+    uint o = base + (k << 1u);
+    return vec4(uintBitsToFloat(rd_u16_at(o) << 16u),
+                uintBitsToFloat(rd_u16_at(o + 2u) << 16u),
+                uintBitsToFloat(rd_u16_at(o + 4u) << 16u),
+                uintBitsToFloat(rd_u16_at(o + 6u) << 16u));
+  }
+  if (fmt == 3u) {
+    uint blk = k >> 5u, sub = (k & 31u) >> 2u;
+    uint b = base + blk * 34u;
+    float d = rd_f16_at(b);
+    vec4 q = bytes4_to_vec4(rd_even32_at(b + 2u + (sub << 2u)));
+    q = q - 256.0 * step(128.0, q);
+    return q * d;
+  }
+  if (fmt == 4u) {
+    uint blk = k >> 5u, sub = k & 31u, tw = (sub & 15u) >> 2u;
+    uint b = base + blk * 18u;
+    float d = rd_f16_at(b);
+    uint qw = rd_even32_at(b + 2u + (tw << 2u));
+    uint nib = (sub < 16u) ? (qw & 0x0F0F0F0Fu)
+                           : ((qw >> 4u) & 0x0F0F0F0Fu);
+    return (bytes4_to_vec4(nib) - vec4(8.0)) * d;
+  }
+  if (fmt == 5u) {
+    uint blk = k >> 5u, sub = k & 31u, tw = (sub & 15u) >> 2u;
+    uint b = base + blk * 22u;
+    float d = rd_f16_at(b);
+    uint qh = rd_even32_at(b + 2u);
+    uint qw = rd_even32_at(b + 6u + (tw << 2u));
+    uint bits;
+    if (sub < 16u) {
+      uint lob = (qh >> (tw << 2u)) & 0xFu;
+      bits = ((lob & 1u) << 4u) | ((lob & 2u) << 11u) |
+             ((lob & 4u) << 18u) | ((lob & 8u) << 25u);
+      return (bytes4_to_vec4((qw & 0x0F0F0F0Fu) | bits) - vec4(16.0)) * d;
+    }
+    uint hib = (qh >> (16u + (tw << 2u))) & 0xFu;
+    bits = ((hib & 1u) << 4u) | ((hib & 2u) << 11u) |
+           ((hib & 4u) << 18u) | ((hib & 8u) << 25u);
+    return (bytes4_to_vec4(((qw >> 4u) & 0x0F0F0F0Fu) | bits) -
+            vec4(16.0)) * d;
+  }
+  if (fmt == 6u) {
+    uint blk = k >> 8u, lp = k & 255u, b = base + blk * 144u;
+    float d = rd_f16_at(b), dm = rd_f16_at(b + 2u);
+    uint g = lp >> 6u, r = lp & 63u;
+    uint sc, mn;
+    k4_scale_min(b, (g << 1u) + ((r >= 32u) ? 1u : 0u), sc, mn);
+    uint word = g * 8u + ((r & 31u) >> 2u);
+    uint qw = w[(b >> 2u) + 4u + word];
+    uint nib = (r < 32u) ? (qw & 0x0F0F0F0Fu)
+                         : ((qw >> 4u) & 0x0F0F0F0Fu);
+    return (d * float(sc)) * bytes4_to_vec4(nib) - vec4(dm * float(mn));
+  }
+  if (fmt == 7u) {
+    uint blk = k >> 8u, lp = k & 255u, b = base + blk * 176u;
+    float d = rd_f16_at(b), dm = rd_f16_at(b + 2u);
+    uint g = lp >> 6u, r = lp & 63u;
+    uint sc, mn;
+    k4_scale_min(b, (g << 1u) + ((r >= 32u) ? 1u : 0u), sc, mn);
+    uint tw = (r & 31u) >> 2u;
+    uint word = g * 8u + tw;
+    uint qhw = w[(b >> 2u) + 4u + tw];
+    uint qw = w[(b >> 2u) + 12u + word];
+    uint q4v;
+    if (r < 32u) {
+      uint bl = (qhw >> (g << 1u)) & 0x01010101u;
+      q4v = (qw & 0x0F0F0F0Fu) | (bl << 4u);
+    } else {
+      uint bh = (qhw >> ((g << 1u) + 1u)) & 0x01010101u;
+      q4v = ((qw >> 4u) & 0x0F0F0F0Fu) | (bh << 4u);
+    }
+    return (d * float(sc)) * bytes4_to_vec4(q4v) - vec4(dm * float(mn));
+  }
+  uint blk = k >> 8u, lp = k & 255u, b = base + blk * 210u;
+  float d = rd_f16_at(b + 208u);
+  uint h = lp >> 7u, r = lp & 127u;
+  uint t = (r >> 2u) & 7u, q = r >> 5u;
+  uint qlw = rd_even32_at(b + (h << 6u) + ((q & 1u) << 5u) + (t << 2u));
+  uint qhw = rd_even32_at(b + 128u + (h << 5u) + (t << 2u));
+  uint sidx = (q << 1u) + ((t >= 4u) ? 1u : 0u);
+  int sv = s8_from(rd8_at(b + 192u + (h << 3u) + sidx));
+  uint nib = ((q >= 2u) ? (qlw >> 4u) : qlw) & 0x0F0F0F0Fu;
+  uint qb = (qhw >> (q << 1u)) & 0x03030303u;
+  vec4 qv = bytes4_to_vec4(nib | (qb << 4u)) - vec4(32.0);
+  return qv * (d * float(sv));
+}
+void main() {
+  uint idx4 = gl_GlobalInvocationID.x * 4u;
+  if (idx4 >= pc.Np * pc.Kp) return;
+  uint row = idx4 / pc.Kp;
+  uint col = idx4 - row * pc.Kp;
+  vec4 v = vec4(0.0);
+  if (row < pc.N && col < pc.K) {
+    uint rb = row_bytes_of(pc.format, pc.K);
+    uint base = row * rb;
+    if (col + 3u < pc.K) {
+      v = deq4(pc.format, base, col);
+    } else {
+      v.x = deq_one(pc.format, base, col);
+      if (col + 1u < pc.K) v.y = deq_one(pc.format, base, col + 1u);
+      if (col + 2u < pc.K) v.z = deq_one(pc.format, base, col + 2u);
+      if (col + 3u < pc.K) v.w = deq_one(pc.format, base, col + 3u);
+    }
+  }
+  y2[idx4 >> 2u] = uvec2(packHalf2x16(vec2(v.x, v.y)),
+                         packHalf2x16(vec2(v.z, v.w)));
+}

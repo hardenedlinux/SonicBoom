@@ -4523,6 +4523,323 @@ void test_clo_glue() {
   }
 }
 
+
+// --- Capability-gated prefill shaders ---------------------------------------
+
+struct F32ToF16PC {
+  uint32_t M, K, Mp, Kp, pad[4];
+};
+struct DequantToF16PC {
+  uint32_t format, N, K, Np, Kp, pad[3];
+};
+struct GemmF16PC {
+  uint32_t M, N, K, lda, ldb, pad[3];
+};
+struct GemmCoopQuantPC {
+  uint32_t M, N, K, lda, format, subgroup_size, pad1, pad2;
+};
+
+bool bits_equal_u16(const std::vector<uint16_t>& a,
+                    const std::vector<uint16_t>& b) {
+  if (a.size() != b.size()) return false;
+  return a.empty() ||
+         std::memcmp(a.data(), b.data(), a.size() * sizeof(uint16_t)) == 0;
+}
+
+uint32_t align16(uint32_t v) { return (v + 15u) & ~15u; }
+uint32_t align64(uint32_t v) { return (v + 63u) & ~63u; }
+
+std::vector<uint16_t> make_f16_zero(size_t n) {
+  return std::vector<uint16_t>(n, 0u);
+}
+
+void f32_to_f16_dispatch(vk::VkDeviceBuffer& X, vk::VkDeviceBuffer& Y,
+                         uint32_t M, uint32_t K, uint32_t Mp, uint32_t Kp) {
+  F32ToF16PC pc{M, K, Mp, Kp, {0, 0, 0, 0}};
+  const uint64_t elems = uint64_t(Mp) * Kp;
+  const uint64_t inv = (elems + 3u) / 4u;
+  const uint32_t local = 512u;
+  const uint32_t gx = uint32_t((inv + local - 1u) / local);
+  auto b = ctx().begin_batch();
+  b->dispatch("f32_to_f16", {&X, &Y}, &pc, sizeof(pc), gx, 1, 1, local, 2u);
+  check(b->submit(), "f32_to_f16 submit");
+}
+
+void dequant_to_f16_dispatch(vk::VkDeviceBuffer& W, vk::VkDeviceBuffer& Y,
+                             uint32_t fmt, uint32_t N, uint32_t K,
+                             uint32_t Np, uint32_t Kp) {
+  DequantToF16PC pc{fmt, N, K, Np, Kp, {0, 0, 0}};
+  const uint64_t elems = uint64_t(Np) * Kp;
+  const uint64_t inv = (elems + 3u) / 4u;
+  const uint32_t local = 512u;
+  const uint32_t gx = uint32_t((inv + local - 1u) / local);
+  auto b = ctx().begin_batch();
+  b->dispatch("dequant_to_f16", {&W, &Y}, &pc, sizeof(pc), gx, 1, 1, local,
+              2u);
+  check(b->submit(), "dequant_to_f16 submit");
+}
+
+void test_f32_to_f16() {
+  std::mt19937 rng(601);
+  std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+  for (auto [M, K] : std::vector<std::pair<uint32_t, uint32_t>>{
+           {7u, 13u}, {16u, 16u}, {19u, 37u}}) {
+    const uint32_t Mp = align16(M), Kp = align16(K);
+    std::vector<float> x(size_t(M) * K);
+    for (float& v : x) v = dist(rng);
+    vk::VkDeviceBuffer X, Y;
+    check(upload(X, x), "f32_to_f16 upload X");
+    auto out = make_f16_zero(size_t(Mp) * Kp);
+    check(upload(Y, out), "f32_to_f16 upload Y");
+    f32_to_f16_dispatch(X, Y, M, K, Mp, Kp);
+    check(download(Y, out), "f32_to_f16 download");
+    auto run1 = out;
+    // Re-run and require bit-identical output.
+    std::fill(out.begin(), out.end(), uint16_t(0xFFFF));
+    check(upload(Y, out), "f32_to_f16 re-upload Y");
+    f32_to_f16_dispatch(X, Y, M, K, Mp, Kp);
+    check(download(Y, out), "f32_to_f16 download 2");
+    check(bits_equal_u16(run1, out), "f32_to_f16 determinism");
+
+    std::vector<float> got(size_t(Mp) * Kp), ref(size_t(Mp) * Kp, 0.0f);
+    for (size_t i = 0; i < run1.size(); ++i) {
+      _Float16 h;
+      uint16_t u = run1[i];
+      std::memcpy(&h, &u, 2);
+      got[i] = float(h);
+    }
+    for (uint32_t r = 0; r < M; ++r)
+      for (uint32_t c = 0; c < K; ++c)
+        ref[size_t(r) * Kp + c] = float(_Float16(x[size_t(r) * K + c]));
+    const std::string label = "M=" + std::to_string(M) + " K=" +
+                              std::to_string(K) + " pad=" +
+                              std::to_string(Mp) + "x" + std::to_string(Kp);
+    compare_f32("f32_to_f16", label, got, ref, 1e-6, 0.0);
+    bool pad_zero = true;
+    for (uint32_t r = 0; r < Mp; ++r)
+      for (uint32_t c = 0; c < Kp; ++c)
+        if ((r >= M || c >= K) && run1[size_t(r) * Kp + c] != 0u)
+          pad_zero = false;
+    check(pad_zero, "f32_to_f16 zero padding " + label);
+  }
+}
+
+void test_dequant_to_f16() {
+  const std::pair<const char*, std::pair<uint32_t, uint32_t>> cases[] = {
+      {"q4_k", {33u, 256u}}, {"q5_k", {33u, 256u}},
+      {"q6_k", {33u, 256u}}, {"q8_0", {33u, 256u}},
+      {"f16", {33u, 256u}},  {"bf16", {17u, 37u}},
+  };
+  uint32_t seed = 701;
+  for (const auto& [fmt, shape] : cases) {
+    const uint32_t N = shape.first, K = shape.second;
+    const uint32_t Np = align16(N), Kp = align16(K);
+    std::mt19937 rng(seed++);
+    auto wbytes = gen_quant_bytes(fmt, N, K, rng);
+    auto wref = ref_dequant(fmt, wbytes, size_t(N) * K);
+    vk::VkDeviceBuffer W, Y;
+    check(upload(W, wbytes), std::string("dequant_to_f16 upload W ") + fmt);
+    auto out = make_f16_zero(size_t(Np) * Kp);
+    check(upload(Y, out), std::string("dequant_to_f16 upload Y ") + fmt);
+    dequant_to_f16_dispatch(W, Y, format_code(fmt), N, K, Np, Kp);
+    check(download(Y, out), std::string("dequant_to_f16 download ") + fmt);
+    auto run1 = out;
+    std::fill(out.begin(), out.end(), uint16_t(0xFFFF));
+    check(upload(Y, out), std::string("dequant_to_f16 re-upload ") + fmt);
+    dequant_to_f16_dispatch(W, Y, format_code(fmt), N, K, Np, Kp);
+    check(download(Y, out), std::string("dequant_to_f16 download 2 ") + fmt);
+    check(bits_equal_u16(run1, out),
+          std::string("dequant_to_f16 determinism ") + fmt);
+    std::vector<float> got(size_t(Np) * Kp), ref(size_t(Np) * Kp, 0.0f);
+    for (size_t i = 0; i < run1.size(); ++i) {
+      _Float16 h;
+      uint16_t u = run1[i];
+      std::memcpy(&h, &u, 2);
+      got[i] = float(h);
+    }
+    for (uint32_t r = 0; r < N; ++r)
+      for (uint32_t c = 0; c < K; ++c)
+        ref[size_t(r) * Kp + c] =
+            float(_Float16(wref[size_t(r) * K + c]));
+    const std::string label = std::string(fmt) + " N=" + std::to_string(N) +
+                              " K=" + std::to_string(K);
+    compare_f32("dequant_to_f16", label, got, ref, 2e-3, 2e-3);
+    bool pad_zero = true;
+    for (uint32_t r = 0; r < Np; ++r)
+      for (uint32_t c = 0; c < Kp; ++c)
+        if ((r >= N || c >= K) && run1[size_t(r) * Kp + c] != 0u)
+          pad_zero = false;
+    check(pad_zero, "dequant_to_f16 zero padding " + label);
+  }
+}
+
+void run_gemm_f16_case(const char* shader, bool coop, const std::string& fmt,
+                       uint32_t M, uint32_t N, uint32_t K) {
+  const uint32_t Mp = align16(M), Np = align16(N), Kp = align16(K);
+  std::mt19937 rng(811 + M * 3 + N * 5 + K * 7 + format_code(fmt));
+  auto wbytes = gen_quant_bytes(fmt, N, K, rng);
+  auto wref = ref_dequant(fmt, wbytes, size_t(N) * K);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<float> x(size_t(M) * K);
+  for (float& v : x) v = dist(rng);
+
+  vk::VkDeviceBuffer X, W, X16, W16, O;
+  check(upload(X, x), std::string(shader) + " upload X");
+  check(upload(W, wbytes), std::string(shader) + " upload W");
+  auto x16 = make_f16_zero(size_t(Mp) * Kp);
+  auto w16 = make_f16_zero(size_t(Np) * Kp);
+  check(upload(X16, x16), std::string(shader) + " upload X16");
+  check(upload(W16, w16), std::string(shader) + " upload W16");
+  f32_to_f16_dispatch(X, X16, M, K, Mp, Kp);
+  dequant_to_f16_dispatch(W, W16, format_code(fmt), N, K, Np, Kp);
+  std::vector<float> init(size_t(M) * N, 0.0f);
+  check(upload(O, init), std::string(shader) + " upload O");
+
+  GemmF16PC pc{M, N, coop ? Kp : K, Kp, Kp, {0, 0, 0}};
+  auto run = [&]() {
+    auto b = ctx().begin_batch();
+    if (coop) {
+      uint32_t local = ctx().subgroup_size();
+      if (local == 0u) local = 32u;
+      const uint32_t gx = (N + 15u) / 16u;
+      const uint32_t gy = (M + 15u) / 16u;
+      b->dispatch(shader, {&X16, &W16, &O}, &pc, sizeof(pc), gx, gy, 1, local,
+                  4u);
+    } else {
+      const uint32_t gx = (N + 63u) / 64u;
+      const uint32_t gy = (M + 63u) / 64u;
+      b->dispatch(shader, {&X16, &W16, &O}, &pc, sizeof(pc), gx, gy, 1, 256,
+                  4u);
+    }
+    return b->submit();
+  };
+  check(run(), std::string(shader) + " submit");
+  std::vector<float> out;
+  check(download(O, out), std::string(shader) + " download");
+  out.resize(size_t(M) * N);
+  auto run1 = out;
+  std::fill(out.begin(), out.end(), 0.0f);
+  check(upload(O, out), std::string(shader) + " re-upload O");
+  check(run(), std::string(shader) + " submit 2");
+  check(download(O, out), std::string(shader) + " download 2");
+  out.resize(size_t(M) * N);
+  check(bits_equal(run1, out), std::string(shader) + " determinism");
+
+  std::vector<float> ref(size_t(M) * N, 0.0f);
+  for (uint32_t m = 0; m < M; ++m) {
+    for (uint32_t n = 0; n < N; ++n) {
+      double acc = 0.0;
+      for (uint32_t k = 0; k < K; ++k) {
+        const float ah = float(_Float16(x[size_t(m) * K + k]));
+        const float bh = float(_Float16(wref[size_t(n) * K + k]));
+        acc += double(ah) * double(bh);
+      }
+      ref[size_t(m) * N + n] = float(acc);
+    }
+  }
+  const std::string label = fmt + " M=" + std::to_string(M) +
+                            " N=" + std::to_string(N) + " K=" +
+                            std::to_string(K);
+  compare_f32(shader, label, run1, ref, 2e-2, 2e-2);
+}
+
+
+void run_gemm_coop_quant_case(const std::string& fmt, uint32_t M, uint32_t N,
+                              uint32_t K) {
+  const uint32_t Mp = align64(M), Kp = align16(K);
+  uint32_t local = ctx().subgroup_size();
+  if (local == 0u) local = 32u;
+  std::mt19937 rng(911 + M * 3 + N * 5 + K * 7 + format_code(fmt));
+  auto wbytes = gen_quant_bytes(fmt, N, K, rng);
+  auto wref = ref_dequant(fmt, wbytes, size_t(N) * K);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<float> x(size_t(M) * K);
+  for (float& v : x) v = dist(rng);
+
+  vk::VkDeviceBuffer X, W, X16, O;
+  check(upload(X, x), "gemm_coop_quant upload X");
+  check(upload(W, wbytes), "gemm_coop_quant upload W");
+  auto x16 = make_f16_zero(size_t(Mp) * Kp);
+  check(upload(X16, x16), "gemm_coop_quant upload X16");
+  f32_to_f16_dispatch(X, X16, M, K, Mp, Kp);
+  std::vector<float> init(size_t(M) * N, 0.0f);
+  check(upload(O, init), "gemm_coop_quant upload O");
+
+  GemmCoopQuantPC pc{M, N, K, Kp, format_code(fmt), local, 0, 0};
+  auto run = [&]() {
+    auto b = ctx().begin_batch();
+    const uint32_t gx = (N + 63u) / 64u;
+    const uint32_t gy = (Mp + 63u) / 64u;
+    b->dispatch("gemm_coop_quant", {&X16, &W, &O}, &pc, sizeof(pc), gx, gy, 1,
+                16u * local, 4u);
+    return b->submit();
+  };
+  check(run(), "gemm_coop_quant submit");
+  std::vector<float> out;
+  check(download(O, out), "gemm_coop_quant download");
+  out.resize(size_t(M) * N);
+  auto run1 = out;
+  std::fill(out.begin(), out.end(), 0.0f);
+  check(upload(O, out), "gemm_coop_quant re-upload O");
+  check(run(), "gemm_coop_quant submit 2");
+  check(download(O, out), "gemm_coop_quant download 2");
+  out.resize(size_t(M) * N);
+  check(bits_equal(run1, out), "gemm_coop_quant determinism");
+
+  std::vector<float> ref(size_t(M) * N, 0.0f);
+  for (uint32_t m = 0; m < M; ++m) {
+    for (uint32_t n = 0; n < N; ++n) {
+      double acc = 0.0;
+      for (uint32_t k = 0; k < K; ++k) {
+        const float ah = float(_Float16(x[size_t(m) * K + k]));
+        const float bh = float(_Float16(wref[size_t(n) * K + k]));
+        acc += double(ah) * double(bh);
+      }
+      ref[size_t(m) * N + n] = float(acc);
+    }
+  }
+  const std::string label = fmt + " M=" + std::to_string(M) +
+                            " N=" + std::to_string(N) + " K=" +
+                            std::to_string(K);
+  compare_f32("gemm_coop_quant", label, run1, ref, 2e-2, 2e-2);
+}
+
+void test_capability_gemms() {
+  auto& c = ctx();
+  const bool have_f16 = c.caps_tier() != vk::VulkanCapsTier::Baseline &&
+                        c.has_16bit_storage() && c.has_shader_f16();
+  const bool have_coop = c.caps_tier() == vk::VulkanCapsTier::Coop &&
+                         c.has_coop_matrix_f16_16x16x16() &&
+                         c.has_16bit_storage() && c.has_shader_f16();
+  if (!have_f16) {
+    std::cerr << "[vulkan-test] SKIP gemm_f16_tiled: requires "
+                 "VK_KHR_16bit_storage + shaderFloat16\n";
+  } else {
+    run_gemm_f16_case("gemm_f16_tiled", false, "f16", 19u, 37u, 64u);
+    run_gemm_f16_case("gemm_f16_tiled", false, "q8_0", 19u, 37u, 64u);
+    run_gemm_f16_case("gemm_f16_tiled", false, "f16", 64u, 128u, 256u);
+    run_gemm_f16_case("gemm_f16_tiled", false, "q4_k", 64u, 128u, 256u);
+  }
+  if (!have_coop) {
+    std::cerr << "[vulkan-test] SKIP gemm_coop_f16: requires "
+                 "VK_KHR_cooperative_matrix 16x16x16 f16*f16+f32 + "
+                 "VK_KHR_16bit_storage + shaderFloat16\n";
+  } else {
+    run_gemm_f16_case("gemm_coop_f16", true, "f16", 19u, 37u, 64u);
+    run_gemm_f16_case("gemm_coop_f16", true, "q8_0", 19u, 37u, 64u);
+    run_gemm_f16_case("gemm_coop_f16", true, "f16", 64u, 128u, 256u);
+    run_gemm_f16_case("gemm_coop_f16", true, "q4_k", 64u, 128u, 256u);
+    if (c.subgroup_size() <= 64u) {
+      run_gemm_coop_quant_case("f16", 19u, 37u, 64u);
+      run_gemm_coop_quant_case("f16", 19u, 37u, 40u);
+      run_gemm_coop_quant_case("q8_0", 19u, 37u, 64u);
+      run_gemm_coop_quant_case("q4_k", 19u, 37u, 256u);
+      run_gemm_coop_quant_case("q5_k", 64u, 128u, 256u);
+      run_gemm_coop_quant_case("q6_k", 64u, 128u, 256u);
+    }
+  }
+}
+
 int main() {
   auto& c = ctx();
   if (!c.ok()) {
@@ -4532,7 +4849,8 @@ int main() {
   }
   std::cout << "[vulkan-test] device=" << c.info().name
             << " subgroup=" << c.info().subgroup_size
-            << " uma=" << (c.info().uma_active ? 1 : 0) << "\n";
+            << " uma=" << (c.info().uma_active ? 1 : 0) << "\n"
+            << "[vulkan-test] " << c.device_summary() << "\n";
   test_copy();
   for (const char* fmt :
        {"f32", "f16", "bf16", "q8_0", "q4_0", "q5_0", "q4_k", "q5_k", "q6_k"}) {
@@ -4555,6 +4873,9 @@ int main() {
   test_softcap();
   test_elementwise();
   test_clo_glue();
+  test_f32_to_f16();
+  test_dequant_to_f16();
+  test_capability_gemms();
   for (const char* fmt :
        {"f32", "f16", "bf16", "q8_0", "q4_0", "q5_0", "q4_k", "q5_k", "q6_k"})
     test_embed(fmt);
