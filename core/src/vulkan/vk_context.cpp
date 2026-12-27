@@ -1693,6 +1693,18 @@ bool VkContext::Batch::submit() {
   if (!active_) return false;
   VkResult r = VK_SUCCESS;
   if (!failed_) {
+    if (ctx_->info_.uma_active) {
+      VkMemoryBarrier host_vis{};
+      host_vis.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+      host_vis.srcAccessMask =
+          VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+      host_vis.dstAccessMask =
+          VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT;
+      vkCmdPipelineBarrier(
+          cmd_,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host_vis, 0, nullptr, 0, nullptr);
+    }
     r = vkEndCommandBuffer(cmd_);
     if (r != VK_SUCCESS) {
       ctx_->set_error("vkEndCommandBuffer failed (VkResult " +
