@@ -1,0 +1,7 @@
+/* Export only the stable C ABI from libsonicboom.so. */
+{
+  global:
+    boom_*;
+  local:
+    *;
+};

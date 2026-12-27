@@ -167,6 +167,20 @@ add_library(sonicboom SHARED
 # libraries linked below stay uninstrumented (root CMakeLists.txt explains why).
 sonicboom_sanitize(sonicboom)
 
+# SONICBOOM_EXPORT_CAPI_ONLY: hide SonicBoom's own non-ABI symbols and use the
+# GNU ld version script to export exactly boom_* from the dynamic table. CUDA
+# sources are excluded from the host visibility flags; the version script also
+# localizes every non-boom_ symbol in the final link.
+if(SONICBOOM_EXPORT_CAPI_ONLY)
+  target_compile_options(sonicboom PRIVATE
+    "$<$<COMPILE_LANGUAGE:C,CXX>:-fvisibility=hidden>"
+    "$<$<COMPILE_LANGUAGE:C,CXX>:-fvisibility-inlines-hidden>")
+  if(UNIX AND NOT APPLE)
+    target_link_options(sonicboom PRIVATE
+      -Wl,--version-script=${CMAKE_SOURCE_DIR}/capi/sonicboom.map)
+  endif()
+endif()
+
 # Drop the static symbol table (and its string table) from the published
 # library in Release builds. Dynamic linking reads .dynsym, which is kept, and
 # the C ABI is exported there; the static table is a quarter of the file and

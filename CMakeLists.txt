@@ -48,6 +48,11 @@ option(SONICBOOM_USE_VULKAN "Enable the Vulkan 1.2+ compute backend" OFF)
 # zero-Guile C ABI build (libsonicboom.so + capi.h only, no Guile discovery).
 option(SONICBOOM_BUILD_GUILE "Build Guile Scheme bindings and boom CLI" ON)
 
+# Export only the boom_* C ABI from libsonicboom.so. OFF keeps the Layer 2
+# C++ surface visible for source-level consumers; ON hides everything else
+# with -fvisibility=hidden and a linker version script (capi/sonicboom.map).
+option(SONICBOOM_EXPORT_CAPI_ONLY "Export only boom_* C ABI symbols from libsonicboom.so" OFF)
+
 # Optional out-of-tree test suites. Empty by default: the public build and its
 # tests reference no path outside this repository. When a developer points this
 # at an out-of-tree tests/ directory, that directory's suites are built and
