@@ -87,8 +87,9 @@ inline float gelu_tanh_deriv(float x) {
 
 inline float silu(float x) { return x / (1.0f + std::exp(-x)); }
 
-inline float silu_deriv(float x, float s) {
-  return s * (1.0f + x * (1.0f - s));
+inline float silu_deriv(float x) {
+  const float sig = 1.0f / (1.0f + std::exp(-x));
+  return sig * (1.0f + x * (1.0f - sig));
 }
 
 void rmsnorm_fwd(const float* x, uint64_t rows, uint64_t cols, const float* w,
@@ -2620,7 +2621,7 @@ bool Engine::qwen2_block_bwd(uint32_t layer, const float* dout, float* dx_out,
       const float g = cache_.gate_raw[i];
       const float s = cache_.gate_act[i];
       dup[i] = da * s;
-      dgate_raw[i] = da * cache_.up[i] * silu_deriv(g, s);
+      dgate_raw[i] = da * cache_.up[i] * silu_deriv(g);
     }
   });
   std::vector<float> df_up(td), df_gate(td);
