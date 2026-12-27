@@ -3294,6 +3294,893 @@ void test_tts_ops(TtsHarness& h) {
 }
 
 
+// --- QLoRA backward and AdamW shaders -------------------------------------
+
+struct MatmulGradPC {
+  uint32_t M, N, K, flags, ldc, a_ld, b_ld, a_off, b_off, c_off, pad0;
+  float alpha;
+};
+static_assert(sizeof(MatmulGradPC) == 48);
+
+void test_matmul_f32_grad() {
+  std::mt19937 rng(9001);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  const uint32_t M = 35, N = 70, K = 19, ldc = N + 3;
+  const uint32_t a_off = 3, b_off = 5, c_off = 7;
+  for (uint32_t flags : {0u, 1u, 2u, 3u, 4u}) {
+    const bool ta = (flags & 1u) != 0u;
+    const bool tb = (flags & 2u) != 0u;
+    const bool accum = (flags & 4u) != 0u;
+    const uint32_t a_ld = (ta ? M : K) + 4;
+    const uint32_t b_ld = (tb ? K : N) + 6;
+    const size_t asz = size_t(a_off) + size_t(ta ? K : M) * a_ld;
+    const size_t bsz = size_t(b_off) + size_t(tb ? N : K) * b_ld;
+    const size_t csz = size_t(c_off) + size_t(M) * ldc;
+    std::vector<float> a(asz), b(bsz), c0(csz), ref(csz);
+    for (float& v : a) v = dist(rng);
+    for (float& v : b) v = dist(rng);
+    for (float& v : ref) v = dist(rng);
+    c0 = ref;
+    if (!accum) {
+      for (size_t i = c_off; i < csz; ++i) ref[i] = 0.0f;
+      // Padding columns are never written by the shader; keep them in ref.
+      for (uint32_t m = 0; m < M; ++m)
+        for (size_t i = c_off + size_t(m) * ldc + N;
+             i < c_off + size_t(m + 1) * ldc; ++i)
+          ref[i] = c0[i];
+    }
+    auto aval = [&](uint32_t m, uint32_t k) {
+      return ta ? a[a_off + size_t(k) * a_ld + m]
+                : a[a_off + size_t(m) * a_ld + k];
+    };
+    auto bval = [&](uint32_t k, uint32_t n) {
+      return tb ? b[b_off + size_t(n) * b_ld + k]
+                : b[b_off + size_t(k) * b_ld + n];
+    };
+    const float alpha = 0.625f;
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t n = 0; n < N; ++n) {
+        double acc = 0.0;
+        for (uint32_t k = 0; k < K; ++k)
+          acc += double(aval(m, k)) * double(bval(k, n));
+        const size_t idx = c_off + size_t(m) * ldc + n;
+        const float v = float(double(alpha) * acc);
+        ref[idx] = accum ? ref[idx] + v : v;
+      }
+    }
+    vk::VkDeviceBuffer A, B, C;
+    check(upload(A, a), "matmul_f32_grad upload A");
+    check(upload(B, b), "matmul_f32_grad upload B");
+    check(upload(C, c0), "matmul_f32_grad upload C");
+    MatmulGradPC pc{M, N, K, flags, ldc, a_ld, b_ld, a_off, b_off,
+                    c_off, 0, alpha};
+    auto run = [&]() {
+      auto batch = ctx().begin_batch();
+      batch->dispatch("matmul_f32_grad", {&A, &B, &C}, &pc, sizeof(pc),
+                      (N + 63) / 64, (M + 31) / 32, 1, 256, 4u);
+      return batch->submit();
+    };
+    check(run(), "matmul_f32_grad submit flags=" + std::to_string(flags));
+    std::vector<float> out(csz);
+    check(download(C, out), "matmul_f32_grad download");
+    auto r1 = out;
+    check(upload(C, c0), "matmul_f32_grad reupload C");
+    check(run(), "matmul_f32_grad submit 2");
+    check(download(C, out), "matmul_f32_grad download 2");
+    compare_f32("matmul_f32_grad", "flags=" + std::to_string(flags), r1, ref,
+                2e-5, 2e-5);
+    check(bits_equal(r1, out), "matmul_f32_grad determinism");
+  }
+  // Finite-difference check of the linear map: dC[m,n]/dA[m,k] = alpha*B[k,n].
+  {
+    const uint32_t a_ld = K + 4, b_ld = N + 6;
+    std::vector<float> a(size_t(M) * a_ld, 0.0f), b(size_t(K) * b_ld, 0.0f);
+    for (float& v : a) v = dist(rng);
+    for (float& v : b) v = dist(rng);
+    std::vector<float> c(size_t(M) * ldc, 0.0f);
+    vk::VkDeviceBuffer A, B, C;
+    check(upload(A, a), "matmul_f32_grad fd upload A");
+    check(upload(B, b), "matmul_f32_grad fd upload B");
+    check(upload(C, c), "matmul_f32_grad fd upload C");
+    const float alpha = 0.75f;
+    MatmulGradPC pc{M, N, K, 0, ldc, a_ld, b_ld, 0, 0, 0, 0, alpha};
+    auto batch = ctx().begin_batch();
+    batch->dispatch("matmul_f32_grad", {&A, &B, &C}, &pc, sizeof(pc),
+                    (N + 63) / 64, (M + 31) / 32, 1, 256, 4u);
+    check(batch->submit(), "matmul_f32_grad fd submit");
+    std::vector<float> out(size_t(M) * ldc);
+    check(download(C, out), "matmul_f32_grad fd download");
+    // Interpret C = A * B as dX = dY * W for a forward linear layer
+    // Y[t,k] = sum_n X[t,n] * W[k,n] and loss L = sum A[t,k] * Y[t,k].
+    // Then dL/dX[m,n] = sum_k A[m,k] * B[k,n] = C[m,n], checked here by a
+    // central finite difference with X = 0 perturbed at (m,n).
+    const uint32_t m = 2, n = 5;
+    auto f = [&](float x_mn) {
+      double loss = 0.0;
+      for (uint32_t t = 0; t < M; ++t) {
+        for (uint32_t kk = 0; kk < K; ++kk) {
+          double y_tk = 0.0;
+          if (t == m) {
+            for (uint32_t nn = 0; nn < N; ++nn) {
+              const float xv = (nn == n) ? x_mn : 0.0f;
+              y_tk += double(xv) * double(b[size_t(kk) * b_ld + nn]);
+            }
+          }
+          loss += double(a[size_t(t) * a_ld + kk]) * y_tk;
+        }
+      }
+      return double(alpha) * loss;
+    };
+    const float eps = 1e-3f;
+    const double num = (f(eps) - f(-eps)) / (2.0 * double(eps));
+    compare_f32("matmul_f32_grad_fd", "m=2 n=5",
+                {out[size_t(m) * ldc + n]}, {float(num)}, 2e-4, 2e-4);
+  }
+}
+
+struct GemmQuantTPC {
+  uint32_t T, K, N, ldc, fmt, a_off, o_off, pad0;
+};
+static_assert(sizeof(GemmQuantTPC) == 32);
+
+void test_gemm_quant_t(const std::string& fmt) {
+  const uint32_t rows_k = 35, T = 35;
+  const bool kquant = (fmt == "q4_k" || fmt == "q5_k" || fmt == "q6_k");
+  const uint32_t cols_n = kquant ? 256u : 64u;
+  const uint32_t ldc = cols_n + 9;
+  const uint32_t a_off = 2, o_off = 3;
+  std::mt19937 rng(7000 + format_code(fmt) * 31);
+  auto wbytes = gen_quant_bytes(fmt, rows_k, cols_n, rng);
+  while ((wbytes.size() % 4) != 0) wbytes.push_back(0);
+  auto wref = ref_dequant(fmt, wbytes, size_t(rows_k) * cols_n);
+  std::uniform_real_distribution<float> dist(-0.75f, 0.75f);
+  std::vector<float> dy(size_t(a_off) + size_t(T) * rows_k);
+  for (float& v : dy) v = dist(rng);
+  std::vector<float> dref(size_t(o_off) + size_t(T) * ldc, 0.0f);
+  for (uint32_t t = 0; t < T; ++t)
+    for (uint32_t n = 0; n < cols_n; ++n) {
+      double acc = 0.0;
+      for (uint32_t k = 0; k < rows_k; ++k)
+        acc += double(dy[a_off + size_t(t) * rows_k + k]) *
+               double(wref[size_t(k) * cols_n + n]);
+      dref[o_off + size_t(t) * ldc + n] = float(acc);
+    }
+  vk::VkDeviceBuffer A, W, O;
+  check(upload(A, dy), "gemm_quant_t upload A " + fmt);
+  check(W.create(wbytes.size()) && W.upload(wbytes.data(), wbytes.size()),
+        "gemm_quant_t upload W " + fmt);
+  std::vector<float> d0(dref.size(), 0.0f);
+  check(upload(O, d0), "gemm_quant_t upload O " + fmt);
+  GemmQuantTPC pc{T, rows_k, cols_n, ldc, format_code(fmt), a_off, o_off, 0};
+  auto run = [&]() {
+    auto batch = ctx().begin_batch();
+    batch->dispatch("gemm_quant_t", {&A, &W, &O}, &pc, sizeof(pc),
+                    (cols_n + 63) / 64, (T + 31) / 32, 1, 256, 4u);
+    return batch->submit();
+  };
+  check(run(), "gemm_quant_t submit " + fmt);
+  std::vector<float> out(dref.size());
+  check(download(O, out), "gemm_quant_t download " + fmt);
+  auto r1 = out;
+  check(upload(O, d0), "gemm_quant_t reupload O " + fmt);
+  check(run(), "gemm_quant_t submit 2 " + fmt);
+  check(download(O, out), "gemm_quant_t download 2 " + fmt);
+  compare_f32("gemm_quant_t_" + fmt, "T=35 K=35 N=" + std::to_string(cols_n),
+              r1, dref, 2e-4, 2e-4);
+  check(bits_equal(r1, out), "gemm_quant_t determinism " + fmt);
+  // Finite-difference check: L(X)=sum(dY * X*W^T), dL/dX=shader output.
+  {
+    const uint32_t t = 2, n = 5;
+    auto scalar = [&](float x_tn) {
+      double acc = 0.0;
+      for (uint32_t m = 0; m < rows_k; ++m) {
+        double fwd = 0.0;
+        for (uint32_t c = 0; c < cols_n; ++c) {
+          const float xv = (t == t && c == n) ? x_tn : 0.0f;
+          fwd += double(xv) * double(wref[size_t(m) * cols_n + c]);
+        }
+        acc += double(dy[a_off + size_t(t) * rows_k + m]) * fwd;
+      }
+      return acc;
+    };
+    const double eps = 1e-3;
+    const double num = (scalar(float(eps)) - scalar(float(-eps))) /
+                       (2.0 * eps);
+    compare_f32("gemm_quant_t_fd_" + fmt, "t=2 n=5",
+                {r1[o_off + size_t(t) * ldc + n]}, {float(num)}, 2e-4,
+                2e-4);
+  }
+}
+
+struct RmsBwdPC {
+  uint32_t n_rows, dim, weight_offset, has_weight;
+  float eps;
+  uint32_t wlen, pad0, pad1;
+};
+static_assert(sizeof(RmsBwdPC) == 32);
+
+void test_rmsnorm_bwd() {
+  std::mt19937 rng(8100);
+  std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+  const uint32_t rows = 5, dim = 64;
+  const float eps = 1e-5f;
+  for (int variant = 0; variant < 3; ++variant) {
+    const bool has_w = variant != 1;
+    const uint32_t offset = variant == 0 ? 7u : (variant == 2 ? 3u : 0u);
+    const uint32_t wlen = variant == 2 ? dim / 2 : dim;
+    std::vector<float> x(rows * dim), w(160), dy(rows * dim), ref(rows * dim);
+    for (float& v : x) v = dist(rng);
+    for (float& v : w) v = dist(rng);
+    for (float& v : dy) v = dist(rng);
+    auto w_at = [&](uint32_t c) -> float {
+      if (!has_w) return 1.0f;
+      uint32_t wi = c;
+      if (wlen > 0u && wi >= wlen) wi = wlen - 1u;
+      return w[offset + wi];
+    };
+    for (uint32_t r = 0; r < rows; ++r) {
+      const float* xr = x.data() + size_t(r) * dim;
+      const float* dyr = dy.data() + size_t(r) * dim;
+      double sq = 0.0;
+      for (uint32_t c = 0; c < dim; ++c) sq += double(xr[c]) * xr[c];
+      const float inv = 1.0f / std::sqrt(float(sq / double(dim)) + eps);
+      double dot = 0.0;
+      for (uint32_t c = 0; c < dim; ++c)
+        dot += double(xr[c]) * w_at(c) * dyr[c];
+      const float coef = inv * inv * inv * float(dot) / float(dim);
+      for (uint32_t c = 0; c < dim; ++c)
+        ref[size_t(r) * dim + c] =
+            inv * w_at(c) * dyr[c] - coef * xr[c];
+    }
+    vk::VkDeviceBuffer X, W, dY, dX;
+    check(upload(X, x), "rmsnorm_bwd upload X");
+    check(upload(W, w), "rmsnorm_bwd upload W");
+    check(upload(dY, dy), "rmsnorm_bwd upload dY");
+    std::vector<float> out(rows * dim);
+    check(upload(dX, out), "rmsnorm_bwd upload dX");
+    RmsBwdPC pc{rows, dim, offset, has_w ? 1u : 0u, eps, wlen, 0, 0};
+    auto run = [&]() {
+      auto b = ctx().begin_batch();
+      b->dispatch("rmsnorm_bwd", {&X, &W, &dY, &dX}, &pc, sizeof(pc), rows,
+                  1, 1, 64);
+      return b->submit();
+    };
+    check(run(), "rmsnorm_bwd submit");
+    check(download(dX, out), "rmsnorm_bwd download");
+    auto r1 = out;
+    check(run(), "rmsnorm_bwd submit 2");
+    check(download(dX, out), "rmsnorm_bwd download 2");
+    compare_f32("rmsnorm_bwd", "variant=" + std::to_string(variant), r1, ref,
+                1e-5, 1e-5);
+    check(bits_equal(r1, out), "rmsnorm_bwd determinism");
+    // Finite difference of S(x)=sum(dy * rmsnorm(x)).
+    const uint32_t rr = 1, cc = 4;
+    auto scalar = [&](float xv) {
+      double s = 0.0;
+      for (uint32_t r = 0; r < rows; ++r) {
+        double sq = 0.0;
+        for (uint32_t c = 0; c < dim; ++c) {
+          const float v = (r == rr && c == cc)
+                              ? xv : x[size_t(r) * dim + c];
+          sq += double(v) * v;
+        }
+        const double inv = 1.0 / std::sqrt(sq / double(dim) + double(eps));
+        for (uint32_t c = 0; c < dim; ++c) {
+          const float v = (r == rr && c == cc)
+                              ? xv : x[size_t(r) * dim + c];
+          s += double(dy[size_t(r) * dim + c]) * double(v) * inv *
+               double(w_at(c));
+        }
+      }
+      return s;
+    };
+    const double h = 1e-3;
+    const double base = x[size_t(rr) * dim + cc];
+    const double num = (scalar(float(base + h)) - scalar(float(base - h))) /
+                       (2.0 * h);
+    compare_f32("rmsnorm_bwd_fd", "variant=" + std::to_string(variant),
+                {r1[size_t(rr) * dim + cc]}, {float(num)}, 2e-4, 2e-4);
+  }
+}
+
+struct RopeBwdPC {
+  uint32_t n_tokens, n_heads, head_dim, rotary_dim;
+  float base, freq_scale, mscale;
+  uint32_t flags, freqs_offset, pad0, pad1, pad2;
+};
+static_assert(sizeof(RopeBwdPC) == 48);
+
+void test_rope_bwd() {
+  std::mt19937 rng(8200);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  const uint32_t T = 3, H = 2, hd = 64;
+  std::vector<uint32_t> pos = {0, 1, 5};
+  for (int variant = 0; variant < 4; ++variant) {
+    const uint32_t rot = (variant == 1 || variant == 3) ? 32u : 64u;
+    const bool has_freqs = (variant == 1 || variant == 3);
+    const bool interleaved = (variant == 2 || variant == 3);
+    const uint32_t foff = has_freqs ? 2u : 0u;
+    std::vector<float> x(T * H * hd), dy(T * H * hd), ref(x.size());
+    for (float& v : x) v = dist(rng);
+    for (float& v : dy) v = dist(rng);
+    std::vector<float> freqs((rot / 2) + foff, 1.0f);
+    for (size_t i = foff; i < freqs.size(); ++i)
+      freqs[i] = 0.5f + float(rng() % 100) / 50.0f;
+    const float base = has_freqs ? 1000000.0f : 10000.0f;
+    const float fscale = has_freqs ? 0.5f : 1.0f;
+    const float mscale = has_freqs ? 1.2f : 1.0f;
+    const uint32_t flags = (has_freqs ? 1u : 0u) | (interleaved ? 2u : 0u);
+    auto forward = [&](const std::vector<float>& src) {
+      std::vector<float> out = src;
+      const uint32_t dims = rot == 0u ? hd : rot;
+      const uint32_t half = dims >> 1;
+      for (uint32_t t = 0; t < T; ++t)
+        for (uint32_t h = 0; h < H; ++h) {
+          float* row = out.data() + size_t(t * H + h) * hd;
+          for (uint32_t i = 0; i < half; ++i) {
+            float theta = fscale * float(pos[t]) *
+                          std::exp(-2.0f * float(i) / float(dims) *
+                                   std::log(base));
+            if (has_freqs) theta /= freqs[foff + i];
+            const float c = std::cos(theta) * mscale;
+            const float s = std::sin(theta) * mscale;
+            const uint32_t i0 = interleaved ? (2u * i) : i;
+            const uint32_t i1 = interleaved ? (2u * i + 1u) : (i + half);
+            const float x0 = src[size_t(t * H + h) * hd + i0];
+            const float x1 = src[size_t(t * H + h) * hd + i1];
+            row[i0] = c * x0 - s * x1;
+            row[i1] = s * x0 + c * x1;
+          }
+        }
+      return out;
+    };
+    // Backward is the transpose of forward: compute analytically here and
+    // verify parity, plus finite-difference against the forward function.
+    {
+      const uint32_t dims = rot == 0u ? hd : rot;
+      const uint32_t half = dims >> 1;
+      for (uint32_t t = 0; t < T; ++t)
+        for (uint32_t h = 0; h < H; ++h) {
+          float* row = ref.data() + size_t(t * H + h) * hd;
+          const float* src = dy.data() + size_t(t * H + h) * hd;
+          for (uint32_t idx = dims; idx < hd; ++idx) row[idx] = src[idx];
+          for (uint32_t i = 0; i < half; ++i) {
+            float theta = fscale * float(pos[t]) *
+                          std::exp(-2.0f * float(i) / float(dims) *
+                                   std::log(base));
+            if (has_freqs) theta /= freqs[foff + i];
+            const float c = std::cos(theta) * mscale;
+            const float s = std::sin(theta) * mscale;
+            const uint32_t i0 = interleaved ? (2u * i) : i;
+            const uint32_t i1 = interleaved ? (2u * i + 1u) : (i + half);
+            const float g0 = src[i0], g1 = src[i1];
+            row[i0] = c * g0 + s * g1;
+            row[i1] = -s * g0 + c * g1;
+          }
+        }
+    }
+    vk::VkDeviceBuffer X, O, F, P;
+    check(upload(X, dy), "rope_bwd upload X");
+    check(upload(O, ref), "rope_bwd upload O");
+    check(upload(F, freqs), "rope_bwd upload Freqs");
+    check(upload(P, pos), "rope_bwd upload Pos");
+    std::vector<float> out(ref.size());
+    check(upload(O, out), "rope_bwd init O");
+    RopeBwdPC pc{T, H, hd, rot, base, fscale, mscale, flags, foff, 0, 0, 0};
+    auto run = [&]() {
+      auto b = ctx().begin_batch();
+      b->dispatch("rope_bwd", {&X, &O, &F, &P}, &pc, sizeof(pc), T, H, 1, 64);
+      return b->submit();
+    };
+    check(run(), "rope_bwd submit variant=" + std::to_string(variant));
+    check(download(O, out), "rope_bwd download");
+    auto r1 = out;
+    check(run(), "rope_bwd submit 2");
+    check(download(O, out), "rope_bwd download 2");
+    compare_f32("rope_bwd", "variant=" + std::to_string(variant), r1, ref,
+                2e-5, 2e-5);
+    check(bits_equal(r1, out), "rope_bwd determinism");
+    // Finite difference of S(x)=sum(dy * forward_rope(x)).
+    const uint32_t tt = 1, hh = 0, idx = 3;
+    auto scalar = [&](float xv) {
+      std::vector<float> xp = x;
+      xp[size_t(tt * H + hh) * hd + idx] = xv;
+      const auto y = forward(xp);
+      double s = 0.0;
+      for (size_t i = 0; i < y.size(); ++i) s += double(dy[i]) * y[i];
+      return s;
+    };
+    const double h = 1e-3;
+    const double xb = x[size_t(tt * H + hh) * hd + idx];
+    const double num = (scalar(float(xb + h)) - scalar(float(xb - h))) /
+                       (2.0 * h);
+    compare_f32("rope_bwd_fd", "variant=" + std::to_string(variant),
+                {r1[size_t(tt * H + hh) * hd + idx]}, {float(num)}, 2e-4,
+                2e-4);
+  }
+}
+
+void test_gated_ops_bwd() {
+  std::mt19937 rng(8300);
+  std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+  const size_t n = 257;
+  std::vector<float> g(n), u(n), dout(n);
+  for (size_t i = 0; i < n; ++i) {
+    g[i] = dist(rng);
+    u[i] = dist(rng);
+    dout[i] = dist(rng);
+  }
+  const float gelu_c = 0.7978845608028654f;
+  auto silu_f = [](float x) { return x / (1.0f + std::exp(-x)); };
+  auto gelu_f = [&](float x) {
+    const float x2 = x * x;
+    const float uu = gelu_c * (x + 0.044715f * x2 * x);
+    return 0.5f * x * (1.0f + std::tanh(uu));
+  };
+  for (int op = 0; op < 2; ++op) {
+    std::vector<float> ref_g(n), ref_u(n);
+    for (size_t i = 0; i < n; ++i) {
+      const float o = dout[i];
+      if (op == 0) {
+        const float sig = 1.0f / (1.0f + std::exp(-g[i]));
+        const float s = g[i] * sig;
+        ref_u[i] = o * s;
+        ref_g[i] = o * u[i] * sig * (1.0f + g[i] * (1.0f - sig));
+      } else {
+        const float x = g[i], x2 = x * x;
+        const float uu = gelu_c * (x + 0.044715f * x2 * x);
+        const float t = std::tanh(uu);
+        const float act = 0.5f * x * (1.0f + t);
+        const float du = gelu_c * (1.0f + 3.0f * 0.044715f * x2);
+        const float deriv = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) * du;
+        ref_u[i] = o * act;
+        ref_g[i] = o * u[i] * deriv;
+      }
+    }
+    vk::VkDeviceBuffer G, U, dO, dG, dU;
+    check(upload(G, g), "gated_bwd upload gate");
+    check(upload(U, u), "gated_bwd upload up");
+    check(upload(dO, dout), "gated_bwd upload dOut");
+    std::vector<float> out_g(n), out_u(n);
+    check(upload(dG, out_g), "gated_bwd upload dGate");
+    check(upload(dU, out_u), "gated_bwd upload dUp");
+    struct { uint32_t n, pad[3]; } pc{uint32_t(n), {0, 0, 0}};
+    const char* shader = op == 0 ? "silu_mul_bwd" : "gelu_mul_bwd";
+    auto run = [&]() {
+      auto b = ctx().begin_batch();
+      b->dispatch(shader, {&G, &U, &dO, &dG, &dU}, &pc, sizeof(pc),
+                  (uint32_t(n) + 63) / 64, 1, 1, 64);
+      return b->submit();
+    };
+    check(run(), std::string(shader) + " submit");
+    check(download(dG, out_g), "gated_bwd download dGate");
+    check(download(dU, out_u), "gated_bwd download dUp");
+    auto rg1 = out_g, ru1 = out_u;
+    check(run(), std::string(shader) + " submit 2");
+    check(download(dG, out_g), "gated_bwd download dGate 2");
+    check(download(dU, out_u), "gated_bwd download dUp 2");
+    compare_f32(shader, "n=257 dGate", rg1, ref_g, 1e-5, 1e-5);
+    compare_f32(shader, "n=257 dUp", ru1, ref_u, 1e-5, 1e-5);
+    check(bits_equal(rg1, out_g) && bits_equal(ru1, out_u),
+          std::string(shader) + " determinism");
+    // Finite difference of S(g,u)=sum(dOut * fwd(g,u)).
+    for (size_t idx : {size_t(5), size_t(200)}) {
+      auto scalar = [&](float gv, float uv) {
+        double s = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+          const float gi = (i == idx) ? gv : g[i];
+          const float ui = (i == idx) ? uv : u[i];
+          const float f = op == 0 ? silu_f(gi) * ui : gelu_f(gi) * ui;
+          s += double(dout[i]) * double(f);
+        }
+        return s;
+      };
+      const double h = 1e-3;
+      const double ng = (scalar(float(g[idx] + h), u[idx]) -
+                         scalar(float(g[idx] - h), u[idx])) /
+                        (2.0 * h);
+      const double nu = (scalar(g[idx], float(u[idx] + h)) -
+                         scalar(g[idx], float(u[idx] - h))) /
+                        (2.0 * h);
+      compare_f32(std::string(shader) + "_fd",
+                  "idx=" + std::to_string(idx) + " dGate",
+                  {rg1[idx]}, {float(ng)}, 2e-4, 2e-4);
+      compare_f32(std::string(shader) + "_fd",
+                  "idx=" + std::to_string(idx) + " dUp",
+                  {ru1[idx]}, {float(nu)}, 2e-4, 2e-4);
+    }
+  }
+}
+
+struct AttentionBwdPC {
+  uint32_t T, nq, nkv, hd, window, phase, pad0;
+  float scale, softcap;
+};
+static_assert(sizeof(AttentionBwdPC) == 36);
+
+void test_attention_bwd() {
+  std::mt19937 rng(8400);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  const uint32_t T = 6, nq = 4, nkv = 2, hd = 32;
+  const uint32_t group = nq / nkv;
+  const float scale = 1.0f / std::sqrt(float(hd));
+  struct Variant { uint32_t window; float softcap; };
+  for (const Variant& var : {Variant{0u, 0.0f}, Variant{4u, 2.0f}}) {
+    const std::string label =
+        "window=" + std::to_string(var.window) +
+        " softcap=" + std::to_string(var.softcap);
+    std::vector<float> Q(size_t(T) * nq * hd), K(size_t(T) * nkv * hd),
+        V(K.size()), dOut(Q.size());
+    for (float& v : Q) v = dist(rng);
+    for (float& v : K) v = dist(rng);
+    for (float& v : V) v = dist(rng);
+    for (float& v : dOut) v = dist(rng);
+    auto forward = [&](const std::vector<float>& q,
+                       const std::vector<float>& k,
+                       const std::vector<float>& v, std::vector<float>* probs,
+                       std::vector<float>* out) {
+      probs->assign(size_t(T) * nq * T, 0.0f);
+      out->assign(q.size(), 0.0f);
+      for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t h = 0; h < nq; ++h) {
+          const uint32_t kvh = h / group;
+          const uint32_t jlo =
+              (var.window > 0u && t >= var.window)
+                  ? (t - var.window + 1u) : 0u;
+          std::vector<float> sc;
+          for (uint32_t j = jlo; j <= t; ++j) {
+            const size_t qb = size_t(t * nq + h) * hd;
+            const size_t kb = size_t(j * nkv + kvh) * hd;
+            double dot = 0.0;
+            for (uint32_t d = 0; d < hd; ++d)
+              dot += double(q[qb + d]) * k[kb + d];
+            float raw = float(dot) * scale;
+            if (var.softcap > 0.0f)
+              raw = var.softcap * std::tanh(raw / var.softcap);
+            sc.push_back(raw);
+          }
+          const float mx = *std::max_element(sc.begin(), sc.end());
+          double sum = 0.0;
+          for (float& s : sc) {
+            s = std::exp(s - mx);
+            sum += s;
+          }
+          const size_t task = t * nq + h;
+          for (uint32_t j = jlo; j <= t; ++j) {
+            const float p = float(sc[j - jlo] / sum);
+            (*probs)[task * T + j] = p;
+            const size_t vb = size_t(j * nkv + kvh) * hd;
+            for (uint32_t d = 0; d < hd; ++d)
+              (*out)[size_t(task) * hd + d] += p * v[vb + d];
+          }
+        }
+      }
+    };
+    std::vector<float> probs, outfwd;
+    forward(Q, K, V, &probs, &outfwd);
+    std::vector<float> dsref(size_t(T) * nq * T, 0.0f);
+    std::vector<float> dqref(Q.size(), 0.0f);
+    std::vector<float> dkinit(K.size()), dvinit(V.size());
+    std::vector<float> dkref(K.size()), dvref(V.size());
+    for (float& v : dkinit) v = dist(rng) * 0.25f;
+    for (float& v : dvinit) v = dist(rng) * 0.25f;
+    dkref = dkinit;
+    dvref = dvinit;
+    for (uint32_t t = 0; t < T; ++t) {
+      for (uint32_t h = 0; h < nq; ++h) {
+        const uint32_t kvh = h / group;
+        const size_t qb = size_t(t * nq + h) * hd;
+        double delta = 0.0;
+        for (uint32_t d = 0; d < hd; ++d)
+          delta += double(dOut[qb + d]) * outfwd[qb + d];
+        const uint32_t jlo =
+            (var.window > 0u && t >= var.window)
+                ? (t - var.window + 1u) : 0u;
+        const size_t task = t * nq + h;
+        for (uint32_t j = jlo; j <= t; ++j) {
+          const size_t kb = size_t(j * nkv + kvh) * hd;
+          double dp = 0.0, qk = 0.0;
+          for (uint32_t d = 0; d < hd; ++d) {
+            dp += double(dOut[qb + d]) * V[kb + d];
+            qk += double(Q[qb + d]) * K[kb + d];
+          }
+          float factor = 1.0f;
+          if (var.softcap > 0.0f) {
+            const float th =
+                std::tanh(float(qk) * scale / var.softcap);
+            factor = 1.0f - th * th;
+          }
+          const float ds = probs[task * T + j] *
+                           (float(dp) - float(delta)) * scale * factor;
+          dsref[task * T + j] = ds;
+          for (uint32_t d = 0; d < hd; ++d)
+            dqref[qb + d] += ds * K[kb + d];
+        }
+      }
+    }
+    for (uint32_t kvh = 0; kvh < nkv; ++kvh) {
+      for (uint32_t j = 0; j < T; ++j) {
+        const size_t kb = size_t(j * nkv + kvh) * hd;
+        const uint32_t thi =
+            (var.window > 0u && j + var.window < T)
+                ? (j + var.window - 1u) : (T - 1u);
+        for (uint32_t hi = 0; hi < group; ++hi) {
+          const uint32_t h = kvh * group + hi;
+          for (uint32_t t = j; t <= thi; ++t) {
+            const size_t task = size_t(t) * nq + h;
+            const size_t qb = task * hd;
+            const float ds = dsref[task * T + j];
+            const float p = probs[task * T + j];
+            for (uint32_t d = 0; d < hd; ++d) {
+              dkref[kb + d] += ds * Q[qb + d];
+              dvref[kb + d] += p * dOut[qb + d];
+            }
+          }
+        }
+      }
+    }
+    vk::VkDeviceBuffer Qb, Kb, Vb, dOb, Pb, Ob, dSb, dQb, dKb, dVb;
+    check(upload(Qb, Q), "attention_bwd upload Q");
+    check(upload(Kb, K), "attention_bwd upload K");
+    check(upload(Vb, V), "attention_bwd upload V");
+    check(upload(dOb, dOut), "attention_bwd upload dOut");
+    check(upload(Pb, probs), "attention_bwd upload Probs");
+    check(upload(Ob, outfwd), "attention_bwd upload OutFwd");
+    std::vector<float> zero_ds(size_t(T) * nq * T, 0.0f);
+    std::vector<float> zero_dq(Q.size(), 0.0f);
+    check(upload(dSb, zero_ds), "attention_bwd upload dS");
+    check(upload(dQb, zero_dq), "attention_bwd upload dQ");
+    check(upload(dKb, dkinit), "attention_bwd upload dK");
+    check(upload(dVb, dvinit), "attention_bwd upload dV");
+    auto run_phases = [&]() {
+      {
+        AttentionBwdPC pc{T, nq, nkv, hd, var.window, 0u, 0u, scale,
+                          var.softcap};
+        auto b = ctx().begin_batch();
+        b->dispatch("attention_bwd",
+                    {&Qb, &Kb, &Vb, &dOb, &Pb, &Ob, &dSb, &dQb, &dKb, &dVb},
+                    &pc, sizeof(pc), nq, T, 1, 64);
+        if (!b->submit()) return false;
+      }
+      {
+        AttentionBwdPC pc{T, nq, nkv, hd, var.window, 1u, 0u, scale,
+                          var.softcap};
+        auto b = ctx().begin_batch();
+        b->dispatch("attention_bwd",
+                    {&Qb, &Kb, &Vb, &dOb, &Pb, &Ob, &dSb, &dQb, &dKb, &dVb},
+                    &pc, sizeof(pc), nkv, T, 1, 64);
+        if (!b->submit()) return false;
+      }
+      return true;
+    };
+    check(run_phases(), "attention_bwd submit " + label);
+    std::vector<float> ds_out, dq_out, dk_out, dv_out;
+    check(download(dSb, ds_out), "attention_bwd download dS");
+    check(download(dQb, dq_out), "attention_bwd download dQ");
+    check(download(dKb, dk_out), "attention_bwd download dK");
+    check(download(dVb, dv_out), "attention_bwd download dV");
+    auto dq1 = dq_out, dk1 = dk_out, dv1 = dv_out;
+    // Reset accumulators and rerun for determinism.
+    check(upload(dQb, zero_dq), "attention_bwd reset dQ");
+    check(upload(dKb, dkinit), "attention_bwd reset dK");
+    check(upload(dVb, dvinit), "attention_bwd reset dV");
+    check(run_phases(), "attention_bwd submit 2 " + label);
+    check(download(dQb, dq_out), "attention_bwd download dQ 2");
+    check(download(dKb, dk_out), "attention_bwd download dK 2");
+    check(download(dVb, dv_out), "attention_bwd download dV 2");
+    compare_f32("attention_bwd", label + " dS", ds_out, dsref, 3e-5, 3e-5);
+    compare_f32("attention_bwd", label + " dQ", dq1, dqref, 3e-5, 3e-5);
+    compare_f32("attention_bwd", label + " dK", dk1, dkref, 3e-5, 3e-5);
+    compare_f32("attention_bwd", label + " dV", dv1, dvref, 3e-5, 3e-5);
+    check(bits_equal(dq1, dq_out) && bits_equal(dk1, dk_out) &&
+              bits_equal(dv1, dv_out),
+          "attention_bwd determinism " + label);
+    // Finite difference of S(Q,K,V)=sum(dOut * attention(Q,K,V)).
+    auto scalar = [&](std::vector<float> q, std::vector<float> k,
+                      std::vector<float> v) {
+      std::vector<float> p, o;
+      forward(q, k, v, &p, &o);
+      double s = 0.0;
+      for (size_t i = 0; i < o.size(); ++i)
+        s += double(dOut[i]) * o[i];
+      return s;
+    };
+    const double h = 1e-3;
+    {
+      const size_t qi = size_t(3 * nq + 1) * hd + 5;
+      auto qp = Q;
+      qp[qi] = float(Q[qi] + h);
+      auto qm = Q;
+      qm[qi] = float(Q[qi] - h);
+      const double num = (scalar(qp, K, V) - scalar(qm, K, V)) / (2.0 * h);
+      compare_f32("attention_bwd_fd", label + " dQ",
+                  {dq1[qi]}, {float(num)}, 1e-3, 1e-3);
+    }
+    {
+      const size_t ki = size_t(2 * nkv + 0) * hd + 7;
+      auto kp = K;
+      kp[ki] = float(K[ki] + h);
+      auto km = K;
+      km[ki] = float(K[ki] - h);
+      const double num = (scalar(Q, kp, V) - scalar(Q, km, V)) / (2.0 * h);
+      compare_f32("attention_bwd_fd", label + " dK",
+                  {dk1[ki] - dkinit[ki]}, {float(num)}, 1e-3, 1e-3);
+    }
+    {
+      const size_t vi = size_t(2 * nkv + 0) * hd + 9;
+      auto vp = V;
+      vp[vi] = float(V[vi] + h);
+      auto vm = V;
+      vm[vi] = float(V[vi] - h);
+      const double num = (scalar(Q, K, vp) - scalar(Q, K, vm)) / (2.0 * h);
+      compare_f32("attention_bwd_fd", label + " dV",
+                  {dv1[vi] - dvinit[vi]}, {float(num)}, 1e-3, 1e-3);
+    }
+  }
+}
+
+struct CrossEntropyBwdPC {
+  uint32_t n_rows, vocab, pad0, pad1, pad2, pad3;
+  float softcap, pad4;
+};
+static_assert(sizeof(CrossEntropyBwdPC) == 32);
+
+void test_cross_entropy_bwd() {
+  std::mt19937 rng(8500);
+  std::uniform_real_distribution<float> dist(-5.0f, 5.0f);
+  const uint32_t rows = 4, vocab = 97;
+  std::vector<int32_t> labels = {3, -1, 96, 0};
+  std::vector<float> logits(size_t(rows) * vocab);
+  for (float& v : logits) v = dist(rng);
+  for (float softcap : {0.0f, 5.0f}) {
+    std::vector<float> ref_dl(logits.size(), 0.0f), ref_loss(rows, 0.0f);
+    auto cap = [&](float x) {
+      return softcap > 0.0f ? softcap * std::tanh(x / softcap) : x;
+    };
+    auto row_loss = [&](const std::vector<float>& lg, uint32_t r) {
+      const int32_t lab = labels[r];
+      if (lab < 0) return 0.25;  // value ignored for masked rows by caller
+      double mx = -1e300;
+      for (uint32_t v = 0; v < vocab; ++v)
+        mx = std::max(mx, double(cap(lg[size_t(r) * vocab + v])));
+      double sum = 0.0;
+      for (uint32_t v = 0; v < vocab; ++v)
+        sum += std::exp(double(cap(lg[size_t(r) * vocab + v])) - mx);
+      return mx + std::log(sum) -
+             double(cap(lg[size_t(r) * vocab + uint32_t(lab)]));
+    };
+    for (uint32_t r = 0; r < rows; ++r) {
+      const int32_t lab = labels[r];
+      const size_t base = size_t(r) * vocab;
+      if (lab < 0) continue;
+      const float l = float(row_loss(logits, r));
+      ref_loss[r] = l;
+      double mx = -1e300;
+      for (uint32_t v = 0; v < vocab; ++v)
+        mx = std::max(mx, double(cap(logits[base + v])));
+      double sum = 0.0;
+      for (uint32_t v = 0; v < vocab; ++v)
+        sum += std::exp(double(cap(logits[base + v])) - mx);
+      for (uint32_t v = 0; v < vocab; ++v) {
+        const float c = cap(logits[base + v]);
+        double d = std::exp(double(c) - mx) / sum -
+                   (v == uint32_t(lab) ? 1.0 : 0.0);
+        if (softcap > 0.0f) {
+          const double t = double(c) / double(softcap);
+          d *= 1.0 - t * t;
+        }
+        ref_dl[base + v] = float(d);
+      }
+    }
+    vk::VkDeviceBuffer L, Lab, dL, Loss;
+    check(upload(L, logits), "cross_entropy_bwd upload logits");
+    check(upload(Lab, labels), "cross_entropy_bwd upload labels");
+    std::vector<float> out_dl(logits.size(), 9.0f), out_loss(rows, 9.0f);
+    check(upload(dL, out_dl), "cross_entropy_bwd upload dLogits");
+    check(upload(Loss, out_loss), "cross_entropy_bwd upload Loss");
+    CrossEntropyBwdPC pc{rows, vocab, 0, 0, 0, 0, softcap, 0.0f};
+    auto run = [&]() {
+      auto b = ctx().begin_batch();
+      b->dispatch("cross_entropy_bwd", {&L, &Lab, &dL, &Loss}, &pc,
+                  sizeof(pc), rows, 1, 1, 64);
+      return b->submit();
+    };
+    check(run(), "cross_entropy_bwd submit cap=" + std::to_string(softcap));
+    check(download(dL, out_dl), "cross_entropy_bwd download dLogits");
+    check(download(Loss, out_loss), "cross_entropy_bwd download Loss");
+    auto r1 = out_dl;
+    check(run(), "cross_entropy_bwd submit 2");
+    check(download(dL, out_dl), "cross_entropy_bwd download dLogits 2");
+    const std::string lab = "cap=" + std::to_string(softcap);
+    compare_f32("cross_entropy_bwd", lab + " dLogits", r1, ref_dl, 2e-5,
+                2e-5);
+    compare_f32("cross_entropy_bwd", lab + " Loss", out_loss, ref_loss,
+                2e-5, 2e-5);
+    check(bits_equal(r1, out_dl), "cross_entropy_bwd determinism");
+    // Finite-difference check on unmasked rows: label and non-label entries.
+    for (auto [r, v] : {std::pair<uint32_t, uint32_t>{0, 3},
+                        std::pair<uint32_t, uint32_t>{0, 10},
+                        std::pair<uint32_t, uint32_t>{2, 50}}) {
+      auto perturbed = logits;
+      const double h = 1e-3;
+      const float x0 = logits[size_t(r) * vocab + v];
+      perturbed[size_t(r) * vocab + v] = float(x0 + h);
+      const double lp = row_loss(perturbed, r);
+      perturbed[size_t(r) * vocab + v] = float(x0 - h);
+      const double lm = row_loss(perturbed, r);
+      const double num = (lp - lm) / (2.0 * h);
+      compare_f32("cross_entropy_bwd_fd",
+                  lab + " r=" + std::to_string(r) + " v=" + std::to_string(v),
+                  {r1[size_t(r) * vocab + v]}, {float(num)}, 1e-3, 1e-3);
+    }
+  }
+}
+
+struct AdamwPC {
+  uint32_t n, step;
+  float lr, beta1, beta2, eps, weight_decay, grad_scale;
+};
+static_assert(sizeof(AdamwPC) == 32);
+
+void test_adamw_update() {
+  std::mt19937 rng(8600);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  const uint32_t n = 301;
+  std::vector<float> p(n), g(n), m1(n), m2(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    p[i] = dist(rng);
+    g[i] = dist(rng);
+    m1[i] = dist(rng) * 0.05f;
+    m2[i] = rng() % 1000 / 1000.0f;
+  }
+  auto p_cpu = p, m1_cpu = m1, m2_cpu = m2;
+  const float lr = 1e-3f, beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;
+  const float wd = 0.01f, gscale = 0.75f;
+  auto cpu_step = [&](uint32_t step) {
+    const double bc1 = 1.0 - std::pow(double(beta1), double(step));
+    const double bc2 = 1.0 - std::pow(double(beta2), double(step));
+    for (uint32_t i = 0; i < n; ++i) {
+      const float gv = float(g[i] * gscale);
+      const double mi = double(beta1) * m1_cpu[i] +
+                        (1.0 - double(beta1)) * double(gv);
+      const double vi = double(beta2) * m2_cpu[i] +
+                        (1.0 - double(beta2)) * double(gv) * double(gv);
+      m1_cpu[i] = float(mi);
+      m2_cpu[i] = float(vi);
+      const double mh = mi / bc1;
+      const double vh = vi / bc2;
+      const double pv = p_cpu[i];
+      p_cpu[i] = float(
+          pv - double(lr) *
+                   (mh / (std::sqrt(vh) + double(eps)) + double(wd) * pv));
+    }
+  };
+  vk::VkDeviceBuffer Pb, Gb, M1b, M2b;
+  check(upload(Pb, p), "adamw upload Param");
+  check(upload(Gb, g), "adamw upload Grad");
+  check(upload(M1b, m1), "adamw upload M1");
+  check(upload(M2b, m2), "adamw upload M2");
+  for (uint32_t step = 1; step <= 2; ++step) {
+    cpu_step(step);
+    AdamwPC pc{n, step, lr, beta1, beta2, eps, wd, gscale};
+    auto b = ctx().begin_batch();
+    b->dispatch("adamw_update", {&Pb, &Gb, &M1b, &M2b}, &pc, sizeof(pc),
+                (n + 63) / 64, 1, 1, 64);
+    check(b->submit(), "adamw_update submit step=" + std::to_string(step));
+    std::vector<float> p_out, m1_out, m2_out;
+    check(download(Pb, p_out), "adamw download Param");
+    check(download(M1b, m1_out), "adamw download M1");
+    check(download(M2b, m2_out), "adamw download M2");
+    compare_f32("adamw_update", "step=" + std::to_string(step) + " Param",
+                p_out, p_cpu, 1e-6, 1e-6);
+    compare_f32("adamw_update", "step=" + std::to_string(step) + " M1",
+                m1_out, m1_cpu, 1e-6, 1e-6);
+    compare_f32("adamw_update", "step=" + std::to_string(step) + " M2",
+                m2_out, m2_cpu, 2e-6, 2e-6);
+  }
+}
+
+
 }  // namespace
 
 int main() {
@@ -3349,6 +4236,16 @@ int main() {
   for (const char* fmt : {"q4_k", "q5_k", "q6_k", "q8_0"})
     test_moe_down_acc(fmt);
   test_shared_expert_gate();
+  test_matmul_f32_grad();
+  for (const char* fmt :
+       {"f32", "f16", "bf16", "q8_0", "q4_0", "q5_0", "q4_k", "q5_k", "q6_k"})
+    test_gemm_quant_t(fmt);
+  test_rmsnorm_bwd();
+  test_rope_bwd();
+  test_gated_ops_bwd();
+  test_attention_bwd();
+  test_cross_entropy_bwd();
+  test_adamw_update();
   {
     TtsHarness h;
     test_tts_ops(h);
