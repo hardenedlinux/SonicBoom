@@ -92,6 +92,7 @@ add_library(sonicboom_compiler STATIC
   lib/AttentionCodegen.cpp
   lib/GemmCodegen.cpp
   lib/MmqTcCodegen.cpp
+  lib/SpirvGlueCodegen.cpp
   # The recipe emitter (core/src/model/emit.cpp) lives here because it emits
   # Boom IR. Keeping it in the compiler archive lets suites that link
   # sonicboom_compiler build and pass the IR with their own MLIR context.
@@ -203,4 +204,20 @@ target_link_libraries(sonicboom_compiler PRIVATE
   MLIRLLVMDialect
   LLVMNVPTXCodeGen
   LLVMNVPTXDesc
-  LLVMNVPTXInfo)
+  LLVMNVPTXInfo
+  # Cross-backend CLO (lib/SpirvGlueCodegen.cpp): the SPIR-V dialect, its
+  # in-process serializer, the GPU-to-SPIRV conversion and the dialect
+  # conversions the lowering pipeline drives.
+  MLIRSPIRVDialect
+  MLIRSPIRVConversion
+  MLIRSPIRVSerialization
+  MLIRSPIRVTransforms
+  MLIRSPIRVBinaryUtils
+  MLIRGPUToSPIRV
+  MLIRArithToSPIRV
+  MLIRMathToSPIRV
+  MLIRSCFToSPIRV
+  MLIRMemRefToSPIRV
+  MLIRFuncToSPIRV
+  MLIRControlFlowToSPIRV
+  MLIRIndexToSPIRV)

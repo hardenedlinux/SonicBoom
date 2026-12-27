@@ -17,6 +17,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -78,6 +79,14 @@ class VkContext {
   }
 
   VulkanMemoryStats memory_stats() const;
+
+  // Register a runtime-compiled SPIR-V compute module under `name`. The
+  // registered module takes precedence over the embedded shader table in
+  // get_pipeline(). The SPIR-V is expected to bake its own local size (the
+  // pipeline is still cached per (name, bindings, local_size)); no
+  // specialization info is attached to registered modules.
+  bool register_spirv_shader(std::string_view name,
+                             std::span<const uint32_t> words);
 
   // Pipeline and descriptor helpers (used by VkBatch).
   VkPipeline get_pipeline(const char* shader, uint32_t binding_count,
@@ -204,6 +213,9 @@ class VkContext {
   uint32_t last_pipeline_bindings_ = 0;
   uint32_t last_pipeline_local_ = 0;
   VkPipeline last_pipeline_ = VK_NULL_HANDLE;
+  std::mutex spirv_shader_mu_;
+  std::unordered_map<std::string, std::vector<uint32_t>, StringHash, StringEq>
+      spirv_shaders_;
   struct PipeFastEnt {
     uint64_t hash = 0;
     char name[32]{};

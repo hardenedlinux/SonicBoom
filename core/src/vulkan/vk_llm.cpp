@@ -41,6 +41,7 @@
 #include <sonicboom/quant/quantized_tensor.h>
 
 #include "vk_buffer.h"
+#include "vk_clo_glue.h"
 #include "vk_context.h"
 
 namespace sonicboom::vulkan {
@@ -527,6 +528,7 @@ class Dispatcher {
       *error_ = std::string("invalid Vulkan dispatch grid for ") + shader;
       return false;
     }
+    const char* eff_shader = vk_clo_resolve(*ctx_, shader, local_size);
     if (!batch_mode_) {
       auto b = ctx_->begin_batch();
       if (!b || !b->ok()) {
@@ -534,7 +536,7 @@ class Dispatcher {
         b.reset();
         return false;
       }
-      b->dispatch(shader, buffers, push, push_bytes, gx, gy, gz, local_size,
+      b->dispatch(eff_shader, buffers, push, push_bytes, gx, gy, gz, local_size,
                   write_mask);
       bool ok = b->ok();
       if (ok) {
@@ -557,8 +559,8 @@ class Dispatcher {
                   ctx_->last_error();
       return false;
     }
-    batch_->dispatch(shader, buffers, push, push_bytes, gx, gy, gz, local_size,
-                     write_mask);
+    batch_->dispatch(eff_shader, buffers, push, push_bytes, gx, gy, gz,
+                     local_size, write_mask);
     if (!batch_->ok()) {
       if (error_->empty())
         *error_ = std::string("Vulkan dispatch failed in ") + shader + ": " +
@@ -1181,6 +1183,12 @@ struct VkLlmSession::Impl {
     ctx_ = &VkContext::get();
     if (!ctx_->ok()) {
       return fail("Vulkan context unavailable: " + ctx_->last_error());
+    }
+    {
+      std::string clo_err;
+      if (!vk_clo_prewarm(*ctx_, &clo_err)) {
+        return fail(clo_err.empty() ? "CLO SPIR-V prewarm failed" : clo_err);
+      }
     }
 
     if (cfg.block_count == 0) return fail("model has zero blocks");

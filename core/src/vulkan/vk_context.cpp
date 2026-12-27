@@ -900,6 +900,27 @@ VkPipelineLayout VkContext::pipeline_layout(uint32_t binding_count) {
   return layout;
 }
 
+bool VkContext::register_spirv_shader(std::string_view name,
+                                      std::span<const uint32_t> words) {
+  if (!available_) {
+    set_error("cannot register SPIR-V shader: Vulkan context unavailable");
+    return false;
+  }
+  if (name.empty()) {
+    set_error("cannot register SPIR-V shader with an empty name");
+    return false;
+  }
+  // SPIR-V magic number and minimum header (5 words).
+  if (words.size() < 5 || words[0] != 0x07230203u) {
+    set_error("invalid SPIR-V module for shader " + std::string(name));
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(spirv_shader_mu_);
+  spirv_shaders_[std::string(name)] =
+      std::vector<uint32_t>(words.begin(), words.end());
+  return true;
+}
+
 VkPipeline VkContext::get_pipeline(const char* shader,
                                    uint32_t binding_count,
                                    uint32_t local_size) {
@@ -950,24 +971,43 @@ VkPipeline VkContext::get_pipeline(const char* shader,
       }
     }
   }
-  const shaders::ShaderEntry* entry = nullptr;
-  for (uint32_t i = 0; i < shaders::kShaderTableSize; ++i) {
-    if (std::strcmp(shaders::kShaderTable[i].name, shader) == 0) {
-      entry = &shaders::kShaderTable[i];
-      break;
+  // Runtime-registered SPIR-V (CLO) takes precedence over the embedded GLSL
+  // shader table. Its local size is baked into the module, so no
+  // specialization info is attached.
+  std::vector<uint32_t> registered_words;
+  bool is_registered = false;
+  {
+    std::lock_guard<std::mutex> lock(spirv_shader_mu_);
+    auto it = spirv_shaders_.find(std::string_view(shader));
+    if (it != spirv_shaders_.end()) {
+      registered_words = it->second;
+      is_registered = true;
     }
   }
-  if (!entry) {
-    set_error(std::string("Vulkan shader not embedded: ") + shader);
-    return VK_NULL_HANDLE;
+  const shaders::ShaderEntry* entry = nullptr;
+  if (!is_registered) {
+    for (uint32_t i = 0; i < shaders::kShaderTableSize; ++i) {
+      if (std::strcmp(shaders::kShaderTable[i].name, shader) == 0) {
+        entry = &shaders::kShaderTable[i];
+        break;
+      }
+    }
+    if (!entry) {
+      set_error(std::string("Vulkan shader not embedded: ") + shader);
+      return VK_NULL_HANDLE;
+    }
   }
   VkPipelineLayout pl = pipeline_layout(binding_count);
   if (pl == VK_NULL_HANDLE) return VK_NULL_HANDLE;
 
   VkShaderModuleCreateInfo smci{};
   smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  smci.codeSize = static_cast<size_t>(entry->count) * sizeof(uint32_t);
-  smci.pCode = entry->words;
+  const uint32_t* code_words =
+      is_registered ? registered_words.data() : entry->words;
+  const size_t code_count =
+      is_registered ? registered_words.size() : entry->count;
+  smci.codeSize = code_count * sizeof(uint32_t);
+  smci.pCode = code_words;
   VkShaderModule module = VK_NULL_HANDLE;
   VkResult r = vkCreateShaderModule(device_, &smci, nullptr, &module);
   if (r != VK_SUCCESS) {
@@ -992,7 +1032,7 @@ VkPipeline VkContext::get_pipeline(const char* shader,
   stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
   stage.module = module;
   stage.pName = "main";
-  stage.pSpecializationInfo = &spec_info;
+  stage.pSpecializationInfo = is_registered ? nullptr : &spec_info;
 
   VkComputePipelineCreateInfo ci{};
   ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;

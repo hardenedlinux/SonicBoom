@@ -16,6 +16,7 @@
 #include <sonicboom/nn/norm.h>
 #include <sonicboom/nn/rope.h>
 #include <sonicboom/quant/dequant.h>
+#include <sonicboom/compiler/SpirvGlueCodegen.h>
 
 #include <algorithm>
 #include <cmath>
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -31,6 +33,8 @@
 #include <span>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 namespace vk = sonicboom::vulkan;
 namespace nn = sonicboom::nn;
@@ -77,27 +81,39 @@ void compare_f32(const std::string& op, const std::string& label,
   ++st.checks;
   bool ok = got.size() == ref.size();
   double ma = 0.0, mr = 0.0;
+  size_t bad_idx = 0;
+  bool have_bad = false;
   const double scale = std::max(1.0, max_ref_abs(ref));
   if (ok) {
+    const double allowed = abs_tol + rel_tol * scale;
     for (size_t i = 0; i < ref.size(); ++i) {
       if (!std::isfinite(got[i])) {
         ok = false;
         ma = std::numeric_limits<double>::infinity();
+        bad_idx = i;
+        have_bad = true;
         break;
       }
       const double d = std::fabs(double(got[i]) - double(ref[i]));
       ma = std::max(ma, d);
       mr = std::max(mr, d / std::max(1e-30, std::fabs(double(ref[i]))));
+      if (!have_bad && d > allowed) {
+        have_bad = true;
+        bad_idx = i;
+      }
     }
-    const double allowed = abs_tol + rel_tol * scale;
     if (ma > allowed) ok = false;
   }
   st.max_abs = std::max(st.max_abs, ma);
   st.max_rel = std::max(st.max_rel, mr);
   if (!ok) ++st.failures;
   char buf[256];
-  std::snprintf(buf, sizeof(buf), "max_abs=%.9g allowed=%.9g got=%zu ref=%zu",
-                ma, abs_tol + rel_tol * scale, got.size(), ref.size());
+  std::snprintf(buf, sizeof(buf),
+                "max_abs=%.9g allowed=%.9g got=%zu ref=%zu first_bad=%zu "
+                "got=%.9g ref=%.9g",
+                ma, abs_tol + rel_tol * scale, got.size(), ref.size(),
+                bad_idx, got.empty() ? 0.0f : got[bad_idx],
+                ref.empty() ? 0.0f : ref[bad_idx]);
   check(ok, op + " " + label + " " + buf);
 }
 
@@ -4183,6 +4199,330 @@ void test_adamw_update() {
 
 }  // namespace
 
+// --- Cross-backend CLO: MLIR SPIR-V glue kernels -----------------------------
+
+bool spirv_val_available() {
+  static int cached = -1;
+  if (cached < 0) cached = std::system("command -v spirv-val >/dev/null 2>&1");
+  return cached == 0;
+}
+
+bool spirv_val_words(const std::vector<uint32_t>& words, std::string* detail) {
+  if (!spirv_val_available()) {
+    if (detail) *detail = "spirv-val unavailable";
+    return true;
+  }
+  char path[] = "/tmp/sb-spirv-val-XXXXXX";
+  const int fd = ::mkstemp(path);
+  if (fd < 0) {
+    if (detail) *detail = "mkstemp failed";
+    return false;
+  }
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(words.data()),
+              static_cast<std::streamsize>(words.size() * sizeof(uint32_t)));
+    out.flush();
+    if (!out) {
+      ::close(fd);
+      ::unlink(path);
+      if (detail) *detail = "temp write failed";
+      return false;
+    }
+  }
+  ::close(fd);
+  const std::string cmd = std::string("spirv-val --target-env vulkan1.2 '") +
+                          path + "' >/dev/null 2>&1";
+  const int rc = std::system(cmd.c_str());
+  ::unlink(path);
+  if (rc != 0) {
+    if (detail) *detail = "spirv-val rejected the module";
+    return false;
+  }
+  return true;
+}
+
+void test_clo_glue() {
+  using sonicboom::compiler::SpirvGlueKind;
+  using sonicboom::compiler::generate_glue_spirv;
+
+  check(!sonicboom::compiler::spirv_glue_codegen_version().empty(),
+        "spirv_glue_codegen_version nonempty");
+
+  // Every glue kernel generates in-process and validates with spirv-val.
+  const std::pair<SpirvGlueKind, const char*> kinds[] = {
+      {SpirvGlueKind::SiluMul, "silu_mul"},
+      {SpirvGlueKind::GeluMul, "gelu_mul"},
+      {SpirvGlueKind::RmsNormAdd, "rmsnorm_add"},
+      {SpirvGlueKind::AddResidual, "add_residual"},
+      {SpirvGlueKind::ScaleMul, "scale_mul"},
+  };
+  for (const auto& [kind, name] : kinds) {
+    auto words = generate_glue_spirv(kind, 256);
+    check(words.has_value() && words->size() >= 5 &&
+              (*words)[0] == 0x07230203u,
+          std::string("generate_glue_spirv ") + name);
+    if (!words) continue;
+    std::string detail;
+    const bool ok = spirv_val_words(*words, &detail);
+    if (!spirv_val_available())
+      std::cerr << "[vulkan-test] SKIP spirv-val for " << name
+                << ": spirv-val not installed\n";
+    check(ok, std::string("spirv-val ") + name + " " + detail);
+  }
+  for (uint32_t ls : {64u, 256u, 512u, 1024u}) {
+    auto words = generate_glue_spirv(SpirvGlueKind::RmsNormAdd, ls);
+    check(words.has_value() && words->size() >= 5,
+          "generate_glue_spirv rmsnorm_add ls=" + std::to_string(ls));
+    if (!words) continue;
+    std::string detail;
+    check(spirv_val_words(*words, &detail),
+          "spirv-val rmsnorm_add ls=" + std::to_string(ls) + " " + detail);
+  }
+
+  // Register and dispatch each generated kernel; parity vs CPU reference and
+  // bit-identical determinism across two runs.
+  std::mt19937 rng(1234);
+  std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+  auto register_kind = [&](SpirvGlueKind kind, const std::string& reg_name,
+                           uint32_t ls) {
+    auto words = generate_glue_spirv(kind, ls);
+    check(words.has_value(), "generate " + reg_name);
+    if (!words) return false;
+    check(ctx().register_spirv_shader(reg_name, *words),
+          "register_spirv_shader " + reg_name);
+    return true;
+  };
+
+  // silu_mul / gelu_mul: n = 257 across a workgroup tail.
+  if (register_kind(SpirvGlueKind::SiluMul, "test_clo_silu_mul_ls64", 64) &&
+      register_kind(SpirvGlueKind::GeluMul, "test_clo_gelu_mul_ls64", 64)) {
+    const size_t n = 257;
+    std::vector<float> g(n), u(n), ref_silu(n), ref_gelu(n), tmp(n);
+    for (size_t i = 0; i < n; ++i) {
+      g[i] = dist(rng);
+      u[i] = dist(rng);
+    }
+    check(nn::silu(g, tmp), "clo silu cpu ref");
+    for (size_t i = 0; i < n; ++i) ref_silu[i] = tmp[i] * u[i];
+    check(nn::gelu_fp16(g, tmp), "clo gelu cpu ref");
+    for (size_t i = 0; i < n; ++i) ref_gelu[i] = tmp[i] * u[i];
+    vk::VkDeviceBuffer G, U, O;
+    check(upload(G, g), "clo gate upload");
+    check(upload(U, u), "clo up upload");
+    std::vector<float> out(n);
+    check(upload(O, out), "clo gated O upload");
+    struct Elem { uint32_t n, pad[3]; } pc{uint32_t(n), {0, 0, 0}};
+    auto run = [&](const char* shader) {
+      auto b = ctx().begin_batch();
+      b->dispatch(shader, {&G, &U, &O}, &pc, sizeof(pc),
+                  (uint32_t(n) + 63) / 64, 1, 1, 64);
+      return b->submit();
+    };
+    for (const auto& [shader, ref] :
+         std::vector<std::pair<const char*, const std::vector<float>*>>{
+             {"test_clo_silu_mul_ls64", &ref_silu},
+             {"test_clo_gelu_mul_ls64", &ref_gelu}}) {
+      check(run(shader), std::string(shader) + " submit");
+      check(download(O, out), std::string(shader) + " download");
+      auto r1 = out;
+      check(run(shader), std::string(shader) + " submit 2");
+      check(download(O, out), std::string(shader) + " download 2");
+      compare_f32(std::string("clo_") + shader, "n=257", r1, *ref, 1e-5, 0.0);
+      check(bits_equal(r1, out), std::string(shader) + " determinism");
+    }
+  }
+
+  // add_residual / scale_mul.
+  if (register_kind(SpirvGlueKind::AddResidual,
+                    "test_clo_add_residual_ls64", 64) &&
+      register_kind(SpirvGlueKind::ScaleMul, "test_clo_scale_mul_ls64", 64)) {
+    const size_t n = 300;
+    std::vector<float> a(n), b(n), ref(n);
+    for (size_t i = 0; i < n; ++i) {
+      a[i] = dist(rng);
+      b[i] = dist(rng);
+    }
+    vk::VkDeviceBuffer A, B, O;
+    check(upload(A, a), "clo elem upload A");
+    check(upload(B, b), "clo elem upload B");
+    std::vector<float> out(n);
+    check(upload(O, out), "clo elem upload O");
+    struct Elem { uint32_t n, pad[3]; } pc{uint32_t(n), {0, 0, 0}};
+    for (size_t i = 0; i < n; ++i) ref[i] = a[i] + b[i];
+    auto run_ab = [&]() {
+      auto bt = ctx().begin_batch();
+      bt->dispatch("test_clo_add_residual_ls64", {&A, &B, &O}, &pc,
+                   sizeof(pc), (uint32_t(n) + 63) / 64, 1, 1, 64);
+      return bt->submit();
+    };
+    check(run_ab(), "clo add_residual submit");
+    check(download(O, out), "clo add_residual download");
+    auto r1 = out;
+    check(run_ab(), "clo add_residual submit 2");
+    check(download(O, out), "clo add_residual download 2");
+    compare_f32("clo_add_residual", "n=300", r1, ref, 1e-5, 0.0);
+    check(bits_equal(r1, out), "clo add_residual determinism");
+
+    struct Scale { uint32_t n; float scale; uint32_t pad[2]; } pcs{
+        uint32_t(n), 0.375f, {0, 0}};
+    for (size_t i = 0; i < n; ++i) ref[i] = a[i] * pcs.scale;
+    auto run_s = [&]() {
+      auto bt = ctx().begin_batch();
+      bt->dispatch("test_clo_scale_mul_ls64", {&A, &O}, &pcs, sizeof(pcs),
+                   (uint32_t(n) + 63) / 64, 1, 1, 64);
+      return bt->submit();
+    };
+    check(run_s(), "clo scale_mul submit");
+    check(download(O, out), "clo scale_mul download");
+    r1 = out;
+    check(run_s(), "clo scale_mul submit 2");
+    check(download(O, out), "clo scale_mul download 2");
+    compare_f32("clo_scale_mul", "n=300", r1, ref, 1e-5, 0.0);
+    check(bits_equal(r1, out), "clo scale_mul determinism");
+  }
+
+  // rmsnorm_add: all flag branches at ls=256, plus ls=512 and ls=1024.
+  struct RmsAddPc {
+    uint32_t n_rows, dim, flags;
+    float eps, scale_pre, scale_post;
+    uint32_t pad0, pad1;
+  };
+  auto cpu_rmsnorm_add = [](uint32_t rows, uint32_t dim, uint32_t flags,
+                            float eps, float scale_pre, float scale_post,
+                            const std::vector<float>& x,
+                            const std::vector<float>& w1,
+                            const std::vector<float>& r,
+                            const std::vector<float>& w2,
+                            std::vector<float>& o1,
+                            std::vector<float>& o2) {
+    o1.assign(size_t(rows) * dim, 0.0f);
+    o2.assign(size_t(rows) * dim, 0.0f);
+    for (uint32_t row = 0; row < rows; ++row) {
+      const float* xr = x.data() + size_t(row) * dim;
+      const float* rr = r.data() + size_t(row) * dim;
+      float* a1 = o1.data() + size_t(row) * dim;
+      float* a2 = o2.data() + size_t(row) * dim;
+      if (flags & 32u) {
+        for (uint32_t i = 0; i < dim; ++i) {
+          float v = xr[i];
+          if (flags & 1u) v += rr[i];
+          a1[i] = v;
+        }
+        if (flags & 2u) {
+          float sum2 = 0.0f;
+          for (uint32_t i = 0; i < dim; ++i) sum2 += a1[i] * a1[i];
+          const float inv2 = 1.0f / std::sqrt(sum2 / float(dim) + eps);
+          for (uint32_t i = 0; i < dim; ++i)
+            a2[i] = (a1[i] * inv2) * w2[i];
+        }
+      } else {
+        float sum = 0.0f;
+        for (uint32_t i = 0; i < dim; ++i) {
+          float v = xr[i];
+          if (flags & 8u) v *= scale_pre;
+          sum += v * v;
+        }
+        const float inv = 1.0f / std::sqrt(sum / float(dim) + eps);
+        for (uint32_t i = 0; i < dim; ++i) {
+          float v = xr[i];
+          if (flags & 8u) v *= scale_pre;
+          v = (v * inv) * w1[i];
+          if (flags & 1u) v += rr[i];
+          if (flags & 4u) v *= scale_post;
+          a1[i] = v;
+        }
+        if (flags & 2u) {
+          float sum2 = 0.0f;
+          for (uint32_t i = 0; i < dim; ++i) sum2 += a1[i] * a1[i];
+          const float inv2 = 1.0f / std::sqrt(sum2 / float(dim) + eps);
+          for (uint32_t i = 0; i < dim; ++i)
+            a2[i] = (a1[i] * inv2) * w2[i];
+        } else if (flags & 16u) {
+          for (uint32_t i = 0; i < dim; ++i) a2[i] = a1[i] * scale_post;
+        }
+      }
+    }
+  };
+  struct RmsCase {
+    const char* name;
+    uint32_t rows, dim, ls, flags;
+    float eps, scale_pre, scale_post;
+  };
+  const RmsCase cases[] = {
+      {"flags1", 3, 48, 256, 1u, 1e-5f, 1.0f, 1.0f},
+      {"flags3", 3, 48, 256, 3u, 1e-5f, 1.0f, 1.0f},
+      {"flags13", 3, 48, 256, 13u, 1e-5f, 0.14433756f, 0.70710677f},
+      {"flags17", 3, 48, 256, 17u, 1e-5f, 1.0f, 0.375f},
+      {"flags35", 3, 48, 256, 35u, 1e-5f, 1.0f, 1.0f},
+      {"pre32", 3, 48, 256, 32u, 1e-5f, 1.0f, 1.0f},
+      {"pre34", 3, 48, 256, 34u, 1e-5f, 1.0f, 1.0f},
+      {"dim2048_ls512", 2, 2048, 512, 3u, 1e-5f, 1.0f, 1.0f},
+      {"dim8192_ls1024", 1, 8192, 1024, 3u, 1e-5f, 1.0f, 1.0f},
+  };
+  std::vector<uint32_t> reg_ls;
+  for (const RmsCase& tc : cases) {
+    const std::string reg_name =
+        "test_clo_rmsnorm_add_ls" + std::to_string(tc.ls);
+    if (std::find(reg_ls.begin(), reg_ls.end(), tc.ls) == reg_ls.end()) {
+      if (!register_kind(SpirvGlueKind::RmsNormAdd, reg_name, tc.ls))
+        continue;
+      reg_ls.push_back(tc.ls);
+    }
+    const size_t n = size_t(tc.rows) * tc.dim;
+    std::vector<float> x(n), w1(tc.dim), r(n), w2(tc.dim);
+    for (float& v : x) v = dist(rng);
+    for (float& v : r) v = dist(rng);
+    for (float& v : w1) v = 0.5f + 0.1f * dist(rng);
+    for (float& v : w2) v = 0.5f + 0.1f * dist(rng);
+    std::vector<float> ref1, ref2;
+    cpu_rmsnorm_add(tc.rows, tc.dim, tc.flags, tc.eps, tc.scale_pre,
+                    tc.scale_post, x, w1, r, w2, ref1, ref2);
+    vk::VkDeviceBuffer X, W1, R, O1, W2, O2;
+    check(upload(X, x), std::string("clo rmsnorm_add ") + tc.name +
+                            " upload X");
+    check(upload(W1, w1), std::string("clo rmsnorm_add ") + tc.name +
+                              " upload W1");
+    check(upload(R, r), std::string("clo rmsnorm_add ") + tc.name +
+                            " upload R");
+    check(upload(W2, w2), std::string("clo rmsnorm_add ") + tc.name +
+                              " upload W2");
+    std::vector<float> out1(n), out2(n);
+    check(upload(O1, out1), std::string("clo rmsnorm_add ") + tc.name +
+                                " upload O1");
+    check(upload(O2, out2), std::string("clo rmsnorm_add ") + tc.name +
+                                " upload O2");
+    RmsAddPc pc{tc.rows, tc.dim, tc.flags, tc.eps, tc.scale_pre,
+                tc.scale_post, 0, 0};
+    auto run = [&]() {
+      auto b = ctx().begin_batch();
+      b->dispatch(reg_name.c_str(), {&X, &W1, &R, &O1, &W2, &O2}, &pc,
+                  sizeof(pc), tc.rows, 1, 1, tc.ls,
+                  8u | ((tc.flags & 16u) ? 32u : 0u));
+      return b->submit();
+    };
+    check(run(), std::string("clo rmsnorm_add ") + tc.name + " submit");
+    check(download(O1, out1), std::string("clo rmsnorm_add ") + tc.name +
+                                  " download O1");
+    check(download(O2, out2), std::string("clo rmsnorm_add ") + tc.name +
+                                  " download O2");
+    auto r1a = out1, r1b = out2;
+    check(run(), std::string("clo rmsnorm_add ") + tc.name + " submit 2");
+    check(download(O1, out1), std::string("clo rmsnorm_add ") + tc.name +
+                                  " download O1 2");
+    check(download(O2, out2), std::string("clo rmsnorm_add ") + tc.name +
+                                  " download O2 2");
+    compare_f32("clo_rmsnorm_add", std::string(tc.name) + " O1", r1a, ref1,
+                1e-5, 0.0);
+    if ((tc.flags & 2u) || (tc.flags & 16u)) {
+      compare_f32("clo_rmsnorm_add", std::string(tc.name) + " O2", r1b, ref2,
+                  1e-5, 0.0);
+    }
+    check(bits_equal(r1a, out1) && bits_equal(r1b, out2),
+          std::string("clo rmsnorm_add ") + tc.name + " determinism");
+  }
+}
+
 int main() {
   auto& c = ctx();
   if (!c.ok()) {
@@ -4214,6 +4554,7 @@ int main() {
   test_gated_ops();
   test_softcap();
   test_elementwise();
+  test_clo_glue();
   for (const char* fmt :
        {"f32", "f16", "bf16", "q8_0", "q4_0", "q5_0", "q4_k", "q5_k", "q6_k"})
     test_embed(fmt);

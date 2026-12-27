@@ -696,6 +696,7 @@ if(SONICBOOM_USE_VULKAN)
     ${CMAKE_SOURCE_DIR}/core/src
     ${CMAKE_BINARY_DIR}/core/generated)
   target_link_libraries(test_vulkan_ops PRIVATE sonicboom sonicboom_vulkan
+                                                   sonicboom_compiler
                                                    Vulkan::Vulkan)
   boom_add_cpp_test(test_vulkan_ops)
   set_tests_properties(test_vulkan_ops PROPERTIES

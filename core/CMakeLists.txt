@@ -458,6 +458,7 @@ if(SONICBOOM_USE_VULKAN)
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan
+    ${CMAKE_CURRENT_SOURCE_DIR}/compiler/include
     ${SONICBOOM_VK_GEN_DIR})
   target_link_libraries(sonicboom_vulkan PRIVATE Vulkan::Vulkan)
   target_link_libraries(sonicboom PRIVATE sonicboom_vulkan)

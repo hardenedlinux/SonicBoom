@@ -586,6 +586,7 @@ configured by the `SONICBOOM_VK_*` variables below:
 | `SONICBOOM_VK_EXPERT_MODE` | `auto`, `device`, `host`, `stream` | MoE routed-expert placement; default `auto`. `device` keeps expert weights in device-local memory; `host` uses host-pinned mapped storage on discrete GPUs with enough RAM; `stream` copies each selected expert into a small per-slot device slab. Invalid values warn and fall back to `auto`. |
 | `SONICBOOM_VK_PROFILE` | `1` | Enable timestamp-query profiling; prints `[vulkan-profile]` lines to stderr. A device without timestamp queries warns and disables profiling. |
 | `SONICBOOM_VK_VALIDATION` | `1` | Enable `VK_LAYER_KHRONOS_validation` when installed; warns and continues without validation when it is missing. |
+| `SONICBOOM_VK_CLO` | `auto`, `on`, `off` | Cross-backend CLO glue kernels compiled in-process from Boom IR to SPIR-V; default `auto` uses the MLIR SPIR-V kernels and falls back to the embedded GLSL on failure, `off` uses the embedded GLSL only, `on` requires the CLO kernels and reports each active one on stderr. |
 
 ### Routed experts
 
