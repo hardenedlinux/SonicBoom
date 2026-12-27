@@ -16,13 +16,14 @@ export LC_ALL=C LANG=C
 #   sm89     89-real                    -sm89            sonicboom-sm89
 #   sm120    120-real                   -sm120           sonicboom-sm120
 #   all      86-real;89-real;120-real   -all             sonicboom
+#   vulkan   (CUDA off, Vulkan on)      -vulkan          sonicboom-vulkan
 #
 # Each variant configures into <build-root>/<variant>, builds only the
 # `sonicboom` target (no tests, no benchmarks), compiles the five sb-* CLI
 # tools against that variant's libsonicboom.so, stages both packages, verifies
-# them (RPATH, CUDA arch/PTX, C ABI, package integrity, size) and then deletes
-# its build tree, so peak disk usage stays bounded when the variants run one
-# after another.
+# them (RPATH, CUDA arch/PTX when CUDA is enabled, C ABI, package integrity,
+# size) and then deletes its build tree, so peak disk usage stays bounded when
+# the variants run one after another.
 #
 # CUDA is not bundled. The .deb Depends on the NVIDIA apt CUDA 13.0 runtime
 # packages that provide libsonicboom.so's NEEDED SONAMEs; the tarball documents
@@ -32,13 +33,15 @@ export LC_ALL=C LANG=C
 # without registering it in /etc/ld.so.conf.d.
 #
 # Usage:
-#   tools/package.sh --version 0.1.0 --out DIR [--archs "sm86 sm89 sm120 all"]
-#                    [--jobs N] [--cuda PREFIX] [--build-root DIR] [--force]
-#                    [--keep-build]
+#   tools/package.sh --version 0.1.0 --out DIR [--archs "sm86 sm89 sm120 all vulkan"]
+#                    [--vulkan] [--jobs N] [--cuda PREFIX] [--build-root DIR]
+#                    [--force] [--keep-build]
 #
 #   --version V     release version (required; must match project(VERSION))
 #   --out DIR       output directory for the packages (default: ./dist)
-#   --archs LIST    space-separated variants to build (default: all four)
+#   --archs LIST    space-separated variants to build (default: CUDA all four;
+#                   add "vulkan" or pass --vulkan for the Vulkan build)
+#   --vulkan        shorthand for --archs vulkan (CUDA off, Vulkan on)
 #   --jobs N        parallel build jobs (default: nproc)
 #   --cuda PREFIX   CUDA 13.0 toolkit prefix (default: $CUDA13 or
 #                   /home/alexon/opt/cuda-13.0)
@@ -68,8 +71,8 @@ REUSE_BUILD=0
 
 usage() {
   cat <<'EOF'
-Usage: tools/package.sh --version V --out DIR [--archs "sm86 sm89 sm120 all"]
-                        [--jobs N] [--cuda PREFIX] [--build-root DIR]
+Usage: tools/package.sh --version V --out DIR [--archs "sm86 sm89 sm120 all vulkan"]
+                        [--vulkan] [--jobs N] [--cuda PREFIX] [--build-root DIR]
                         [--force] [--reuse-build] [--keep-build]
 EOF
 }
@@ -82,6 +85,7 @@ while [ $# -gt 0 ]; do
     --version)    VERSION="${2:-}"; shift 2 ;;
     --out)        OUT="${2:-}"; shift 2 ;;
     --archs)      ARCHS="${2:-}"; shift 2 ;;
+    --vulkan)     ARCHS="vulkan"; shift ;;
     --jobs)       JOBS="${2:-}"; shift 2 ;;
     --cuda)       CUDA="${2:-}"; shift 2 ;;
     --build-root) BUILD_ROOT="${2:-}"; shift 2 ;;
@@ -94,12 +98,18 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$VERSION" ] || die "--version is required"
-[ -x "$CUDA/bin/nvcc" ] || die "no CUDA toolkit at $CUDA (use --cuda PREFIX)"
-nvcc_version="$("$CUDA/bin/nvcc" --version)"
-case "$nvcc_version" in
-  *"release 13."*) ;;
-  *) die "expected CUDA 13.x at $CUDA" ;;
-esac
+NEED_CUDA=0
+for _v in $ARCHS; do
+  [ "$_v" = vulkan ] || NEED_CUDA=1
+done
+if [ "$NEED_CUDA" -eq 1 ]; then
+  [ -x "$CUDA/bin/nvcc" ] || die "no CUDA toolkit at $CUDA (use --cuda PREFIX)"
+  nvcc_version="$("$CUDA/bin/nvcc" --version)"
+  case "$nvcc_version" in
+    *"release 13."*) ;;
+    *) die "expected CUDA 13.x at $CUDA" ;;
+  esac
+fi
 
 PROJECT_VERSION="$(sed -n 's/^  VERSION \([0-9][0-9.]*\)$/\1/p' "$ROOT/CMakeLists.txt" | head -1)"
 [ -n "$PROJECT_VERSION" ] || die "cannot read project VERSION from CMakeLists.txt"
@@ -136,7 +146,8 @@ variant_archs() {
     sm89)  echo "89-real" ;;
     sm120) echo "120-real" ;;
     all)   echo "86-real;89-real;120-real" ;;
-    *)     die "unknown variant '$1' (sm86 sm89 sm120 all)" ;;
+    vulkan) echo "" ;;
+    *)     die "unknown variant '$1' (sm86 sm89 sm120 all vulkan)" ;;
   esac
 }
 variant_label() {
@@ -145,6 +156,7 @@ variant_label() {
     sm89)  echo "sm_89 (Ada)" ;;
     sm120) echo "sm_120 (Blackwell)" ;;
     all)   echo "sm_86, sm_89, sm_120" ;;
+    vulkan) echo "Vulkan (portable)" ;;
   esac
 }
 variant_elfs() {
@@ -153,6 +165,7 @@ variant_elfs() {
     sm89)  echo "sm_89" ;;
     sm120) echo "sm_120" ;;
     all)   echo "sm_86 sm_89 sm_120" ;;
+    vulkan) echo "" ;;
   esac
 }
 variant_pkg() {
@@ -192,6 +205,60 @@ copy_common() {
 
 write_install_md() {
   local P="$1" variant="$2"
+  if [ "$variant" = vulkan ]; then
+    cat > "$P/INSTALL.md" <<EOF
+# SonicBoom $VERSION — Vulkan, portable build
+
+This archive is built with the portable Vulkan compute backend enabled and
+CUDA disabled. It contains the runtime (\`lib/libsonicboom.so\`), the stable
+C ABI header (\`include/sonicboom/capi.h\`), the \`boom\` command line, the
+\`sb-tune\`, \`sb-explain\`, \`sb-range\` and \`sb-moss\` tools, the GNU Guile
+3.0 binding sources and the documentation.
+
+The Vulkan runtime is **not** bundled. Install the loader from your
+distribution and a working Vulkan driver for your GPU (Mesa radv on AMD,
+Mesa anv or Intel's driver on Intel, NVIDIA's driver on NVIDIA):
+
+    sudo apt-get install libvulkan1 mesa-vulkan-drivers
+    sudo apt-get install libpng16-16 libjpeg-turbo8 libwebp7 guile-3.0
+
+No NVIDIA CUDA libraries are required or linked by this build. Shaders use
+the portable GLSL 450 path with dynamic subgroup size; no vendor extension is
+required at build time.
+
+## Unpack to /usr/local
+
+    sudo tar -C /usr/local --strip-components=1 \\
+         -xzf sonicboom-$VERSION-linux-x86_64-vulkan.tar.gz
+    sudo ldconfig
+
+\`/usr/local/lib\` is on the default loader path on Ubuntu, so no
+\`LD_LIBRARY_PATH\` is needed. The \`sb-*\` tools locate the library through
+their own relative RPATH (\`\$ORIGIN/../lib\`), and \`boom\` resolves both the
+library and its Guile modules from its own location.
+
+The archive can be unpacked anywhere, no environment variables required:
+
+    PREFIX=\$HOME/opt/sonicboom
+    tar -C "\$PREFIX" --strip-components=1 -xzf sonicboom-$VERSION-linux-x86_64-vulkan.tar.gz
+    \$PREFIX/bin/boom version
+
+\`boom\` prepends \`\$PREFIX/lib\` and \`\$PREFIX/share/guile/site/3.0\` to the
+child process only. Calling Guile directly (\`guile -c '(use-modules (sonicboom
+ffi)) ...'\`) still needs \`GUILE_LOAD_PATH\` and \`LD_LIBRARY_PATH\` set.
+
+## Check the install
+
+    boom version
+    boom --help
+    sb-explain --help
+    guile -c '(use-modules (sonicboom ffi)) (display "ok\\n")'
+
+Model files are not part of this archive. See \`share/doc/sonicboom/README.md\`
+and the documentation in this tree for model setup.
+EOF
+    return
+  fi
   cat > "$P/INSTALL.md" <<EOF
 # SonicBoom $VERSION — CUDA 13.0, ${variant} build
 
@@ -271,8 +338,15 @@ build_tools() {
 
   local inc_base="-I$ROOT/core/include -I$ROOT/core/compiler/include -I$ROOT/capi/include"
   # rpath-link lets the linker resolve libsonicboom.so's CUDA NEEDED entries
-  # without baking a toolkit path into the tool binaries.
-  local cuda_link="-L$CUDA_LIB -lcudart -L$CUDA_STUB -lcuda -Wl,-rpath-link,$CUDA_LIB"
+  # without baking a toolkit path into the tool binaries. A Vulkan-only
+  # library has no CUDA NEEDED entries, so the tools are linked without the
+  # CUDA toolkit (and the toolkit may not even be present).
+  local cuda_link="" moss_rpath=() have_cuda=0
+  if readelf -d "$libdir/libsonicboom.so" 2>/dev/null | grep -q 'libcudart'; then
+    have_cuda=1
+    cuda_link="-L$CUDA_LIB -lcudart -L$CUDA_STUB -lcuda -Wl,-rpath-link,$CUDA_LIB"
+    moss_rpath=("-Wl,-rpath-link,$CUDA_LIB")
+  fi
   local lib_link="-L$libdir -lsonicboom"
   local cxxflags="-std=c++23 -O2"
 
@@ -296,9 +370,13 @@ build_tools() {
     -Wl,--end-group -lz -lpthread -ldl -ltinfo "${rpath[@]}"
 
   # sb-numerics / sb-moss: generated compiler headers from this build tree.
+  # sb-numerics is a CUDA kernel oracle (it calls the CUDA runtime directly),
+  # so the CUDA-free Vulkan build ships without it.
   local inc_gen="$inc_base -I$BDIR/core/compiler/include"
-  "$CXX" $cxxflags $inc_gen "$ROOT/tools/sb-numerics.cpp" \
-    -o "$bin/sb-numerics" $lib_link $cuda_link "${rpath[@]}"
+  if [ "$have_cuda" -eq 1 ]; then
+    "$CXX" $cxxflags $inc_gen "$ROOT/tools/sb-numerics.cpp" \
+      -o "$bin/sb-numerics" $lib_link $cuda_link "${rpath[@]}"
+  fi
 
   # sb-moss links only the published library; the CUDA DiT is a compile-time
   # option selected from the library actually built here.
@@ -309,7 +387,7 @@ build_tools() {
     *"sonicboom::moss::dit_cuda_available()"*) moss_extra="-DSONICBOOM_TOOL_CUDA=1" ;;
   esac
   "$CXX" $cxxflags $moss_extra $inc_gen "$ROOT/tools/sb-moss.cpp" \
-    -o "$bin/sb-moss" $lib_link "-Wl,-rpath-link,$CUDA_LIB" "${rpath[@]}"
+    -o "$bin/sb-moss" $lib_link "${moss_rpath[@]}" "${rpath[@]}"
 }
 
 # ---------------------------------------------------------------------------
@@ -356,22 +434,38 @@ verify_variant() {
   rpath_audit "$deb_root/usr/lib/x86_64-linux-gnu/libsonicboom.so" \
               "$deb_root"/usr/bin/sb-* || return 1
 
-  # 2. CUDA architecture: the requested SM ELFs and no PTX.
+  # 2. CUDA architecture: the requested SM ELFs and no PTX. The Vulkan
+  # variant is CUDA-free instead: no CUDA NEEDED entries, and libvulkan is
+  # linked.
   local elf_report ptx_report want got
-  elf_report="$("$CUOBJDUMP" --list-elf "$top/lib/libsonicboom.so")"
-  ptx_report="$("$CUOBJDUMP" --list-ptx "$top/lib/libsonicboom.so" || true)"
-  case "$ptx_report" in
-    *"PTX file"*)
-      echo "  unexpected PTX in $variant library" >&2
-      return 1 ;;
-  esac
-  got="$(printf '%s\n' "$elf_report" | grep -o 'sm_[0-9]*' | sort -u | tr '\n' ' ' || true)"
-  got="${got% }"
-  want="$(variant_elfs "$variant" | tr ' ' '\n' | sort -u | tr '\n' ' ')"
-  want="${want% }"
-  if [ "$got" != "$want" ]; then
-    echo "  CUDA arch mismatch for $variant: want '$want', got '$got'" >&2
-    return 1
+  if [ "$variant" = vulkan ]; then
+    local needed
+    needed="$(readelf -d "$top/lib/libsonicboom.so" | sed -n 's/.*NEEDED.*\[\(.*\)\].*/\1/p')"
+    case "$needed" in
+      *libcudart*|*libcuda.so*|*libcublas*|*libcufft*|*libcusolver*|*libcusparse*)
+        echo "  Vulkan variant links a CUDA library" >&2
+        return 1 ;;
+    esac
+    case "$needed" in
+      *libvulkan.so.1*) ;;
+      *) echo "  Vulkan variant does not link libvulkan" >&2; return 1 ;;
+    esac
+  else
+    elf_report="$("$CUOBJDUMP" --list-elf "$top/lib/libsonicboom.so")"
+    ptx_report="$("$CUOBJDUMP" --list-ptx "$top/lib/libsonicboom.so" || true)"
+    case "$ptx_report" in
+      *"PTX file"*)
+        echo "  unexpected PTX in $variant library" >&2
+        return 1 ;;
+    esac
+    got="$(printf '%s\n' "$elf_report" | grep -o 'sm_[0-9]*' | sort -u | tr '\n' ' ' || true)"
+    got="${got% }"
+    want="$(variant_elfs "$variant" | tr ' ' '\n' | sort -u | tr '\n' ' ')"
+    want="${want% }"
+    if [ "$got" != "$want" ]; then
+      echo "  CUDA arch mismatch for $variant: want '$want', got '$got'" >&2
+      return 1
+    fi
   fi
 
   # 3. Exported C ABI + version. (Capture first: grep -q under pipefail
@@ -384,7 +478,14 @@ verify_variant() {
   esac
   # (No grep -q here either: an early exit SIGPIPEs strings and, with pipefail,
   # turns a match into a failed pipeline.)
-  if ! strings -a "$top/lib/libsonicboom.so" | grep -F "sonicboom=$VERSION" >/dev/null; then
+  if [ "$variant" = vulkan ]; then
+    # The CUDA build's " sonicboom=<ver>" banner comes from a CUDA tuning
+    # kernel; the Vulkan/CUDA-free library carries the git tag instead.
+    if ! strings -a "$top/lib/libsonicboom.so" | grep -F "v$VERSION" >/dev/null; then
+      echo "  build info does not report $VERSION" >&2
+      return 1
+    fi
+  elif ! strings -a "$top/lib/libsonicboom.so" | grep -F "sonicboom=$VERSION" >/dev/null; then
     echo "  build info does not report $VERSION" >&2
     return 1
   fi
@@ -409,7 +510,11 @@ verify_variant() {
 for variant in $ARCHS; do
   archs="$(variant_archs "$variant")"
   pkg="$(variant_pkg "$variant")"
-  tarname="sonicboom-$VERSION-linux-x86_64-cuda13-$variant.tar.gz"
+  if [ "$variant" = vulkan ]; then
+    tarname="sonicboom-$VERSION-linux-x86_64-vulkan.tar.gz"
+  else
+    tarname="sonicboom-$VERSION-linux-x86_64-cuda13-$variant.tar.gz"
+  fi
   debname="${pkg}_${VERSION}-1_amd64.deb"
   tarball="$OUT/$tarname"
   deb="$OUT/$debname"
@@ -430,20 +535,34 @@ for variant in $ARCHS; do
     rm -rf "$BDIR"
     mkdir -p "$BDIR"
 
-    say "$variant: configuring (CUDA_ARCHITECTURES=$archs)"
-    CUDACXX="$CUDA/bin/nvcc" CUDAToolkit_ROOT="$CUDA" \
-    cmake -S "$ROOT" -B "$BDIR" -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DSONICBOOM_USE_CUDA=ON \
-      -DCMAKE_CUDA_ARCHITECTURES="$archs" \
-      -DCMAKE_CUDA_COMPILER="$CUDA/bin/nvcc" \
-      -DCUDAToolkit_ROOT="$CUDA" \
-      -DCMAKE_SKIP_BUILD_RPATH=OFF \
-      -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-      -DCMAKE_INSTALL_RPATH='$ORIGIN:/usr/local/cuda-13.0/targets/x86_64-linux/lib:/usr/local/cuda-13.0/lib64' \
-      -DBUILD_TESTING=OFF \
-      -DMLIR_DIR="$MLIR_DIR" \
-      -DLLVM_DIR="$LLVM_DIR"
+    if [ "$variant" = vulkan ]; then
+      say "$variant: configuring (Vulkan backend, CUDA off)"
+      cmake -S "$ROOT" -B "$BDIR" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DSONICBOOM_USE_CUDA=OFF \
+        -DSONICBOOM_USE_VULKAN=ON \
+        -DCMAKE_SKIP_BUILD_RPATH=OFF \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+        -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+        -DBUILD_TESTING=OFF \
+        -DMLIR_DIR="$MLIR_DIR" \
+        -DLLVM_DIR="$LLVM_DIR"
+    else
+      say "$variant: configuring (CUDA_ARCHITECTURES=$archs)"
+      CUDACXX="$CUDA/bin/nvcc" CUDAToolkit_ROOT="$CUDA" \
+      cmake -S "$ROOT" -B "$BDIR" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DSONICBOOM_USE_CUDA=ON \
+        -DCMAKE_CUDA_ARCHITECTURES="$archs" \
+        -DCMAKE_CUDA_COMPILER="$CUDA/bin/nvcc" \
+        -DCUDAToolkit_ROOT="$CUDA" \
+        -DCMAKE_SKIP_BUILD_RPATH=OFF \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+        -DCMAKE_INSTALL_RPATH='$ORIGIN:/usr/local/cuda-13.0/targets/x86_64-linux/lib:/usr/local/cuda-13.0/lib64' \
+        -DBUILD_TESTING=OFF \
+        -DMLIR_DIR="$MLIR_DIR" \
+        -DLLVM_DIR="$LLVM_DIR"
+    fi
 
     say "$variant: building libsonicboom.so (-j$JOBS)"
     cmake --build "$BDIR" --target sonicboom -j "$JOBS"
@@ -453,7 +572,11 @@ for variant in $ARCHS; do
   [ -f "$LIB" ] || die "$variant: $LIB was not produced"
 
   # ---- tarball stage -----------------------------------------------------
-  TT="$STAGE/tarball/sonicboom-$VERSION-linux-x86_64-cuda13-$variant"
+  if [ "$variant" = vulkan ]; then
+    TT="$STAGE/tarball/sonicboom-$VERSION-linux-x86_64-vulkan"
+  else
+    TT="$STAGE/tarball/sonicboom-$VERSION-linux-x86_64-cuda13-$variant"
+  fi
   mkdir -p "$TT/lib" "$TT/bin"
   install -m 0755 "$LIB" "$TT/lib/libsonicboom.so"
   copy_common "$TT"
@@ -480,7 +603,28 @@ for variant in $ARCHS; do
   cp -a "$ROOT/LICENSES" "$DD/usr/share/doc/$pkg/"
 
   deb_size="$(du -sk --exclude=DEBIAN "$DD" | cut -f1)"
-  cat > "$DD/DEBIAN/control" <<EOF
+  if [ "$variant" = vulkan ]; then
+    cat > "$DD/DEBIAN/control" <<EOF
+Package: $pkg
+Version: $VERSION-1
+Architecture: amd64
+Maintainer: Nala Ginrut <roy@hardenedlinux.org>
+Section: libs
+Priority: optional
+Installed-Size: $deb_size
+Provides: sonicboom, sonicboom-runtime
+Conflicts: sonicboom, sonicboom-runtime
+Replaces: sonicboom, sonicboom-runtime
+Depends: libc6 (>= 2.35), libstdc++6 (>= 13), libgcc-s1, libvulkan1, libpng16-16, libjpeg-turbo8, libwebp7, guile-3.0 (>= 3.0.9)
+Recommends: guile-json
+Description: Portable Vulkan AI compiler/runtime with a stable C ABI and GNU Guile
+ SonicBoom is an optimized AI compiler and runtime with a stable C ABI and
+ GNU Guile 3.0 bindings. No Python interpreter is involved in inference.
+ This package is the portable Vulkan build (CUDA disabled). A working Vulkan
+ 1.1+ driver and libvulkan1 are required; no NVIDIA CUDA libraries are linked.
+EOF
+  else
+    cat > "$DD/DEBIAN/control" <<EOF
 Package: $pkg
 Version: $VERSION-1
 Architecture: amd64
@@ -499,6 +643,7 @@ Description: Native C++/CUDA tensor runtime with a stable C ABI and GNU Guile
  This package is built for $(variant_label "$variant"). The NVIDIA CUDA 13.0 runtime
  libraries are required from NVIDIA's apt repository; CUDA is not bundled.
 EOF
+  fi
 
   cat > "$DD/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
