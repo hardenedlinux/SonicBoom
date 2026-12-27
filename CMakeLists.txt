@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(SonicBoom
-  VERSION 0.2.0
+  VERSION 0.2.1
   DESCRIPTION "Optimized AI compiler"
   LANGUAGES C CXX)
 

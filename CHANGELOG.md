@@ -4,6 +4,60 @@ All notable changes to SonicBoom are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] — 2026-12-27
+
+### Added
+
+- **Faster-than-real-time Vulkan TTS (Zero CUDA).** Vectorized
+  `tts_gemv_bf16` and batched command submissions:
+  - `Ming-3.0-tts-0.5B` (44.1 kHz): RTF `1.14 -> 0.467` (**2.44x**, CUDA
+    `0.365`).
+  - `Qwen3-TTS-12Hz-1.7B-CustomVoice` (24 kHz): RTF `1.40 -> 0.634`
+    (**2.21x**, CUDA `0.490`).
+  - 3/3 WAV byte-identical determinism.
+- **Vulkan QLoRA training MVP (Zero CUDA).** `boom train --qlora` with
+  `SONICBOOM_BACKEND=vulkan`, portable GLSL 450 backward + AdamW shaders
+  (`gemm_quant_t`, `matmul_f32_grad`, `rmsnorm_bwd`, `rope_bwd`,
+  `silu_mul_bwd`, `gelu_mul_bwd`, `attention_bwd`, `cross_entropy_bwd`,
+  `adamw_update`). Verified on `Qwen2.5-7B Q4_K_M` and `Gemma-4-E4B Q5_K_M`
+  with `--resume`, PEFT adapter export, ~0.5 GiB lower peak VRAM than CUDA,
+  and bit-identical loss between CUDA+Vulkan and zero-CUDA builds.
+- **Pure C ABI SDK & 161-symbol export hygiene.** `SONICBOOM_BUILD_GUILE=OFF`
+  + `SONICBOOM_EXPORT_CAPI_ONLY=ON` (`-fvisibility=hidden` +
+  `capi/sonicboom.map`) exports exact **161 `boom_*` symbols** (Zero
+  `mlir::`/`llvm::`/`sonicboom::` leaks), `14.18 MiB` stripped
+  `libsonicboom.so`, Zero Guile, Zero CUDA, `capi.h` installed.
+- **Official Vulkan Debian package.** `tools/package.sh --vulkan` now builds
+  `sonicboom-vulkan_0.2.1-1_amd64.deb` (Zero CUDA deps,
+  `Depends: libvulkan1, guile-3.0, ...`).
+
+### Changed
+
+- **Vulkan LLM 2nd-pass tuning (RTX 3050).**
+  - `Qwen2.5-7B Q4_K_M` decode `35.2 -> 38.4 tok/s` (75.0% BW, 91.9% of CUDA
+    `41.8`, 64/64 token match with CUDA).
+  - `Gemma-4-E4B Q5_K_M` decode `39.7 -> 48.4 tok/s` (66.5% BW).
+  - 256/512-token prefill: `Qwen2.5` `60.8/59.5 -> 108.0/103.9 tok/s`
+    (1.78x), `Gemma-4` `93.7/90.7 -> 148.7/141.5 tok/s` (1.59x).
+
+### Fixed
+
+- SiLU gate derivative bug in both host `qlora.cpp` and Vulkan backward
+  (`a562f0e`).
+- Missing `VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT ->
+  VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT` barrier in
+  `VkContext::Batch::submit()` on UMA GPUs (`93e0bc5`), eliminating
+  non-deterministic cache coherency failures on Intel Arc (MTL) Mesa 25.2.8.
+- Restored the portable `vec4` `k4` + `s_slot` `attention_decode` path
+  (`93e0bc5`) after R57's subgroup fast path failed deterministically on
+  Intel Arc (MTL) and `llvmpipe`.
+
+### Verified
+
+- `test_vulkan_ops`: **`2,271 / 2,271`** checks pass (Zero failures) on both
+  NVIDIA RTX 3050 and ThinkPad Intel Arc MTL (Mesa 25.2.8, `uma=1`, 2/2
+  consecutive runs).
+
 ## [0.2.0] — 2026-12-26
 
 ### Added
