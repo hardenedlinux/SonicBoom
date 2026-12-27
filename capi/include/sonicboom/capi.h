@@ -2057,8 +2057,12 @@ boom_status boom_classify_run(boom_classify_model *model,
  * CUDA); only the low-rank LoRA factors, gradients and AdamW states are
  * float32. Per-block recomputation bounds activation memory.
  *
- * `use_cuda` non-zero selects the CUDA backend; zero selects the CPU backend.
- * `checkpoint_mode` accepts "auto" or "all" (NULL/empty selects "auto");
+ * `backend` selects the training backend: 0 = legacy (`use_cuda` nonzero picks
+ * CUDA, zero picks CPU, and SONICBOOM_BACKEND overrides it), 1 = auto (CUDA if
+ * available, else Vulkan if available, else CPU), 2 = CPU, 3 = CUDA, 4 = Vulkan.
+ * An explicit non-auto backend wins over SONICBOOM_BACKEND. `use_cuda` remains
+ * the legacy CUDA/CPU selector for `backend` 0. `checkpoint_mode` accepts
+ * "auto" or "all" (NULL/empty selects "auto");
  * "none" is rejected because backward always recomputes blocks. Zero numeric
  * fields select defaults: lora_rank 8, lora_alpha 16, epochs 3, grad_accum 8,
  * lr 2e-4, min_lr 1e-5, warmup_fraction 0.05, weight_decay 0.01,
@@ -2090,14 +2094,15 @@ typedef struct boom_qlora_train_config {
   int64_t seed;
   int64_t save_every_steps;
   int32_t use_cuda;
-  int32_t reserved;
+  int32_t backend; /* 0 legacy, 1 auto, 2 cpu, 3 cuda, 4 vulkan */
 } boom_qlora_train_config;
 
 /* Training statistics written when stats is non-NULL; the caller sets
  * struct_size = sizeof(boom_qlora_train_stats). `steps` is the number of
  * macro-steps executed in this invocation; `peak_device_bytes` is the peak
  * device allocation (packed base weights + scratch + LoRA state), with
- * `total_device_bytes` the device total. */
+ * `total_device_bytes` the device total. `cuda` is 1 when CUDA ran;
+ * `backend` reports the resolved backend (0 cpu, 1 cuda, 2 vulkan). */
 typedef struct boom_qlora_train_stats {
   size_t struct_size;
   int64_t steps;
@@ -2110,7 +2115,7 @@ typedef struct boom_qlora_train_stats {
   int64_t total_device_bytes;
   int64_t final_step;
   int32_t cuda;
-  int32_t reserved;
+  int32_t backend;
 } boom_qlora_train_stats;
 
 boom_status boom_qlora_train_run(const boom_qlora_train_config *config,

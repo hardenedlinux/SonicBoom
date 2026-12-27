@@ -33,12 +33,20 @@ bool backend_fail(std::string* error, const std::string& msg) {
 
 }  // namespace
 
+bool vulkan_runtime_available() noexcept {
+  try {
+    return vulkan_available();
+  } catch (...) {
+    return false;
+  }
+}
+
 bool selected_backend(BackendChoice* out, std::string* error) {
   if (!out) return backend_fail(error, "selected_backend: null output");
   if (error) error->clear();
   const std::string mode = backend_from_env();
   const bool cuda_ok = quant::cuda_available();
-  const bool vk_ok = vulkan_available();
+  const bool vk_ok = vulkan_runtime_available();
   if (mode == "auto") {
     if (cuda_ok) {
       *out = BackendChoice::Cuda;

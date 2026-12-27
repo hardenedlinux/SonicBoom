@@ -44,7 +44,7 @@ static_assert(offsetof(boom_qlora_train_config, grad_clip) == 144);
 static_assert(offsetof(boom_qlora_train_config, seed) == 152);
 static_assert(offsetof(boom_qlora_train_config, save_every_steps) == 160);
 static_assert(offsetof(boom_qlora_train_config, use_cuda) == 168);
-static_assert(offsetof(boom_qlora_train_config, reserved) == 172);
+static_assert(offsetof(boom_qlora_train_config, backend) == 172);
 static_assert(sizeof(boom_qlora_train_config) == 176);
 
 static_assert(offsetof(boom_qlora_train_stats, struct_size) == 0);
@@ -58,7 +58,7 @@ static_assert(offsetof(boom_qlora_train_stats, peak_device_bytes) == 56);
 static_assert(offsetof(boom_qlora_train_stats, total_device_bytes) == 64);
 static_assert(offsetof(boom_qlora_train_stats, final_step) == 72);
 static_assert(offsetof(boom_qlora_train_stats, cuda) == 80);
-static_assert(offsetof(boom_qlora_train_stats, reserved) == 84);
+static_assert(offsetof(boom_qlora_train_stats, backend) == 84);
 static_assert(sizeof(boom_qlora_train_stats) == 88);
 
 namespace {
@@ -109,6 +109,20 @@ boom_status boom_qlora_train_run(const boom_qlora_train_config *config,
             offsetof(boom_qlora_train_config, use_cuda) +
                 sizeof(config->use_cuda))
           tc.use_cuda = config->use_cuda != 0;
+        if (config->struct_size >=
+            offsetof(boom_qlora_train_config, backend) +
+                sizeof(config->backend)) {
+          switch (config->backend) {
+            case 0: tc.backend = ""; break;
+            case 1: tc.backend = "auto"; break;
+            case 2: tc.backend = "cpu"; break;
+            case 3: tc.backend = "cuda"; break;
+            case 4: tc.backend = "vulkan"; break;
+            default:
+              return fail_binding(err_out,
+                                  "qlora backend selector must be 0..4");
+          }
+        }
 #undef BOOM_QT_READ_INT
 #undef BOOM_QT_READ_DBL
         tc.qlora = true;
@@ -183,7 +197,8 @@ boom_status boom_qlora_train_run(const boom_qlora_train_config *config,
         auto result = sonicboom::training::run_qlora_train(tc);
         if (!result) {
           const std::string &msg = result.error();
-          if (tc.use_cuda && msg.find("without CUDA") != std::string::npos) {
+          if (msg.find("without CUDA") != std::string::npos ||
+              msg.find("without Vulkan") != std::string::npos) {
             set_error(err_out, BOOM_ERRKIND_RUNTIME, msg.c_str());
             return BOOM_ERR_UNSUPPORTED;
           }
@@ -201,7 +216,7 @@ boom_status boom_qlora_train_run(const boom_qlora_train_config *config,
           stats->total_device_bytes = result->total_device_bytes;
           stats->final_step = result->final_step;
           stats->cuda = result->cuda ? 1 : 0;
-          stats->reserved = 0;
+          stats->backend = result->cuda ? 1 : (result->vulkan ? 2 : 0);
         }
         return BOOM_OK;
       },

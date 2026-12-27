@@ -38,6 +38,10 @@ namespace sonicboom::vulkan {
 //   cpu    -> CPU
 enum class BackendChoice { Cpu, Cuda, Vulkan };
 
+// True when the Vulkan compute runtime is built and usable on this machine.
+// Unlike selected_backend() this does not consult SONICBOOM_BACKEND.
+bool vulkan_runtime_available() noexcept;
+
 // Resolve SONICBOOM_BACKEND. Returns false and sets *error for an invalid value
 // or a forced backend that is not available in this build/machine.
 bool selected_backend(BackendChoice* out, std::string* error = nullptr);

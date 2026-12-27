@@ -108,6 +108,8 @@ Language-model options:
                        rounded to nearest even (default: the base model's
                        dtype)
   --export-adapter DIR write a PEFT adapter (adapter_model.safetensors)
+  --device DEV         QLoRA backend: auto, cuda, vulkan or cpu (default:
+                       auto; SONICBOOM_BACKEND overrides auto)
   -h, --help           show this help
 ")
   (newline))
@@ -676,12 +678,20 @@ KEEP is a vector of booleans, MODE the effective step ('none, 'all or
 ;; boom_qlora_train_config as a native-layout bytevector (x86-64; see
 ;; capi.h): struct_size, 8 string pointers, rank/alpha, epochs, max_steps,
 ;; grad_accum, lr, min_lr, warmup, weight_decay, grad_clip, seed,
-;; save_every_steps, use_cuda, pad (176 bytes).
+;; save_every_steps, use_cuda, backend (176 bytes).
+(define (qlora-backend-code device)
+  (cond ((string=? device "auto") 1)
+        ((string=? device "cpu") 2)
+        ((string=? device "cuda") 3)
+        ((string=? device "vulkan") 4)
+        (else (die "--device must be auto, cuda, vulkan or cpu (got ~a)"
+                   device))))
+
 (define (make-qlora-config-bv p-model p-shards p-save p-save-epoch p-resume
                               p-merged p-adapter p-ckpt
                               rank alpha epochs max-steps grad-accum
                               lr min-lr warmup weight-decay grad-clip
-                              seed save-every-steps cuda)
+                              seed save-every-steps cuda backend)
   (define (addr p) (if p (pointer-address p) 0))
   (let ((bv (make-bytevector 176 0)))
     (bytevector-u64-native-set! bv 0 176)
@@ -706,7 +716,7 @@ KEEP is a vector of booleans, MODE the effective step ('none, 'all or
     (bytevector-s64-native-set! bv 152 seed)
     (bytevector-s64-native-set! bv 160 save-every-steps)
     (bytevector-s32-native-set! bv 168 (if cuda 1 0))
-    (bytevector-s32-native-set! bv 172 0)
+    (bytevector-s32-native-set! bv 172 backend)
     bv))
 
 (define (run-qlora opts)
@@ -732,8 +742,7 @@ KEEP is a vector of booleans, MODE the effective step ('none, 'all or
          (export-merged (opt-string opts "export-merged" #f))
          (export-adapter (opt-string opts "export-adapter" #f))
          (checkpoint-mode (parse-checkpoint-mode opts))
-         (device (opt-string opts "device"
-                             (if (device-available?) "cuda" "cpu"))))
+         (device (opt-string opts "device" "auto")))
     (unless (string-suffix? ".gguf" model-path)
       (die "QLoRA base model must be a quantized .gguf file: ~a" model-path))
     (unless (and (file-exists? model-path)
@@ -741,8 +750,8 @@ KEEP is a vector of booleans, MODE the effective step ('none, 'all or
       (die "model file does not exist: ~a" model-path))
     (unless (file-exists? (string-append shards-dir "/manifest.txt"))
       (die "~a has no manifest.txt" shards-dir))
-    (unless (member device '("cuda" "cpu"))
-      (die "--device must be cuda or cpu (got ~a)" device))
+    (unless (member device '("auto" "cuda" "vulkan" "cpu"))
+      (die "--device must be auto, cuda, vulkan or cpu (got ~a)" device))
     (unless (and (>= epochs 1) (>= grad-accum 1))
       (die "--epochs and --grad-accum must be at least 1"))
     (unless (and (> lr 0) (> min-lr 0) (>= warmup 0) (<= warmup 1)
@@ -776,7 +785,8 @@ KEEP is a vector of booleans, MODE the effective step ('none, 'all or
                                       (exact->inexact weight-decay)
                                       (exact->inexact grad-clip) seed
                                       save-every-steps
-                                      (string=? device "cuda")))
+                                      (member device '("auto" "cuda"))
+                                      (qlora-backend-code device)))
            (stats (make-bytevector 88 0))
            (err-slot (make-slot)))
       (bytevector-u64-native-set! stats 0 88)
@@ -794,14 +804,17 @@ KEEP is a vector of booleans, MODE the effective step ('none, 'all or
               (peak (bytevector-s64-native-ref stats 56))
               (total (bytevector-s64-native-ref stats 64))
               (final-step (bytevector-s64-native-ref stats 72))
-              (cuda (bytevector-s32-native-ref stats 80)))
+              (backend (bytevector-s32-native-ref stats 84)))
           (if (and keep (< (length keep) 0)) (error "unreachable"))
           (format #t
                   "qlora train: ~a steps (~a micro, ~a labelled tokens), loss ~,6f -> ~,6f, wall ~,1f s, peak ~,1f of ~,1f MiB device (~a), step ~a~%"
                   steps micro labelled first final secs
                   (/ (exact->inexact peak) (* 1024.0 1024.0))
                   (/ (exact->inexact total) (* 1024.0 1024.0))
-                  (if (= cuda 1) "CUDA" "CPU") final-step))))))
+                  (cond ((= backend 1) "CUDA")
+                        ((= backend 2) "Vulkan")
+                        (else "CPU"))
+                  final-step))))))
 
 (define (run argv)
   "Run the train subcommand with ARGV.

@@ -44,6 +44,7 @@ struct QloraConfig {
   std::string export_merged;     // --export-merged directory
   std::string export_adapter;    // --export-adapter directory (PEFT)
   std::string checkpoint_mode = "auto";  // auto | all | none
+  std::string backend;           // "", auto | cuda | vulkan | cpu
   std::string dtype;             // accepted for CLI compatibility (tf32|strict)
   int64_t lora_rank = 8;
   int64_t epochs = 3;
@@ -57,7 +58,7 @@ struct QloraConfig {
   double warmup_fraction = 0.05;
   double weight_decay = 0.01;
   double grad_clip = 1.0;
-  bool use_cuda = true;
+  bool use_cuda = true;  // legacy backend choice when backend is empty
   bool qlora = true;
   std::function<void(const std::string&)> log;
 };
@@ -74,12 +75,17 @@ struct QloraReport {
   double final_loss = 0.0;
   double seconds = 0.0;
   bool cuda = false;
+  bool vulkan = false;
   std::vector<double> step_losses;
 };
 
 // Runs QLoRA training. Returns an error string on validation or runtime
-// failure (including "without CUDA" when use_cuda is requested in a build
-// without CUDA).
+// failure (including "without CUDA" / "without Vulkan" when a backend is
+// requested in a build without it). Backend selection: an explicit
+// `backend` (cuda|vulkan|cpu) wins; `auto` or an empty `backend` honors
+// SONICBOOM_BACKEND (auto|cuda|vulkan|cpu); with no environment override,
+// empty `backend` keeps the legacy use_cuda choice (CUDA or CPU), while
+// `auto` chooses CUDA -> Vulkan -> CPU in availability order.
 std::expected<QloraReport, std::string> run_qlora_train(const QloraConfig& cfg);
 
 }  // namespace sonicboom::training

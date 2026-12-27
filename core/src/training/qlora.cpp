@@ -15,6 +15,10 @@
 #if defined(SONICBOOM_USE_CUDA)
 #include "qlora_cuda.h"
 #endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+#include "../planner/vulkan_backend.h"
+#include "../vulkan/vk_qlora.h"
+#endif
 
 #include <sonicboom/dtype.h>
 #include <sonicboom/gguf/reader.h>
@@ -22,6 +26,7 @@
 #include <sonicboom/model/loader.h>
 #include <sonicboom/model/weights.h>
 #include <sonicboom/quant/dequant.h>
+#include <sonicboom/quant/quantized_matmul.h>
 #include <sonicboom/quant/quantized_tensor.h>
 #include <sonicboom/thread_pool.h>
 #include <sonicboom/training/adamw.h>
@@ -32,6 +37,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -602,7 +608,13 @@ class Engine {
   int64_t leaf_count() const { return int64_t(factors_.size()); }
   int64_t peak_device_bytes() const;
   int64_t total_device_bytes() const;
-  bool using_cuda() const { return has_device_; }
+  bool using_cuda() const { return backend_ == Backend::Cuda; }
+  bool using_vulkan() const { return backend_ == Backend::Vulkan; }
+  const char* backend_name() const {
+    return backend_ == Backend::Cuda
+               ? "CUDA"
+               : (backend_ == Backend::Vulkan ? "Vulkan" : "CPU");
+  }
   void sample_device_peak();
   void log(const std::string& s) const {
     if (cfg_.log) cfg_.log(s);
@@ -671,9 +683,14 @@ class Engine {
   Cache cache_;
   const QuantizedTensor* lm_weight_ = nullptr;
   uint64_t vocab_ = 0;
+  enum class Backend { Cpu, Cuda, Vulkan };
+  Backend backend_ = Backend::Cpu;
   bool has_device_ = false;
 #if defined(SONICBOOM_USE_CUDA)
   qlora_detail::Device* device_ = nullptr;
+#endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  qlora_vk_detail::Device* vk_device_ = nullptr;
 #endif
 };
 
@@ -858,6 +875,10 @@ Engine::~Engine() {
   if (device_) qlora_detail::destroy_device(device_);
   device_ = nullptr;
 #endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  if (vk_device_) qlora_vk_detail::destroy_device(vk_device_);
+  vk_device_ = nullptr;
+#endif
 }
 
 bool Engine::init_factors(std::string& err) {
@@ -942,39 +963,122 @@ bool Engine::init_factors(std::string& err) {
   return true;
 }
 
-bool Engine::init_device(std::string& err) {
-  has_device_ = false;
-  if (!cfg_.use_cuda) return true;
-#if defined(SONICBOOM_USE_CUDA)
-  std::string derr;
-  device_ = qlora_detail::create_device(derr);
-  if (!device_) {
-    err = "qlora: cannot initialize CUDA device: " + derr;
-    return false;
+namespace {
+
+std::string normalize_backend(const char* raw) {
+  if (!raw) return {};
+  std::string out;
+  for (const unsigned char c : std::string_view(raw)) {
+    if (!std::isspace(c)) out.push_back(static_cast<char>(std::tolower(c)));
   }
-  auto upload = [&](const QuantizedTensor& W) -> bool {
-    std::string uerr;
-    if (!qlora_detail::upload_weight(*device_, W, uerr)) {
-      err = "qlora: cannot upload packed base weight: " + uerr;
+  return out;
+}
+
+}  // namespace
+
+bool Engine::init_device(std::string& err) {
+  backend_ = Backend::Cpu;
+  has_device_ = false;
+  std::string mode = normalize_backend(cfg_.backend.c_str());
+  const std::string env = normalize_backend(std::getenv("SONICBOOM_BACKEND"));
+  bool from_env = false;
+  if (mode.empty()) {
+    if (!env.empty()) {
+      mode = env;
+      from_env = true;
+    } else {
+      mode = cfg_.use_cuda ? "cuda" : "cpu";
+    }
+  } else if (mode == "auto" && !env.empty()) {
+    mode = env;
+    from_env = true;
+  }
+  if (mode == "auto") {
+    bool picked = false;
+#if defined(SONICBOOM_USE_CUDA)
+    if (quant::cuda_available()) {
+      mode = "cuda";
+      picked = true;
+    }
+#endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+    if (!picked && sonicboom::vulkan::vulkan_runtime_available()) {
+      mode = "vulkan";
+      picked = true;
+    }
+#endif
+    if (!picked) mode = "cpu";
+  }
+  if (mode == "cpu") return true;
+  if (mode == "cuda") {
+#if defined(SONICBOOM_USE_CUDA)
+    std::string derr;
+    device_ = qlora_detail::create_device(derr);
+    if (!device_) {
+      err = "qlora: cannot initialize CUDA device: " + derr;
       return false;
     }
-    return true;
-  };
-  for (uint32_t l = 0; l < L_; ++l) {
-    for (int slot = 0; slot < kSlots; ++slot) {
-      if (layer_factor_[size_t(l)][size_t(slot)] < 0) continue;
-      if (!upload(slot_weight(model_, l, slot))) return false;
+    auto upload = [&](const QuantizedTensor& W) -> bool {
+      std::string uerr;
+      if (!qlora_detail::upload_weight(*device_, W, uerr)) {
+        err = "qlora: cannot upload packed base weight: " + uerr;
+        return false;
+      }
+      return true;
+    };
+    for (uint32_t l = 0; l < L_; ++l) {
+      for (int slot = 0; slot < kSlots; ++slot) {
+        if (layer_factor_[size_t(l)][size_t(slot)] < 0) continue;
+        if (!upload(slot_weight(model_, l, slot))) return false;
+      }
     }
-  }
-  if (!lm_weight_ || !upload(*lm_weight_)) return false;
-  qlora_detail::sample_peak(*device_);
-  has_device_ = true;
-  return true;
+    if (!lm_weight_ || !upload(*lm_weight_)) return false;
+    qlora_detail::sample_peak(*device_);
+    has_device_ = true;
+    backend_ = Backend::Cuda;
+    return true;
 #else
-  err = "qlora: CUDA training requested, but this build was compiled without "
-        "CUDA (SONICBOOM_USE_CUDA=OFF)";
-  return false;
+    err = "qlora: CUDA training requested, but this build was compiled without "
+          "CUDA (SONICBOOM_USE_CUDA=OFF)";
+    return false;
 #endif
+  }
+  if (mode == "vulkan") {
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+    std::string verr;
+    vk_device_ = qlora_vk_detail::create_device(verr);
+    if (!vk_device_) {
+      err = "qlora: cannot initialize Vulkan device: " + verr;
+      return false;
+    }
+    auto upload = [&](const QuantizedTensor& W) -> bool {
+      std::string uerr;
+      if (!qlora_vk_detail::upload_weight(*vk_device_, W, uerr)) {
+        err = "qlora: cannot upload packed base weight: " + uerr;
+        return false;
+      }
+      return true;
+    };
+    for (uint32_t l = 0; l < L_; ++l) {
+      for (int slot = 0; slot < kSlots; ++slot) {
+        if (layer_factor_[size_t(l)][size_t(slot)] < 0) continue;
+        if (!upload(slot_weight(model_, l, slot))) return false;
+      }
+    }
+    if (!lm_weight_ || !upload(*lm_weight_)) return false;
+    qlora_vk_detail::sample_peak(*vk_device_);
+    backend_ = Backend::Vulkan;
+    return true;
+#else
+    err = "qlora: Vulkan training requested, but this build was compiled "
+          "without Vulkan (SONICBOOM_USE_VULKAN=OFF)";
+    return false;
+#endif
+  }
+  err = std::string(from_env ? "invalid SONICBOOM_BACKEND value '"
+                             : "invalid QLoRA backend '") +
+        mode + "' (expected auto|cuda|vulkan|cpu)";
+  return false;
 }
 
 bool Engine::init(std::string& err) {
@@ -1201,8 +1305,12 @@ bool Engine::cpu_bwd(const QuantizedTensor& W, const float* dY, uint64_t rows,
 bool Engine::base_fwd(const QuantizedTensor& W, const float* X, uint64_t rows,
                       float* Y, std::string& err) {
 #if defined(SONICBOOM_USE_CUDA)
-  if (has_device_ && device_)
+  if (backend_ == Backend::Cuda && has_device_ && device_)
     return qlora_detail::linear_forward(*device_, W, X, rows, Y, err);
+#endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  if (backend_ == Backend::Vulkan && vk_device_)
+    return qlora_vk_detail::linear_forward(*vk_device_, W, X, rows, Y, err);
 #endif
   return cpu_fwd(W, X, rows, Y, err);
 }
@@ -1210,8 +1318,12 @@ bool Engine::base_fwd(const QuantizedTensor& W, const float* X, uint64_t rows,
 bool Engine::base_bwd(const QuantizedTensor& W, const float* dY, uint64_t rows,
                       float* dX, std::string& err) {
 #if defined(SONICBOOM_USE_CUDA)
-  if (has_device_ && device_)
+  if (backend_ == Backend::Cuda && has_device_ && device_)
     return qlora_detail::linear_backward(*device_, W, dY, rows, dX, err);
+#endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  if (backend_ == Backend::Vulkan && vk_device_)
+    return qlora_vk_detail::linear_backward(*vk_device_, W, dY, rows, dX, err);
 #endif
   return cpu_bwd(W, dY, rows, dX, err);
 }
@@ -1390,21 +1502,36 @@ int64_t Engine::factor_param_count() const {
 
 int64_t Engine::peak_device_bytes() const {
 #if defined(SONICBOOM_USE_CUDA)
-  if (has_device_ && device_) return qlora_detail::peak_bytes(*device_);
+  if (backend_ == Backend::Cuda && has_device_ && device_)
+    return qlora_detail::peak_bytes(*device_);
+#endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  if (backend_ == Backend::Vulkan && vk_device_)
+    return qlora_vk_detail::peak_bytes(*vk_device_);
 #endif
   return 0;
 }
 
 int64_t Engine::total_device_bytes() const {
 #if defined(SONICBOOM_USE_CUDA)
-  if (has_device_ && device_) return qlora_detail::total_bytes(*device_);
+  if (backend_ == Backend::Cuda && has_device_ && device_)
+    return qlora_detail::total_bytes(*device_);
+#endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  if (backend_ == Backend::Vulkan && vk_device_)
+    return qlora_vk_detail::total_bytes(*vk_device_);
 #endif
   return 0;
 }
 
 void Engine::sample_device_peak() {
 #if defined(SONICBOOM_USE_CUDA)
-  if (has_device_ && device_) qlora_detail::sample_peak(*device_);
+  if (backend_ == Backend::Cuda && has_device_ && device_)
+    qlora_detail::sample_peak(*device_);
+#endif
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+  if (backend_ == Backend::Vulkan && vk_device_)
+    qlora_vk_detail::sample_peak(*vk_device_);
 #endif
 }
 
@@ -2683,8 +2810,7 @@ std::expected<QloraReport, std::string> run_qlora_train(
   const std::string best_path = epoch_dir + "/best.ckpt";
 
   log("base: " + std::to_string(eng.block_count()) +
-      " blocks of packed GGUF weights (" +
-      (eng.using_cuda() ? "CUDA" : "CPU") + "), adapters: " +
+      " blocks of packed GGUF weights (" + eng.backend_name() + "), adapters: " +
       std::to_string(eng.leaf_count()) + " leaves, params " +
       [&] {
         char b[64];
@@ -2717,6 +2843,7 @@ std::expected<QloraReport, std::string> run_qlora_train(
   QloraReport rep;
   rep.resumed_at_step = resumed_at;
   rep.cuda = eng.using_cuda();
+  rep.vulkan = eng.using_vulkan();
   double best = std::numeric_limits<double>::infinity();
   int64_t tokens_run = 0;
   int64_t macro_steps_run = 0;
