@@ -1,0 +1,109 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+//
+// Masked cross-entropy forward loss + d_logits with stable FP32 log-sum-exp.
+// One workgroup per row. Labels < 0 are masked: loss = 0 and d_logits = 0.
+// Optional soft-cap matches qlora.cpp final_logit_softcapping:
+//   capped[v] = softcap > 0 ? softcap*tanh(logit[v]/softcap) : logit[v]
+//   d_logits[v] = (p[v] - [v == label]) * (1 - (capped[v]/softcap)^2)
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) readonly buffer Labels { int labels[]; };
+layout(set = 0, binding = 2) writeonly buffer dLogits { float dlogits[]; };
+layout(set = 0, binding = 3) writeonly buffer Loss { float loss[]; };
+layout(push_constant) uniform PC {
+  uint n_rows;
+  uint vocab;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+  uint pad3;
+  float softcap;
+  float pad4;
+} pc;
+shared float s_part[256];
+shared float s_max;
+shared float s_sum;
+shared int s_label;
+
+float block_max(float v) {
+  float sub = subgroupMax(v);
+  uint sid = gl_SubgroupID;
+  if (gl_SubgroupInvocationID == 0u) s_part[sid] = sub;
+  barrier();
+  float total = s_part[0];
+  for (uint i = 1u; i < uint(gl_NumSubgroups); ++i)
+    total = max(total, s_part[i]);
+  return total;
+}
+
+float block_sum(float v) {
+  float sub = subgroupAdd(v);
+  uint sid = gl_SubgroupID;
+  if (gl_SubgroupInvocationID == 0u) s_part[sid] = sub;
+  barrier();
+  float total = 0.0f;
+  for (uint i = 0u; i < uint(gl_NumSubgroups); ++i) total += s_part[i];
+  return total;
+}
+
+float cap_val(float v) {
+  if (pc.softcap > 0.0f) return pc.softcap * tanh(v / pc.softcap);
+  return v;
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= pc.n_rows) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  uint base = row * pc.vocab;
+  if (tid == 0u) s_label = labels[row];
+  barrier();
+  if (s_label < 0) {
+    for (uint v = tid; v < pc.vocab; v += lsize)
+      dlogits[base + v] = 0.0f;
+    if (tid == 0u) loss[row] = 0.0f;
+    return;
+  }
+  float mx = -3.402823466e38;
+  for (uint v = tid; v < pc.vocab; v += lsize) {
+    float c = cap_val(logits[base + v]);
+    if (c > mx) mx = c;
+  }
+  mx = block_max(mx);
+  if (tid == 0u) s_max = mx;
+  barrier();
+  mx = s_max;
+  float sacc = 0.0f;
+  for (uint v = tid; v < pc.vocab; v += lsize) {
+    float c = cap_val(logits[base + v]);
+    sacc += exp(c - mx);
+  }
+  float sum = block_sum(sacc);
+  if (tid == 0u) s_sum = sum;
+  barrier();
+  sum = s_sum;
+  if (tid == 0u) {
+    uint lab = uint(s_label);
+    float c_lab = cap_val(logits[base + lab]);
+    loss[row] = mx + log(sum) - c_lab;
+  }
+  float inv = 1.0f / sum;
+  uint lab = uint(s_label);
+  for (uint v = tid; v < pc.vocab; v += lsize) {
+    float c = cap_val(logits[base + v]);
+    float p = exp(c - mx) * inv;
+    float d = p - (v == lab ? 1.0f : 0.0f);
+    if (pc.softcap > 0.0f) {
+      float t = c / pc.softcap;
+      d *= 1.0f - t * t;
+    }
+    dlogits[base + v] = d;
+  }
+}

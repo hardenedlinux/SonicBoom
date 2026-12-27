@@ -1,0 +1,33 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+//
+// Backward for out = gelu_tanh(gate) * up:
+//   u = c * (x + 0.044715 x^3), c = sqrt(2/pi)
+//   gelu(x) = 0.5 x (1 + tanh(u))
+//   gelu'(x) = 0.5 (1 + tanh(u)) + 0.5 x (1 - tanh(u)^2) c (1 + 3*0.044715 x^2)
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Gate { float gate[]; };
+layout(set = 0, binding = 1) readonly buffer Up { float up[]; };
+layout(set = 0, binding = 2) readonly buffer dOut { float dout[]; };
+layout(set = 0, binding = 3) writeonly buffer dGate { float dgate[]; };
+layout(set = 0, binding = 4) writeonly buffer dUp { float dup[]; };
+layout(push_constant) uniform PC { uint n; uint pad0; uint pad1; uint pad2; } pc;
+const float GELU_C = 0.7978845608028654;
+void main() {
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
+    float x = gate[i];
+    float x2 = x * x;
+    float u = GELU_C * (x + 0.044715 * x2 * x);
+    float t = tanh(u);
+    float gelu = 0.5 * x * (1.0 + t);
+    float du = GELU_C * (1.0 + 3.0 * 0.044715 * x2);
+    float deriv = 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * du;
+    float o = dout[i];
+    dgate[i] = o * up[i] * deriv;
+    dup[i] = o * gelu;
+  }
+}

@@ -1,0 +1,137 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+//
+// Generic FP32 GEMM for LoRA forward/backward:
+//   C[M, ldc] = alpha * op(A)[M,K] * op(B)[K,N] (+ C if flags bit2)
+// flags bit0: A is transposed (row-major [K, M] with leading dim a_ld >= M)
+// flags bit1: B is transposed (row-major [N, K] with leading dim b_ld >= K)
+// flags bit2: accumulate into the existing C tile instead of overwriting.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) buffer C { float c[]; };
+layout(push_constant) uniform PC {
+  uint M;
+  uint N;
+  uint K;
+  uint flags;
+  uint ldc;
+  uint a_ld;
+  uint b_ld;
+  uint a_off;
+  uint b_off;
+  uint c_off;
+  uint pad0;
+  float alpha;
+} pc;
+
+shared float s_a[32][17];
+shared float s_b[16][65];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint tx = tid & 15u;
+  uint ty = tid >> 4u;
+  uint m0 = gl_WorkGroupID.y * 32u;
+  uint n0 = gl_WorkGroupID.x * 64u;
+  bool trans_a = (pc.flags & 1u) != 0u;
+  bool trans_b = (pc.flags & 2u) != 0u;
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+  for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+    // Stage op(A) tile [32 M rows, 16 K].
+    for (uint i = tid; i < 512u; i += 256u) {
+      uint rr = i >> 4u;
+      uint kk = i & 15u;
+      uint gm = m0 + rr;
+      uint gk = k0 + kk;
+      float v = 0.0f;
+      if (gm < pc.M && gk < pc.K) {
+        if (trans_a)
+          v = a[pc.a_off + gk * pc.a_ld + gm];
+        else
+          v = a[pc.a_off + gm * pc.a_ld + gk];
+      }
+      s_a[rr][kk] = v;
+    }
+    // Stage op(B) tile [16 K, 64 N cols].
+    for (uint i = tid; i < 1024u; i += 256u) {
+      uint kk = i >> 6u;
+      uint cc = i & 63u;
+      uint gk = k0 + kk;
+      uint gn = n0 + cc;
+      float v = 0.0f;
+      if (gk < pc.K && gn < pc.N) {
+        if (trans_b)
+          v = b[pc.b_off + gn * pc.b_ld + gk];
+        else
+          v = b[pc.b_off + gk * pc.b_ld + gn];
+      }
+      s_b[kk][cc] = v;
+    }
+    barrier();
+    uint cbase = tx * 4u;
+    for (uint kk = 0u; kk < 16u; ++kk) {
+      float a0 = s_a[ty][kk];
+      float a1 = s_a[ty + 16u][kk];
+      float b0 = s_b[kk][cbase + 0u];
+      float b1 = s_b[kk][cbase + 1u];
+      float b2 = s_b[kk][cbase + 2u];
+      float b3 = s_b[kk][cbase + 3u];
+      acc0 += a0 * b0;
+      acc1 += a0 * b1;
+      acc2 += a0 * b2;
+      acc3 += a0 * b3;
+      acc4 += a1 * b0;
+      acc5 += a1 * b1;
+      acc6 += a1 * b2;
+      acc7 += a1 * b3;
+    }
+    barrier();
+  }
+  uint col0 = n0 + tx * 4u;
+  uint row0 = m0 + ty;
+  uint row1 = m0 + ty + 16u;
+  bool accum = (pc.flags & 4u) != 0u;
+  if (row0 < pc.M) {
+    uint o0 = pc.c_off + row0 * pc.ldc + col0;
+    if (col0 + 0u < pc.N) {
+      float v = acc0 * pc.alpha;
+      c[o0 + 0u] = accum ? c[o0 + 0u] + v : v;
+    }
+    if (col0 + 1u < pc.N) {
+      float v = acc1 * pc.alpha;
+      c[o0 + 1u] = accum ? c[o0 + 1u] + v : v;
+    }
+    if (col0 + 2u < pc.N) {
+      float v = acc2 * pc.alpha;
+      c[o0 + 2u] = accum ? c[o0 + 2u] + v : v;
+    }
+    if (col0 + 3u < pc.N) {
+      float v = acc3 * pc.alpha;
+      c[o0 + 3u] = accum ? c[o0 + 3u] + v : v;
+    }
+  }
+  if (row1 < pc.M) {
+    uint o1 = pc.c_off + row1 * pc.ldc + col0;
+    if (col0 + 0u < pc.N) {
+      float v = acc4 * pc.alpha;
+      c[o1 + 0u] = accum ? c[o1 + 0u] + v : v;
+    }
+    if (col0 + 1u < pc.N) {
+      float v = acc5 * pc.alpha;
+      c[o1 + 1u] = accum ? c[o1 + 1u] + v : v;
+    }
+    if (col0 + 2u < pc.N) {
+      float v = acc6 * pc.alpha;
+      c[o1 + 2u] = accum ? c[o1 + 2u] + v : v;
+    }
+    if (col0 + 3u < pc.N) {
+      float v = acc7 * pc.alpha;
+      c[o1 + 3u] = accum ? c[o1 + 3u] + v : v;
+    }
+  }
+}

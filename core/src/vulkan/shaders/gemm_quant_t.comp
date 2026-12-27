@@ -1,0 +1,250 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+//
+// Transposed dX GEMM over packed quantized weights:
+//   O[T, ldc] = A[T, K] * B(K, N)
+// where A is dY (row stride K), B is the packed base weight W with K logical
+// rows of N columns (GGUF layout: row r is r * row_bytes(N) bytes), and O is
+// dX with row stride ldc. The packed weights are decoded one row tile at a time
+// into shared memory; the full dequantized weight matrix is never materialized.
+// Runtime weight formats: 0=f32, 1=f16, 2=bf16, 3=Q8_0, 4=Q4_0, 5=Q5_0,
+// 6=Q4_K, 7=Q5_K, 8=Q6_K.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 2) buffer O { float o[]; };
+layout(push_constant) uniform PC {
+  uint T;
+  uint K;
+  uint N;
+  uint ldc;
+  uint fmt;
+  uint a_off;
+  uint o_off;
+  uint pad0;
+} pc;
+
+shared float s_a[32][17];
+shared float s_w[16][65];
+
+uint rd8_at(uint byte_off) {
+  uint wi = byte_off >> 2u;
+  uint sh = (byte_off & 3u) << 3u;
+  return (w[wi] >> sh) & 0xFFu;
+}
+uint rd_u16_at(uint byte_off) {
+  uint wi = byte_off >> 2u;
+  uint sh = (byte_off & 2u) << 3u;
+  return (w[wi] >> sh) & 0xFFFFu;
+}
+float rd_f16_at(uint byte_off) {
+  uint wi = byte_off >> 2u;
+  uint sh = (byte_off & 2u) << 3u;
+  return unpackHalf2x16(w[wi] >> sh).x;
+}
+uint rd_even32_at(uint byte_off) {
+  uint wi = byte_off >> 2u;
+  if ((byte_off & 2u) == 0u) return w[wi];
+  return (w[wi] >> 16u) | (w[wi + 1u] << 16u);
+}
+int s8_from(uint v) {
+  return int(v) - int((v & 0x80u) << 1u);
+}
+
+uint row_bytes_of(uint fmt, uint n) {
+  if (fmt == 0u) return n << 2u;
+  if (fmt == 1u || fmt == 2u) return n << 1u;
+  if (fmt == 3u) return ((n + 31u) >> 5u) * 34u;
+  if (fmt == 4u) return ((n + 31u) >> 5u) * 18u;
+  if (fmt == 5u) return ((n + 31u) >> 5u) * 22u;
+  if (fmt == 6u) return ((n + 255u) >> 8u) * 144u;
+  if (fmt == 7u) return ((n + 255u) >> 8u) * 176u;
+  return ((n + 255u) >> 8u) * 210u;  // fmt == 8 (Q6_K)
+}
+
+void k4_scale_min(uint base, uint j, out uint sc, out uint mn) {
+  if (j < 4u) {
+    sc = rd8_at(base + 4u + j) & 63u;
+    mn = rd8_at(base + 8u + j) & 63u;
+  } else {
+    uint jj = j - 4u;
+    uint a = rd8_at(base + 4u + jj);
+    uint b = rd8_at(base + 8u + jj);
+    uint c = rd8_at(base + 12u + jj);
+    sc = (c & 0xFu) | ((a >> 6u) << 4u);
+    mn = (c >> 4u) | ((b >> 6u) << 4u);
+  }
+}
+
+float scalar_weight_fmt(uint fmt, uint base, uint k) {
+  if (fmt == 0u) return uintBitsToFloat(w[(base + (k << 2u)) >> 2u]);
+  if (fmt == 1u) return rd_f16_at(base + (k << 1u));
+  if (fmt == 2u) return uintBitsToFloat(rd_u16_at(base + (k << 1u)) << 16u);
+  if (fmt == 3u) {
+    uint blk = k >> 5u;
+    uint sub = k & 31u;
+    uint b = base + blk * 34u;
+    float d = rd_f16_at(b);
+    return d * float(s8_from(rd8_at(b + 2u + sub)));
+  }
+  if (fmt == 4u) {
+    uint blk = k >> 5u;
+    uint sub = k & 31u;
+    uint b = base + blk * 18u;
+    float d = rd_f16_at(b);
+    uint j = sub & 15u;
+    uint qb = rd8_at(b + 2u + j);
+    uint q = (sub < 16u) ? (qb & 0xFu) : (qb >> 4u);
+    return d * float(int(q) - 8);
+  }
+  if (fmt == 5u) {
+    uint blk = k >> 5u;
+    uint sub = k & 31u;
+    uint b = base + blk * 22u;
+    float d = rd_f16_at(b);
+    uint qh = rd_even32_at(b + 2u);
+    uint j = sub & 15u;
+    uint qb = rd8_at(b + 6u + j);
+    uint nib = (sub < 16u) ? (qb & 0xFu) : (qb >> 4u);
+    uint bitpos = (sub < 16u) ? j : (j + 16u);
+    uint q = nib | (((qh >> bitpos) & 1u) << 4u);
+    return d * float(int(q) - 16);
+  }
+  if (fmt == 6u) {
+    uint blk = k >> 8u;
+    uint lp = k & 255u;
+    uint b = base + blk * 144u;
+    float d = rd_f16_at(b);
+    float dm = rd_f16_at(b + 2u);
+    uint g = lp >> 6u;
+    uint r = lp & 63u;
+    uint is = g << 1u;
+    uint scale_idx = is + ((r >= 32u) ? 1u : 0u);
+    uint sc, mn;
+    k4_scale_min(b, scale_idx, sc, mn);
+    uint qb = rd8_at(b + 16u + (g << 5u) + (r & 31u));
+    uint nib = (r < 32u) ? (qb & 0xFu) : (qb >> 4u);
+    return d * float(sc) * float(nib) - dm * float(mn);
+  }
+  if (fmt == 7u) {
+    uint blk = k >> 8u;
+    uint lp = k & 255u;
+    uint b = base + blk * 176u;
+    float d = rd_f16_at(b);
+    float dm = rd_f16_at(b + 2u);
+    uint g = lp >> 6u;
+    uint r = lp & 63u;
+    uint is = g << 1u;
+    uint scale_idx = is + ((r >= 32u) ? 1u : 0u);
+    uint sc, mn;
+    k4_scale_min(b, scale_idx, sc, mn);
+    uint qb = rd8_at(b + 48u + (g << 5u) + (r & 31u));
+    uint qh = rd8_at(b + 16u + (r & 31u));
+    uint bitpos = is + ((r >= 32u) ? 1u : 0u);
+    uint nib = (r < 32u) ? (qb & 0xFu) : (qb >> 4u);
+    float q = float(nib) + (((qh >> bitpos) & 1u) != 0u ? 16.0 : 0.0);
+    return d * float(sc) * q - dm * float(mn);
+  }
+  // fmt == 8 (Q6_K)
+  uint blk = k >> 8u;
+  uint lp = k & 255u;
+  uint b = base + blk * 210u;
+  float d = rd_f16_at(b + 208u);
+  uint h = lp >> 7u;
+  uint r = lp & 127u;
+  uint qlbase = b + (h << 6u);
+  uint qhbase = b + 128u + (h << 5u);
+  uint sbase = b + 192u + (h << 3u);
+  uint l = r & 31u;
+  uint quarter = r >> 5u;
+  uint ql_low = rd8_at(qlbase + l);
+  uint ql_high = rd8_at(qlbase + l + 32u);
+  uint qh = rd8_at(qhbase + l);
+  uint q;
+  if (quarter == 0u) {
+    q = (ql_low & 0xFu) | (((qh >> 0u) & 3u) << 4u);
+  } else if (quarter == 1u) {
+    q = (ql_high & 0xFu) | (((qh >> 2u) & 3u) << 4u);
+  } else if (quarter == 2u) {
+    q = (ql_low >> 4u) | (((qh >> 4u) & 3u) << 4u);
+  } else {
+    q = (ql_high >> 4u) | (((qh >> 6u) & 3u) << 4u);
+  }
+  uint sidx = (quarter << 1u) + ((l >= 16u) ? 1u : 0u);
+  int s = s8_from(rd8_at(sbase + sidx));
+  return d * float(s) * float(int(q) - 32);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint tx = tid & 15u;
+  uint ty = tid >> 4u;
+  uint m0 = gl_WorkGroupID.y * 32u;
+  uint n0 = gl_WorkGroupID.x * 64u;
+  uint row_bytes = row_bytes_of(pc.fmt, pc.N);
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+  for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+    // Stage the A tile [32 tokens, 16 K] from dY (row stride K).
+    for (uint i = tid; i < 512u; i += 256u) {
+      uint rr = i >> 4u;
+      uint kk = i & 15u;
+      uint gm = m0 + rr;
+      uint gk = k0 + kk;
+      float v = 0.0f;
+      if (gm < pc.T && gk < pc.K)
+        v = a[pc.a_off + gm * pc.K + gk];
+      s_a[rr][kk] = v;
+    }
+    // Decode the packed B tile [16 K rows, 64 columns] into shared memory.
+    for (uint i = tid; i < 1024u; i += 256u) {
+      uint kk = i >> 6u;
+      uint cc = i & 63u;
+      uint gk = k0 + kk;
+      uint gn = n0 + cc;
+      float v = 0.0f;
+      if (gk < pc.K && gn < pc.N)
+        v = scalar_weight_fmt(pc.fmt, gk * row_bytes, gn);
+      s_w[kk][cc] = v;
+    }
+    barrier();
+    uint cbase = tx * 4u;
+    for (uint kk = 0u; kk < 16u; ++kk) {
+      float a0 = s_a[ty][kk];
+      float a1 = s_a[ty + 16u][kk];
+      float w0 = s_w[kk][cbase + 0u];
+      float w1 = s_w[kk][cbase + 1u];
+      float w2 = s_w[kk][cbase + 2u];
+      float w3 = s_w[kk][cbase + 3u];
+      acc0 += a0 * w0;
+      acc1 += a0 * w1;
+      acc2 += a0 * w2;
+      acc3 += a0 * w3;
+      acc4 += a1 * w0;
+      acc5 += a1 * w1;
+      acc6 += a1 * w2;
+      acc7 += a1 * w3;
+    }
+    barrier();
+  }
+  uint col0 = n0 + tx * 4u;
+  uint row0 = m0 + ty;
+  uint row1 = m0 + ty + 16u;
+  if (row0 < pc.T) {
+    uint obase = pc.o_off + row0 * pc.ldc + col0;
+    if (col0 + 0u < pc.N) o[obase + 0u] = acc0;
+    if (col0 + 1u < pc.N) o[obase + 1u] = acc1;
+    if (col0 + 2u < pc.N) o[obase + 2u] = acc2;
+    if (col0 + 3u < pc.N) o[obase + 3u] = acc3;
+  }
+  if (row1 < pc.T) {
+    uint obase = pc.o_off + row1 * pc.ldc + col0;
+    if (col0 + 0u < pc.N) o[obase + 0u] = acc4;
+    if (col0 + 1u < pc.N) o[obase + 1u] = acc5;
+    if (col0 + 2u < pc.N) o[obase + 2u] = acc6;
+    if (col0 + 3u < pc.N) o[obase + 3u] = acc7;
+  }
+}

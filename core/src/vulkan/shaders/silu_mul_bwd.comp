@@ -1,0 +1,27 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+//
+// Backward for out = silu(gate) * up:
+//   s = silu(g) = g / (1 + exp(-g))
+//   dGate = dOut * up * s * (1 + g * (1 - s))
+//   dUp   = dOut * s
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Gate { float gate[]; };
+layout(set = 0, binding = 1) readonly buffer Up { float up[]; };
+layout(set = 0, binding = 2) readonly buffer dOut { float dout[]; };
+layout(set = 0, binding = 3) writeonly buffer dGate { float dgate[]; };
+layout(set = 0, binding = 4) writeonly buffer dUp { float dup[]; };
+layout(push_constant) uniform PC { uint n; uint pad0; uint pad1; uint pad2; } pc;
+void main() {
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
+    float g = gate[i];
+    float s = g / (1.0 + exp(-g));
+    float o = dout[i];
+    dgate[i] = o * up[i] * s * (1.0 + g * (1.0 - s));
+    dup[i] = o * s;
+  }
+}

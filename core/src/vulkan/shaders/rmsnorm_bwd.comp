@@ -1,0 +1,76 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+//
+// RMSNorm backward (standard and weight-offset/head-wise by reshaping):
+//   inv  = 1 / sqrt(mean(x^2) + eps)
+//   wv   = has_weight ? weight[weight_offset + min(c, wlen-1)] : 1
+//   dot  = sum_c x[c] * wv * dy[c]
+//   coef = inv^3 * dot / dim
+//   dx[c] = inv * wv * dy[c] - coef * x[c]
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Wt { float weight[]; };
+layout(set = 0, binding = 2) readonly buffer dY { float dy[]; };
+layout(set = 0, binding = 3) writeonly buffer dX { float dx[]; };
+layout(push_constant) uniform PC {
+  uint n_rows;
+  uint dim;
+  uint weight_offset;
+  uint has_weight;
+  float eps;
+  uint wlen;
+  uint pad0;
+  uint pad1;
+} pc;
+shared float s_part[256];
+shared float s_inv;
+shared float s_coef;
+
+float w_at(uint c) {
+  if (pc.has_weight == 0u) return 1.0f;
+  uint wi = c;
+  if (pc.wlen > 0u && wi >= pc.wlen) wi = pc.wlen - 1u;
+  return weight[pc.weight_offset + wi];
+}
+
+float block_sum(float v) {
+  float sub = subgroupAdd(v);
+  uint sid = gl_SubgroupID;
+  if (gl_SubgroupInvocationID == 0u) s_part[sid] = sub;
+  barrier();
+  float total = 0.0f;
+  for (uint i = 0u; i < uint(gl_NumSubgroups); ++i) total += s_part[i];
+  return total;
+}
+
+void main() {
+  uint lsize = gl_WorkGroupSize.x;
+  uint tid = gl_LocalInvocationID.x;
+  for (uint row = gl_WorkGroupID.x; row < pc.n_rows; row += gl_NumWorkGroups.x) {
+    uint base = row * pc.dim;
+    float acc = 0.0f;
+    for (uint i = tid; i < pc.dim; i += lsize) {
+      float v = x[base + i];
+      acc += v * v;
+    }
+    float total = block_sum(acc);
+    if (tid == 0u) s_inv = inversesqrt(total / float(pc.dim) + pc.eps);
+    barrier();
+    float inv = s_inv;
+    float dot_acc = 0.0f;
+    for (uint i = tid; i < pc.dim; i += lsize)
+      dot_acc += x[base + i] * w_at(i) * dy[base + i];
+    float dot = block_sum(dot_acc);
+    if (tid == 0u) s_coef = inv * inv * inv * dot / float(pc.dim);
+    barrier();
+    float coef = s_coef;
+    for (uint i = tid; i < pc.dim; i += lsize)
+      dx[base + i] = inv * w_at(i) * dy[base + i] - coef * x[base + i];
+    if (row + gl_NumWorkGroups.x < pc.n_rows) barrier();
+  }
+}

@@ -1,0 +1,134 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+//
+// Attention backward (causal, GQA, sliding window, optional soft-cap).
+// Layouts match qlora.cpp attn_fwd/attn_bwd:
+//   Q,dOut,dQ : [T, n_heads_q, head_dim]
+//   K,V       : [T, n_heads_kv, head_dim]
+//   Probs,dS  : [T * n_heads_q, T] workspace (row = task t*n_heads_q + h)
+//   OutFwd    : [T, n_heads_q, head_dim]
+//   dK,dV     : accumulated (+=) so shared-KV donors can sum multiple layers.
+//
+// Dispatch twice in separate command batches:
+//   phase = 0: grid (n_heads_q, T), computes dS and dQ (overwrites dQ).
+//   phase = 1: grid (n_heads_kv, T), accumulates dK and dV.
+// Soft-cap forward semantics (matching attention_prefill):
+//   raw = scale * dot(q,k); score = softcap > 0 ? softcap*tanh(raw/softcap) : raw
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Q { float qbuf[]; };
+layout(set = 0, binding = 1) readonly buffer K { float kbuf[]; };
+layout(set = 0, binding = 2) readonly buffer V { float vbuf[]; };
+layout(set = 0, binding = 3) readonly buffer dOut { float dout[]; };
+layout(set = 0, binding = 4) readonly buffer Probs { float probs[]; };
+layout(set = 0, binding = 5) readonly buffer OutFwd { float outfwd[]; };
+layout(set = 0, binding = 6) buffer dS { float dsbuf[]; };
+layout(set = 0, binding = 7) buffer dQ { float dqbuf[]; };
+layout(set = 0, binding = 8) buffer dK { float dkbuf[]; };
+layout(set = 0, binding = 9) buffer dV { float dvbuf[]; };
+layout(push_constant) uniform PC {
+  uint T;
+  uint nq;
+  uint nkv;
+  uint hd;
+  uint window;
+  uint phase;
+  uint pad0;
+  float scale;
+  float softcap;
+} pc;
+shared float s_part[256];
+shared float s_delta;
+
+float block_sum(float v) {
+  float sub = subgroupAdd(v);
+  uint sid = gl_SubgroupID;
+  if (gl_SubgroupInvocationID == 0u) s_part[sid] = sub;
+  barrier();
+  float total = 0.0f;
+  for (uint i = 0u; i < uint(gl_NumSubgroups); ++i) total += s_part[i];
+  return total;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  if (pc.phase == 0u) {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (h >= pc.nq || t >= pc.T) return;
+    uint group = pc.nq / pc.nkv;
+    uint kvh = h / group;
+    uint qbase = (t * pc.nq + h) * pc.hd;
+    float dacc = 0.0f;
+    for (uint d = tid; d < pc.hd; d += lsize)
+      dacc += dout[qbase + d] * outfwd[qbase + d];
+    float delta = block_sum(dacc);
+    if (tid == 0u) s_delta = delta;
+    barrier();
+    delta = s_delta;
+    uint window = pc.window;
+    uint jlo = (window > 0u && t >= window) ? (t - window + 1u) : 0u;
+    uint jhi = t;
+    uint task = t * pc.nq + h;
+    for (uint j = jlo + tid; j <= jhi; j += lsize) {
+      uint kbase = (j * pc.nkv + kvh) * pc.hd;
+      float dp = 0.0f;
+      float qk = 0.0f;
+      for (uint d = 0u; d < pc.hd; ++d) {
+        dp += dout[qbase + d] * vbuf[kbase + d];
+        if (pc.softcap > 0.0f)
+          qk += qbuf[qbase + d] * kbuf[kbase + d];
+      }
+      float factor = 1.0f;
+      if (pc.softcap > 0.0f) {
+        float raw = qk * pc.scale;
+        float th = tanh(raw / pc.softcap);
+        factor = 1.0f - th * th;
+      }
+      float p = probs[task * pc.T + j];
+      dsbuf[task * pc.T + j] = p * (dp - delta) * pc.scale * factor;
+    }
+    barrier();
+    for (uint d = tid; d < pc.hd; d += lsize) {
+      float acc = 0.0f;
+      for (uint j = jlo; j <= jhi; ++j) {
+        uint kbase = (j * pc.nkv + kvh) * pc.hd;
+        acc += dsbuf[task * pc.T + j] * kbuf[kbase + d];
+      }
+      dqbuf[qbase + d] = acc;
+    }
+    return;
+  }
+  // phase == 1: dK and dV accumulation.
+  uint kvh = gl_WorkGroupID.x;
+  uint j = gl_WorkGroupID.y;
+  if (kvh >= pc.nkv || j >= pc.T) return;
+  uint group = pc.nq / pc.nkv;
+  uint tlo = j;
+  uint window = pc.window;
+  uint thi = (window > 0u && j + window < pc.T) ? (j + window - 1u)
+                                               : (pc.T - 1u);
+  uint kbase = (j * pc.nkv + kvh) * pc.hd;
+  for (uint d = tid; d < pc.hd; d += lsize) {
+    float ak = 0.0f;
+    float av = 0.0f;
+    for (uint hi = 0u; hi < group; ++hi) {
+      uint h = kvh * group + hi;
+      for (uint t = tlo; t <= thi; ++t) {
+        uint tidx = t * pc.nq + h;
+        uint qbase = tidx * pc.hd;
+        float dl = dsbuf[tidx * pc.T + j];
+        float pr = probs[tidx * pc.T + j];
+        ak += dl * qbuf[qbase + d];
+        av += pr * dout[qbase + d];
+      }
+    }
+    dkbuf[kbase + d] += ak;
+    dvbuf[kbase + d] += av;
+  }
+}
