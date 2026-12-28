@@ -1840,6 +1840,192 @@ public:
   }
 };
 
+// FuseProjResidualNormPass — the cross-layer decode epilogue (CLO Level 3):
+// a projection that took a residual epilogue (`add_input`, from
+// FuseResidualAddIntoGemvPass) and whose result feeds a decode
+// `RmsNormQuantize` become one two-result fused region
+// `proj_residual_norm_q8_1`:
+//   y[row] = proj(row) [+ bias[row]] + residual[row]     (f32, result 1)
+//   yq     = quantize_q8_1(rms_norm(y, norm_slot, eps))  (result 0)
+// One kernel produces both outputs instead of the projection + norm +
+// quantize launches. The f32 stream y keeps the projection's tensor id and
+// remains a result of the region, so the next residual add reads it unchanged.
+//
+// Two projection forms are matched:
+//  - the single-row q8_1 GEMV (`QuantizedMatmulQ8`, no `batch`), and
+//  - the batched MMQ decode projection (`QuantizedMatmul` with `batch == 1`
+//    and `mmq_rows`, the form the default decode plan emits). The fused
+//    region then carries the norm's `norm_dim` and `norm_ds` so the MMQ
+//    epilogue kernel writes the output block_q8_1_mmq layout directly.
+// Verify (`verify`, row-stamped), non-single batched (`batch > 1`),
+// sibling-merged (`s1_slot`/`s2_slot`) and gather projections keep their own
+// nodes. The hardware cost model gates the fusion.
+class FuseProjResidualNormPass
+    : public UnitPass<FuseProjResidualNormPass> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseProjResidualNormPass)
+
+  void runOnOperation() override {
+    // Ablation switch, read on every call: auto (unset) enables the fusion,
+    // 0/off disables it. An unrecognized value warns and reads as auto.
+    const char *clo_env = std::getenv("SONICBOOM_CLO_FUSED_EPILOGUE");
+    if (clo_env != nullptr && *clo_env != '\0') {
+      const std::string_view v(clo_env);
+      if (v == "0" || v == "off") return;
+      if (v != "auto" && v != "1" && v != "on")
+        std::fprintf(stderr,
+                     "SONICBOOM_CLO_FUSED_EPILOGUE: '%s' is not "
+                     "auto/0/1; reading it as auto\n",
+                     clo_env);
+    }
+
+    const unit::Unit unit = unit::Unit::from(getOperation());
+    // canScheduleOn admits only boom.graph and boom.step; a null unit never
+    // reaches a pass.
+    if (!unit) return signalPassFailure();
+    GraphEditor view(unit);
+    mlir::OpBuilder builder(view.ctx());
+    const mlir::Location loc = unit.loc();
+    const CostModel cost_model = cost_model_from_env();
+
+    llvm::DenseMap<int64_t, mlir::Operation *> producer;
+    for (mlir::Operation &node : view.body())
+      for (int64_t id : GraphEditor::resultIds(node))
+        producer.insert({id, &node});
+
+    struct Match {
+      mlir::Operation *proj;
+      mlir::Operation *norm;
+      int64_t norm_slot;
+      bool mmq;
+      int64_t norm_dim;
+      int64_t norm_ds;
+      int64_t norm_layer;
+      bool has_norm_layer;
+    };
+    llvm::SmallVector<Match> matches;
+    // std::string, not StringRef: boomOpName returns by value.
+    const std::string projName =
+        boomOpName(planner::OpKind::QuantizedMatmulQ8);
+    const std::string mmqProjName =
+        boomOpName(planner::OpKind::QuantizedMatmul);
+    const std::string normName = boomOpName(planner::OpKind::RmsNormQuantize);
+    for (mlir::Operation &node : view.body()) {
+      if (node.getName().getStringRef() != normName ||
+          node.getNumOperands() != 1 || node.getNumResults() != 1)
+        continue;
+      auto nattrs = node.getAttrOfType<mlir::ArrayAttr>("node_attrs");
+      if (!nattrs || nodeAttrInt(nattrs, "verify"))
+        continue; // verify form: the epilogue kernel is single-row decode only
+      const auto norm_slot = nodeAttrInt(nattrs, "slot");
+      if (!norm_slot) continue;
+      // The norm's own layer: a down_proj fusion merges the *next* layer's
+      // AttnNorm, whose weight sits in a different layer than the projection's.
+      const auto norm_layer = nodeAttrInt(nattrs, "layer");
+      // The batched MMQ decode form carries `batch == 1` plus the norm's
+      // dimension and output block layout; the legacy GEMV form carries none.
+      const auto norm_batch = nodeAttrInt(nattrs, "batch");
+      bool mmq = false;
+      int64_t norm_dim = 0, norm_ds = 0;
+      if (norm_batch) {
+        if (*norm_batch != 1) continue;
+        const auto d = nodeAttrInt(nattrs, "dim");
+        const auto ds = nodeAttrInt(nattrs, "ds");
+        if (!d || *d <= 0 || (*d & 127) != 0) continue;
+        if (!ds || (*ds != 0 && *ds != 1)) continue;
+        norm_dim = *d;
+        norm_ds = *ds;
+        mmq = true;
+      }
+      auto it = producer.find(view.idOf(node.getOperand(0)));
+      if (it == producer.end()) continue;
+      mlir::Operation *m = it->second;
+      if (m->getNumOperands() < 2 || m->getNumResults() != 1) continue;
+      if (mmq) {
+        if (m->getName().getStringRef() != mmqProjName) continue;
+      } else {
+        if (m->getName().getStringRef() != projName) continue;
+      }
+      auto mattrs = m->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+      if (!mattrs) continue;
+      if (nodeAttrInt(mattrs, "verify")) continue;
+      if (nodeAttrInt(mattrs, "s1_slot") || nodeAttrInt(mattrs, "s2_slot") ||
+          nodeAttrInt(mattrs, "gather"))
+        continue; // merged sibling or gathered head: not this mega-kernel
+      if (mmq) {
+        const auto mbatch = nodeAttrInt(mattrs, "batch");
+        const auto mmq_rows = nodeAttrInt(mattrs, "mmq_rows");
+        if (!mbatch || *mbatch != 1 || !mmq_rows || *mmq_rows <= 0) continue;
+      } else if (nodeAttrInt(mattrs, "batch")) {
+        continue;
+      }
+      const auto add_idx = nodeAttrInt(mattrs, "add_input");
+      const auto slot = nodeAttrInt(mattrs, "slot");
+      if (!add_idx || !slot) continue;
+      if (*add_idx <= 0 || *add_idx >= int64_t(m->getNumOperands()))
+        continue;
+      const CostModelShape cost_shape = costModelShape(view, m, 1);
+      if (!cost_model.should_fuse_epilogue(cost_shape)) continue;
+      matches.push_back({m, &node, *norm_slot, mmq, norm_dim, norm_ds,
+                         norm_layer ? *norm_layer : 0, norm_layer.has_value()});
+    }
+
+    for (const Match &mt : matches) {
+      mlir::Operation *proj = mt.proj;
+      mlir::Operation *norm = mt.norm;
+      auto pattrs = proj->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+      llvm::SmallVector<mlir::Attribute> attrs(pattrs.getValue().begin(),
+                                               pattrs.getValue().end());
+      attrs.push_back(boom::NodeAttr::get(
+          view.ctx(), "fused_region",
+          builder.getStringAttr("proj_residual_norm_q8_1")));
+      attrs.push_back(boom::NodeAttr::get(
+          view.ctx(), "norm_slot",
+          builder.getI64IntegerAttr(mt.norm_slot)));
+      if (mt.has_norm_layer)
+        attrs.push_back(boom::NodeAttr::get(
+            view.ctx(), "norm_layer",
+            builder.getI64IntegerAttr(mt.norm_layer)));
+      if (mt.mmq) {
+        attrs.push_back(boom::NodeAttr::get(
+            view.ctx(), "norm_dim",
+            builder.getI64IntegerAttr(mt.norm_dim)));
+        attrs.push_back(boom::NodeAttr::get(
+            view.ctx(), "norm_ds",
+            builder.getI64IntegerAttr(mt.norm_ds)));
+      }
+      auto name = norm->getAttrOfType<mlir::StringAttr>("node_name");
+
+      // Result order is the norm's first (the quantized activation), the
+      // projection's second (the f32 residual stream).
+      const int64_t normId = GraphEditor::resultIds(*norm)[0];
+      const int64_t projId = GraphEditor::resultIds(*proj)[0];
+      llvm::SmallVector<int64_t> resultIds{normId, projId};
+      llvm::SmallVector<mlir::Type> types{norm->getResult(0).getType(),
+                                         proj->getResult(0).getType()};
+
+      builder.setInsertionPoint(norm);
+      mlir::Operation *fused = buildNode(
+          builder, loc, planner::op_kind_name(planner::OpKind::FusedRegion),
+          GraphEditor::nodeId(*norm),
+          name ? name.getValue() : llvm::StringRef("proj_residual_norm"),
+          builder.getArrayAttr(attrs), resultIds, proj->getOperands(), types,
+          proj->getAttrOfType<mlir::StringAttr>("backend"));
+
+      // Index-wise, not norm->replaceAllUsesWith(fused): the fused node has two
+      // results and the norm's is only the first.
+      norm->getResult(0).replaceAllUsesWith(fused->getResult(0));
+      proj->getResult(0).replaceAllUsesWith(fused->getResult(1));
+      view.noteValue(normId, fused->getResult(0));
+      view.noteValue(projId, fused->getResult(1));
+      norm->erase();
+      proj->erase();
+    }
+
+    view.commitTable();
+  }
+};
+
 // fuse_glue_regions_pass (Stage 5): a maximal glue region becomes one node the
 // compiler lowers to a device kernel through MLIR (linalg/gpu -> NVVM -> PTX;
 // see compiler/GlueCodegen.h).
@@ -5489,6 +5675,7 @@ struct DisabledPasses {
   bool residual_epilogue = false;
   bool sibling_gemv = false;
   bool gate_up_act_quant = false;
+  bool proj_residual_norm = false;
   bool sibling_linear = false;
   bool rms_norm_mmq = false;
   bool gelu_mul_mmq = false;
@@ -5531,6 +5718,7 @@ constexpr PassName kPassNames[] = {
     {"FuseResidualEpiloguePass", &DisabledPasses::residual_epilogue},
     {"FuseSiblingGemvPass", &DisabledPasses::sibling_gemv},
     {"FuseGateUpActQuantPass", &DisabledPasses::gate_up_act_quant},
+    {"FuseProjResidualNormPass", &DisabledPasses::proj_residual_norm},
     {"FuseSiblingLinearPass", &DisabledPasses::sibling_linear},
     {"FuseGlueRegionsPass", &DisabledPasses::fuse_glue_regions},
     {"FuseAddRmsNormMmqPass", &DisabledPasses::fuse_add_rms_norm_mmq},
@@ -5657,6 +5845,12 @@ void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
     // turns the merged gemv plus activation quantize into one mega-kernel.
     if (!off.gate_up_act_quant)
       pm.addPass(std::make_unique<FuseGateUpActQuantPass>());
+    // Cross-layer epilogue: after the residual epilogue folds (the projection
+    // carries `add_input`) and before FuseGlueRegionsPass (the norm is still an
+    // RmsNormQuantize node). A projection + residual + next norm+quantize
+    // becomes one two-result mega-kernel.
+    if (!off.proj_residual_norm)
+      pm.addPass(std::make_unique<FuseProjResidualNormPass>());
     // Last: it consumes the nodes the folds above produce.
     if (!off.fuse_glue_regions)
       pm.addPass(std::make_unique<FuseGlueRegionsPass>());

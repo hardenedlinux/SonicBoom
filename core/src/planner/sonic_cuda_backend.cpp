@@ -2372,6 +2372,125 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         }
         break;
       }
+      if (region == "proj_residual_norm_q8_1") {
+        // CLO Level 3 cross-layer epilogue: one launch writes both the
+        // projection + residual stream (outputs[1], f32 y) and the next
+        // rms_norm + q8_1 quantize over it (outputs[0], q8_1 yq). `slot` is
+        // the projection weight, `norm_slot` the norm weight, `bias_slot` (if
+        // present) the projection bias, `add_input` the residual operand.
+        // When the fused kernel declines (type/shape outside its support), the
+        // exact unfused sequence runs: gemv (+bias, +residual) into y, then
+        // rms_norm_quantize_q8_1 into yq.
+        int64_t add_idx = 0, norm_slot = 0;
+        const auto& qw = qweight(slot);
+        if (!attr_i(*node, "add_input", add_idx) ||
+            !attr_i(*node, "norm_slot", norm_slot) ||
+            qw.dims().size() != 2 || node->outputs.size() < 2 ||
+            add_idx <= 0 || size_t(add_idx) >= in.size()) {
+          ok = false;
+          break;
+        }
+        const uint64_t rows64 = qw.dims()[1];
+        if (rows64 == 0 || rows64 > uint64_t(INT_MAX)) {
+          ok = false;
+          break;
+        }
+        const int rows = int(rows64);
+        // The batched MMQ decode form carries `batch` plus the norm's
+        // `norm_dim`/`norm_ds`; the legacy GEMV form carries neither.
+        int64_t nb = 0;
+        const bool mmq = batch_attr(nb);
+        int64_t norm_dim = 0, norm_ds = 0;
+        if (mmq) {
+          if (nb <= 0 || !attr_i(*node, "norm_dim", norm_dim) ||
+              !attr_i(*node, "norm_ds", norm_ds) || norm_dim <= 0 ||
+              (norm_dim & 127) != 0 || uint64_t(norm_dim) != rows64 ||
+              norm_ds < 0 || norm_ds > 1) {
+            ok = false;
+            break;
+          }
+        }
+        const auto* res_td = graph_.find_tensor(node->outputs[1]);
+        if (!res_td) {
+          ok = false;
+          break;
+        }
+        extra_bytes = res_td->dynamic_stride_bytes != 0
+                          ? res_td->dynamic_stride_bytes * segment_extent_ +
+                                res_td->dynamic_base_bytes
+                          : res_td->size_bytes;
+        extra_alloc = res_td->dynamic_stride_bytes != 0 ? res_td->size_bytes
+                                                        : extra_bytes;
+        const uint64_t need_bytes =
+            rows64 * (mmq ? uint64_t(nb) : 1u) * sizeof(float);
+        if (extra_bytes < need_bytes) {
+          ok = false;
+          break;
+        }
+        extra_handle = device::acquire(extra_alloc);
+        if (!extra_handle) {
+          ok = false;
+          break;
+        }
+        float* yp = dev_mut(extra_handle);
+        const float* add_p = dev(in[size_t(add_idx)]);
+        // The norm weight is taken from `norm_layer` when present: a down_proj
+        // fusion merges the next layer's AttnNorm, whose layer differs from
+        // the projection's.
+        int64_t norm_layer = 0;
+        const bool has_norm_layer = attr_i(*node, "norm_layer", norm_layer);
+        const std::span<const float> norm_w =
+            has_norm_layer
+                ? fweight_at(static_cast<model::WeightSlot>(norm_slot),
+                             norm_layer)
+                : fweight(static_cast<model::WeightSlot>(norm_slot));
+        int64_t bias_slot = 0;
+        const bool has_bias = attr_i(*node, "bias_slot", bias_slot);
+        const std::span<const float> b =
+            has_bias ? fweight(static_cast<model::WeightSlot>(bias_slot))
+                     : std::span<const float>{};
+        note_weight_quant(qw);
+        if (mmq) {
+          auto* yq = reinterpret_cast<quant::cuda::BlockQ8_1Mmq*>(out);
+          const float* xp = dev(in[0]);
+          note_activation_quant(mmq_activation(norm_ds));
+          ok = false;
+          if (nb == 1) {
+            ok = quant::cuda::fused_proj_residual_norm_mmq_q8_1_dev(
+                qw, b, add_p, norm_w, eps, xp, yp, yq, int(norm_dim),
+                int(norm_ds));
+          }
+          if (!ok) {
+            ok = quant::cuda::matmul_mmq_dev(qw, xp, yp, int(nb), b, add_p);
+            if (ok)
+              ok = quant::cuda::rms_norm_quantize_mmq_q8_1_dev(
+                  norm_w, yp, eps, yq, int(norm_dim), int(nb), int(norm_ds));
+          }
+          break;
+        }
+        auto* yq = reinterpret_cast<quant::cuda::BlockQ8_1*>(out);
+        const auto* xq =
+            reinterpret_cast<const quant::cuda::BlockQ8_1*>(dev(in[0]));
+        note_activation_quant("q8_1");
+        ok = quant::cuda::fused_proj_residual_norm_q8_1_dev(
+            qw, b, add_p, norm_w, eps, xq, yp, yq);
+        if (!ok) {
+          const bool ep =
+              quant::cuda::gemv_bias_epilogue_supported(qw.type());
+          const bool bias_fused = !b.empty() && b.size() == size_t(rows) && ep;
+          trace_family_call("gemv_q8_1_dev", qw, 1);
+          ok = quant::cuda::gemv_q8_1_dev(
+              qw, xq, yp, bias_fused ? b : std::span<const float>{},
+              ep ? add_p : nullptr);
+          if (ok && !b.empty() && !bias_fused)
+            ok = nn::cuda::add_bias_dev(b, yp, yp, rows);
+          if (ok && !ep) ok = nn::cuda::add_dev(add_p, yp, yp, rows);
+          if (ok)
+            ok = quant::cuda::rms_norm_quantize_q8_1_dev(norm_w, yp, eps, yq,
+                                                         rows);
+        }
+        break;
+      }
       if (region == "rms_norm_quantize_q8_1") {
         note_activation_quant("q8_1");
         const std::span<const float> w = fweight(slot);

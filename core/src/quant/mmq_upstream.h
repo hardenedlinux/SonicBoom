@@ -154,6 +154,28 @@ bool mmq_up_fused_gate_up_act(const void * gate_weights, MmqUpType gate_type,
                               int64_t M, int64_t K, int64_t n, int ds,
                               bool gelu, cudaStream_t stream);
 
+// Raise the fused MMQ kernels' dynamic shared-memory limit once before graph
+// capture; called from mmq_up_warm even when the debug config skips tuning.
+void fused_gate_up_act_mmq_grant();
+void fused_proj_residual_norm_mmq_grant();
+
+// CLO Level 3 batched-MMQ mega-kernel: one projection over the pre-quantized
+// activation y_q8 writes both the residual stream y_out = W @ y_q8 + bias +
+// residual (f32, [M]) and yq_out = quantize_mmq_q8_1(rms_norm(y_out,
+// norm_weight, eps)) ([M/128] block_q8_1_mmq blocks, scale layout norm_ds =
+// 0 D4 / 1 DS4 / 2 D4_Q8_1).  bias and norm_weight are optional (nullptr =>
+// none / unit).  M must be a multiple of 128, K a multiple of 256; the
+// projection runs the imported tile body at J = 8, CFG = 6, split 1.  The
+// outputs are bit-identical to the unfused matmul + rms_norm_quantize pair
+// when the shape's pinned config/split-K is bit-neutral with that geometry.
+// Returns false without launching when a type, layout or shape is unsupported
+// or the pinned config would diverge; the caller then runs the unfused path.
+bool mmq_up_fused_proj_residual_norm(
+    const void * weights, MmqUpType type, const int32_t * y_q8,
+    const float * bias, const float * residual, const float * norm_weight,
+    int64_t M, int64_t K, float eps, int norm_ds, float * y_out,
+    int32_t * yq_out, cudaStream_t stream);
+
 // Test-only helpers.  These query the imported configuration table; they do
 // not launch anything.
 //
@@ -192,6 +214,10 @@ struct MmqUpPin {
     int cfg_j16 = 0;
 };
 MmqUpPin mmq_up_pin_for(MmqUpType type, int64_t M, int64_t K);
+
+// Test hook: install one shape's pin directly, without running the warm-up.
+void mmq_up_pin_set_for_test(MmqUpType type, int64_t M, int64_t K,
+                             MmqUpPin pin);
 
 // Measure (or load from the tune file) the pinned choice for every distinct
 // quantized projection shape, largest first.  Every shape is resolved: the

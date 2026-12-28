@@ -22,7 +22,9 @@
 #include "mmq_upstream.h"
 
 #include "../nn/cuda_scratch_epoch.h"
+#include "../nn/reduce_sum.cuh"
 #include "../planner/autotune.h"
+#include "../planner/reduce_mode.h"
 
 #include "ggml_derived/mmq_upstream/mmq.cuh"
 #include "ggml_derived/mmq_upstream/quantize_mmq_upstream.cuh"
@@ -1028,6 +1030,380 @@ int fused_act_input_layout(ggml_type t) {
     return (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K) ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// SonicBoom: CLO Level 3 batched-MMQ projection + residual + rms_norm +
+// q8_1_mmq quantize mega-kernel.  One block owns one 128-row output tile of
+// the projection (the same tile body the imported kernel runs at J = 8, in
+// the pinned CFG = 2 or CFG = 6 tile geometry), writes y = proj + bias +
+// residual, and the last finishing block runs the norm reduction and output
+// quantize over the complete y.
+// ---------------------------------------------------------------------------
+
+// Shared-memory layout of this kernel: 8 identity ids + the imported tile
+// body's tile_y (PAD(8*36, nthreads) ints) + tile_x (I * max_stride ints).
+// CFG 6 is I = 128 / 256 threads (tile_y 512 ints), CFG 2 is I = 64 / 128
+// threads (tile_y 384 ints).  Unlike the gate/up mega-kernel there is no
+// activation staging tile: the projection writes f32 directly to y.
+constexpr int fused_proj_residual_norm_mmq_ints(int I, int nthreads,
+                                                int max_stride) {
+    const int tile_y = ((8 * 36 + nthreads - 1) / nthreads) * nthreads;
+    return 8 + tile_y + I * max_stride;
+}
+
+struct FusedProjResidualNormMmqArgs {
+    const char * w;
+    const int * y;
+    float * y_out;
+    int32_t * yq_out;
+    const float * bias;
+    const float * residual;
+    const float * norm_w;
+    ggml_type type;
+    int M;
+    int K;
+    int reduce;
+    float eps;
+    int smem_ints;
+};
+
+// Bit-identical to the local quantize_mmq_q8_1_block in cuda_quant_matmul.cu
+// for all three block_q8_1_mmq scale layouts.
+template <int DS>
+__device__ __forceinline__ void fused_proj_quantize_block(
+    const float (&f)[4], int blk, int token, int n, int lane,
+    block_q8_1_mmq * __restrict__ y) {
+    float amax = fabsf(f[0]);
+    amax = fmaxf(amax, fabsf(f[1]));
+    amax = fmaxf(amax, fabsf(f[2]));
+    amax = fmaxf(amax, fabsf(f[3]));
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, 32));
+
+    float sum = 0.0f;
+    if constexpr (DS == 1) {
+        sum = f[0] + f[1] + f[2] + f[3];
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1)
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset, 32);
+    }
+
+    char4 q;
+    float d;
+    if constexpr (DS == 2) {
+        d = amax / 127.0f;
+        q.x = roundf(f[0] / d);
+        q.y = roundf(f[1] / d);
+        q.z = roundf(f[2] / d);
+        q.w = roundf(f[3] / d);
+    } else {
+        const float d_inv = 127.0f / amax;
+        d = 1.0f / d_inv;
+        q.x = roundf(f[0] * d_inv);
+        q.y = roundf(f[1] * d_inv);
+        q.z = roundf(f[2] * d_inv);
+        q.w = roundf(f[3] * d_inv);
+    }
+
+    block_q8_1_mmq & yb = y[(size_t)blk * n + token];
+    reinterpret_cast<char4 *>(yb.qs)[lane] = q;
+    if (lane % 8 == 0) {
+        const int sub = lane >> 3;
+        if constexpr (DS == 1) yb.ds4[sub] = make_half2(d, sum);
+        else                   yb.d4[sub] = d;
+    }
+}
+
+template <ggml_type type, int CFG>
+__device__ __forceinline__ void fused_proj_mmq_tile(
+    const char * __restrict__ w, const int * __restrict__ y,
+    const int * __restrict__ ids, float * __restrict__ out,
+    const float * __restrict__ bias, const float * __restrict__ residual,
+    int M, int K, int it) {
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    constexpr int I = ggml_cuda_mmq_get_I<CFG>(type, 8, false, GGML_PREC_Q8);
+    const int bpr = K / qk;
+    mul_mat_q_process_tile<type, 8, false, false, GGML_PREC_Q8, CFG>(
+        w, it * I * bpr, y, ids, out + it * I, nullptr, nullptr, bpr,
+        /*ncols_y=*/1, /*stride_col_dst=*/M, /*tile_x_max_i=*/I - 1,
+        /*tile_y_max_j=*/0, /*kb0_start=*/0, /*kb0_stop=*/bpr,
+        bias ? bias + it * I : nullptr,
+        residual ? residual + it * I : nullptr,
+        /*row_idx=*/nullptr, /*row_base=*/it * I);
+}
+
+// One 128-element quantization block's raw inputs: y (from shared if staged,
+// else global) and the optional norm weight, loaded vectorized where aligned.
+struct FusedProjRawBlock {
+    float y[4];
+    float w[4];
+    bool has_w;
+};
+
+__device__ __forceinline__ void fused_proj_load_raw(
+    const float * __restrict__ y, const float * __restrict__ ys,
+    const float * __restrict__ norm_w, int blk, int lane,
+    bool y_vec, bool w_vec, FusedProjRawBlock & r) {
+    const int base = blk * 128 + lane * 4;
+    if (ys != nullptr) {
+        r.y[0] = ys[base];
+        r.y[1] = ys[base + 1];
+        r.y[2] = ys[base + 2];
+        r.y[3] = ys[base + 3];
+    } else if (y_vec) {
+        const float4 t = *reinterpret_cast<const float4 *>(y + base);
+        r.y[0] = t.x; r.y[1] = t.y; r.y[2] = t.z; r.y[3] = t.w;
+    } else {
+        r.y[0] = y[base];
+        r.y[1] = y[base + 1];
+        r.y[2] = y[base + 2];
+        r.y[3] = y[base + 3];
+    }
+    r.has_w = norm_w != nullptr;
+    if (norm_w != nullptr) {
+        if (w_vec) {
+            const float4 t = *reinterpret_cast<const float4 *>(norm_w + base);
+            r.w[0] = t.x; r.w[1] = t.y; r.w[2] = t.z; r.w[3] = t.w;
+        } else {
+            r.w[0] = norm_w[base];
+            r.w[1] = norm_w[base + 1];
+            r.w[2] = norm_w[base + 2];
+            r.w[3] = norm_w[base + 3];
+        }
+    }
+}
+
+__device__ __forceinline__ void fused_proj_apply_raw(
+    const FusedProjRawBlock & r, float iv, float (&f)[4]) {
+    if (r.has_w) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) f[k] = r.y[k] * iv * r.w[k];
+    } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) f[k] = r.y[k] * iv;
+    }
+}
+
+// Last-block epilogue: the exact 256-thread reduction tree of
+// block_sum_sq<R> (one 256-thread block in the unfused phase A) followed by
+// one 128-element block per warp, matching scale_quantize_mmq_q8_1_kernel.
+// Loads are issued in batches (4 per virtual lane) so the single-block
+// epilogue is not latency-serialized, while every R::add_term still sees its
+// terms in the exact ascending index order of block_sum_sq<R>.  The y vector
+// is staged in the dead tile shared memory when it fits, so the quantize pass
+// does not re-read DRAM.
+template <int DS, typename R, int NT>
+__device__ __forceinline__ void fused_proj_norm_quant_last(
+    const float * __restrict__ y, const float * __restrict__ norm_w,
+    int M, float eps, block_q8_1_mmq * __restrict__ yq,
+    typename R::part_t * __restrict__ wp, volatile float * inv_s,
+    int * __restrict__ smem, int smem_ints) {
+    static_assert(NT == 128 || NT == 256);
+    constexpr int nwarps = NT / 32;
+    constexpr int nv = 256 / NT;
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int tid = warp * 32 + lane;
+    float * ys = (M <= smem_ints) ? reinterpret_cast<float *>(smem) : nullptr;
+    // Rebuild the exact 256-thread reduction tree of block_sum_sq<R> at
+    // either block size: a 128-thread block owns two virtual 256-thread lanes
+    // (tid and tid + 128), reduced separately and stored at their own warp
+    // partial slot (0..3 and 4..7) so the final combine is bit-identical.
+    typename R::acc_t s = R::zero();
+    if constexpr (nv == 2) {
+        typename R::acc_t s0 = R::zero();
+        typename R::acc_t s1 = R::zero();
+        int i0 = tid;
+        int i1 = tid + 128;
+        constexpr int step = 4 * 256;
+        for (; i0 + 3 * 256 < M && i1 + 3 * 256 < M; i0 += step, i1 += step) {
+            const float a0 = y[i0], a1 = y[i0 + 256];
+            const float a2 = y[i0 + 512], a3 = y[i0 + 768];
+            const float b0 = y[i1], b1 = y[i1 + 256];
+            const float b2 = y[i1 + 512], b3 = y[i1 + 768];
+            if (ys != nullptr) {
+                ys[i0] = a0; ys[i0 + 256] = a1;
+                ys[i0 + 512] = a2; ys[i0 + 768] = a3;
+                ys[i1] = b0; ys[i1 + 256] = b1;
+                ys[i1 + 512] = b2; ys[i1 + 768] = b3;
+            }
+            s0 = R::add_term(s0, __fmul_rn(a0, a0));
+            s0 = R::add_term(s0, __fmul_rn(a1, a1));
+            s0 = R::add_term(s0, __fmul_rn(a2, a2));
+            s0 = R::add_term(s0, __fmul_rn(a3, a3));
+            s1 = R::add_term(s1, __fmul_rn(b0, b0));
+            s1 = R::add_term(s1, __fmul_rn(b1, b1));
+            s1 = R::add_term(s1, __fmul_rn(b2, b2));
+            s1 = R::add_term(s1, __fmul_rn(b3, b3));
+        }
+        for (; i0 < M; i0 += 256) {
+            const float a = y[i0];
+            if (ys != nullptr) ys[i0] = a;
+            s0 = R::add_term(s0, __fmul_rn(a, a));
+        }
+        for (; i1 < M; i1 += 256) {
+            const float b = y[i1];
+            if (ys != nullptr) ys[i1] = b;
+            s1 = R::add_term(s1, __fmul_rn(b, b));
+        }
+        s = s0;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            s0 = R::add(s0, R::shfl(s0, o));
+            s1 = R::add(s1, R::shfl(s1, o));
+        }
+        if (lane == 0) {
+            wp[warp] = R::to_part(s0);
+            wp[nwarps + warp] = R::to_part(s1);
+        }
+    } else {
+        constexpr int step = 4 * 256;
+        for (int i = tid; i < M; i += step) {
+            float v[4];
+            v[0] = y[i];
+            v[1] = (i + 256 < M) ? y[i + 256] : 0.0f;
+            v[2] = (i + 512 < M) ? y[i + 512] : 0.0f;
+            v[3] = (i + 768 < M) ? y[i + 768] : 0.0f;
+            if (ys != nullptr) {
+                ys[i] = v[0];
+                if (i + 256 < M) ys[i + 256] = v[1];
+                if (i + 512 < M) ys[i + 512] = v[2];
+                if (i + 768 < M) ys[i + 768] = v[3];
+            }
+            s = R::add_term(s, __fmul_rn(v[0], v[0]));
+            if (i + 256 < M) s = R::add_term(s, __fmul_rn(v[1], v[1]));
+            if (i + 512 < M) s = R::add_term(s, __fmul_rn(v[2], v[2]));
+            if (i + 768 < M) s = R::add_term(s, __fmul_rn(v[3], v[3]));
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s = R::add(s, R::shfl(s, o));
+        if (lane == 0) wp[warp] = R::to_part(s);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        s = (lane < 8) ? R::from_part(wp[lane]) : R::zero();
+        for (int o = 16; o > 0; o >>= 1) s = R::add(s, R::shfl(s, o));
+    }
+    if (tid == 0) *inv_s = 1.0f / sqrtf(R::mean_to_float(s, M) + eps);
+    __syncthreads();
+    const float iv = *inv_s;
+    const int nblocks = M / 128;
+    const bool y_vec =
+        ys == nullptr && (reinterpret_cast<uintptr_t>(y) & 15u) == 0;
+    const bool w_vec =
+        norm_w != nullptr &&
+        (reinterpret_cast<uintptr_t>(norm_w) & 15u) == 0;
+    int blk = warp;
+    if (blk < nblocks) {
+        FusedProjRawBlock cur;
+        fused_proj_load_raw(y, ys, norm_w, blk, lane, y_vec, w_vec, cur);
+        while (true) {
+            const int next = blk + nwarps;
+            FusedProjRawBlock nxt;
+            if (next < nblocks)
+                fused_proj_load_raw(y, ys, norm_w, next, lane, y_vec, w_vec,
+                                    nxt);
+            float f[4];
+            fused_proj_apply_raw(cur, iv, f);
+            fused_proj_quantize_block<DS>(f, blk, 0, 1, lane, yq);
+            if (next >= nblocks) break;
+            cur = nxt;
+            blk = next;
+        }
+    }
+}
+
+// Device completion counter for the fused MMQ epilogue kernel.  Zeroed by the
+// module loader and reset by the last block of every launch, so a captured
+// CUDA graph replays without any host-side memset.  The kernel references the
+// symbol directly: taking its address from host code would hand the device a
+// host-side shadow pointer instead of the device address.
+__device__ int g_fused_proj_residual_norm_mmq_counter = 0;
+
+template <int DS, int CFG>
+__launch_bounds__(CFG == 2 ? 128 : 256, 1)
+static __global__ void fused_proj_residual_norm_mmq_kernel(
+    FusedProjResidualNormMmqArgs args) {
+    constexpr int NT = CFG == 2 ? 128 : 256;
+    static_assert(CFG == 2 || CFG == 6);
+    extern __shared__ int ids_dst_shared[];
+#pragma unroll
+    for (int j0 = 0; j0 < 8; j0 += NT) {
+        const int j = j0 + int(threadIdx.y) * 32 + int(threadIdx.x);
+        if (j >= 8) break;
+        ids_dst_shared[j] = j;
+    }
+    __syncthreads();
+
+    const int it = int(blockIdx.x);
+    const int M = args.M;
+    const int K = args.K;
+    switch (args.type) {
+        case GGML_TYPE_Q3_K:
+            fused_proj_mmq_tile<GGML_TYPE_Q3_K, CFG>(
+                args.w, args.y, ids_dst_shared, args.y_out, args.bias,
+                args.residual, M, K, it);
+            break;
+        case GGML_TYPE_Q4_K:
+            fused_proj_mmq_tile<GGML_TYPE_Q4_K, CFG>(
+                args.w, args.y, ids_dst_shared, args.y_out, args.bias,
+                args.residual, M, K, it);
+            break;
+        case GGML_TYPE_Q5_K:
+            fused_proj_mmq_tile<GGML_TYPE_Q5_K, CFG>(
+                args.w, args.y, ids_dst_shared, args.y_out, args.bias,
+                args.residual, M, K, it);
+            break;
+        case GGML_TYPE_Q6_K:
+            fused_proj_mmq_tile<GGML_TYPE_Q6_K, CFG>(
+                args.w, args.y, ids_dst_shared, args.y_out, args.bias,
+                args.residual, M, K, it);
+            break;
+        case GGML_TYPE_Q8_0:
+            fused_proj_mmq_tile<GGML_TYPE_Q8_0, CFG>(
+                args.w, args.y, ids_dst_shared, args.y_out, args.bias,
+                args.residual, M, K, it);
+            break;
+        default:
+            break;
+    }
+
+    __threadfence();
+    __syncthreads();
+    __shared__ int is_last;
+    const int tid = int(threadIdx.y) * 32 + int(threadIdx.x);
+    if (tid == 0) {
+        const int old = atomicAdd(&g_fused_proj_residual_norm_mmq_counter, 1);
+        is_last = (old == int(gridDim.x) - 1) ? 1 : 0;
+        if (is_last) g_fused_proj_residual_norm_mmq_counter = 0;
+    }
+    __syncthreads();
+    if (!is_last) return;
+
+    __shared__ double wp_f64[32];
+    __shared__ float2 wp_df32[32];
+    __shared__ float wp_f32[32];
+    __shared__ float inv_s;
+    auto * yq = reinterpret_cast<block_q8_1_mmq *>(args.yq_out);
+    switch (args.reduce) {
+        case 1:
+            fused_proj_norm_quant_last<DS, sonicboom::nn::cuda::SumDf32, NT>(
+                args.y_out, args.norm_w, M, args.eps, yq, wp_df32, &inv_s,
+                ids_dst_shared, args.smem_ints);
+            break;
+        case 2:
+            fused_proj_norm_quant_last<DS, sonicboom::nn::cuda::SumF32, NT>(
+                args.y_out, args.norm_w, M, args.eps, yq, wp_f32, &inv_s,
+                ids_dst_shared, args.smem_ints);
+            break;
+        default:
+            fused_proj_norm_quant_last<DS, sonicboom::nn::cuda::SumF64, NT>(
+                args.y_out, args.norm_w, M, args.eps, yq, wp_f64, &inv_s,
+                ids_dst_shared, args.smem_ints);
+            break;
+    }
+}
+
 }  // namespace
 
 // Raise the fused kernels' dynamic shared-memory limit once at warm-up so a
@@ -1043,6 +1419,29 @@ void fused_gate_up_act_mmq_grant() {
     (void)ensure_dynamic_smem(
         reinterpret_cast<const void *>(fused_gate_up_act_mmq_kernel<1>),
         kGrantBytes);
+}
+
+void fused_proj_residual_norm_mmq_grant() {
+    static constexpr int kGrantBytes =
+        4 * fused_proj_residual_norm_mmq_ints(128, 256, 84);
+    (void)ensure_dynamic_smem(
+        reinterpret_cast<const void *>(
+            fused_proj_residual_norm_mmq_kernel<0, 2>), kGrantBytes);
+    (void)ensure_dynamic_smem(
+        reinterpret_cast<const void *>(
+            fused_proj_residual_norm_mmq_kernel<1, 2>), kGrantBytes);
+    (void)ensure_dynamic_smem(
+        reinterpret_cast<const void *>(
+            fused_proj_residual_norm_mmq_kernel<2, 2>), kGrantBytes);
+    (void)ensure_dynamic_smem(
+        reinterpret_cast<const void *>(
+            fused_proj_residual_norm_mmq_kernel<0, 6>), kGrantBytes);
+    (void)ensure_dynamic_smem(
+        reinterpret_cast<const void *>(
+            fused_proj_residual_norm_mmq_kernel<1, 6>), kGrantBytes);
+    (void)ensure_dynamic_smem(
+        reinterpret_cast<const void *>(
+            fused_proj_residual_norm_mmq_kernel<2, 6>), kGrantBytes);
 }
 
 bool mmq_up_fused_gate_up_act(const void * gate_weights, MmqUpType gate_type,
@@ -1169,6 +1568,115 @@ bool mmq_up_fused_gate_up_act(const void * gate_weights, MmqUpType gate_type,
         }
         fused_gate_up_act_mmq_kernel<0><<<grid, block, nbs, stream>>>(args);
     }
+    if (cudaGetLastError() != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+bool mmq_up_fused_proj_residual_norm(
+    const void * weights, MmqUpType type, const int32_t * y_q8,
+    const float * bias, const float * residual, const float * norm_weight,
+    int64_t M, int64_t K, float eps, int norm_ds, float * y_out,
+    int32_t * yq_out, cudaStream_t stream) {
+    if (weights == nullptr || y_q8 == nullptr || residual == nullptr ||
+        y_out == nullptr || yq_out == nullptr) {
+        return false;
+    }
+    if (M <= 0 || K <= 0 || M % 128 != 0 || K % 256 != 0) return false;
+    if (norm_ds < 0 || norm_ds > 2) return false;
+    if (M > INT_MAX || K > INT_MAX) return false;
+    if (M * (K / 32) > INT64_C(0x7fffffff)) return false;
+    if (std::getenv("SONICBOOM_MMQ_CFG") != nullptr ||
+        std::getenv("SONICBOOM_MMQ_J") != nullptr) {
+        return false;
+    }
+    const ggml_type gtype = to_ggml_type(type);
+    if (!fused_act_type_supported(gtype)) return false;
+    if (!mmq_up_cfg_neutral(type, 6)) return false;
+
+    const boom_cuda_props props = get_props();
+    if (props.warp_size != 32) return false;
+    if (pick_J(gtype, false, 1, props) != 8) return false;
+
+    // The unfused path runs the shape's pinned J = 8 config.  Honor it here:
+    // CFG 2 (I = 64, 128 threads) and CFG 6 (I = 128, 256 threads) are tile
+    // interchangeable bit for bit, and the autotuner pins most decode shapes
+    // at CFG 2 (base CFG 0 has the same 128 x 256 geometry as CFG 6).
+    const MmqUpPin pin = mmq_up_pin_for(type, M, K);
+    if (pin.split_k != 1 || !mmq_up_cfg_neutral(type, pin.cfg_j8)) {
+        return false;
+    }
+    const int tcfg = pin.cfg_j8 == 2 ? 2 : 6;
+    if (!mmq_up_cfg_neutral(type, tcfg)) return false;
+
+    const ggml_cuda_mmq_config base =
+        ggml_cuda_mmq_get_config_base(gtype, 8, false, props.cc, GGML_PREC_Q8);
+    if (base.type == GGML_TYPE_COUNT) return false;
+    const ggml_cuda_mmq_config cg = mmq_apply_cfg(tcfg, base);
+    if (tcfg == 2 ? (cg.I != 64 || cg.nthreads != 128)
+                  : (cg.I != 128 || cg.nthreads != 256)) {
+        return false;
+    }
+    if (cg.fallback || cg.stream_k) return false;
+    if (cg.K_vram <= 0 || K % cg.K_vram != 0) return false;
+
+    const int stride = ggml_cuda_mmq_get_sram_stride(cg.sram_layout);
+    if (stride <= 0) return false;
+    const int nbs =
+        4 * fused_proj_residual_norm_mmq_ints(cg.I, cg.nthreads, stride);
+    if (size_t(nbs) > size_t(props.smpbo)) return false;
+
+    int reduce = 0;
+    switch (sonicboom::planner::device_reduce_mode()) {
+        case sonicboom::compiler::ReduceMode::Df32: reduce = 1; break;
+        case sonicboom::compiler::ReduceMode::F32:  reduce = 2; break;
+        default:                                    reduce = 0; break;
+    }
+
+    FusedProjResidualNormMmqArgs args;
+    args.w = static_cast<const char *>(weights);
+    args.y = static_cast<const int *>(y_q8);
+    args.y_out = y_out;
+    args.yq_out = yq_out;
+    args.bias = bias;
+    args.residual = residual;
+    args.norm_w = norm_weight;
+    args.type = gtype;
+    args.M = int(M);
+    args.K = int(K);
+    args.reduce = reduce;
+    args.eps = eps;
+    args.smem_ints = nbs / 4;
+
+    const dim3 grid(unsigned(M / cg.I), 1, 1);
+    const dim3 block(32, unsigned(cg.nthreads / 32), 1);
+#define BOOM_LAUNCH_FUSED_PROJ(DSV, CFGV)                                   \
+    do {                                                                    \
+        BOOM_NOTE_LAUNCH_TP(                                                \
+            "fused_proj_residual_norm_mmq_q8_1_kernel",                     \
+            ::sonicboom::planner::plan_detail::tp_label({{"ds", norm_ds}}), \
+            grid, block, nbs, stream);                                      \
+        if (!ensure_dynamic_smem(                                           \
+                reinterpret_cast<const void *>(                             \
+                    fused_proj_residual_norm_mmq_kernel<DSV, CFGV>),        \
+                nbs)) {                                                     \
+            return false;                                                   \
+        }                                                                   \
+        fused_proj_residual_norm_mmq_kernel<DSV, CFGV>                      \
+            <<<grid, block, nbs, stream>>>(args);                           \
+    } while (0)
+    if (tcfg == 2) {
+        if (norm_ds == 1) BOOM_LAUNCH_FUSED_PROJ(1, 2);
+        else if (norm_ds == 2) BOOM_LAUNCH_FUSED_PROJ(2, 2);
+        else BOOM_LAUNCH_FUSED_PROJ(0, 2);
+    } else {
+        if (norm_ds == 1) BOOM_LAUNCH_FUSED_PROJ(1, 6);
+        else if (norm_ds == 2) BOOM_LAUNCH_FUSED_PROJ(2, 6);
+        else BOOM_LAUNCH_FUSED_PROJ(0, 6);
+    }
+#undef BOOM_LAUNCH_FUSED_PROJ
     if (cudaGetLastError() != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
@@ -1930,12 +2438,19 @@ MmqUpPin mmq_up_pin_for(MmqUpType type, int64_t M, int64_t K) {
     return it != g_mmq_pin.end() ? it->second : MmqUpPin{};
 }
 
+void mmq_up_pin_set_for_test(MmqUpType type, int64_t M, int64_t K,
+                             MmqUpPin pin) {
+    std::lock_guard<std::mutex> lock(g_mmq_pin_mutex);
+    g_mmq_pin[mmq_pin_key(type, M, K)] = pin;
+}
+
 void mmq_up_warm(const QuantizedTensor * const * weights, size_t count,
                  const char * build_id) {
     if (!weights || count == 0) return;
-    // Grant the fused mega-kernel's shared-memory size before any graph
+    // Grant the fused mega-kernels' shared-memory size before any graph
     // capture, even when the debug config skips the tuning below.
     fused_gate_up_act_mmq_grant();
+    fused_proj_residual_norm_mmq_grant();
     // The debug pin fixes the configuration, so there is nothing to choose.
     if (std::getenv("SONICBOOM_MMQ_CFG") != nullptr) return;
     const int build_key =

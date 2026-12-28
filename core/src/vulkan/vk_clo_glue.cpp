@@ -24,7 +24,7 @@
 
 #include <unistd.h>
 
-#include <sonicboom/compiler/SpirvGlueCodegen.h>
+#include <sonicboom/compiler/CodegenTarget.h>
 
 #include "vk_context.h"
 
@@ -55,17 +55,17 @@ constexpr uint32_t kSpirvMagic = 0x07230203u;
 struct KernelSpec {
   const char* shader;  // embedded shader name (also the cache base name)
   uint32_t local_size;
-  compiler::SpirvGlueKind kind;
+  compiler::CodegenRegion region;
 };
 
 constexpr KernelSpec kGlueKernels[] = {
-    {"silu_mul", 64, compiler::SpirvGlueKind::SiluMul},
-    {"gelu_mul", 64, compiler::SpirvGlueKind::GeluMul},
-    {"add_residual", 64, compiler::SpirvGlueKind::AddResidual},
-    {"scale_mul", 64, compiler::SpirvGlueKind::ScaleMul},
-    {"rmsnorm_add", 256, compiler::SpirvGlueKind::RmsNormAdd},
-    {"rmsnorm_add", 512, compiler::SpirvGlueKind::RmsNormAdd},
-    {"rmsnorm_add", 1024, compiler::SpirvGlueKind::RmsNormAdd},
+    {"silu_mul", 64, compiler::CodegenRegion::SiluMul},
+    {"gelu_mul", 64, compiler::CodegenRegion::GeluMul},
+    {"add_residual", 64, compiler::CodegenRegion::AddResidual},
+    {"scale_mul", 64, compiler::CodegenRegion::ScaleMul},
+    {"rmsnorm_add", 256, compiler::CodegenRegion::RmsNormAdd},
+    {"rmsnorm_add", 512, compiler::CodegenRegion::RmsNormAdd},
+    {"rmsnorm_add", 1024, compiler::CodegenRegion::RmsNormAdd},
 };
 
 enum class CloMode { Off, Auto, On };
@@ -112,7 +112,7 @@ std::string cache_file(const char* shader, uint32_t local_size) {
   const std::string dir = cache_dir();
   if (dir.empty()) return {};
   return dir + "/clo-" + shader + "-ls" + std::to_string(local_size) + "-" +
-         compiler::spirv_glue_codegen_version() + ".spv";
+         compiler::CodegenTarget::spirv().version() + ".spv";
 }
 
 std::optional<std::vector<uint32_t>> load_cache(const std::string& path) {
@@ -158,11 +158,17 @@ void store_cache(const std::string& path, const std::vector<uint32_t>& words) {
 std::optional<std::vector<uint32_t>> compile_kernel(const KernelSpec& spec) {
   const std::string path = cache_file(spec.shader, spec.local_size);
   if (auto cached = load_cache(path)) return cached;
-  auto words = compiler::generate_glue_spirv(spec.kind, spec.local_size);
-  if (!words || words->size() < 5 || (*words)[0] != kSpirvMagic)
+  // Compile through the unified CodegenTarget so the Vulkan glue kernels use
+  // the same region vocabulary and generation path as the planner.
+  compiler::CodegenRequest req;
+  req.region = spec.region;
+  req.local_size_x = spec.local_size;
+  auto res = compiler::CodegenTarget::spirv().generate(req);
+  if (!res || !res->spirv || res->spirv->size() < 5 ||
+      (*res->spirv)[0] != kSpirvMagic)
     return std::nullopt;
-  store_cache(path, *words);
-  return words;
+  store_cache(path, *res->spirv);
+  return res->spirv;
 }
 
 }  // namespace
@@ -197,7 +203,7 @@ bool vk_clo_prewarm(VkContext& ctx, std::string* error) {
       std::string reason;
       auto words = compile_kernel(spec);
       if (!words) {
-        reason = "compiler::generate_glue_spirv failed";
+        reason = "CodegenTarget::spirv().generate failed";
       } else if (!ctx.register_spirv_shader(entry.registered_name, *words)) {
         reason = ctx.last_error();
       } else {

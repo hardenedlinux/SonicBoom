@@ -868,17 +868,12 @@ __global__ void gqa_broadcast_kernel(const float* __restrict__ src,
 // It differs from the single-pass CPU reference only in fp32 summation order
 // (~1e-4 relative), inside the existing fp32 tolerance.
 template <typename KV>
-__global__ void decode_attention_split_kernel(const float* __restrict__ q,
-                                              const KV* __restrict__ k_cache,
-                                              const KV* __restrict__ v_cache,
-                                              const uint64_t* __restrict__ pos,
-                                              uint64_t n_slots, uint64_t chunk,
-                                              uint64_t sliding_window,
-                                              int n_heads_q, int n_heads_kv,
-                                              int head_dim, float scale,
-                                              int heads_per_block, int hblocks,
-                                              float* __restrict__ partial) {
-  extern __shared__ float scores[];  // [heads_per_block * chunk]
+__device__ inline bool decode_attention_split_body(
+    const float* __restrict__ q, const KV* __restrict__ k_cache,
+    const KV* __restrict__ v_cache, const uint64_t* __restrict__ pos,
+    uint64_t n_slots, uint64_t chunk, uint64_t sliding_window, int n_heads_q,
+    int n_heads_kv, int head_dim, float scale, int heads_per_block, int hblocks,
+    float* __restrict__ partial, float* __restrict__ scores) {
   const int group_q = n_heads_q / n_heads_kv;  // query heads sharing one KV head
   // P3: `heads_per_block` query heads of one GQA group per block. The block's
   // grid index is (chunk, kv head, head block); with the baseline
@@ -891,7 +886,7 @@ __global__ void decode_attention_split_kernel(const float* __restrict__ q,
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;   // query head slot within this block
   const int hg = hb * heads_per_block + warp;
-  if (hg >= group_q) return;           // non-divisor trailing block
+  if (hg >= group_q) return false;      // non-divisor trailing block
   const int h = kv_group * group_q + hg;  // global query head
   const int kv_h = kv_group;
   const float* qrow = q + (uint64_t)h * head_dim;
@@ -910,7 +905,7 @@ __global__ void decode_attention_split_kernel(const float* __restrict__ q,
   // last active block.
   const uint64_t first = start / chunk;
   const uint64_t c0 = (first + chunk_idx) * chunk;
-  if (c0 > p || c0 + chunk <= start) return;
+  if (c0 > p || c0 + chunk <= start) return false;
   const uint64_t jlo = c0 > start ? c0 : start;
   const uint64_t jhi = (c0 + chunk < p + 1) ? (c0 + chunk) : (p + 1);
   const uint64_t cn = jhi - jlo;
@@ -989,28 +984,33 @@ __global__ void decode_attention_split_kernel(const float* __restrict__ q,
 #pragma unroll
   for (int i = 0; i < 16; ++i)
     if (i < dims_per_lane) pp[2 + lane + i * 32] = acc[i];
+  return true;
 }
 
-// Merge the per-chunk partials in fixed order (flash-decoding online-softmax
-// combine). One block per query head; threads split the head_dim outputs so each
-// output element is accumulated independently. Deterministic: the chunk loop
-// runs 0..n_chunks-1 in order and there are no atomics.
-__global__ void decode_attention_merge_kernel(const float* __restrict__ partial,
+template <typename KV>
+__global__ void decode_attention_split_kernel(const float* __restrict__ q,
+                                              const KV* __restrict__ k_cache,
+                                              const KV* __restrict__ v_cache,
                                               const uint64_t* __restrict__ pos,
-                                              uint64_t chunk,
+                                              uint64_t n_slots, uint64_t chunk,
                                               uint64_t sliding_window,
-                                              int n_chunks, int n_heads_q,
-                                              int head_dim,
-                                              float* __restrict__ out) {
-  const int h = blockIdx.x;    // one block per query head
-  const int t = threadIdx.x;   // one thread per output dim
-  if (t >= head_dim) return;
+                                              int n_heads_q, int n_heads_kv,
+                                              int head_dim, float scale,
+                                              int heads_per_block, int hblocks,
+                                              float* __restrict__ partial) {
+  extern __shared__ float scores[];  // [heads_per_block * chunk]
+  (void)decode_attention_split_body<KV>(
+      q, k_cache, v_cache, pos, n_slots, chunk, sliding_window, n_heads_q,
+      n_heads_kv, head_dim, scale, heads_per_block, hblocks, partial, scores);
+}
 
-  // Active chunk count from the device-resident position. Block bx covers the
-  // absolute chunk start/chunk + bx, so the last block holding a valid key is
-  // p/chunk - start/chunk; blocks after it exited unwritten and must not be
-  // read. n_keys >= 1 always, so n_active >= 1.
-  const uint64_t p = *pos;
+// One output element of the fixed-order partial merge. Shared by the separate
+// merge kernel and the cooperative single-launch form so both produce the exact
+// same instruction sequence per element (bit-identical outputs).
+__device__ inline void decode_attention_merge_element(
+    const float* __restrict__ partial, uint64_t p, uint64_t chunk,
+    uint64_t sliding_window, int n_chunks, int n_heads_q, int head_dim, int h,
+    int t, float* __restrict__ out) {
   const uint64_t start =
       (sliding_window > 0 && p >= sliding_window) ? p - sliding_window + 1 : 0;
   const uint64_t n_active = p / chunk - start / chunk + 1;
@@ -1033,6 +1033,72 @@ __global__ void decode_attention_merge_kernel(const float* __restrict__ partial,
     acc += w * pp[2 + t];
   }
   out[(uint64_t)h * head_dim + t] = acc / l;
+}
+
+// Merge the per-chunk partials in fixed order (flash-decoding online-softmax
+// combine). One block per query head; threads split the head_dim outputs so each
+// output element is accumulated independently. Deterministic: the chunk loop
+// runs 0..n_chunks-1 in order and there are no atomics.
+__global__ void decode_attention_merge_kernel(const float* __restrict__ partial,
+                                              const uint64_t* __restrict__ pos,
+                                              uint64_t chunk,
+                                              uint64_t sliding_window,
+                                              int n_chunks, int n_heads_q,
+                                              int head_dim,
+                                              float* __restrict__ out) {
+  const int h = blockIdx.x;    // one block per query head
+  const int t = threadIdx.x;   // one thread per output dim
+  if (t >= head_dim) return;
+
+  // Active chunk count from the device-resident position. Block bx covers the
+  // absolute chunk start/chunk + bx, so the last block holding a valid key is
+  // p/chunk - start/chunk; blocks after it exited unwritten and must not be
+  // read. n_keys >= 1 always, so n_active >= 1.
+  const uint64_t p = *pos;
+  decode_attention_merge_element(partial, p, chunk, sliding_window, n_chunks,
+                                 n_heads_q, head_dim, h, t, out);
+}
+
+// Cooperative single-launch split+merge: identical partials and an identical
+// per-element fixed-order merge to the split/merge pair, with the merge folded
+// into the last block to finish (completion counter). Every launched block
+// counts itself once after its partial writes are fenced; the block observing
+// the final increment resets the counter and merges all heads. Deterministic
+// and bit-identical to the two-launch form; used when n_chunks <= sm_count.
+template <typename KV>
+__global__ void decode_attention_split_coop_kernel(
+    const float* __restrict__ q, const KV* __restrict__ k_cache,
+    const KV* __restrict__ v_cache, const uint64_t* __restrict__ pos,
+    uint64_t n_slots, uint64_t chunk, uint64_t sliding_window, int n_heads_q,
+    int n_heads_kv, int head_dim, float scale, int heads_per_block, int hblocks,
+    float* __restrict__ partial, int n_chunks, float* __restrict__ out,
+    int* __restrict__ counter) {
+  extern __shared__ float scores[];  // [heads_per_block * chunk]
+  (void)decode_attention_split_body<KV>(
+      q, k_cache, v_cache, pos, n_slots, chunk, sliding_window, n_heads_q,
+      n_heads_kv, head_dim, scale, heads_per_block, hblocks, partial, scores);
+
+  // Every thread fences its own partial writes before the block signals
+  // completion; blocks whose chunk held no key wrote nothing and still count.
+  __threadfence();
+  __syncthreads();
+  __shared__ int is_last;
+  if (threadIdx.x == 0) {
+    const int old = atomicAdd(counter, 1);
+    is_last = (old == (int)gridDim.x - 1) ? 1 : 0;
+    if (is_last) *counter = 0;  // stream order: clean for the next launch
+  }
+  __syncthreads();
+  if (!is_last) return;
+
+  const uint64_t p = *pos;
+  const int total = n_heads_q * head_dim;
+  for (int i = (int)threadIdx.x; i < total; i += (int)blockDim.x) {
+    const int h = i / head_dim;
+    const int t = i % head_dim;
+    decode_attention_merge_element(partial, p, chunk, sliding_window, n_chunks,
+                                   n_heads_q, head_dim, h, t, out);
+  }
 }
 
 // Stage one tile of a KV cache chunk into shared memory as float: one warp per
@@ -1847,6 +1913,10 @@ size_t g_attn_partial_bytes = 0;
 // verify buffer is n_q times larger.
 void* g_attn_partial_mq = nullptr;
 size_t g_attn_partial_mq_bytes = 0;
+// Completion counter for the cooperative single-launch split+merge decode
+// attention. Zeroed on allocation; the last block resets it each launch.
+void* g_attn_counter = nullptr;
+size_t g_attn_counter_bytes = 0;
 void* g_argmax_keys = nullptr;  // per-block packed argmax candidates (grid unsigned long long)
 size_t g_argmax_keys_bytes = 0;
 void* g_select_keys = nullptr;  // per-token packed sampling keys (vocab unsigned long long, r7)
@@ -4005,30 +4075,74 @@ bool decode_attention_dev(const float* q, const float* k_cache,
   const size_t smem = (size_t)hpb * chunk * sizeof(float);
   const unsigned split_grid = (unsigned)(n_chunks * (uint64_t)n_heads_kv *
                                          (uint64_t)hblocks);
-  BOOM_NOTE_LAUNCH(decode_attention_split_kernel, split_grid, block, smem, cur_stream());
-  if (kv_f16)
-    decode_attention_split_kernel<<<split_grid, block, smem,
-                                    cur_stream()>>>(
-        q, reinterpret_cast<const __half*>(k_cache),
-        reinterpret_cast<const __half*>(v_cache), pos, n_slots, chunk,
-        sliding_window, n_heads_q, n_heads_kv, head_dim, scale, hpb, hblocks,
-        partial);
-  else if (kv_q8)
-    decode_attention_split_kernel<<<split_grid, block, smem,
-                                    cur_stream()>>>(
-        q, reinterpret_cast<const int8_t*>(k_cache),
-        reinterpret_cast<const int8_t*>(v_cache), pos, n_slots, chunk,
-        sliding_window, n_heads_q, n_heads_kv, head_dim, scale, hpb, hblocks,
-        partial);
-  else
-    decode_attention_split_kernel<<<split_grid, block, smem,
-                                    cur_stream()>>>(
-        q, k_cache, v_cache, pos, n_slots, chunk, sliding_window, n_heads_q,
-        n_heads_kv, head_dim, scale, hpb, hblocks, partial);
-  BOOM_NOTE_LAUNCH(decode_attention_merge_kernel, (unsigned)n_heads_q, head_dim, 0, cur_stream());
-  decode_attention_merge_kernel<<<(unsigned)n_heads_q, head_dim, 0, cur_stream()>>>(
-      partial, pos, chunk, sliding_window, (int)n_chunks, n_heads_q, head_dim,
-      out);
+  // Cooperative single launch: when the split fits in one wave
+  // (n_chunks <= SM count) the last finishing block folds in the merge, removing
+  // the separate merge launch. Bit-identical to the split/merge pair. Opt-out
+  // env for ablation; falls back to the two-launch form if the counter scratch
+  // cannot be allocated.
+  int* coop_counter = nullptr;
+  {
+    const char* coop_env = std::getenv("SONICBOOM_ATTN_COOP");
+    if ((coop_env == nullptr || std::string_view(coop_env) != "0") &&
+        n_chunks <= (uint64_t)sm_count() && partial != nullptr) {
+      const bool fresh = g_attn_counter_bytes < sizeof(int);
+      int* c = static_cast<int*>(
+          grow_scratch(g_attn_counter, g_attn_counter_bytes, sizeof(int)));
+      if (c != nullptr) {
+        if (!fresh || cudaMemset(c, 0, sizeof(int)) == cudaSuccess)
+          coop_counter = c;
+      }
+    }
+  }
+  if (coop_counter != nullptr) {
+    BOOM_NOTE_LAUNCH(decode_attention_split_coop_kernel, split_grid, block,
+                     smem, cur_stream());
+    if (kv_f16)
+      decode_attention_split_coop_kernel<<<split_grid, block, smem,
+                                           cur_stream()>>>(
+          q, reinterpret_cast<const __half*>(k_cache),
+          reinterpret_cast<const __half*>(v_cache), pos, n_slots, chunk,
+          sliding_window, n_heads_q, n_heads_kv, head_dim, scale, hpb, hblocks,
+          partial, (int)n_chunks, out, coop_counter);
+    else if (kv_q8)
+      decode_attention_split_coop_kernel<<<split_grid, block, smem,
+                                           cur_stream()>>>(
+          q, reinterpret_cast<const int8_t*>(k_cache),
+          reinterpret_cast<const int8_t*>(v_cache), pos, n_slots, chunk,
+          sliding_window, n_heads_q, n_heads_kv, head_dim, scale, hpb, hblocks,
+          partial, (int)n_chunks, out, coop_counter);
+    else
+      decode_attention_split_coop_kernel<<<split_grid, block, smem,
+                                           cur_stream()>>>(
+          q, k_cache, v_cache, pos, n_slots, chunk, sliding_window, n_heads_q,
+          n_heads_kv, head_dim, scale, hpb, hblocks, partial, (int)n_chunks,
+          out, coop_counter);
+  } else {
+    BOOM_NOTE_LAUNCH(decode_attention_split_kernel, split_grid, block, smem, cur_stream());
+    if (kv_f16)
+      decode_attention_split_kernel<<<split_grid, block, smem,
+                                      cur_stream()>>>(
+          q, reinterpret_cast<const __half*>(k_cache),
+          reinterpret_cast<const __half*>(v_cache), pos, n_slots, chunk,
+          sliding_window, n_heads_q, n_heads_kv, head_dim, scale, hpb, hblocks,
+          partial);
+    else if (kv_q8)
+      decode_attention_split_kernel<<<split_grid, block, smem,
+                                      cur_stream()>>>(
+          q, reinterpret_cast<const int8_t*>(k_cache),
+          reinterpret_cast<const int8_t*>(v_cache), pos, n_slots, chunk,
+          sliding_window, n_heads_q, n_heads_kv, head_dim, scale, hpb, hblocks,
+          partial);
+    else
+      decode_attention_split_kernel<<<split_grid, block, smem,
+                                      cur_stream()>>>(
+          q, k_cache, v_cache, pos, n_slots, chunk, sliding_window, n_heads_q,
+          n_heads_kv, head_dim, scale, hpb, hblocks, partial);
+    BOOM_NOTE_LAUNCH(decode_attention_merge_kernel, (unsigned)n_heads_q, head_dim, 0, cur_stream());
+    decode_attention_merge_kernel<<<(unsigned)n_heads_q, head_dim, 0, cur_stream()>>>(
+        partial, pos, chunk, sliding_window, (int)n_chunks, n_heads_q, head_dim,
+        out);
+  }
   if (attn_trace_on())
     attn_trace_decode(attn_trace_read_start(pos), window, chunk, n_chunks,
                       head_dim, group_q, "own-split-decode", int(split_grid),
@@ -4752,6 +4866,30 @@ bool fdec_launch_mt(const float* q, const __half* k_cache,
   const dim3 grid(unsigned(n_chunks), unsigned(n_heads_kv),
                   unsigned((n_q + rows_per_block - 1) / rows_per_block));
   const dim3 block(W * 32);
+  // Cooperative single launch for the decode (n_q == 1) call: the last
+  // finishing fdec block folds in the multi-query merge, removing the separate
+  // merge launch. Bit-identical to the fdec + merge pair (same partials, same
+  // ascending-chunk merge arithmetic). Opt-out env for ablation; the counter
+  // scratch is graph-capture safe (allocated during warm-up, reset by the last
+  // block).
+  int* coop_counter = nullptr;
+  if (n_q == 1) {
+    const char* coop_env = std::getenv("SONICBOOM_ATTN_COOP");
+    if ((coop_env == nullptr || std::string_view(coop_env) != "0") &&
+        n_chunks <= uint64_t(sm_count()) && partial != nullptr) {
+      const bool fresh = g_attn_counter_bytes < sizeof(int);
+      if (!(fresh && attn_capturing())) {
+        int* c = static_cast<int*>(
+            grow_scratch(g_attn_counter, g_attn_counter_bytes, sizeof(int)));
+        if (c != nullptr) {
+          if (!fresh ||
+              (!attn_capturing() &&
+               cudaMemset(c, 0, sizeof(int)) == cudaSuccess))
+            coop_counter = c;
+        }
+      }
+    }
+  }
   BOOM_NOTE_LAUNCH_TP(
       "boom_fdec_kernel",
       ::sonicboom::planner::plan_detail::tp_label(
@@ -4761,14 +4899,16 @@ bool fdec_launch_mt(const float* q, const __half* k_cache,
       <<<grid, block, kSmem, cur_stream()>>>(
           q, k_cache, v_cache, pos, n_slots, n_heads_q, n_heads_kv, gqa,
           sliding_window, part, int(n_chunks), n_q, pos_offset0,
-          rows_per_block, scale, partial);
-  BOOM_NOTE_LAUNCH(decode_attention_merge_mq_kernel,
-                 dim3(unsigned(n_heads_q), unsigned(n_q)), D, 0,
-                 cur_stream());
-  decode_attention_merge_mq_kernel<<<dim3(unsigned(n_heads_q), unsigned(n_q)),
-                                     D, 0, cur_stream()>>>(
-      partial, pos, part, sliding_window, int(n_chunks), n_heads_q, D,
-      pos_offset0, out);
+          rows_per_block, scale, partial, out, coop_counter);
+  if (coop_counter == nullptr) {
+    BOOM_NOTE_LAUNCH(decode_attention_merge_mq_kernel,
+                   dim3(unsigned(n_heads_q), unsigned(n_q)), D, 0,
+                   cur_stream());
+    decode_attention_merge_mq_kernel<<<dim3(unsigned(n_heads_q), unsigned(n_q)),
+                                       D, 0, cur_stream()>>>(
+        partial, pos, part, sliding_window, int(n_chunks), n_heads_q, D,
+        pos_offset0, out);
+  }
   return cudaGetLastError() == cudaSuccess;
 }
 
@@ -8705,6 +8845,7 @@ void clear_scratch() {
   drop(g_partial, g_partial_bytes);
   drop(g_attn_partial, g_attn_partial_bytes);
   drop(g_attn_partial_mq, g_attn_partial_mq_bytes);
+  drop(g_attn_counter, g_attn_counter_bytes);
   drop(g_argmax_keys, g_argmax_keys_bytes);
   drop(g_select_keys, g_select_keys_bytes);
   drop(g_xpack, g_xpack_bytes);

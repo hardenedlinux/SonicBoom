@@ -621,6 +621,16 @@ target_link_libraries(test_fuse_gate_up_act_pass PRIVATE sonicboom
                       sonicboom_compiler MLIRAsmParser)
 boom_add_cpp_test(test_fuse_gate_up_act_pass)
 
+# Round 64 Track 2: FuseProjResidualNormPass (CLO Level 3) — the cross-layer
+# projection + residual add + next RMS-norm + q8_1 quantize epilogue region,
+# with the two-result wiring, excluded forms, ablation and pass-disable
+# switches. Compiler-side, CPU-only.
+add_executable(test_fuse_proj_residual_norm_pass
+               test_fuse_proj_residual_norm_pass.cpp)
+target_link_libraries(test_fuse_proj_residual_norm_pass PRIVATE sonicboom
+                      sonicboom_compiler MLIRAsmParser)
+boom_add_cpp_test(test_fuse_proj_residual_norm_pass)
+
 # Round 64 Track 1: hardware CostModel decisions across 20/82/188-SM configs
 # and the unified CodegenTarget over the PTX and SPIR-V glue generators.
 add_executable(test_cost_model_codegen_target test_cost_model_codegen_target.cpp)
@@ -642,6 +652,21 @@ if(SONICBOOM_USE_CUDA)
                         CUDA::cudart)
   boom_add_cpp_test(test_fuse_gate_up_act_cuda)
   set_tests_properties(test_fuse_gate_up_act_cuda PROPERTIES
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram)
+
+  add_executable(test_fuse_proj_residual_norm_cuda
+                 test_fuse_proj_residual_norm_cuda.cpp)
+  target_link_libraries(test_fuse_proj_residual_norm_cuda PRIVATE sonicboom
+                        CUDA::cudart)
+  boom_add_cpp_test(test_fuse_proj_residual_norm_cuda)
+  set_tests_properties(test_fuse_proj_residual_norm_cuda PROPERTIES
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram)
+
+  add_executable(test_decode_attn_coop_cuda test_decode_attn_coop_cuda.cpp)
+  target_link_libraries(test_decode_attn_coop_cuda PRIVATE sonicboom
+                        CUDA::cudart)
+  boom_add_cpp_test(test_decode_attn_coop_cuda)
+  set_tests_properties(test_decode_attn_coop_cuda PROPERTIES
     SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram)
 endif()
 
@@ -776,4 +801,5 @@ boom_mark_gpu(
   test_capi_expert_unpin test_capi_unload_lifecycle test_guarantees
   test_prefill_large_ctx test_plan_record_smoke test_wan_dit_cuda
   test_moss_vae_encode test_matte test_foley test_boom_fattn_full
-  test_decode_gemv_wp test_fuse_gate_up_act_cuda)
+  test_decode_gemv_wp test_fuse_gate_up_act_cuda
+  test_fuse_proj_residual_norm_cuda test_decode_attn_coop_cuda)

@@ -124,21 +124,33 @@ bool readsQ8_1FirstOperand(llvm::StringRef opName) {
   return opName == "quantized_matmul_q8" || opName == "matmul_q8_tc";
 }
 
-// The CLO Level 2 fused decode region reads the pre-quantized q8_1 activation
-// (its first operand) and produces the q8_1 activation the down projection
-// consumes; FuseGateUpActQuantPass builds it. Recognized by its region name,
-// which is the same string the CUDA backend dispatches on.
-bool isGateUpActRegion(Operation *op) {
+// The CLO fused decode regions that read the pre-quantized q8_1 activation as
+// their first operand and produce a q8_1 activation: the Level 2 gate/up mega-
+// kernel (FuseGateUpActQuantPass) and the Level 3 projection + residual + norm
+// + quantize epilogue (FuseProjResidualNormPass, which also returns the f32
+// residual stream). Recognized by region name, the same string the CUDA backend
+// dispatches on. The Level 3 MMQ form carries `batch` and reads an f32
+// activation (it quantizes inside the kernel), so only its legacy GEMV form
+// consumes q8_1.
+bool isQ8ActivationRegion(Operation *op) {
   if (op->getName().getStringRef() != "boom.fused_region") return false;
   auto attrs = op->getAttrOfType<mlir::ArrayAttr>("node_attrs");
   if (!attrs) return false;
+  std::optional<llvm::StringRef> region;
+  bool has_batch = false;
   for (Attribute entry : attrs) {
     auto nodeAttr = mlir::dyn_cast<NodeAttr>(entry);
-    if (!nodeAttr || nodeAttr.getName() != "fused_region") continue;
-    auto region = mlir::dyn_cast<mlir::StringAttr>(nodeAttr.getValue());
-    return region && region.getValue() == "gate_up_act_q8_1";
+    if (!nodeAttr) continue;
+    if (nodeAttr.getName() == "fused_region")
+      if (auto name = mlir::dyn_cast<mlir::StringAttr>(nodeAttr.getValue()))
+        region = name.getValue();
+    if (nodeAttr.getName() == "batch" &&
+        mlir::isa<mlir::IntegerAttr>(nodeAttr.getValue()))
+      has_batch = true;
   }
-  return false;
+  if (!region) return false;
+  if (*region == "gate_up_act_q8_1") return true;
+  return *region == "proj_residual_norm_q8_1" && !has_batch;
 }
 
 // The ops that carry `ds`: the mmq matmuls it selects the activation layout for,
@@ -695,7 +707,7 @@ mlir::LogicalResult GraphOp::verify() {
       if (llvm::isa<KvType, StateType>(operand.getType()))
         continue;
       // The ops whose point is a pre-quantized activation.
-      if ((readsQ8_1FirstOperand(opName) || isGateUpActRegion(&op)) &&
+      if ((readsQ8_1FirstOperand(opName) || isQ8ActivationRegion(&op)) &&
           operand == op.getOperand(0))
         continue;
       return op.emitOpError()
@@ -712,7 +724,7 @@ mlir::LogicalResult GraphOp::verify() {
                 llvm::StringRef("boom.").size());
         // Only the graph ops carry node operands; a builtin op that happens to
         // read the value (e.g. a terminator) has no operand 0 to compare.
-        if ((readsQ8_1FirstOperand(userName) || isGateUpActRegion(user)) &&
+        if ((readsQ8_1FirstOperand(userName) || isQ8ActivationRegion(user)) &&
             user->getNumOperands() > 0 &&
             user->getOperand(0) == op.getResult(index))
           consumedAsQ8_1 = true;

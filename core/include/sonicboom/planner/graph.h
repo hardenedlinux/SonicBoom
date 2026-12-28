@@ -103,22 +103,32 @@ struct Graph {
 };
 
 // The node-aware q8_1-consumer rule (Boom's `!boom.q8_1` activation layout):
-// the K-quant matmuls, plus the gate_up_act_q8_1 fused_region that
-// FuseGateUpActQuantPass builds. The fused region reads the pre-quantized
-// activation the sibling gemv consumed (its first operand) and produces the
-// q8_1 activation the down projection reads, so it must mark both as q8_1 —
+// the K-quant matmuls, plus the gate_up_act_q8_1 and legacy GEMV
+// proj_residual_norm_q8_1 fused_regions that FuseGateUpActQuantPass and
+// FuseProjResidualNormPass build. Each fused region reads the pre-quantized
+// activation its first operand's matmul consumed and produces the q8_1
+// activation the next projection reads, so it must mark both as q8_1 —
 // BoomVerify recognizes it by the `fused_region` node attribute, and the
 // lowerings (graphToBoom's q8_1Ids, bladeToBoom) must mark the same tensors
 // or a fused decode graph fails verification (BoomVerify.cpp:715-726).
+// The MMQ form (identified by the `batch` the pass inherits) takes an f32
+// activation and quantizes it inside the kernel, so its first operand is not
+// q8_1.
 inline bool node_consumes_q8_1(const GraphNodeDesc& n) noexcept {
   if (op_consumes_q8_1(n.op))
     return true;
   if (n.op != OpKind::FusedRegion || n.inputs.empty())
     return false;
+  bool mmq_form = false;
   for (const sx::Attribute& a : n.attributes)
-    if (a.name == "fused_region" && a.kind() == sx::AttrValueKind::String &&
-        std::get<std::string>(a.value) == "gate_up_act_q8_1")
-      return true;
+    if (a.name == "batch" && a.kind() == sx::AttrValueKind::Int)
+      mmq_form = true;
+  for (const sx::Attribute& a : n.attributes)
+    if (a.name == "fused_region" && a.kind() == sx::AttrValueKind::String) {
+      const std::string& region = std::get<std::string>(a.value);
+      if (region == "gate_up_act_q8_1") return true;
+      if (region == "proj_residual_norm_q8_1" && !mmq_form) return true;
+    }
   return false;
 }
 

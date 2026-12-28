@@ -5656,6 +5656,262 @@ bool fused_gate_up_act_q8_1_dev(const QuantizedTensor& gate,
   return e == cudaSuccess;
 }
 
+// CLO Level 3: fused projection + residual add + next RMS-norm + q8_1
+// quantize in one launch. The graph's decode residual stream is
+//   y[row] = proj(row) [+ bias[row]] + residual[row]     (f32, written out)
+//   yq      = quantize_q8_1(rms_norm(y, norm_weight, eps))
+// so the f32 projection output and the normalized activation are never read
+// back by separate launches. The projection rows run the same warp-per-row
+// partial/reduction as the q8_1 gemv (WP warps per row as selected for the
+// shape), the block completion counter elects the last block to run the norm +
+// quantize over the completed y, and the last block's reduction emulates the
+// 1024-thread rms_norm_quantize_q8_1_kernel tree in a 256-thread block so the
+// output bytes are bit-identical to the unfused sequence (gemv_q8_1_dev +
+// rms_norm_quantize_q8_1_dev) at the same WP.
+
+// Emulation of block_sum_sq<R> with a 1024-thread block inside a 256-thread
+// block: real warp w emulates virtual warps w + 8*k (k = 0..3), virtual thread
+// tid + 256*k. Each virtual thread accumulates the same strided slice in the
+// same order and runs the same shuffle-down tree, so the 32 virtual partials
+// and the warp-0 final reduction match bit for bit.
+template <typename R>
+__device__ __forceinline__ typename R::acc_t block_sum_sq_emul_1024(
+    const float* __restrict__ x, int n, typename R::part_t (&wp)[32]) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  typename R::acc_t acc[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) acc[k] = R::zero();
+  for (int base = tid; base < n; base += 1024) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int idx = base + 256 * k;
+      if (idx < n) {
+        const float v = x[idx];
+        acc[k] = R::add_term(acc[k], __fmul_rn(v, v));
+      }
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    typename R::acc_t s = acc[k];
+    for (int o = 16; o > 0; o >>= 1) s = R::add(s, R::shfl(s, o));
+    if (lane == 0) wp[warp + 8 * k] = R::to_part(s);
+  }
+  __syncthreads();
+  typename R::acc_t s = R::zero();
+  if (warp == 0) {
+    s = R::from_part(wp[lane]);
+    for (int o = 16; o > 0; o >>= 1) s = R::add(s, R::shfl(s, o));
+  }
+  return s;
+}
+
+template <typename R, int WP>
+__global__ void __launch_bounds__(256) fused_proj_residual_norm_q8_1_kernel(
+    q8_1::legacy_slot w, const float* __restrict__ residual,
+    const float* __restrict__ norm_w, int norm_n, float eps,
+    const q8_1::block_q8_1* __restrict__ xq, int blocks_per_row,
+    float* __restrict__ y, q8_1::block_q8_1* __restrict__ yq, int num_rows,
+    int* __restrict__ counter) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int wsub = warp % WP;
+  const int rpb = 8 / WP;
+  const int row = (int)blockIdx.y * rpb + warp / WP;
+  __shared__ float part[8];
+  const bool valid = row < num_rows;
+  float p = 0.0f;
+  if (valid)
+    p = q8_1::gemv_sibling_partial_wp<WP>(w, row, xq, blocks_per_row, lane,
+                                          wsub);
+  if (lane == 0) part[warp] = p;
+  __syncthreads();
+  if (valid && lane == 0 && wsub == 0) {
+    float v = 0.0f;
+#pragma unroll
+    for (int i = 0; i < WP; ++i) v += part[warp + i];
+    if (w.bias) v += w.bias[row];
+    v += residual[row];
+    y[row] = v;
+  }
+  // Completion counter: every launched block counts once after its y writes
+  // are fenced; the block observing the last increment runs the norm and
+  // quantize over the now-complete y and resets the counter for the next
+  // launch (stream order, no host memset).
+  __threadfence();
+  __syncthreads();
+  __shared__ int is_last;
+  if (threadIdx.x == 0) {
+    const int old = atomicAdd(counter, 1);
+    is_last = (old == (int)gridDim.y - 1) ? 1 : 0;
+    if (is_last) *counter = 0;
+  }
+  __syncthreads();
+  if (!is_last) return;
+
+  __shared__ typename R::part_t wp_part[32];
+  __shared__ float inv;
+  const typename R::acc_t t = block_sum_sq_emul_1024<R>(y, norm_n, wp_part);
+  if (threadIdx.x == 0) inv = 1.0f / sqrtf(R::mean_to_float(t, norm_n) + eps);
+  __syncthreads();
+  const float iv = inv;
+  const int nblocks = norm_n / 32;
+  for (int ib = warp; ib < nblocks; ib += 8) {
+    const size_t base = (size_t)ib * 32;
+    const float xv = y[base + lane];
+    const float nv = norm_w ? xv * iv * norm_w[base + lane] : xv * iv;
+    float amax = fmaxf(0.0f, fabsf(nv));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = amax / 127.0f;
+    if (lane == 0) yq[ib].d = d;
+    yq[ib].qs[lane] = (d == 0.0f) ? int8_t(0) : int8_t(roundf(nv / d));
+  }
+}
+
+bool fused_proj_residual_norm_q8_1_type_supported(QuantType qt) {
+  return sibling_slot_type(qt) >= 0 && gemv_bias_epilogue_supported(qt);
+}
+
+namespace {
+// Device completion counter for the fused epilogue kernel. Allocated once and
+// zeroed; the last block resets it at the end of every launch, so captured
+// graphs replay without any host-side memset.
+int* fused_proj_residual_norm_counter() {
+  static int* ctr = []() -> int* {
+    int* p = nullptr;
+    if (cudaMalloc(&p, sizeof(int)) != cudaSuccess) return nullptr;
+    if (cudaMemset(p, 0, sizeof(int)) != cudaSuccess) {
+      cudaFree(p);
+      return nullptr;
+    }
+    return p;
+  }();
+  return ctr;
+}
+
+template <typename R>
+void launch_fused_epilogue_r(int wp, const q8_1::legacy_slot& s,
+                             const float* residual, const float* d_nw,
+                             int norm_n, float eps,
+                             const q8_1::block_q8_1* xq, int blocks_per_row,
+                             float* y, q8_1::block_q8_1* yq, int num_rows,
+                             int* counter, dim3 grid) {
+  cudaStream_t st = cur_stream();
+  switch (wp) {
+    case 4:
+      BOOM_NOTE_LAUNCH_TP(
+          "fused_proj_residual_norm_q8_1_kernel",
+          ::sonicboom::planner::plan_detail::tp_label({{"WP", 4}}), grid, 256,
+          0, st);
+      fused_proj_residual_norm_q8_1_kernel<R, 4><<<grid, 256, 0, st>>>(
+          s, residual, d_nw, norm_n, eps, xq, blocks_per_row, y, yq, num_rows,
+          counter);
+      break;
+    case 2:
+      BOOM_NOTE_LAUNCH_TP(
+          "fused_proj_residual_norm_q8_1_kernel",
+          ::sonicboom::planner::plan_detail::tp_label({{"WP", 2}}), grid, 256,
+          0, st);
+      fused_proj_residual_norm_q8_1_kernel<R, 2><<<grid, 256, 0, st>>>(
+          s, residual, d_nw, norm_n, eps, xq, blocks_per_row, y, yq, num_rows,
+          counter);
+      break;
+    default:
+      BOOM_NOTE_LAUNCH_TP(
+          "fused_proj_residual_norm_q8_1_kernel",
+          ::sonicboom::planner::plan_detail::tp_label({{"WP", 1}}), grid, 256,
+          0, st);
+      fused_proj_residual_norm_q8_1_kernel<R, 1><<<grid, 256, 0, st>>>(
+          s, residual, d_nw, norm_n, eps, xq, blocks_per_row, y, yq, num_rows,
+          counter);
+      break;
+  }
+}
+}  // namespace
+
+bool fused_proj_residual_norm_q8_1_dev(const QuantizedTensor& W,
+                                       std::span<const float> bias,
+                                       const float* residual,
+                                       std::span<const float> norm_weight,
+                                       float eps, const BlockQ8_1* xq, float* y,
+                                       BlockQ8_1* yq) {
+  if (!available() || !xq || !residual || !y || !yq) return false;
+  if (!W.valid() || W.dims().size() != 2) return false;
+  const QuantType qt = W.type();
+  if (!fused_proj_residual_norm_q8_1_type_supported(qt)) return false;
+  const uint64_t cols = W.dims()[0];
+  const uint64_t rows = W.dims()[1];
+  if (cols == 0 || cols % q8_1::QK8_1 != 0) return false;
+  if (rows == 0 || rows % 32 != 0 || rows > uint64_t(INT_MAX)) return false;
+  if (qt != QuantType::Q8_0 && cols % q8_1::QK_K != 0) return false;
+  if (!norm_weight.empty() && norm_weight.size() < (size_t)rows) return false;
+  const uint64_t blocks_per_row64 = cols / q8_1::QK8_1;
+  if (blocks_per_row64 == 0 || blocks_per_row64 > uint64_t(INT_MAX))
+    return false;
+
+  const float* d_bias = nullptr;
+  if (!bias.empty()) {
+    if (bias.size() != rows ||
+        !gemv_bias_epilogue_supported(qt))
+      return false;
+    d_bias = static_cast<const float*>(
+        upload_bytes(bias.data(), rows * sizeof(float)));
+    if (!d_bias) return false;
+  }
+  const float* d_nw = nullptr;
+  if (!norm_weight.empty()) {
+    d_nw = static_cast<const float*>(
+        upload_bytes(norm_weight.data(), rows * sizeof(float)));
+    if (!d_nw) return false;
+  }
+  const void* d_w = upload_weight(W);
+  if (!d_w) return false;
+  const int type = sibling_slot_type(qt);
+  if (type < 0) return false;
+  int* counter = fused_proj_residual_norm_counter();
+  if (!counter) return false;
+
+  const int blocks_per_row = int(blocks_per_row64);
+  const int num_rows = int(rows);
+  const q8_1::legacy_slot s{static_cast<const uint8_t*>(d_w), d_bias, nullptr,
+                            num_rows, type};
+  const auto* xqp = reinterpret_cast<const q8_1::block_q8_1*>(xq);
+  auto* yqp = reinterpret_cast<q8_1::block_q8_1*>(yq);
+
+  int wp = decode_gemv_wp_for(qt, num_rows, int(cols));
+  if (wp != 2 && wp != 4) wp = 1;
+  while (wp > 1 && !decode_wp_launchable(num_rows, wp)) wp /= 2;
+  const int rpb = 8 / wp;
+  const dim3 grid(1, (num_rows + rpb - 1) / rpb);
+  switch (sonicboom::planner::device_reduce_mode()) {
+    case sonicboom::compiler::ReduceMode::Df32:
+      launch_fused_epilogue_r<sonicboom::nn::cuda::SumDf32>(
+          wp, s, residual, d_nw, num_rows, eps, xqp, blocks_per_row, y, yqp,
+          num_rows, counter, grid);
+      break;
+    case sonicboom::compiler::ReduceMode::F32:
+      launch_fused_epilogue_r<sonicboom::nn::cuda::SumF32>(
+          wp, s, residual, d_nw, num_rows, eps, xqp, blocks_per_row, y, yqp,
+          num_rows, counter, grid);
+      break;
+    default:
+      launch_fused_epilogue_r<sonicboom::nn::cuda::SumF64>(
+          wp, s, residual, d_nw, num_rows, eps, xqp, blocks_per_row, y, yqp,
+          num_rows, counter, grid);
+      break;
+  }
+  const cudaError_t e = cudaGetLastError();
+  if (e != cudaSuccess)
+    std::fprintf(stderr, "[fused-proj-norm] rows=%llu cols=%llu: %s\n",
+                 (unsigned long long)rows, (unsigned long long)cols,
+                 cudaGetErrorString(e));
+  return e == cudaSuccess;
+}
+
 bool gemv_q8_1_batched_dev(const QuantizedTensor& W, const BlockQ8_1* xq,
                            float* y, int n, std::span<const float> bias,
                            const float* add) {
@@ -7716,6 +7972,69 @@ bool fused_gate_up_act_mmq_q8_1_dev(const QuantizedTensor& gate,
       dg, *gt, du, *ut, reinterpret_cast<const int32_t*>(xq),
       reinterpret_cast<int32_t*>(yq), int64_t(rows), int64_t(cols),
       int64_t(n), ds, gelu, cur_stream());
+}
+
+bool fused_proj_residual_norm_mmq_q8_1_dev(
+    const QuantizedTensor& W, std::span<const float> bias,
+    const float* residual, std::span<const float> norm_weight, float eps,
+    const float* X, float* y, BlockQ8_1Mmq* yq, int norm_dim, int norm_ds) {
+  if (!available() || !q8_1_enabled() || !X || !residual || !y || !yq)
+    return false;
+  if (!W.valid() || W.dims().size() != 2) return false;
+  const QuantType qt = W.type();
+  switch (qt) {
+    case QuantType::Q3_K:
+    case QuantType::Q4_K:
+    case QuantType::Q5_K:
+    case QuantType::Q6_K:
+    case QuantType::Q8_0:
+      break;
+    default:
+      return false;
+  }
+  const uint64_t cols = W.dims()[0];
+  const uint64_t rows = W.dims()[1];
+  if (cols == 0 || cols % 256 != 0) return false;
+  if (rows == 0 || rows % 128 != 0) return false;
+  if (rows > uint64_t(INT_MAX) || cols > uint64_t(INT_MAX)) return false;
+  if (norm_dim <= 0 || norm_dim % 128 != 0 || uint64_t(norm_dim) != rows)
+    return false;
+  if (norm_ds < 0 || norm_ds > 2) return false;
+  if (!bias.empty() && bias.size() != rows) return false;
+  if (!norm_weight.empty() && norm_weight.size() < size_t(rows)) return false;
+
+  const std::optional<MmqUpType> type = mmq_up_type_of(qt);
+  if (!type) return false;
+  const void* d_w = upload_weight(W);
+  if (!d_w) return false;
+
+  const float* d_bias = nullptr;
+  if (!bias.empty()) {
+    d_bias = static_cast<const float*>(
+        upload_bytes(bias.data(), rows * sizeof(float)));
+    if (!d_bias) return false;
+  }
+  const float* d_nw = nullptr;
+  if (!norm_weight.empty()) {
+    d_nw = static_cast<const float*>(
+        upload_bytes(norm_weight.data(), size_t(rows) * sizeof(float)));
+    if (!d_nw) return false;
+  }
+
+  const int ic = int(cols);
+  mmq::block_q8_1_mmq* q8 = static_cast<mmq::block_q8_1_mmq*>(
+      grow_scratch(g_mmq_q8, g_mmq_q8_bytes,
+                   mmq::mmq_q8_blocks(ic, 1) * sizeof(mmq::block_q8_1_mmq)));
+  if (!q8) return false;
+  mmq::zero_pad_planes(q8, ic, 1, cur_stream());
+  if (!mmq_up_quantize(X, reinterpret_cast<int32_t*>(q8), ic, 1, *type,
+                       cur_stream()))
+    return false;
+
+  return mmq_up_fused_proj_residual_norm(
+      d_w, *type, reinterpret_cast<const int32_t*>(q8), d_bias, residual,
+      d_nw, int64_t(rows), int64_t(cols), eps, norm_ds, y,
+      reinterpret_cast<int32_t*>(yq), cur_stream());
 }
 
 namespace {

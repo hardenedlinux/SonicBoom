@@ -155,6 +155,97 @@ __device__ __forceinline__ void fdec_ldm_v(uint32_t b[2],
                : "r"(addr));
 }
 
+// Single-row merge of the multi-query attention partials, bit-identical to
+// decode_attention_merge_mq_kernel (same per-output m/l/O arithmetic and
+// ascending chunk order). The last finishing block of a cooperative fdec
+// launch runs this over all (head, dim) outputs, batching four independent
+// outputs per thread iteration to hide the partial-load latency.
+template <int D>
+__device__ __noinline__ void fdec_merge_mq_nq1(
+    const float* __restrict__ partial, const uint64_t* __restrict__ pos,
+    FdecPartition part, uint64_t sliding_window, int n_chunks,
+    int n_heads_q, int pos_offset0, float* __restrict__ out) {
+  const uint64_t p0 = *pos + uint64_t(pos_offset0);
+  const uint64_t start0 = (sliding_window > 0 && p0 >= sliding_window)
+                              ? p0 - sliding_window + 1
+                              : 0;
+  const uint64_t n_active = part.chunk_of(p0) - part.chunk_of(start0) + 1;
+  uint64_t nc = n_active < uint64_t(n_chunks) ? n_active : uint64_t(n_chunks);
+  if (nc > uint64_t(n_chunks)) nc = uint64_t(n_chunks);
+  const size_t stride = size_t(n_heads_q) * size_t(D + 2);
+  const int total = n_heads_q * D;
+  const int B = int(blockDim.x);
+  for (int base = int(threadIdx.x); base < total; base += 4 * B) {
+    const float* ptr[4];
+    int tt[4];
+    bool ok[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int idx = base + k * B;
+      ok[k] = idx < total;
+      tt[k] = 0;
+      ptr[k] = nullptr;
+      if (ok[k]) {
+        const int h = idx / D;
+        tt[k] = idx - h * D;
+        ptr[k] = partial + size_t(h) * size_t(D + 2);
+      }
+    }
+    float m[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) m[k] = ok[k] ? -1e30f : 0.0f;
+    for (uint64_t c = 0; c < nc; ++c) {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        if (ok[k]) m[k] = fmaxf(m[k], ptr[k][c * stride]);
+      }
+    }
+    float l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint64_t c = 0; c < nc; ++c) {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        if (ok[k]) {
+          const float* pp = ptr[k] + c * stride;
+          const float w = expf(pp[0] - m[k]);
+          l[k] += w * pp[1];
+          acc[k] += w * pp[2 + tt[k]];
+        }
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      if (ok[k]) out[size_t(base + k * B)] = acc[k] / l[k];
+    }
+  }
+}
+
+// Cooperative completion protocol: every launched block counts itself once
+// after fencing its partial writes (blocks that exit early count too); the
+// block observing the final increment resets the counter and runs the
+// single-row merge. Returns true when the protocol is active (the caller then
+// returns: either it was the last block and merged, or another block will).
+template <int D>
+__device__ __forceinline__ bool fdec_coop_try_merge(
+    int* counter, int* is_last_s, int tid, int grid_blocks,
+    const float* partial, const uint64_t* pos, FdecPartition part,
+    uint64_t sliding_window, int n_chunks, int n_heads_q, int pos_offset0,
+    float* out) {
+  if (counter == nullptr) return false;
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    const int old = atomicAdd(counter, 1);
+    *is_last_s = (old == grid_blocks - 1) ? 1 : 0;
+    if (*is_last_s) *counter = 0;
+  }
+  __syncthreads();
+  if (*is_last_s)
+    fdec_merge_mq_nq1<D>(partial, pos, part, sliding_window, n_chunks,
+                         n_heads_q, pos_offset0, out);
+  return true;
+}
+
 // Grid (n_chunks, n_heads_kv, row_groups); one block = one absolute chunk
 // `chunk_of(first0) + blockIdx.x` of the key-axis partition, one KV head, one
 // group of query rows.
@@ -168,7 +259,7 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
     uint64_t n_slots, int n_heads_q, int n_heads_kv, int gqa,
     uint64_t sliding_window, FdecPartition part, int n_chunks, int n_q,
     int pos_offset0, int rows_per_block, float scale,
-    float* __restrict__ partial) {
+    float* __restrict__ partial, float* __restrict__ out, int* counter) {
   constexpr int NPAD = D + 8;
   constexpr int PPAD = KT + 8;
   constexpr int MAXM = MT * 16;
@@ -200,11 +291,18 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
   const int g = lane >> 2;
   const int t4 = lane & 3;
 
+  __shared__ int coop_last;
+  const int grid_blocks = int(gridDim.x) * int(gridDim.y) * int(gridDim.z);
   const int kv_head = blockIdx.y;
   const int row_base = int(blockIdx.z) * rows_per_block;
   const int rows =
       (n_q - row_base < rows_per_block) ? n_q - row_base : rows_per_block;
-  if (rows <= 0) return;
+  if (rows <= 0) {
+    (void)fdec_coop_try_merge<D>(counter, &coop_last, tid, grid_blocks,
+                                 partial, pos, part, sliding_window, n_chunks,
+                                 n_heads_q, pos_offset0, out);
+    return;
+  }
   const int mrows = rows * gqa;
   const int mtiles = (mrows + 15) >> 4;
 
@@ -227,7 +325,12 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
   const uint64_t plast = row0 + uint64_t(rows - 1);
   const uint64_t jlo = cb > sfirst ? cb : sfirst;
   const uint64_t jhi = (cb + clen < plast + 1) ? cb + clen : plast + 1;
-  if (jlo >= jhi) return;
+  if (jlo >= jhi) {
+    (void)fdec_coop_try_merge<D>(counter, &coop_last, tid, grid_blocks,
+                                 partial, pos, part, sliding_window, n_chunks,
+                                 n_heads_q, pos_offset0, out);
+    return;
+  }
   const int t_lo = int((jlo - cb) / uint64_t(KT));
   const int t_hi = int((jhi - 1 - cb) / uint64_t(KT));
   const int ntiles = t_hi - t_lo + 1;
@@ -566,6 +669,9 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
       }
     }
   }
+  (void)fdec_coop_try_merge<D>(counter, &coop_last, tid, grid_blocks, partial,
+                               pos, part, sliding_window, n_chunks, n_heads_q,
+                               pos_offset0, out);
 }
 
 }  // namespace

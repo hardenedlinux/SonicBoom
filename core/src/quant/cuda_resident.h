@@ -110,6 +110,25 @@ bool fused_gate_up_act_q8_1_dev(const QuantizedTensor& gate,
                                 const BlockQ8_1* xq, BlockQ8_1* yq, int npos,
                                 bool gelu);
 
+// CLO Level 3: fused projection + residual add + next RMS-norm + q8_1
+// quantize in one launch. `W` is the decode projection over the q8_1
+// activation `xq`; `bias` is an optional host [rows] device-resident weight
+// span, `residual` a device [rows] activation (the folded Add's residual), and
+// `norm_weight` a host [rows] norm weight (empty => unit). Writes the residual
+// stream y = proj + bias + residual (f32, [rows], device) and yq =
+// quantize_q8_1(rms_norm(y, norm_weight, eps)) ([rows/32] blocks). The
+// projection, residual, norm and quantize arithmetic follow the unfused
+// gemv_q8_1_dev + rms_norm_quantize_q8_1_dev sequence at the same warps-per-row
+// selection, so the outputs are bit-identical to the unfused pair. Returns
+// false without writing when the shape/type does not fit, so the caller falls
+// back to the unfused launches.
+bool fused_proj_residual_norm_q8_1_dev(const QuantizedTensor& W,
+                                       std::span<const float> bias,
+                                       const float* residual,
+                                       std::span<const float> norm_weight,
+                                       float eps, const BlockQ8_1* xq, float* y,
+                                       BlockQ8_1* yq);
+
 // The K-quant gemv consuming a pre-quantized q8_1 activation (`xq`), no internal
 // quantize. W's packed bytes are uploaded+cached exactly as matvec_f32_dev.
 // blocks_per_row / num_rows are derived from W, so the caller passes only the
@@ -358,6 +377,24 @@ bool fused_gate_up_act_mmq_q8_1_dev(const QuantizedTensor& gate,
                                     const QuantizedTensor& up,
                                     const BlockQ8_1Mmq* xq, BlockQ8_1Mmq* yq,
                                     int n, int ds, bool gelu);
+
+// CLO Level 3: fused projection + residual add + next RMS-norm + q8_1_mmq
+// quantize for the batched (decode n = 1) MMQ form. `W` is the projection
+// weight [cols, rows]; `X` is the f32 activation [cols] quantized internally
+// with the layout its weight type selects (exactly as matmul_mmq_dev); `bias`
+// is an optional host [rows] span, `residual` a device [rows] activation, and
+// `norm_weight` an optional host [rows] norm weight (empty => unit). Writes the
+// residual stream y = proj + bias + residual (f32, [rows]) and yq =
+// q8_1_mmq(rms_norm(y, norm_weight, eps)) ([rows/128] blocks, scale layout
+// norm_ds = MmqDsD4 / MmqDsDS4 / 2). The outputs are bit-identical to the
+// unfused matmul_mmq_dev + rms_norm_quantize_mmq_q8_1_dev pair when the shape's
+// pinned split-K/config is neutral with the fused tile geometry. Returns false
+// without writing when unsupported or non-neutral, so the caller falls back to
+// the unfused launches.
+bool fused_proj_residual_norm_mmq_q8_1_dev(
+    const QuantizedTensor& W, std::span<const float> bias,
+    const float* residual, std::span<const float> norm_weight, float eps,
+    const float* X, float* y, BlockQ8_1Mmq* yq, int norm_dim, int norm_ds);
 
 // K-quant matmul consuming a pre-quantized block_q8_1_mmq activation (no internal
 // quantize). W is the Q*_K weight [cols, rows]; yq is [cols/128][n] block_q8_1_mmq
