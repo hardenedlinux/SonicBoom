@@ -612,6 +612,15 @@ target_link_libraries(test_ptx_target PRIVATE sonicboom sonicboom_compiler
                                                   MLIRAsmParser)
 boom_add_cpp_test(test_ptx_target)
 
+# Round 63 Track 2 device kernel: the SM-aware WP=1/2/4 decode GEMV.
+if(SONICBOOM_USE_CUDA)
+  add_executable(test_decode_gemv_wp test_decode_gemv_wp.cpp)
+  target_link_libraries(test_decode_gemv_wp PRIVATE sonicboom CUDA::cudart)
+  boom_add_cpp_test(test_decode_gemv_wp)
+  set_tests_properties(test_decode_gemv_wp PROPERTIES
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram)
+endif()
+
 add_executable(test_boom_dialect test_boom_dialect.cpp)
 target_link_libraries(test_boom_dialect PRIVATE sonicboom sonicboom_compiler
                                              MLIRAsmParser)
@@ -742,4 +751,5 @@ boom_mark_gpu(
   test_capi_sampling test_capi_token_batch test_capi_image
   test_capi_expert_unpin test_capi_unload_lifecycle test_guarantees
   test_prefill_large_ctx test_plan_record_smoke test_wan_dit_cuda
-  test_moss_vae_encode test_matte test_foley test_boom_fattn_full)
+  test_moss_vae_encode test_matte test_foley test_boom_fattn_full
+  test_decode_gemv_wp)

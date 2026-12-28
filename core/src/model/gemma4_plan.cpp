@@ -1763,6 +1763,46 @@ static void warm_verify_gemv_wp_model(const Gemma4Model& m) {
 }
 
 
+// The n == 1 decode gemv warps-per-row split (WP in {1, 2, 4}).  On a device
+// whose numerics are covered by the canonical table (sm_86) this is a no-op
+// and the reference WP = 1 the canonical table pins stays byte-identical; on
+// an uncovered device it measures the fastest split per projection shape for
+// the sibling groups (attention q/k/v trio, ffn gate/up pair) first and then
+// the remaining standalone shapes.  The groups go first so their pick is also
+// what the members' standalone keys carry, keeping per-member fallback launches
+// bit-identical to the merged decode launch.
+static void warm_decode_gemv_wp_model(const Gemma4Model& m) {
+  if (!quant::cuda::q8_1_enabled()) return;
+  std::vector<const quant::QuantizedTensor*> weights;
+  const auto add = [&weights](const quant::QuantizedTensor& w) {
+    if (w.valid()) weights.push_back(&w);
+  };
+  const std::string fingerprint = spec_kernel_fingerprint();
+  for (const auto& b : m.weights.blocks) {
+    const quant::QuantizedTensor* attn[3] = {&b.attn_q, &b.attn_k,
+                                             &b.attn_v};
+    if (b.attn_q.valid() && b.attn_k.valid() && b.attn_v.valid())
+      quant::cuda::warm_decode_gemv_wp_group(attn, 3, fingerprint.c_str());
+    const quant::QuantizedTensor* ffn[2] = {&b.ffn_gate, &b.ffn_up};
+    if (b.ffn_gate.valid() && b.ffn_up.valid())
+      quant::cuda::warm_decode_gemv_wp_group(ffn, 2, fingerprint.c_str());
+  }
+  for (const auto& b : m.weights.blocks) {
+    add(b.attn_q);
+    add(b.attn_k);
+    add(b.attn_v);
+    add(b.attn_output);
+    add(b.ffn_gate);
+    add(b.ffn_up);
+    add(b.ffn_down);
+  }
+  add(m.weights.output);
+  add(m.weights.token_embd);
+  quant::cuda::warm_decode_gemv_wp(weights.data(), weights.size(),
+                                   fingerprint.c_str());
+}
+
+
 static void warm_mmq_group_split_model(const Gemma4Model& m,
                                        const std::string& fingerprint);
 
@@ -1948,6 +1988,7 @@ bool resolve_tune_for_model(const Gemma4Model& m) {
   // the life of the loaded model.
   tune::open();
   warm_verify_gemv_wp_model(m);
+  warm_decode_gemv_wp_model(m);
   warm_mmq_decode_model(m);
   warm_decode_attn_model(m);
   // An untied token_embd is gathered through the zero-copy mapped path (the

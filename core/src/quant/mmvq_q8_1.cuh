@@ -1906,4 +1906,328 @@ __global__ void gemv_legacy_siblings_batched_q8_1(
   }
 }
 
+// --- n == 1 decode gemv with WP warps per row (block split) ------------------
+//
+// WP in {1, 2, 4} warps of one block cooperate on an output row: warp wsub
+// walks the weight blocks b with b % WP == wsub (the lane-to-block walk of the
+// single-warp kernel restricted to that subset), each warp reduces its partial
+// over its 32 lanes, and the WP warp partials are summed in the fixed order
+// 0 .. WP-1 after a shared-memory barrier. WP = 1 is the original kernel and is
+// bit-identical; WP > 1 changes the reduction order deterministically. The
+// batched WP kernels run the same per-position partial and the same fixed-order
+// combine for every position, so position p of a verify batch is bit-identical
+// to the n == 1 decode result of the same row (spec-identity).
+
+template <int WP>
+__device__ __forceinline__ float gemv_q3_K_q8_1_partial_wp(
+    const uint8_t* __restrict__ w, const block_q8_1* __restrict__ y,
+    int row, int blocks_per_row, int lane, int wsub) {
+  static_assert(WP == 1 || WP == 2 || WP == 4, "WP must be 1, 2 or 4");
+  const int iqs = lane & 15;
+  const int ib = lane >> 4;
+  float sum = 0.0f;
+  for (int b = ib + 2 * wsub; b < blocks_per_row; b += 2 * WP) {
+    const uint8_t* wb = w + ((size_t)row * blocks_per_row + b) * 110;
+    const block_q8_1* yb = y + (size_t)b * (QK_K / QK8_1);
+    sum += vec_dot_q3_K_q8_1(wb, yb, iqs);
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+  return sum;
+}
+
+template <int WP>
+__device__ __forceinline__ float gemv_q4_K_q8_1_partial_wp(
+    const uint8_t* __restrict__ w, const block_q8_1* __restrict__ y,
+    int row, int blocks_per_row, int lane, int wsub) {
+  static_assert(WP == 1 || WP == 2 || WP == 4, "WP must be 1, 2 or 4");
+  const int iqs = 2 * (lane & 15);
+  const int ib = lane >> 4;
+  float sum = 0.0f;
+  for (int b = ib + 2 * wsub; b < blocks_per_row; b += 2 * WP) {
+    const uint8_t* wb = w + ((size_t)row * blocks_per_row + b) * 144;
+    const block_q8_1* yb = y + (size_t)b * (QK_K / QK8_1);
+    sum += vec_dot_q4_K_q8_1(wb, yb, iqs);
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+  return sum;
+}
+
+template <int WP>
+__device__ __forceinline__ float gemv_q5_K_q8_1_partial_wp(
+    const uint8_t* __restrict__ w, const block_q8_1* __restrict__ y,
+    int row, int blocks_per_row, int lane, int wsub) {
+  static_assert(WP == 1 || WP == 2 || WP == 4, "WP must be 1, 2 or 4");
+  const int iqs = 2 * (lane & 15);
+  const int ib = lane >> 4;
+  float sum = 0.0f;
+  for (int b = ib + 2 * wsub; b < blocks_per_row; b += 2 * WP) {
+    const uint8_t* wb = w + ((size_t)row * blocks_per_row + b) * 176;
+    const block_q8_1* yb = y + (size_t)b * (QK_K / QK8_1);
+    sum += vec_dot_q5_K_q8_1(wb, yb, iqs);
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+  return sum;
+}
+
+template <int WP>
+__device__ __forceinline__ float gemv_q6_K_q8_1_partial_wp(
+    const uint8_t* __restrict__ w, const block_q8_1* __restrict__ y,
+    int row, int blocks_per_row, int lane, int wsub) {
+  static_assert(WP == 1 || WP == 2 || WP == 4, "WP must be 1, 2 or 4");
+  const int iqs = lane;
+  float sum = 0.0f;
+  for (int b = wsub; b < blocks_per_row; b += WP) {
+    const uint8_t* wb = w + ((size_t)row * blocks_per_row + b) * 210;
+    const block_q8_1* yb = y + (size_t)b * (QK_K / QK8_1);
+    sum += vec_dot_q6_K_q8_1(wb, yb, iqs);
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+  return sum;
+}
+
+template <int WP>
+__device__ __forceinline__ float gemv_q8_0_q8_1_partial_wp(
+    const uint8_t* __restrict__ w, const block_q8_1* __restrict__ y,
+    int row, int blocks_per_row, int lane, int wsub) {
+  static_assert(WP == 1 || WP == 2 || WP == 4, "WP must be 1, 2 or 4");
+  float sum = 0.0f;
+  for (int b = lane + 32 * wsub; b < blocks_per_row; b += 32 * WP) {
+    const uint8_t* wb = w + ((size_t)row * blocks_per_row + b) * 34;
+    sum += vec_dot_q8_0_q8_1(wb, y + b);
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+  return sum;
+}
+
+template <int WP>
+__device__ __forceinline__ float gemv_q5_0_q8_1_partial_wp(
+    const uint8_t* __restrict__ w, const block_q8_1* __restrict__ y,
+    int row, int blocks_per_row, int lane, int wsub) {
+  static_assert(WP == 1 || WP == 2 || WP == 4, "WP must be 1, 2 or 4");
+  float sum = 0.0f;
+  for (int b = lane + 32 * wsub; b < blocks_per_row; b += 32 * WP) {
+    const uint8_t* wb = w + ((size_t)row * blocks_per_row + b) * 22;
+    sum += vec_dot_q5_0_q8_1(wb, y + b);
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+  return sum;
+}
+
+#define SONICBOOM_DEFINE_IQ_PARTIAL_WP(suffix, blkbytes, dot)                  \
+  template <int WP>                                                            \
+  __device__ __forceinline__ float gemv_##suffix##_q8_1_partial_wp(            \
+      const uint8_t* __restrict__ w, const block_q8_1* __restrict__ y,         \
+      int row, int blocks_per_row, int lane, int wsub) {                       \
+    static_assert(WP == 1 || WP == 2 || WP == 4, "WP must be 1, 2 or 4");      \
+    const int iqs = 2 * (lane & 7);                                            \
+    const int ib = lane >> 3;                                                  \
+    float sum = 0.0f;                                                          \
+    for (int b = ib + 4 * wsub; b < blocks_per_row; b += 4 * WP) {             \
+      const uint8_t* wb = w + ((size_t)row * blocks_per_row + b) * blkbytes;   \
+      const block_q8_1* yb = y + (size_t)b * (QK_K / QK8_1);                   \
+      sum += dot(wb, yb, iqs);                                                 \
+    }                                                                          \
+    _Pragma("unroll") for (int o = 16; o > 0; o >>= 1)                         \
+        sum += __shfl_down_sync(0xffffffffu, sum, o);                          \
+    return sum;                                                                \
+  }
+
+SONICBOOM_DEFINE_IQ_PARTIAL_WP(iq3_xxs, 98, vec_dot_iq3_xxs_q8_1)
+SONICBOOM_DEFINE_IQ_PARTIAL_WP(iq3_s, 110, vec_dot_iq3_s_q8_1)
+SONICBOOM_DEFINE_IQ_PARTIAL_WP(iq2_s, 82, vec_dot_iq2_s_q8_1)
+#undef SONICBOOM_DEFINE_IQ_PARTIAL_WP
+
+#define SONICBOOM_DEFINE_DECODE_WP_KERNEL(suffix)                              \
+  template <int WP>                                                            \
+  __global__ void gemv_##suffix##_q8_1_wp(                                     \
+      const uint8_t* __restrict__ w, const block_q8_1* __restrict__ y,         \
+      float* __restrict__ dst, int blocks_per_row, int num_rows,               \
+      const float* __restrict__ bias, const float* __restrict__ add) {         \
+    const int lane = threadIdx.x;                                              \
+    const int warp = threadIdx.y;                                              \
+    const int wsub = warp % WP;                                                \
+    const int row = blockIdx.y * (8 / WP) + warp / WP;                         \
+    __shared__ float part[8];                                                  \
+    const bool valid = row < num_rows;                                         \
+    float p = 0.0f;                                                            \
+    if (valid)                                                                 \
+      p = gemv_##suffix##_q8_1_partial_wp<WP>(w, y, row, blocks_per_row, lane,  \
+                                               wsub);                          \
+    if (lane == 0) part[warp] = p;                                             \
+    __syncthreads();                                                           \
+    if (valid && lane == 0 && wsub == 0) {                                     \
+      float v = 0.0f;                                                          \
+      _Pragma("unroll") for (int i = 0; i < WP; ++i) v += part[warp + i];      \
+      if (bias) v += bias[row];                                                \
+      if (add) v += add[row];                                                  \
+      dst[row] = v;                                                            \
+    }                                                                          \
+  }                                                                            \
+  template <int T, int WP>                                                     \
+  __global__ void gemv_##suffix##_q8_1_batched_wp(                              \
+      const uint8_t* __restrict__ w, const block_q8_1* __restrict__ y,         \
+      float* __restrict__ dst, int blocks_per_row, int num_rows, int n,        \
+      const float* __restrict__ bias, const float* __restrict__ add) {         \
+    const int lane = threadIdx.x;                                              \
+    const int warp = threadIdx.y;                                              \
+    const int wsub = warp % WP;                                                \
+    const int row = blockIdx.y * (8 / WP) + warp / WP;                         \
+    __shared__ float part[8];                                                  \
+    const bool valid = row < num_rows;                                         \
+    const size_t ystride =                                                     \
+        (size_t)blocks_per_row * (suffix##_YBLOCKS_PER_WEIGHT_BLOCK);          \
+    for (int p = 0; p < n; ++p) {                                              \
+      float pr = 0.0f;                                                         \
+      if (valid)                                                               \
+        pr = gemv_##suffix##_q8_1_partial_wp<WP>(                              \
+            w, y + (size_t)p * ystride, row, blocks_per_row, lane, wsub);      \
+      if (lane == 0) part[warp] = pr;                                          \
+      __syncthreads();                                                         \
+      if (valid && lane == 0 && wsub == 0) {                                   \
+        float v = 0.0f;                                                        \
+        _Pragma("unroll") for (int i = 0; i < WP; ++i) v += part[warp + i];    \
+        if (bias) v += bias[row];                                              \
+        if (add) v += add[(size_t)p * num_rows + row];                         \
+        dst[(size_t)p * num_rows + row] = v;                                   \
+      }                                                                        \
+      __syncthreads();                                                         \
+    }                                                                          \
+  }
+
+#define q3_K_YBLOCKS_PER_WEIGHT_BLOCK (QK_K / QK8_1)
+#define q4_K_YBLOCKS_PER_WEIGHT_BLOCK (QK_K / QK8_1)
+#define q5_K_YBLOCKS_PER_WEIGHT_BLOCK (QK_K / QK8_1)
+#define q6_K_YBLOCKS_PER_WEIGHT_BLOCK (QK_K / QK8_1)
+#define q8_0_YBLOCKS_PER_WEIGHT_BLOCK 1
+#define q5_0_YBLOCKS_PER_WEIGHT_BLOCK 1
+SONICBOOM_DEFINE_DECODE_WP_KERNEL(q3_K)
+SONICBOOM_DEFINE_DECODE_WP_KERNEL(q4_K)
+SONICBOOM_DEFINE_DECODE_WP_KERNEL(q5_K)
+SONICBOOM_DEFINE_DECODE_WP_KERNEL(q6_K)
+SONICBOOM_DEFINE_DECODE_WP_KERNEL(q8_0)
+SONICBOOM_DEFINE_DECODE_WP_KERNEL(q5_0)
+#undef q3_K_YBLOCKS_PER_WEIGHT_BLOCK
+#undef q4_K_YBLOCKS_PER_WEIGHT_BLOCK
+#undef q5_K_YBLOCKS_PER_WEIGHT_BLOCK
+#undef q6_K_YBLOCKS_PER_WEIGHT_BLOCK
+#undef q8_0_YBLOCKS_PER_WEIGHT_BLOCK
+#undef q5_0_YBLOCKS_PER_WEIGHT_BLOCK
+#undef SONICBOOM_DEFINE_DECODE_WP_KERNEL
+
+// Sibling decode/batched with WP warps per row. The row maps to one slot
+// exactly as in the WP = 1 sibling kernels; each warp walks its block subset of
+// that slot's type and the WP partials combine in the fixed order.
+template <int WP>
+__device__ __forceinline__ float gemv_sibling_partial_wp(
+    const legacy_slot& s, int r, const block_q8_1* __restrict__ y,
+    int blocks_per_row, int lane, int wsub) {
+  const int kbpr = blocks_per_row / (QK_K / QK8_1);
+  switch (s.type) {
+    case kSlotQ8_0:
+      return gemv_q8_0_q8_1_partial_wp<WP>(s.w, y, r, blocks_per_row, lane,
+                                           wsub);
+    case kSlotQ5_0:
+      return gemv_q5_0_q8_1_partial_wp<WP>(s.w, y, r, blocks_per_row, lane,
+                                           wsub);
+    case kSlotQ3_K:
+      return gemv_q3_K_q8_1_partial_wp<WP>(s.w, y, r, kbpr, lane, wsub);
+    case kSlotQ4_K:
+      return gemv_q4_K_q8_1_partial_wp<WP>(s.w, y, r, kbpr, lane, wsub);
+    case kSlotQ5_K:
+      return gemv_q5_K_q8_1_partial_wp<WP>(s.w, y, r, kbpr, lane, wsub);
+    case kSlotQ6_K:
+      return gemv_q6_K_q8_1_partial_wp<WP>(s.w, y, r, kbpr, lane, wsub);
+    case kSlotIQ3_XXS:
+      return gemv_iq3_xxs_q8_1_partial_wp<WP>(s.w, y, r, kbpr, lane, wsub);
+    case kSlotIQ3_S:
+      return gemv_iq3_s_q8_1_partial_wp<WP>(s.w, y, r, kbpr, lane, wsub);
+    case kSlotIQ2_S:
+      return gemv_iq2_s_q8_1_partial_wp<WP>(s.w, y, r, kbpr, lane, wsub);
+  }
+  return 0.0f;
+}
+
+template <int WP>
+__global__ void gemv_legacy_siblings_q8_1_wp(
+    legacy_slot s0, legacy_slot s1, legacy_slot s2,
+    const block_q8_1* __restrict__ y, int blocks_per_row) {
+  const int lane = threadIdx.x;
+  const int warp = threadIdx.y;
+  const int wsub = warp % WP;
+  const int row = blockIdx.y * (8 / WP) + warp / WP;
+  __shared__ float part[8];
+  const int total = s0.rows + s1.rows + s2.rows;
+  const bool valid = row < total;
+  legacy_slot s = s0;
+  int r = row;
+  if (valid) {
+    if (row >= s0.rows) {
+      s = s1;
+      r -= s0.rows;
+    }
+    if (row >= s0.rows + s1.rows) {
+      s = s2;
+      r -= s1.rows;
+    }
+  }
+  float p = 0.0f;
+  if (valid) p = gemv_sibling_partial_wp<WP>(s, r, y, blocks_per_row, lane, wsub);
+  if (lane == 0) part[warp] = p;
+  __syncthreads();
+  if (valid && lane == 0 && wsub == 0) {
+    float v = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < WP; ++i) v += part[warp + i];
+    if (s.bias) v += s.bias[r];
+    s.dst[r] = v;
+  }
+}
+
+template <int WP>
+__global__ void gemv_legacy_siblings_batched_q8_1_wp(
+    legacy_slot s0, legacy_slot s1, legacy_slot s2,
+    const block_q8_1* __restrict__ y, int blocks_per_row, int n) {
+  const int lane = threadIdx.x;
+  const int warp = threadIdx.y;
+  const int wsub = warp % WP;
+  const int row = blockIdx.y * (8 / WP) + warp / WP;
+  __shared__ float part[8];
+  const int total = s0.rows + s1.rows + s2.rows;
+  const bool valid = row < total;
+  legacy_slot s = s0;
+  int r = row;
+  if (valid) {
+    if (row >= s0.rows) {
+      s = s1;
+      r -= s0.rows;
+    }
+    if (row >= s0.rows + s1.rows) {
+      s = s2;
+      r -= s1.rows;
+    }
+  }
+  for (int p = 0; p < n; ++p) {
+    float pr = 0.0f;
+    if (valid)
+      pr = gemv_sibling_partial_wp<WP>(
+          s, r, y + (size_t)p * blocks_per_row, blocks_per_row, lane, wsub);
+    if (lane == 0) part[warp] = pr;
+    __syncthreads();
+    if (valid && lane == 0 && wsub == 0) {
+      float v = 0.0f;
+      #pragma unroll
+      for (int i = 0; i < WP; ++i) v += part[warp + i];
+      if (s.bias) v += s.bias[r];
+      s.dst[(size_t)p * s.rows + r] = v;
+    }
+    __syncthreads();
+  }
+}
+
 } // namespace sonicboom::quant::cuda::q8_1

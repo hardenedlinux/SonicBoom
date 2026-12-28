@@ -3062,6 +3062,479 @@ static void launch_gemv_q8_1_rows(QuantType qt, const uint8_t* wp,
   }
 }
 
+// Forward declaration: defined below with the verify batched launcher.
+void launch_gemv_q8_1_batched(QuantType qt, int wp, const uint8_t* wp_w,
+                              const q8_1::block_q8_1* xq, float* yp,
+                              int blocks_per_row, int num_rows, int n,
+                              const float* bias, const float* add);
+
+// --- decode gemv warps-per-row (WP = 1, 2, 4) --------------------------------
+//
+// The n == 1 decode gemv uses the same block-split WP geometry as the verify
+// block-split kernels in mmvq_q8_1.cuh: WP warps cooperate on one row, each
+// walks its block subset, and the WP partials combine in the fixed order
+// 0..WP-1. WP = 1 is the untouched reference kernel (bit-identical to the
+// canonical table). On a device covered by the canonical table
+// (tune::numerics_fixed()) auto keeps WP = 1 without measuring or storing, so
+// the canonical numerics stay byte-identical; on an uncovered device the
+// tuner times WP in {1, 2, 4} once per (type, rows, cols) at model load and
+// stores the pick in decode-gemv-wp.json. The SM-aware gate evaluates a shape
+// only when the default 8-warp-per-block grid underfills the device
+// (rows / 8 < 4 * SM count) and there are enough weight blocks per row for the
+// split to have work (blocks_per_row >= 8).
+// SONICBOOM_DECODE_GEMV_WP=auto|1|2|4 overrides the selection (1/2/4 pin the
+// split for A/B runs and ignore the tune table).
+namespace {
+
+constexpr int kDecodeWpMeasured[] = {1, 2, 4};
+constexpr int kDecodeWpTimed = 7;
+constexpr int kDecodeWpWarm = 3;
+
+bool decode_gemv_wp_supported(QuantType qt) {
+  switch (qt) {
+    case QuantType::Q3_K:
+    case QuantType::Q4_K:
+    case QuantType::Q5_K:
+    case QuantType::Q6_K:
+    case QuantType::Q5_0:
+    case QuantType::Q8_0:
+      return true;
+    default:
+      return false;
+  }
+}
+
+int decode_gemv_wp_env() {
+  static const int v = [] {
+    const char* e = std::getenv("SONICBOOM_DECODE_GEMV_WP");
+    if (!e || std::string_view(e) == "auto") return 0;
+    if (std::string_view(e) == "1") return 1;
+    if (std::string_view(e) == "2") return 2;
+    if (std::string_view(e) == "4") return 4;
+    std::fprintf(stderr,
+                 "SONICBOOM_DECODE_GEMV_WP: '%s' is not auto/1/2/4; using "
+                 "auto\n",
+                 e);
+    return 0;
+  }();
+  return v;
+}
+
+bool decode_wp_launchable(int rows, int wp) {
+  if (wp == 1) return true;
+  return (rows + (8 / wp) - 1) / (8 / wp) <= 65535;
+}
+
+std::string decode_wp_type_name(QuantType qt) {
+  const QuantTypeInfo* info = quant_type_info(qt);
+  return info ? info->name : "unknown";
+}
+
+std::string decode_wp_slot_name(int slot) {
+  switch (slot) {
+    case q8_1::kSlotQ5_0: return "q5_0";
+    case q8_1::kSlotQ8_0: return "q8_0";
+    case q8_1::kSlotQ3_K: return "q3_K";
+    case q8_1::kSlotQ4_K: return "q4_K";
+    case q8_1::kSlotQ5_K: return "q5_K";
+    case q8_1::kSlotQ6_K: return "q6_K";
+    case q8_1::kSlotIQ3_XXS: return "iq3_xxs";
+    case q8_1::kSlotIQ3_S: return "iq3_s";
+    case q8_1::kSlotIQ2_S: return "iq2_s";
+    default: return "unknown";
+  }
+}
+
+std::string decode_wp_key(QuantType qt, int rows, int cols) {
+  return "decode-gemv-wp|" + decode_wp_type_name(qt) + "|" +
+         std::to_string(rows) + "x" + std::to_string(cols);
+}
+
+std::string decode_wp_group_key(const int* slot_types, const int* rows,
+                                int count, int cols) {
+  std::string key = "decode-gemv-wp|g:";
+  for (int i = 0; i < count; ++i) {
+    if (i) key += "+";
+    key += decode_wp_slot_name(slot_types[i]);
+  }
+  key += "|";
+  for (int i = 0; i < count; ++i) {
+    if (i) key += ",";
+    key += std::to_string(rows[i]);
+  }
+  key += "x" + std::to_string(cols);
+  return key;
+}
+
+uint64_t decode_wp_fnv(std::string_view s) {
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (unsigned char c : s) {
+    h ^= c;
+    h *= 0x100000001b3ull;
+  }
+  return h;
+}
+
+int decode_wp_build_hash(std::string_view build_id) {
+  const uint64_t h = decode_wp_fnv(build_id);
+  return int(static_cast<uint32_t>(h ^ (h >> 32)));
+}
+
+std::mutex g_decode_wp_mutex;
+std::map<std::string, int> g_decode_wp;  // key -> chosen WP, per process
+std::string g_decode_wp_build_id;
+
+int decode_wp_map_get(const std::string& key, int* wp) {
+  std::lock_guard<std::mutex> lk(g_decode_wp_mutex);
+  const auto it = g_decode_wp.find(key);
+  if (it == g_decode_wp.end()) return 0;
+  *wp = it->second;
+  return 1;
+}
+
+void decode_wp_map_set(const std::string& key, int wp) {
+  std::lock_guard<std::mutex> lk(g_decode_wp_mutex);
+  g_decode_wp[key] = wp;
+}
+
+void decode_wp_adopt_build_id(const char* build_id) {
+  if (!build_id || !*build_id) return;
+  std::lock_guard<std::mutex> lk(g_decode_wp_mutex);
+  if (g_decode_wp_build_id.empty()) g_decode_wp_build_id = build_id;
+}
+
+void decode_wp_record_key(const std::string& key, int wp) {
+  decode_wp_map_set(key, wp);
+  if (tune::enabled() && !g_decode_wp_build_id.empty())
+    tune::store("decode-gemv-wp", key,
+                {{"wp", wp},
+                 {"k", decode_wp_build_hash(g_decode_wp_build_id)}});
+}
+
+#define BOOM_LAUNCH_DECODE_WP_KERNEL(suffix)                                    \
+  do {                                                                          \
+    switch (wp_eff) {                                                           \
+      case 4:                                                                   \
+        BOOM_NOTE_LAUNCH_TP(                                                    \
+            "q8_1::gemv_" #suffix "_q8_1_wp",                                   \
+            ::sonicboom::planner::plan_detail::tp_label({{"WP", 4}}), grid,     \
+            block, 0, cur_stream());                                            \
+        q8_1::gemv_##suffix##_q8_1_wp<4><<<grid, block, 0, cur_stream()>>>(      \
+            wp_w, xq, yp, blocks_per_row, num_rows, bias, add);                 \
+        break;                                                                  \
+      case 2:                                                                   \
+        BOOM_NOTE_LAUNCH_TP(                                                    \
+            "q8_1::gemv_" #suffix "_q8_1_wp",                                   \
+            ::sonicboom::planner::plan_detail::tp_label({{"WP", 2}}), grid,     \
+            block, 0, cur_stream());                                            \
+        q8_1::gemv_##suffix##_q8_1_wp<2><<<grid, block, 0, cur_stream()>>>(      \
+            wp_w, xq, yp, blocks_per_row, num_rows, bias, add);                 \
+        break;                                                                  \
+      default:                                                                  \
+        break;                                                                  \
+    }                                                                           \
+  } while (0)
+
+// Launch the n == 1 decode gemv with WP warps per row. WP must be 2 or 4 (the
+// caller uses the reference kernel for WP = 1); a grid.y overflow falls back to
+// the smaller split, then to the reference launch geometry.
+static void launch_gemv_q8_1_rows_wp(QuantType qt, int wp, const uint8_t* wp_w,
+                                     const q8_1::block_q8_1* xq, float* yp,
+                                     int blocks_per_row, int num_rows,
+                                     const float* bias, const float* add) {
+  int wp_eff = (wp == 2 || wp == 4) ? wp : 1;
+  while (wp_eff > 1 && !decode_wp_launchable(num_rows, wp_eff)) wp_eff /= 2;
+  if (wp_eff == 1) {
+    launch_gemv_q8_1_rows(qt, wp_w, xq, yp, blocks_per_row, num_rows, bias,
+                          add, 8);
+    return;
+  }
+  const int rpb = 8 / wp_eff;
+  const dim3 block(32, 8);
+  const dim3 grid(1, (num_rows + rpb - 1) / rpb);
+  switch (qt) {
+    case QuantType::Q3_K: BOOM_LAUNCH_DECODE_WP_KERNEL(q3_K); break;
+    case QuantType::Q4_K: BOOM_LAUNCH_DECODE_WP_KERNEL(q4_K); break;
+    case QuantType::Q5_K: BOOM_LAUNCH_DECODE_WP_KERNEL(q5_K); break;
+    case QuantType::Q6_K: BOOM_LAUNCH_DECODE_WP_KERNEL(q6_K); break;
+    case QuantType::Q5_0: BOOM_LAUNCH_DECODE_WP_KERNEL(q5_0); break;
+    case QuantType::Q8_0: BOOM_LAUNCH_DECODE_WP_KERNEL(q8_0); break;
+    default:
+      launch_gemv_q8_1_rows(qt, wp_w, xq, yp, blocks_per_row, num_rows, bias,
+                            add, 8);
+      break;
+  }
+}
+#undef BOOM_LAUNCH_DECODE_WP_KERNEL
+
+#define BOOM_LAUNCH_BATCHED_WP_KERNEL(suffix)                                   \
+  do {                                                                          \
+    switch (wp_eff) {                                                           \
+      case 4:                                                                   \
+        BOOM_NOTE_LAUNCH_TP(                                                    \
+            "q8_1::gemv_" #suffix "_q8_1_batched_wp",                           \
+            ::sonicboom::planner::plan_detail::tp_label(                        \
+                {{"T", T}, {"WP", 4}}),                                         \
+            grid, block, 0, cur_stream());                                      \
+        q8_1::gemv_##suffix##_q8_1_batched_wp<T, 4>                             \
+            <<<grid, block, 0, cur_stream()>>>(wp_w, xq, yp, blocks_per_row,    \
+                                               num_rows, n, bias, add);         \
+        break;                                                                  \
+      case 2:                                                                   \
+        BOOM_NOTE_LAUNCH_TP(                                                    \
+            "q8_1::gemv_" #suffix "_q8_1_batched_wp",                           \
+            ::sonicboom::planner::plan_detail::tp_label(                        \
+                {{"T", T}, {"WP", 2}}),                                         \
+            grid, block, 0, cur_stream());                                      \
+        q8_1::gemv_##suffix##_q8_1_batched_wp<T, 2>                             \
+            <<<grid, block, 0, cur_stream()>>>(wp_w, xq, yp, blocks_per_row,    \
+                                               num_rows, n, bias, add);         \
+        break;                                                                  \
+      default:                                                                  \
+        break;                                                                  \
+    }                                                                           \
+  } while (0)
+
+// Block-split batched gemv for the verify path when decode chose WP > 1: every
+// position runs the same per-position partial arithmetic and fixed-order WP
+// combine as the n == 1 decode kernel, so verify row p matches decode bit for
+// bit (spec-identity). WP = 1 is handled by the reference launcher.
+static void launch_gemv_q8_1_batched_wp(QuantType qt, int wp,
+                                        const uint8_t* wp_w,
+                                        const q8_1::block_q8_1* xq, float* yp,
+                                        int blocks_per_row, int num_rows, int n,
+                                        const float* bias = nullptr,
+                                        const float* add = nullptr) {
+  int wp_eff = (wp == 2 || wp == 4) ? wp : 1;
+  while (wp_eff > 1 && !decode_wp_launchable(num_rows, wp_eff)) wp_eff /= 2;
+  if (wp_eff == 1) {
+    launch_gemv_q8_1_batched(qt, 1, wp_w, xq, yp, blocks_per_row, num_rows, n,
+                             bias, add);
+    return;
+  }
+  const int rpb = 8 / wp_eff;
+  const dim3 block(32, 8);
+  const dim3 grid(1, (num_rows + rpb - 1) / rpb);
+  constexpr int T = q8_1::GEMV_BATCH_T;
+  switch (qt) {
+    case QuantType::Q3_K: BOOM_LAUNCH_BATCHED_WP_KERNEL(q3_K); break;
+    case QuantType::Q4_K: BOOM_LAUNCH_BATCHED_WP_KERNEL(q4_K); break;
+    case QuantType::Q5_K: BOOM_LAUNCH_BATCHED_WP_KERNEL(q5_K); break;
+    case QuantType::Q6_K: BOOM_LAUNCH_BATCHED_WP_KERNEL(q6_K); break;
+    case QuantType::Q5_0: BOOM_LAUNCH_BATCHED_WP_KERNEL(q5_0); break;
+    case QuantType::Q8_0: BOOM_LAUNCH_BATCHED_WP_KERNEL(q8_0); break;
+    default:
+      launch_gemv_q8_1_batched(qt, 1, wp_w, xq, yp, blocks_per_row, num_rows,
+                               n, bias, add);
+      break;
+  }
+}
+#undef BOOM_LAUNCH_BATCHED_WP_KERNEL
+
+struct DecodeWpShape {
+  QuantType qt = QuantType::Q4_K;
+  int rows = 0;
+  int cols = 0;
+  int bpr = 0;  // weight blocks per row (cols / block size)
+};
+
+struct DecodeWpBuffers {
+  void* dw = nullptr;
+  void* dxq = nullptr;
+  void* dy = nullptr;
+};
+
+void decode_wp_free(DecodeWpBuffers& b) {
+  if (b.dy) cudaFree(b.dy);
+  if (b.dxq) cudaFree(b.dxq);
+  if (b.dw) cudaFree(b.dw);
+  b = {};
+}
+
+bool decode_wp_alloc(const DecodeWpShape& s, DecodeWpBuffers& b) {
+  const QuantTypeInfo* info = quant_type_info(s.qt);
+  if (!info) return false;
+  const size_t wbytes =
+      size_t(s.rows) * size_t(s.bpr) * size_t(info->bytes_per_block);
+  const size_t abytes = size_t(s.cols / 32) * sizeof(q8_1::block_q8_1);
+  const size_t ybytes = size_t(s.rows) * sizeof(float);
+  if (!mmq_probe_alloc(&b.dw, wbytes)) return false;
+  if (!mmq_probe_alloc(&b.dxq, abytes)) {
+    decode_wp_free(b);
+    return false;
+  }
+  if (!mmq_probe_alloc(&b.dy, ybytes)) {
+    decode_wp_free(b);
+    return false;
+  }
+  cudaMemset(b.dw, 0, wbytes);
+  cudaMemset(b.dxq, 0, abytes);
+  return true;
+}
+
+double decode_wp_time_shape(const DecodeWpShape& s, int wp,
+                            const DecodeWpBuffers& b) {
+  const auto* dw = static_cast<const uint8_t*>(b.dw);
+  const auto* dxq = static_cast<const q8_1::block_q8_1*>(b.dxq);
+  auto* dy = static_cast<float*>(b.dy);
+  for (int i = 0; i < kDecodeWpWarm; ++i)
+    launch_gemv_q8_1_rows_wp(s.qt, wp, dw, dxq, dy, s.bpr, s.rows, nullptr,
+                             nullptr);
+  cudaEvent_t begin = nullptr, end = nullptr;
+  if (cudaEventCreate(&begin) != cudaSuccess) return 0.0;
+  if (cudaEventCreate(&end) != cudaSuccess) {
+    cudaEventDestroy(begin);
+    return 0.0;
+  }
+  double times[kDecodeWpTimed];
+  for (int i = 0; i < kDecodeWpTimed; ++i) {
+    times[i] = 0.0;
+    cudaEventRecord(begin, cur_stream());
+    launch_gemv_q8_1_rows_wp(s.qt, wp, dw, dxq, dy, s.bpr, s.rows, nullptr,
+                             nullptr);
+    cudaEventRecord(end, cur_stream());
+    cudaEventSynchronize(end);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, begin, end);
+    times[i] = double(ms);
+  }
+  cudaEventDestroy(begin);
+  cudaEventDestroy(end);
+  std::sort(times, times + kDecodeWpTimed);
+  return times[kDecodeWpTimed / 2];
+}
+
+int decode_wp_measure_shape(const DecodeWpShape& s, const DecodeWpBuffers& b) {
+  int candidates = 0;
+  for (int wp : kDecodeWpMeasured)
+    if (decode_wp_launchable(s.rows, wp)) ++candidates;
+  if (candidates <= 1) return 1;
+  int best = 1;
+  double best_ms = 0.0;
+  for (int wp : kDecodeWpMeasured) {
+    if (!decode_wp_launchable(s.rows, wp)) continue;
+    const double ms = tune::jitter_measured_ms(
+        decode_wp_time_shape(s, wp, b));
+    cudaGetLastError();
+    if (ms > 0.0 && (best_ms <= 0.0 || ms < best_ms * 0.98)) {
+      best = wp;
+      best_ms = ms;
+    }
+  }
+  return best;
+}
+
+int decode_wp_resolve_shape(const DecodeWpShape& s, const DecodeWpBuffers& b) {
+  const std::string key = decode_wp_key(s.qt, s.rows, s.cols);
+  int cached = 1;
+  if (decode_wp_map_get(key, &cached)) return cached;
+  int chosen = 0;
+  if (tune::enabled() && !g_decode_wp_build_id.empty()) {
+    const auto rec = tune::lookup("decode-gemv-wp", key,
+                                  decode_wp_build_hash(g_decode_wp_build_id),
+                                  __builtin_FUNCTION());
+    const auto wp_it = rec.find("wp");
+    const auto k_it = rec.find("k");
+    if (wp_it != rec.end() &&
+        (wp_it->second == 1 || wp_it->second == 2 || wp_it->second == 4) &&
+        k_it != rec.end() &&
+        k_it->second == decode_wp_build_hash(g_decode_wp_build_id))
+      chosen = wp_it->second;
+  }
+  if (chosen == 0) {
+    tune::trace_event("measure", "decode-gemv-wp", key,
+                      std::to_string(decode_wp_build_hash(g_decode_wp_build_id)),
+                      __builtin_FUNCTION());
+    chosen = decode_wp_measure_shape(s, b);
+    if (chosen == 0) chosen = 1;
+    decode_wp_record_key(key, chosen);
+    return chosen;
+  }
+  decode_wp_map_set(key, chosen);
+  return chosen;
+}
+
+// The decode WP for one projection shape: the pinned env value, otherwise the
+// warm-up's pick for an uncovered device, otherwise the reference WP = 1.
+int decode_gemv_wp_for(QuantType qt, int rows, int cols) {
+  if (!decode_gemv_wp_supported(qt) || rows <= 0 || cols <= 0) return 1;
+  const int pinned = decode_gemv_wp_env();
+  if (pinned != 0) return pinned;
+  if (!tune::enabled() || tune::numerics_fixed()) return 1;
+  int wp = 1;
+  if (decode_wp_map_get(decode_wp_key(qt, rows, cols), &wp)) return wp;
+  return 1;
+}
+
+// The decode WP for a sibling group (2-3 members sharing one activation).
+int decode_gemv_wp_group_for(const q8_1::legacy_slot (&slots)[3], int count,
+                             int blocks_per_row) {
+  const int pinned = decode_gemv_wp_env();
+  if (pinned != 0) return pinned;
+  if (!tune::enabled() || tune::numerics_fixed()) return 1;
+  int types[3] = {0, 0, 0};
+  int rows[3] = {0, 0, 0};
+  for (int i = 0; i < count; ++i) {
+    types[i] = slots[i].type;
+    rows[i] = slots[i].rows;
+  }
+  int wp = 1;
+  if (decode_wp_map_get(
+          decode_wp_group_key(types, rows, count, blocks_per_row * 32), &wp))
+    return wp;
+  return 1;
+}
+
+std::string decode_wp_model_fingerprint_holder;  // keeps symbols local-safe
+
+}  // namespace
+
+// Standalone decode WP warm-up: measure (or load) the split for every distinct
+// projection shape the model carries that fits the SM-aware gate. A no-op on a
+// canonical-numerics device, when q8_1 is unavailable, or when the debug pin is
+// set. A second model load in the same process only adds its own shapes.
+void warm_decode_gemv_wp(const QuantizedTensor* const* weights, size_t count,
+                         const char* build_id) {
+  if (!available() || !q8_1_enabled() || !weights || count == 0) return;
+  if (decode_gemv_wp_env() != 0) return;
+  if (!tune::enabled() || tune::numerics_fixed()) return;
+  decode_wp_adopt_build_id(build_id);
+  const int sms = mmq_sm_count();
+  std::vector<DecodeWpShape> shapes;
+  for (size_t i = 0; i < count; ++i) {
+    const QuantizedTensor* w = weights[i];
+    if (!w || !w->valid() || w->dims().size() != 2) continue;
+    if (!decode_gemv_wp_supported(w->type())) continue;
+    const int cols = int(w->dims()[0]);
+    const int rows = int(w->dims()[1]);
+    if (rows <= 0 || cols <= 0 || cols % 32 != 0) continue;
+    const int bpr = cols / int(w->block_size());
+    if (bpr < 8) continue;
+    if (rows / 8 >= 4 * sms) continue;
+    bool seen = false;
+    for (const auto& s : shapes)
+      if (s.qt == w->type() && s.rows == rows && s.cols == cols) {
+        seen = true;
+        break;
+      }
+    if (!seen) shapes.push_back({w->type(), rows, cols, bpr});
+  }
+  std::sort(shapes.begin(), shapes.end(),
+            [](const DecodeWpShape& a, const DecodeWpShape& b) {
+              return int64_t(a.rows) * a.cols > int64_t(b.rows) * b.cols;
+            });
+  for (const auto& s : shapes) {
+    DecodeWpBuffers buf;
+    if (!decode_wp_alloc(s, buf)) {
+      decode_wp_record_key(decode_wp_key(s.qt, s.rows, s.cols), 1);
+      decode_wp_free(buf);
+      continue;
+    }
+    (void)decode_wp_resolve_shape(s, buf);
+    decode_wp_free(buf);
+  }
+}
+
 // --- SonicBoom: row-gathered lm head (grammar steps) ------------------------
 // The compact logits of one decode step: compact row r carries the dense lm-head
 // row idx[r].  Each kernel repeats its dense warp-per-row kernel's arithmetic
@@ -3742,6 +4215,15 @@ void launch_gemv_q8_1_from_quantized(QuantType qt, const uint8_t* wp,
                                      int blocks_per_row, int num_rows,
                                      const float* bias = nullptr,
                                      const float* add = nullptr) {
+  const QuantTypeInfo* info = quant_type_info(qt);
+  const int cols =
+      info ? blocks_per_row * int(info->block_size) : blocks_per_row * 32;
+  const int decode_wp = decode_gemv_wp_for(qt, num_rows, cols);
+  if (decode_wp > 1) {
+    launch_gemv_q8_1_rows_wp(qt, decode_wp, wp, xq, yp, blocks_per_row,
+                             num_rows, bias, add);
+    return;
+  }
   const int warps = resolve_gemv_warps(qt, wp, xq, yp, blocks_per_row, num_rows,
                                        bias, add);
   launch_gemv_q8_1_rows(qt, wp, xq, yp, blocks_per_row, num_rows, bias, add,
@@ -4723,36 +5205,260 @@ bool prepare_sibling_slots(std::span<const GemvSibling> siblings,
   return true;
 }
 
-// Launch the merged sibling kernel over prepared slots. `batch` false is the
-// decode form (one activation row); true is the position-batched verify form,
-// where `xq` is [n, cols/32] q8_1 blocks and every member's `y` is [n, rows].
-bool launch_sibling_slots(const q8_1::legacy_slot (&slots)[3], int total_rows,
-                          int blocks_per_row, const BlockQ8_1* xq, bool batch,
-                          int n) {
+// Launch the merged sibling kernel over prepared slots with a given decode WP
+// split. `batch` false is the decode form (one activation row); true is the
+// position-batched verify form, where `xq` is [n, cols/32] q8_1 blocks and
+// every member's `y` is [n, rows]. WP = 1 is the untouched reference launch;
+// WP > 1 uses the block-split sibling kernels (same fixed-order partial combine
+// as the standalone decode WP kernels).
+bool launch_sibling_slots_wp(const q8_1::legacy_slot (&slots)[3],
+                             int total_rows, int blocks_per_row,
+                             const BlockQ8_1* xq, bool batch, int n, int wp) {
+  int wp_eff = (wp == 2 || wp == 4) ? wp : 1;
+  while (wp_eff > 1 && !decode_wp_launchable(total_rows, wp_eff)) wp_eff /= 2;
   const dim3 block(32, 8);
-  const dim3 grid(1, (total_rows + 7) / 8);
   if (!batch) {
-    BOOM_NOTE_LAUNCH(q8_1::gemv_legacy_siblings_q8_1, grid, block, 0,
-                   cur_stream());
-    q8_1::gemv_legacy_siblings_q8_1<<<grid, block, 0, cur_stream()>>>(
-        slots[0], slots[1], slots[2],
-        reinterpret_cast<const q8_1::block_q8_1*>(xq), blocks_per_row);
+    if (wp_eff == 1) {
+      const dim3 grid(1, (total_rows + 7) / 8);
+      BOOM_NOTE_LAUNCH(q8_1::gemv_legacy_siblings_q8_1, grid, block, 0,
+                       cur_stream());
+      q8_1::gemv_legacy_siblings_q8_1<<<grid, block, 0, cur_stream()>>>(
+          slots[0], slots[1], slots[2],
+          reinterpret_cast<const q8_1::block_q8_1*>(xq), blocks_per_row);
+    } else {
+      const int rpb = 8 / wp_eff;
+      const dim3 grid(1, (total_rows + rpb - 1) / rpb);
+      if (wp_eff == 4) {
+        BOOM_NOTE_LAUNCH_TP(
+            "q8_1::gemv_legacy_siblings_q8_1_wp",
+            ::sonicboom::planner::plan_detail::tp_label({{"WP", 4}}), grid,
+            block, 0, cur_stream());
+        q8_1::gemv_legacy_siblings_q8_1_wp<4>
+            <<<grid, block, 0, cur_stream()>>>(
+                slots[0], slots[1], slots[2],
+                reinterpret_cast<const q8_1::block_q8_1*>(xq), blocks_per_row);
+      } else {
+        BOOM_NOTE_LAUNCH_TP(
+            "q8_1::gemv_legacy_siblings_q8_1_wp",
+            ::sonicboom::planner::plan_detail::tp_label({{"WP", 2}}), grid,
+            block, 0, cur_stream());
+        q8_1::gemv_legacy_siblings_q8_1_wp<2>
+            <<<grid, block, 0, cur_stream()>>>(
+                slots[0], slots[1], slots[2],
+                reinterpret_cast<const q8_1::block_q8_1*>(xq), blocks_per_row);
+      }
+    }
   } else {
-    if (grid.y > 65535) return false;  // very wide member group; keep it split
-    BOOM_NOTE_LAUNCH_TP(
-        "q8_1::gemv_legacy_siblings_batched",
-        ::sonicboom::planner::plan_detail::tp_label(
-            {{"T", q8_1::GEMV_BATCH_T}}),
-        grid, block, 0, cur_stream());
-    q8_1::gemv_legacy_siblings_batched_q8_1<q8_1::GEMV_BATCH_T>
-        <<<grid, block, 0, cur_stream()>>>(
-            slots[0], slots[1], slots[2],
-            reinterpret_cast<const q8_1::block_q8_1*>(xq), blocks_per_row, n);
+    if (wp_eff == 1) {
+      const dim3 grid(1, (total_rows + 7) / 8);
+      if (grid.y > 65535) return false;  // wide group; keep it split
+      BOOM_NOTE_LAUNCH_TP(
+          "q8_1::gemv_legacy_siblings_batched",
+          ::sonicboom::planner::plan_detail::tp_label(
+              {{"T", q8_1::GEMV_BATCH_T}}),
+          grid, block, 0, cur_stream());
+      q8_1::gemv_legacy_siblings_batched_q8_1<q8_1::GEMV_BATCH_T>
+          <<<grid, block, 0, cur_stream()>>>(
+              slots[0], slots[1], slots[2],
+              reinterpret_cast<const q8_1::block_q8_1*>(xq), blocks_per_row,
+              n);
+    } else {
+      const int rpb = 8 / wp_eff;
+      const dim3 grid(1, (total_rows + rpb - 1) / rpb);
+      if (grid.y > 65535) return false;
+      if (wp_eff == 4) {
+        BOOM_NOTE_LAUNCH_TP(
+            "q8_1::gemv_legacy_siblings_batched_wp",
+            ::sonicboom::planner::plan_detail::tp_label(
+                {{"T", q8_1::GEMV_BATCH_T}, {"WP", 4}}),
+            grid, block, 0, cur_stream());
+        q8_1::gemv_legacy_siblings_batched_q8_1_wp<4>
+            <<<grid, block, 0, cur_stream()>>>(
+                slots[0], slots[1], slots[2],
+                reinterpret_cast<const q8_1::block_q8_1*>(xq), blocks_per_row,
+                n);
+      } else {
+        BOOM_NOTE_LAUNCH_TP(
+            "q8_1::gemv_legacy_siblings_batched_wp",
+            ::sonicboom::planner::plan_detail::tp_label(
+                {{"T", q8_1::GEMV_BATCH_T}, {"WP", 2}}),
+            grid, block, 0, cur_stream());
+        q8_1::gemv_legacy_siblings_batched_q8_1_wp<2>
+            <<<grid, block, 0, cur_stream()>>>(
+                slots[0], slots[1], slots[2],
+                reinterpret_cast<const q8_1::block_q8_1*>(xq), blocks_per_row,
+                n);
+      }
+    }
   }
   return cudaGetLastError() == cudaSuccess;
 }
 
+bool launch_sibling_slots(const q8_1::legacy_slot (&slots)[3], int total_rows,
+                          int blocks_per_row, const BlockQ8_1* xq, bool batch,
+                          int n) {
+  int count = 0;
+  for (int i = 0; i < 3; ++i)
+    if (slots[i].w) ++count;
+  const int wp = decode_gemv_wp_group_for(slots, count, blocks_per_row);
+  return launch_sibling_slots_wp(slots, total_rows, blocks_per_row, xq, batch,
+                                 n, wp);
+}
+
 }  // namespace
+
+// Sibling-group decode WP warm-up: measure (or load) one split per group of
+// 2-3 projections that share an activation (q/k/v trio, gate/up pair) at the
+// model's own shapes. The group's pick is also copied to the members' standalone
+// keys, so a path that falls back to per-member launches uses the same WP and
+// stays bit-identical to the merged decode launch. A no-op on a canonical-
+// numerics device, when q8_1 is unavailable, or under the env pin.
+void warm_decode_gemv_wp_group(const QuantizedTensor* const* weights, int count,
+                               const char* build_id) {
+  if (!available() || !q8_1_enabled() || !weights || count < 2 || count > 3)
+    return;
+  if (decode_gemv_wp_env() != 0) return;
+  if (!tune::enabled() || tune::numerics_fixed()) return;
+  decode_wp_adopt_build_id(build_id);
+  const QuantizedTensor* w[3] = {weights[0], weights[1], weights[2]};
+  if (!w[0] || !w[0]->valid() || w[0]->dims().size() != 2) return;
+  const int64_t cols64 = int64_t(w[0]->dims()[0]);
+  if (cols64 <= 0 || cols64 % 32 != 0) return;
+  const int cols = int(cols64);
+  int types[3] = {0, 0, 0};
+  int rows[3] = {0, 0, 0};
+  int total_rows = 0;
+  int weight_bpr_min = INT32_MAX;
+  for (int i = 0; i < count; ++i) {
+    if (!w[i] || !w[i]->valid() || w[i]->dims().size() != 2) return;
+    if (int64_t(w[i]->dims()[0]) != cols64) return;
+    const int64_t r = int64_t(w[i]->dims()[1]);
+    if (r <= 0) return;
+    const int slot = sibling_slot_type(w[i]->type());
+    if (slot < 0) return;
+    if (!is_legacy_quant(w[i]->type()) && cols % q8_1::QK_K != 0) return;
+    const QuantTypeInfo* info = quant_type_info(w[i]->type());
+    if (!info) return;
+    const int wbpr = cols / int(info->block_size);
+    if (wbpr < 8) return;
+    weight_bpr_min = std::min(weight_bpr_min, wbpr);
+    types[i] = slot;
+    rows[i] = int(r);
+    total_rows += int(r);
+  }
+  if (weight_bpr_min < 8) return;
+  const int sms = mmq_sm_count();
+  if (total_rows / 8 >= 4 * sms) return;
+  const int bpr = cols / 32;
+  const std::string key = decode_wp_group_key(types, rows, count, cols);
+
+  int chosen = 0;
+  if (decode_wp_map_get(key, &chosen)) {
+    // already resolved in this process
+  } else {
+    if (tune::enabled() && !g_decode_wp_build_id.empty()) {
+      const auto rec = tune::lookup("decode-gemv-wp", key,
+                                    decode_wp_build_hash(g_decode_wp_build_id),
+                                    __builtin_FUNCTION());
+      const auto wp_it = rec.find("wp");
+      const auto k_it = rec.find("k");
+      if (wp_it != rec.end() &&
+          (wp_it->second == 1 || wp_it->second == 2 || wp_it->second == 4) &&
+          k_it != rec.end() &&
+          k_it->second == decode_wp_build_hash(g_decode_wp_build_id))
+        chosen = wp_it->second;
+    }
+    if (chosen == 0) {
+      tune::trace_event("measure", "decode-gemv-wp", key,
+                        std::to_string(
+                            decode_wp_build_hash(g_decode_wp_build_id)),
+                        __builtin_FUNCTION());
+      // Synthetic zero buffers: one weight buffer per member, one activation
+      // row (cols/32 q8_1 blocks), one [total_rows] output.
+      void* dw[3] = {nullptr, nullptr, nullptr};
+      void* dxq = nullptr;
+      float* dy = nullptr;
+      bool ok = true;
+      const size_t abytes = size_t(bpr) * sizeof(q8_1::block_q8_1);
+      const size_t ybytes = size_t(total_rows) * sizeof(float);
+      for (int i = 0; i < count && ok; ++i) {
+        const QuantTypeInfo* info = quant_type_info(w[i]->type());
+        const size_t wbytes = size_t(rows[i]) * size_t(cols / int(info->block_size)) *
+                              size_t(info->bytes_per_block);
+        if (!mmq_probe_alloc(&dw[i], wbytes)) ok = false;
+        else cudaMemset(dw[i], 0, wbytes);
+      }
+      if (ok && !mmq_probe_alloc(&dxq, abytes)) ok = false;
+      if (ok && !mmq_probe_alloc(reinterpret_cast<void**>(&dy), ybytes))
+        ok = false;
+      if (ok) {
+        cudaMemset(dxq, 0, abytes);
+        q8_1::legacy_slot slots[3] = {};
+        int off = 0;
+        for (int i = 0; i < count; ++i) {
+          slots[i] = q8_1::legacy_slot{static_cast<const uint8_t*>(dw[i]),
+                                       nullptr, dy + off, rows[i], types[i]};
+          off += rows[i];
+        }
+        const auto* xq = static_cast<const q8_1::block_q8_1*>(dxq);
+        int best = 1;
+        double best_ms = 0.0;
+        for (int wp : kDecodeWpMeasured) {
+          if (!decode_wp_launchable(total_rows, wp)) continue;
+          for (int i = 0; i < kDecodeWpWarm; ++i)
+            (void)launch_sibling_slots_wp(
+                slots, total_rows, bpr, reinterpret_cast<const BlockQ8_1*>(xq),
+                false, 1, wp);
+          cudaEvent_t begin = nullptr, end = nullptr;
+          if (cudaEventCreate(&begin) != cudaSuccess) break;
+          if (cudaEventCreate(&end) != cudaSuccess) {
+            cudaEventDestroy(begin);
+            break;
+          }
+          double times[kDecodeWpTimed];
+          for (int i = 0; i < kDecodeWpTimed; ++i) {
+            times[i] = 0.0;
+            cudaEventRecord(begin, cur_stream());
+            (void)launch_sibling_slots_wp(
+                slots, total_rows, bpr, reinterpret_cast<const BlockQ8_1*>(xq),
+                false, 1, wp);
+            cudaEventRecord(end, cur_stream());
+            cudaEventSynchronize(end);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, begin, end);
+            times[i] = double(ms);
+          }
+          cudaEventDestroy(begin);
+          cudaEventDestroy(end);
+          std::sort(times, times + kDecodeWpTimed);
+          const double ms =
+              tune::jitter_measured_ms(times[kDecodeWpTimed / 2]);
+          cudaGetLastError();
+          if (ms > 0.0 && (best_ms <= 0.0 || ms < best_ms * 0.98)) {
+            best = wp;
+            best_ms = ms;
+          }
+        }
+        chosen = best;
+      }
+      if (chosen == 0) chosen = 1;
+      for (int i = 0; i < count; ++i)
+        if (dw[i]) cudaFree(dw[i]);
+      if (dxq) cudaFree(dxq);
+      if (dy) cudaFree(dy);
+      decode_wp_record_key(key, chosen);
+    } else {
+      decode_wp_map_set(key, chosen);
+    }
+  }
+  // Keep any per-member fallback launch on the same split as the group.
+  for (int i = 0; i < count; ++i) {
+    int member_wp = 1;
+    const std::string mkey = decode_wp_key(w[i]->type(), rows[i], cols);
+    if (!decode_wp_map_get(mkey, &member_wp))
+      decode_wp_record_key(mkey, chosen);
+  }
+}
 
 bool gemv_q8_1_siblings_dev(std::span<const GemvSibling> siblings,
                             const BlockQ8_1* xq) {
@@ -4801,11 +5507,19 @@ bool gemv_q8_1_batched_dev(const QuantizedTensor& W, const BlockQ8_1* xq,
   if (add && !gemv_bias_epilogue_supported(W.type())) return false;
   const void* d_w = upload_weight(W);
   if (!d_w) return false;
-  launch_gemv_q8_1_batched(
-      W.type(), verify_gemv_wp_for(W.type(), int(rows), int(cols), n),
-      static_cast<const uint8_t*>(d_w),
-      reinterpret_cast<const q8_1::block_q8_1*>(xq), y, int(blocks_per_row),
-      int(rows), n, d_bias, add);
+  const int decode_wp = decode_gemv_wp_for(W.type(), int(rows), int(cols));
+  if (decode_wp > 1) {
+    launch_gemv_q8_1_batched_wp(
+        W.type(), decode_wp, static_cast<const uint8_t*>(d_w),
+        reinterpret_cast<const q8_1::block_q8_1*>(xq), y, int(blocks_per_row),
+        int(rows), n, d_bias, add);
+  } else {
+    launch_gemv_q8_1_batched(
+        W.type(), verify_gemv_wp_for(W.type(), int(rows), int(cols), n),
+        static_cast<const uint8_t*>(d_w),
+        reinterpret_cast<const q8_1::block_q8_1*>(xq), y, int(blocks_per_row),
+        int(rows), n, d_bias, add);
+  }
   return cudaGetLastError() == cudaSuccess;
 }
 
@@ -5444,6 +6158,11 @@ std::string decode_family_key(QuantType qt, int rows, int cols) {
   ::sonicboom::tune::register_key_pattern(
       {"verify-gemv-wp.json", "verify-gemv-wp|<type>|n=<n>|<rows>x<cols>",
        false});
+  ::sonicboom::tune::register_key_pattern(
+      {"decode-gemv-wp.json",
+       "decode-gemv-wp|<type>|<rows>x<cols> or "
+       "decode-gemv-wp|g:<types>|<rows,...>x<cols>",
+       true});
   ::sonicboom::tune::register_key_pattern(
       {"decode-family.json", "decode-family|<type>|<rows>x<cols>", true});
   ::sonicboom::tune::register_key_pattern(

@@ -174,6 +174,24 @@ int verify_gemv_wp_for(QuantType qt, int rows, int cols, int n);
 void warm_verify_gemv_wp(const QuantizedTensor* const* weights, size_t count,
                          const char* build_id);
 
+// The n == 1 decode gemv warps-per-row split (WP in {1, 2, 4}, block split
+// with a fixed-order partial combine). Measure and cache the fastest split for
+// the model's quantized projections on devices not covered by the canonical
+// numerics table (the SM-aware gate: rows / 8 < 4 * SM count and at least 8
+// weight blocks per row); a no-op on a canonical-numerics device (the reference
+// WP = 1 stays byte-identical), under SONICBOOM_DECODE_GEMV_WP=1|2|4, or when
+// q8_1 is unavailable. `weights` follows the same (type, rows, cols) shape
+// keying as warm_verify_gemv_wp; the pick is stored in decode-gemv-wp.json
+// keyed by the build fingerprint `build_id`.
+void warm_decode_gemv_wp(const QuantizedTensor* const* weights, size_t count,
+                         const char* build_id);
+
+// Sibling-group counterpart of warm_decode_gemv_wp: one shared-activation split
+// for 2-3 projections (q/k/v trio, gate/up pair), also copied to each member's
+// standalone shape key so fallback per-member launches stay bit-identical.
+void warm_decode_gemv_wp_group(const QuantizedTensor* const* weights, int count,
+                               const char* build_id);
+
 // The decode/verify kernel family for one quantized projection shape: the
 // single-column gemv (32-element q8_1 activation per position) or the mmq int8
 // tensor-core matmul (128-element block_q8_1_mmq activation). True when the
