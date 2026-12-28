@@ -255,6 +255,224 @@ void testUnsupported() {
   cudaFree(dx);
 }
 
+// --- Batched MMQ form (decode/verify): fused_gate_up_act_mmq_q8_1_dev -------
+//
+// Fused gate/up MMQ + act + block_q8_1_mmq quantize must be byte-identical to
+// matmul_mmq_q8_dev(gate/up) followed by gelu/silu_mul_quantize_mmq_q8_1_dev
+// for every supported gate/up type pair, both output layouts (D4/DS4), both
+// activations and n in {1, 8}; two fused launches must also be identical.
+
+size_t mmq_blocks(int64_t K, int n) {
+  int64_t planes = K / 128;
+  if (planes & 1) ++planes;
+  return size_t(planes) * size_t(n) + 128;  // + J_max tail guard
+}
+
+int mmq_input_ds(quant::QuantType t) {
+  return (t == quant::QuantType::Q4_K || t == quant::QuantType::Q5_K)
+             ? qcuda::MmqDsDS4
+             : qcuda::MmqDsD4;
+}
+
+void run_mmq_case(const Case &c, bool gelu, int ds, int npos,
+                  const std::string &tag) {
+  const uint64_t cols = 512;
+  const uint64_t rows = 128;
+  std::vector<std::byte> gbytes = make_weights(c.gate, rows, cols, 0x6161);
+  std::vector<std::byte> ubytes = make_weights(c.up, rows, cols, 0x6262);
+  quant::QuantizedTensor G(c.gate, {cols, rows}, gbytes);
+  quant::QuantizedTensor U(c.up, {cols, rows}, ubytes);
+  check(G.valid() && U.valid(), tag + ": weights valid");
+  if (!G.valid() || !U.valid()) return;
+
+  std::vector<float> hx(size_t(npos * cols));
+  uint64_t xs = 0x6464;
+  for (size_t i = 0; i < hx.size(); ++i)
+    hx[i] = float(int64_t(splitmix(xs) >> 40) - (int64_t(1) << 23)) /
+            float(int64_t(1) << 23);
+  float *dx = nullptr;
+  qcuda::BlockQ8_1Mmq *dxq = nullptr;
+  float *dgate = nullptr, *dup = nullptr;
+  qcuda::BlockQ8_1Mmq *dyq_fused = nullptr, *dyq_fused2 = nullptr,
+                      *dyq_unfused = nullptr;
+  const size_t xq_bytes = mmq_blocks(cols, npos) * sizeof(qcuda::BlockQ8_1Mmq);
+  const size_t yq_bytes = size_t(rows / 128) * npos *
+                          sizeof(qcuda::BlockQ8_1Mmq);
+  const size_t y_bytes = size_t(npos) * rows * sizeof(float);
+  bool alloc_ok =
+      cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess &&
+      cudaMalloc(&dxq, xq_bytes) == cudaSuccess &&
+      cudaMalloc(&dgate, y_bytes) == cudaSuccess &&
+      cudaMalloc(&dup, y_bytes) == cudaSuccess &&
+      cudaMalloc(&dyq_fused, yq_bytes) == cudaSuccess &&
+      cudaMalloc(&dyq_fused2, yq_bytes) == cudaSuccess &&
+      cudaMalloc(&dyq_unfused, yq_bytes) == cudaSuccess;
+  check(alloc_ok, tag + ": cudaMalloc");
+  if (!alloc_ok) return;
+  check(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float),
+                   cudaMemcpyHostToDevice) == cudaSuccess,
+        tag + ": copy x");
+  check(cudaMemset(dxq, 0, xq_bytes) == cudaSuccess, tag + ": zero xq");
+  check(qcuda::quantize_mmq_q8_1_dev(dx, dxq, int(cols), npos,
+                                     mmq_input_ds(c.gate)),
+        tag + ": quantize xq");
+
+  // Unfused: two MMQ matmuls into f32, then act*up -> block_q8_1_mmq.
+  check(qcuda::matmul_mmq_q8_dev(G, dxq, dgate, npos,
+                                 qcuda::MmqDecomp::Auto),
+        tag + ": unfused gate mmq");
+  check(qcuda::matmul_mmq_q8_dev(U, dxq, dup, npos, qcuda::MmqDecomp::Auto),
+        tag + ": unfused up mmq");
+  bool act_ok =
+      gelu ? qcuda::gelu_mul_quantize_mmq_q8_1_dev(dgate, dup, dyq_unfused,
+                                                   int(rows), npos, ds)
+           : qcuda::silu_mul_quantize_mmq_q8_1_dev(dgate, dup, dyq_unfused,
+                                                   int(rows), npos, ds);
+  check(act_ok, tag + ": unfused act mul quantize mmq");
+
+  // Fused, twice.
+  check(qcuda::fused_gate_up_act_mmq_q8_1_dev(G, U, dxq, dyq_fused, npos, ds,
+                                              gelu),
+        tag + ": fused mmq launch 0");
+  check(qcuda::fused_gate_up_act_mmq_q8_1_dev(G, U, dxq, dyq_fused2, npos, ds,
+                                              gelu),
+        tag + ": fused mmq launch 1");
+  check(cudaDeviceSynchronize() == cudaSuccess, tag + ": sync");
+
+  std::vector<unsigned char> yf(yq_bytes), yf2(yq_bytes), yu(yq_bytes);
+  check(cudaMemcpy(yf.data(), dyq_fused, yq_bytes, cudaMemcpyDeviceToHost) ==
+            cudaSuccess,
+        tag + ": copy fused");
+  check(cudaMemcpy(yf2.data(), dyq_fused2, yq_bytes, cudaMemcpyDeviceToHost) ==
+            cudaSuccess,
+        tag + ": copy fused 2");
+  check(cudaMemcpy(yu.data(), dyq_unfused, yq_bytes, cudaMemcpyDeviceToHost) ==
+            cudaSuccess,
+        tag + ": copy unfused");
+  check(std::memcmp(yf.data(), yf2.data(), yq_bytes) == 0,
+        tag + ": fused 2/2 bit-identical");
+  if (std::memcmp(yf.data(), yu.data(), yq_bytes) != 0) {
+    size_t at = 0;
+    while (at < yq_bytes && yf[at] == yu[at]) ++at;
+    check(false, tag + ": fused != unfused at byte " + std::to_string(at));
+  }
+
+  cudaFree(dyq_unfused);
+  cudaFree(dyq_fused2);
+  cudaFree(dyq_fused);
+  cudaFree(dup);
+  cudaFree(dgate);
+  cudaFree(dxq);
+  cudaFree(dx);
+}
+
+void testMmqCases() {
+  const Case cases[] = {
+      {quant::QuantType::Q4_K, quant::QuantType::Q4_K, "mmq q4_K/q4_K"},
+      {quant::QuantType::Q5_K, quant::QuantType::Q5_K, "mmq q5_K/q5_K"},
+      {quant::QuantType::Q6_K, quant::QuantType::Q6_K, "mmq q6_K/q6_K"},
+      {quant::QuantType::Q8_0, quant::QuantType::Q8_0, "mmq q8_0/q8_0"},
+      {quant::QuantType::Q3_K, quant::QuantType::Q3_K, "mmq q3_K/q3_K"},
+      {quant::QuantType::Q4_K, quant::QuantType::Q5_K, "mmq q4_K/q5_K"},
+      {quant::QuantType::Q5_K, quant::QuantType::Q4_K, "mmq q5_K/q4_K"},
+      {quant::QuantType::Q6_K, quant::QuantType::Q3_K, "mmq q6_K/q3_K"},
+      {quant::QuantType::Q8_0, quant::QuantType::Q3_K, "mmq q8_0/q3_K"},
+  };
+  for (const Case &c : cases) {
+    for (bool gelu : {false, true}) {
+      const char *act = gelu ? "gelu" : "silu";
+      for (int ds : {0, 1}) {
+        for (int npos : {1, 8}) {
+          const std::string tag = std::string(c.name) + " " + act + " ds=" +
+                                  std::to_string(ds) + " npos=" +
+                                  std::to_string(npos);
+          run_mmq_case(c, gelu, ds, npos, tag);
+        }
+      }
+    }
+  }
+}
+
+void testMmqUnsupported() {
+  const uint64_t cols = 512, rows = 128;
+  std::vector<std::byte> q4bytes =
+      make_weights(quant::QuantType::Q4_K, rows, cols, 0x7171);
+  std::vector<std::byte> q5_0bytes =
+      make_weights(quant::QuantType::Q5_0, rows, cols, 0x7272);
+  std::vector<std::byte> q4_0bytes =
+      make_weights(quant::QuantType::Q4_0, rows, cols, 0x7373);
+  std::vector<std::byte> q3bytes =
+      make_weights(quant::QuantType::Q3_K, rows, cols, 0x7474);
+  quant::QuantizedTensor Q4(quant::QuantType::Q4_K, {cols, rows}, q4bytes);
+  quant::QuantizedTensor Q50(quant::QuantType::Q5_0, {cols, rows}, q5_0bytes);
+  quant::QuantizedTensor Q40(quant::QuantType::Q4_0, {cols, rows}, q4_0bytes);
+  quant::QuantizedTensor Q3(quant::QuantType::Q3_K, {cols, rows}, q3bytes);
+  check(Q4.valid() && Q50.valid() && Q40.valid() && Q3.valid(),
+        "mmq unsupported: tensors valid");
+  if (!Q4.valid() || !Q50.valid() || !Q40.valid() || !Q3.valid()) return;
+
+  const uint64_t bad_rows = 64;
+  std::vector<std::byte> short_bytes =
+      make_weights(quant::QuantType::Q4_K, bad_rows, cols, 0x7575);
+  quant::QuantizedTensor Q4Short(quant::QuantType::Q4_K, {cols, bad_rows},
+                                 short_bytes);
+  const uint64_t bad_cols = 384;
+  std::vector<std::byte> narrow_bytes =
+      make_weights(quant::QuantType::Q8_0, rows, bad_cols, 0x7676);
+  quant::QuantizedTensor Q4Narrow(quant::QuantType::Q8_0, {bad_cols, rows},
+                                  narrow_bytes);
+  check(Q4Short.valid() && Q4Narrow.valid(),
+        "mmq unsupported: bad-shape tensors valid");
+  if (!Q4Short.valid() || !Q4Narrow.valid()) return;
+
+  std::vector<float> hx(cols, 0.5f);
+  float *dx = nullptr;
+  qcuda::BlockQ8_1Mmq *dxq = nullptr;
+  qcuda::BlockQ8_1Mmq *dyq = nullptr;
+  const size_t xq_bytes = mmq_blocks(cols, 1) * sizeof(qcuda::BlockQ8_1Mmq);
+  const size_t yq_bytes = (rows / 128) * sizeof(qcuda::BlockQ8_1Mmq);
+  if (cudaMalloc(&dx, cols * sizeof(float)) != cudaSuccess ||
+      cudaMalloc(&dxq, xq_bytes) != cudaSuccess ||
+      cudaMalloc(&dyq, yq_bytes) != cudaSuccess) {
+    check(false, "mmq unsupported: cudaMalloc");
+    return;
+  }
+  cudaMemcpy(dx, hx.data(), cols * sizeof(float), cudaMemcpyHostToDevice);
+  cudaMemset(dxq, 0, xq_bytes);
+  qcuda::quantize_mmq_q8_1_dev(dx, dxq, int(cols), 1, qcuda::MmqDsDS4);
+  const std::vector<unsigned char> sentinel(yq_bytes, 0xA5);
+
+  auto rejected = [&](const quant::QuantizedTensor &g,
+                      const quant::QuantizedTensor &u, int n, int ds,
+                      const std::string &what, const char *env_name = nullptr,
+                      const char *env_val = nullptr) {
+    cudaMemcpy(dyq, sentinel.data(), sentinel.size(), cudaMemcpyHostToDevice);
+    if (env_name) ::setenv(env_name, env_val, 1);
+    const bool ok =
+        qcuda::fused_gate_up_act_mmq_q8_1_dev(g, u, dxq, dyq, n, ds, false);
+    if (env_name) ::unsetenv(env_name);
+    cudaDeviceSynchronize();
+    std::vector<unsigned char> after(sentinel.size());
+    cudaMemcpy(after.data(), dyq, after.size(), cudaMemcpyDeviceToHost);
+    check(!ok, what + ": rejected");
+    check(after == sentinel, what + ": output untouched on rejection");
+  };
+
+  rejected(Q50, Q4, 1, 1, "mmq unsupported Q5_0 gate");
+  rejected(Q40, Q40, 1, 0, "mmq unsupported Q4_0 pair");
+  rejected(Q4, Q3, 1, 1, "mmq mixed input layout");
+  rejected(Q4Short, Q4Short, 1, 1, "mmq rows not multiple of 128");
+  rejected(Q4Narrow, Q4Narrow, 1, 1, "mmq cols not multiple of 256");
+  rejected(Q4, Q4, 9, 1, "mmq n>8");
+  rejected(Q4, Q4, 1, 2, "mmq ds out of range");
+  rejected(Q4, Q4, 1, 1, "mmq env MMQ_CFG", "SONICBOOM_MMQ_CFG", "0");
+  rejected(Q4, Q4, 1, 1, "mmq env MMQ_J", "SONICBOOM_MMQ_J", "4");
+
+  cudaFree(dyq);
+  cudaFree(dxq);
+  cudaFree(dx);
+}
+
 }  // namespace
 
 int main() {
@@ -290,6 +508,8 @@ int main() {
     }
   }
   testUnsupported();
+  testMmqCases();
+  testMmqUnsupported();
   qcuda::clear_cache();
   if (failures != 0) {
     std::printf("fuse gate_up act cuda: %d failure(s)\n", failures);

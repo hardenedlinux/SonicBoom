@@ -2244,6 +2244,76 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
           ok = false;
           break;
         }
+        int64_t nb = 0;
+        if (batch_attr(nb)) {
+          // Batched MMQ form (decode/verify): gate/up are the two projections
+          // of the merged sibling node, the activation is block_q8_1_mmq and
+          // the result is block_q8_1_mmq with layout `ds`.
+          int64_t dim_i = 0, ds_i = 0;
+          if (nb <= 0 || nb > 8 || !attr_i(*node, "dim", dim_i) ||
+              !attr_i(*node, "ds", ds_i) || ds_i < 0 || ds_i > 1) {
+            ok = false;
+            break;
+          }
+          const auto& gate_w = qweight(slot);
+          const auto& up_w = qweight(static_cast<model::WeightSlot>(s1_slot));
+          if (gate_w.dims().size() != 2 ||
+              gate_w.dims()[1] != uint64_t(dim_i)) {
+            ok = false;
+            break;
+          }
+          note_weight_quant(gate_w);
+          note_activation_quant(mmq_activation(ds_i));
+          const bool is_gelu = act_name == "gelu";
+          const auto* xq =
+              reinterpret_cast<const quant::cuda::BlockQ8_1Mmq*>(dev(in[0]));
+          auto* yq = reinterpret_cast<quant::cuda::BlockQ8_1Mmq*>(out);
+          ok = quant::cuda::fused_gate_up_act_mmq_q8_1_dev(
+              gate_w, up_w, xq, yq, int(nb), int(ds_i), is_gelu);
+          if (!ok) {
+            // Exact unfused fallback: the two MMQ matmuls into f32 scratch,
+            // then the batched activation-mul-quantize kernel.
+            if (gate_w.dims().size() != 2 || up_w.dims().size() != 2 ||
+                gate_w.dims()[0] != up_w.dims()[0] ||
+                gate_w.dims()[1] != up_w.dims()[1]) {
+              ok = false;
+              break;
+            }
+            const uint64_t cols = gate_w.dims()[0];
+            const uint64_t rows = gate_w.dims()[1];
+            if (cols == 0 || cols % 256 != 0 || rows == 0 ||
+                rows % 128 != 0 || cols > uint64_t(INT_MAX) ||
+                rows > uint64_t(INT_MAX)) {
+              ok = false;
+              break;
+            }
+            const uint64_t tmp_bytes = rows * uint64_t(nb) * sizeof(float);
+            const uint64_t tg = device::acquire(tmp_bytes);
+            const uint64_t tu = device::acquire(tmp_bytes);
+            if (!tg || !tu) {
+              if (tg) device::release(tg, tmp_bytes);
+              if (tu) device::release(tu, tmp_bytes);
+              ok = false;
+              break;
+            }
+            float* gp = dev_mut(tg);
+            float* up = dev_mut(tu);
+            ok = quant::cuda::matmul_mmq_q8_dev(
+                     gate_w, xq, gp, int(nb), quant::cuda::MmqDecomp::Auto) &&
+                 quant::cuda::matmul_mmq_q8_dev(
+                     up_w, xq, up, int(nb), quant::cuda::MmqDecomp::Auto);
+            if (ok) {
+              ok = is_gelu
+                       ? quant::cuda::gelu_mul_quantize_mmq_q8_1_dev(
+                             gp, up, yq, int(rows), int(nb), int(ds_i))
+                       : quant::cuda::silu_mul_quantize_mmq_q8_1_dev(
+                             gp, up, yq, int(rows), int(nb), int(ds_i));
+            }
+            device::release(tg, tmp_bytes);
+            device::release(tu, tmp_bytes);
+          }
+          break;
+        }
         int64_t vr = 0;
         const int npos = (verify_attr(vr) && vr > 0) ? int(vr) : 1;
         note_activation_quant("q8_1");

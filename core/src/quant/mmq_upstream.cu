@@ -816,6 +816,366 @@ bool mmq_up_quantize(const float * x, int32_t * y_q8, int64_t K, int64_t n,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// SonicBoom: CLO Level 2 batched MMQ mega-kernel.  One block owns one 128-row
+// output tile of both projections: the tile body runs for gate into shared
+// memory, then for up into shared memory, then one warp per token applies the
+// activation and quantizes the 128-element block into block_q8_1_mmq.  The f32
+// intermediates never leave shared memory.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Shared-memory layout of the fused kernel: 8 identity ids + the imported tile
+// body's tile_y (PAD(8*36, 256) = 512 ints) + tile_x (128 * max_stride ints) +
+// two f32 staging tiles of 8 tokens x 128 rows.  ints, converted to bytes.
+constexpr int fused_gate_up_act_mmq_ints(int max_stride) {
+    return 8 + 512 + 128 * max_stride + 2 * 8 * 128;
+}
+
+struct FusedGateUpActMmqArgs {
+    const char * gate_w;
+    const char * up_w;
+    ggml_type gate_type;
+    ggml_type up_type;
+    const int * y;
+    int32_t * out;
+    int K;
+    int n;
+    int max_stride;
+    int is_gelu;
+};
+
+__device__ __forceinline__ float fused_act_half_roundtrip(float v) {
+    return __half2float(__float2half_rn(v));
+}
+
+// Same constants and operation order as cuda_quant_matmul.cu's gelu_tanh_f32
+// (and nn::cuda::gelu_tanh_f32), so the fused value is bit-identical to the
+// unfused gelu_fp16_quantize path.
+__device__ __forceinline__ float fused_act_gelu_tanh_f32(float x) {
+    constexpr float sqrt_2_over_pi = 0.79788456080286535587989211986876f;
+    constexpr float gelu_coef_a = 0.044715f;
+    return 0.5f * x *
+           (1.0f + tanhf(sqrt_2_over_pi * x * (1.0f + gelu_coef_a * x * x)));
+}
+
+__device__ __forceinline__ float fused_act_gelu_fp16(float v) {
+    if (v <= -10.0f) return 0.0f;
+    if (v >= 10.0f) return v;
+    return fused_act_half_roundtrip(
+        fused_act_gelu_tanh_f32(fused_act_half_roundtrip(v)));
+}
+
+// Bit-identical to the local quantize_mmq_q8_1_block in cuda_quant_matmul.cu
+// for DS layouts D4 (DS == 0) and DS4 (DS == 1).
+template <int DS>
+__device__ __forceinline__ void fused_act_quantize_block(
+    const float (&f)[4], int blk, int token, int n, int lane,
+    block_q8_1_mmq * __restrict__ y) {
+    float amax = fabsf(f[0]);
+    amax = fmaxf(amax, fabsf(f[1]));
+    amax = fmaxf(amax, fabsf(f[2]));
+    amax = fmaxf(amax, fabsf(f[3]));
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, 32));
+
+    float sum = 0.0f;
+    if constexpr (DS == 1) {
+        sum = f[0] + f[1] + f[2] + f[3];
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1)
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset, 32);
+    }
+
+    const float d_inv = 127.0f / amax;
+    const float d = 1.0f / d_inv;
+    char4 q;
+    q.x = roundf(f[0] * d_inv);
+    q.y = roundf(f[1] * d_inv);
+    q.z = roundf(f[2] * d_inv);
+    q.w = roundf(f[3] * d_inv);
+
+    block_q8_1_mmq & yb = y[(size_t)blk * n + token];
+    reinterpret_cast<char4 *>(yb.qs)[lane] = q;
+    if (lane % 8 == 0) {
+        const int sub = lane >> 3;
+        if constexpr (DS == 1) yb.ds4[sub] = make_half2(d, sum);
+        else                   yb.d4[sub] = d;
+    }
+}
+
+// One projection's 128-row tile at tile width J = 8 and config CFG = 6 (the
+// imported table's per-output arithmetic; cfg 6 is proven bit-neutral for every
+// supported weight type).  The result is written to `stage` as [8][128] f32.
+template <ggml_type type>
+__device__ __forceinline__ void fused_act_mmq_tile(
+    const char * __restrict__ w, const int * __restrict__ y,
+    const int * __restrict__ ids, float * __restrict__ stage, int K, int n,
+    int it) {
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    const int bpr = K / qk;
+    mul_mat_q_process_tile<type, 8, false, false, GGML_PREC_Q8, 6>(
+        w, it * 128 * bpr, y, ids, stage, nullptr, nullptr, bpr, n, 128, 127,
+        n - 1, 0, bpr, nullptr, nullptr, nullptr, 0);
+}
+
+template <int DS>
+__launch_bounds__(256) static __global__ void fused_gate_up_act_mmq_kernel(
+    FusedGateUpActMmqArgs args) {
+    extern __shared__ int ids_dst_shared[];
+#pragma unroll
+    for (int j0 = 0; j0 < 8; j0 += 256) {
+        const int j = j0 + int(threadIdx.y) * 32 + int(threadIdx.x);
+        if (j >= 8) break;
+        ids_dst_shared[j] = j;
+    }
+    __syncthreads();
+
+    float * stage_gate = reinterpret_cast<float *>(
+        ids_dst_shared + 8 + 512 + 128 * args.max_stride);
+    float * stage_up = stage_gate + 8 * 128;
+    const int it = int(blockIdx.x);
+    const int K = args.K;
+    const int n = args.n;
+
+    switch (args.gate_type) {
+        case GGML_TYPE_Q3_K:
+            fused_act_mmq_tile<GGML_TYPE_Q3_K>(args.gate_w, args.y, ids_dst_shared,
+                                               stage_gate, K, n, it);
+            break;
+        case GGML_TYPE_Q4_K:
+            fused_act_mmq_tile<GGML_TYPE_Q4_K>(args.gate_w, args.y, ids_dst_shared,
+                                               stage_gate, K, n, it);
+            break;
+        case GGML_TYPE_Q5_K:
+            fused_act_mmq_tile<GGML_TYPE_Q5_K>(args.gate_w, args.y, ids_dst_shared,
+                                               stage_gate, K, n, it);
+            break;
+        case GGML_TYPE_Q6_K:
+            fused_act_mmq_tile<GGML_TYPE_Q6_K>(args.gate_w, args.y, ids_dst_shared,
+                                               stage_gate, K, n, it);
+            break;
+        case GGML_TYPE_Q8_0:
+            fused_act_mmq_tile<GGML_TYPE_Q8_0>(args.gate_w, args.y, ids_dst_shared,
+                                               stage_gate, K, n, it);
+            break;
+        default:
+            break;
+    }
+    __syncthreads();
+
+    switch (args.up_type) {
+        case GGML_TYPE_Q3_K:
+            fused_act_mmq_tile<GGML_TYPE_Q3_K>(args.up_w, args.y, ids_dst_shared,
+                                               stage_up, K, n, it);
+            break;
+        case GGML_TYPE_Q4_K:
+            fused_act_mmq_tile<GGML_TYPE_Q4_K>(args.up_w, args.y, ids_dst_shared,
+                                               stage_up, K, n, it);
+            break;
+        case GGML_TYPE_Q5_K:
+            fused_act_mmq_tile<GGML_TYPE_Q5_K>(args.up_w, args.y, ids_dst_shared,
+                                               stage_up, K, n, it);
+            break;
+        case GGML_TYPE_Q6_K:
+            fused_act_mmq_tile<GGML_TYPE_Q6_K>(args.up_w, args.y, ids_dst_shared,
+                                               stage_up, K, n, it);
+            break;
+        case GGML_TYPE_Q8_0:
+            fused_act_mmq_tile<GGML_TYPE_Q8_0>(args.up_w, args.y, ids_dst_shared,
+                                               stage_up, K, n, it);
+            break;
+        default:
+            break;
+    }
+    __syncthreads();
+
+    const int token = int(threadIdx.y);
+    if (token >= n) return;
+    const int lane = int(threadIdx.x);
+    const int base = lane * 4;
+    const float * grow = stage_gate + token * 128;
+    const float * urow = stage_up + token * 128;
+    float f[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float g = grow[base + k];
+        const float u = urow[base + k];
+        f[k] = args.is_gelu ? fused_act_gelu_fp16(g) * u
+                            : (g / (1.0f + expf(-g))) * u;
+    }
+    fused_act_quantize_block<DS>(f, it, token, n, lane,
+                                 reinterpret_cast<block_q8_1_mmq *>(args.out));
+}
+
+bool fused_act_type_supported(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q8_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// 1 = DS4 (Q4_K/Q5_K), 0 = D4 (every other supported type).
+int fused_act_input_layout(ggml_type t) {
+    return (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K) ? 1 : 0;
+}
+
+}  // namespace
+
+// Raise the fused kernels' dynamic shared-memory limit once at warm-up so a
+// CUDA graph capture never calls cudaFuncSetAttribute mid-capture.  The larger
+// of the two shared-memory sizes over the supported weight types is the Q3_K
+// stride (84): 4 * (8 + 512 + 128*84 + 2048) = 53280 bytes.
+void fused_gate_up_act_mmq_grant() {
+    static constexpr int kGrantBytes =
+        4 * fused_gate_up_act_mmq_ints(84);
+    (void)ensure_dynamic_smem(
+        reinterpret_cast<const void *>(fused_gate_up_act_mmq_kernel<0>),
+        kGrantBytes);
+    (void)ensure_dynamic_smem(
+        reinterpret_cast<const void *>(fused_gate_up_act_mmq_kernel<1>),
+        kGrantBytes);
+}
+
+bool mmq_up_fused_gate_up_act(const void * gate_weights, MmqUpType gate_type,
+                              const void * up_weights, MmqUpType up_type,
+                              const int32_t * y_q8, int32_t * y_out,
+                              int64_t M, int64_t K, int64_t n, int ds,
+                              bool gelu, cudaStream_t stream) {
+    if (gate_weights == nullptr || up_weights == nullptr || y_q8 == nullptr ||
+        y_out == nullptr) {
+        return false;
+    }
+    if (M <= 0 || K <= 0 || n <= 0 || n > 8) return false;
+    if (M % 128 != 0 || K % 256 != 0) return false;
+    if (ds != 0 && ds != 1) return false;
+    if (M > INT_MAX || K > INT_MAX) return false;
+    // The tile loader's row offset is an int: M * (K / qk) must fit.
+    if (M * (K / 32) > INT64_C(0x7fffffff)) return false;
+
+    // The debug tile overrides force a different config/width through the
+    // unfused launcher; the fused kernel is fixed at J = 8, CFG = 6, split 1.
+    if (std::getenv("SONICBOOM_MMQ_CFG") != nullptr ||
+        std::getenv("SONICBOOM_MMQ_J") != nullptr) {
+        return false;
+    }
+
+    const ggml_type gtype = to_ggml_type(gate_type);
+    const ggml_type utype = to_ggml_type(up_type);
+    if (!fused_act_type_supported(gtype) ||
+        !fused_act_type_supported(utype)) {
+        return false;
+    }
+    // Both projections read the same activation blocks, so their weight types
+    // must expect the same block_q8_1_mmq scale layout (D4 vs DS4).
+    if (fused_act_input_layout(gtype) != fused_act_input_layout(utype)) {
+        return false;
+    }
+    if (!mmq_up_cfg_neutral(gate_type, 6) ||
+        !mmq_up_cfg_neutral(up_type, 6)) {
+        return false;
+    }
+
+    const boom_cuda_props props = get_props();
+    if (props.warp_size != 32) return false;
+    if (pick_J(gtype, false, n, props) != 8 ||
+        pick_J(utype, false, n, props) != 8) {
+        return false;
+    }
+
+    const ggml_cuda_mmq_config base_g =
+        ggml_cuda_mmq_get_config_base(gtype, 8, false, props.cc, GGML_PREC_Q8);
+    const ggml_cuda_mmq_config base_u =
+        ggml_cuda_mmq_get_config_base(utype, 8, false, props.cc, GGML_PREC_Q8);
+    if (base_g.type == GGML_TYPE_COUNT || base_u.type == GGML_TYPE_COUNT) {
+        return false;
+    }
+    const ggml_cuda_mmq_config cg = mmq_apply_cfg(6, base_g);
+    const ggml_cuda_mmq_config cu = mmq_apply_cfg(6, base_u);
+    if (cg.I != 128 || cg.nthreads != 256 ||
+        cu.I != 128 || cu.nthreads != 256) {
+        return false;
+    }
+    if (cg.fallback || cu.fallback || cg.stream_k || cu.stream_k) {
+        return false;
+    }
+    if (cg.K_vram <= 0 || cu.K_vram <= 0 ||
+        K % cg.K_vram != 0 || K % cu.K_vram != 0) {
+        return false;
+    }
+
+    // The unfused path runs the shape's pinned config and split-K.  The fused
+    // kernel may replace it only when the pin is single-pass and its J = 8
+    // configuration is bit-neutral for both weight types.
+    const MmqUpPin pin_g = mmq_up_pin_for(gate_type, M, K);
+    const MmqUpPin pin_u = mmq_up_pin_for(up_type, M, K);
+    if (pin_g.split_k != 1 || pin_u.split_k != 1) return false;
+    if (!mmq_up_cfg_neutral(gate_type, pin_g.cfg_j8) ||
+        !mmq_up_cfg_neutral(up_type, pin_u.cfg_j8)) {
+        return false;
+    }
+
+    const int stride_g = ggml_cuda_mmq_get_sram_stride(cg.sram_layout);
+    const int stride_u = ggml_cuda_mmq_get_sram_stride(cu.sram_layout);
+    const int max_stride = std::max(stride_g, stride_u);
+    if (max_stride <= 0) return false;
+    const int nbs = 4 * fused_gate_up_act_mmq_ints(max_stride);
+    if (size_t(nbs) > size_t(props.smpbo)) return false;
+
+    FusedGateUpActMmqArgs args;
+    args.gate_w = static_cast<const char *>(gate_weights);
+    args.up_w = static_cast<const char *>(up_weights);
+    args.gate_type = gtype;
+    args.up_type = utype;
+    args.y = static_cast<const int *>(y_q8);
+    args.out = y_out;
+    args.K = int(K);
+    args.n = int(n);
+    args.max_stride = max_stride;
+    args.is_gelu = gelu ? 1 : 0;
+
+    const dim3 grid(unsigned(M / 128), 1, 1);
+    const dim3 block(32, 8, 1);
+    if (ds == 1) {
+        BOOM_NOTE_LAUNCH_TP(
+            "fused_gate_up_act_mmq_q8_1_kernel",
+            ::sonicboom::planner::plan_detail::tp_label(
+                {{"ACT", gelu ? 1 : 0}, {"ds", 1}}),
+            grid, block, nbs, stream);
+        if (!ensure_dynamic_smem(
+                reinterpret_cast<const void *>(fused_gate_up_act_mmq_kernel<1>),
+                nbs)) {
+            return false;
+        }
+        fused_gate_up_act_mmq_kernel<1><<<grid, block, nbs, stream>>>(args);
+    } else {
+        BOOM_NOTE_LAUNCH_TP(
+            "fused_gate_up_act_mmq_q8_1_kernel",
+            ::sonicboom::planner::plan_detail::tp_label(
+                {{"ACT", gelu ? 1 : 0}, {"ds", 0}}),
+            grid, block, nbs, stream);
+        if (!ensure_dynamic_smem(
+                reinterpret_cast<const void *>(fused_gate_up_act_mmq_kernel<0>),
+                nbs)) {
+            return false;
+        }
+        fused_gate_up_act_mmq_kernel<0><<<grid, block, nbs, stream>>>(args);
+    }
+    if (cudaGetLastError() != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
 bool mmq_up_j_allowed(MmqUpType type, int64_t M, int J) {
     const ggml_type gtype = to_ggml_type(type);
     if (gtype == GGML_TYPE_COUNT || M <= 0) {
@@ -1573,6 +1933,9 @@ MmqUpPin mmq_up_pin_for(MmqUpType type, int64_t M, int64_t K) {
 void mmq_up_warm(const QuantizedTensor * const * weights, size_t count,
                  const char * build_id) {
     if (!weights || count == 0) return;
+    // Grant the fused mega-kernel's shared-memory size before any graph
+    // capture, even when the debug config skips the tuning below.
+    fused_gate_up_act_mmq_grant();
     // The debug pin fixes the configuration, so there is nothing to choose.
     if (std::getenv("SONICBOOM_MMQ_CFG") != nullptr) return;
     const int build_key =

@@ -343,6 +343,22 @@ bool gelu_mul_quantize_mmq_q8_1_dev(const float* gate, const float* up,
 bool silu_mul_quantize_mmq_q8_1_dev(const float* gate, const float* up,
                                     BlockQ8_1Mmq* yq, int dim, int n, int ds);
 
+// CLO Level 2: fused gate/up batched MMQ matmul + act(gate)*up + block_q8_1_mmq
+// quantize in one launch. gate/up are [cols, rows] quantized weights reading the
+// shared activation xq ([cols/128][n] block_q8_1_mmq); yq is the [rows/128][n]
+// block_q8_1_mmq result with `ds` = MmqDsD4/MmqDsDS4; `gelu` selects
+// gelu_fp16(gate)*up, otherwise silu(gate)*up. The f32 intermediates stay in
+// shared memory. cols must be a multiple of 256, rows a multiple of 128, and
+// 1 <= n <= 8. The bytes written are bit-identical to the unfused
+// matmul_mmq_q8_dev(gate/up) + gelu/silu_mul_quantize_mmq_q8_1_dev sequence.
+// Returns false without launching when unsupported or the shape's pinned
+// config/split-K would not be bit-neutral with the fused geometry; the caller
+// then runs the unfused path.
+bool fused_gate_up_act_mmq_q8_1_dev(const QuantizedTensor& gate,
+                                    const QuantizedTensor& up,
+                                    const BlockQ8_1Mmq* xq, BlockQ8_1Mmq* yq,
+                                    int n, int ds, bool gelu);
+
 // K-quant matmul consuming a pre-quantized block_q8_1_mmq activation (no internal
 // quantize). W is the Q*_K weight [cols, rows]; yq is [cols/128][n] block_q8_1_mmq
 // (index blk*n + token); Y is [n, rows] position-major. The caller sized yq with

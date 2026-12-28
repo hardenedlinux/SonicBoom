@@ -7670,6 +7670,35 @@ bool silu_mul_quantize_mmq_q8_1_dev(const float* gate, const float* up,
   return cudaGetLastError() == cudaSuccess;
 }
 
+bool fused_gate_up_act_mmq_q8_1_dev(const QuantizedTensor& gate,
+                                    const QuantizedTensor& up,
+                                    const BlockQ8_1Mmq* xq, BlockQ8_1Mmq* yq,
+                                    int n, int ds, bool gelu) {
+  if (!available() || !q8_1_enabled() || !xq || !yq || n <= 0 || n > 8)
+    return false;
+  if (ds != MmqDsD4 && ds != MmqDsDS4) return false;
+  if (!gate.valid() || gate.dims().size() != 2) return false;
+  if (!up.valid() || up.dims().size() != 2) return false;
+  if (gate.dims()[0] != up.dims()[0] || gate.dims()[1] != up.dims()[1])
+    return false;
+  const uint64_t cols = gate.dims()[0];
+  const uint64_t rows = gate.dims()[1];
+  if (cols == 0 || cols % 256 != 0) return false;
+  if (rows == 0 || rows % 128 != 0) return false;
+  if (cols > uint64_t(INT_MAX) || rows > uint64_t(INT_MAX)) return false;
+  const std::optional<MmqUpType> gt = mmq_up_type_of(gate.type());
+  const std::optional<MmqUpType> ut = mmq_up_type_of(up.type());
+  if (!gt || !ut) return false;
+  const void* dg = upload_weight(gate);
+  if (!dg) return false;
+  const void* du = upload_weight(up);
+  if (!du) return false;
+  return mmq_up_fused_gate_up_act(
+      dg, *gt, du, *ut, reinterpret_cast<const int32_t*>(xq),
+      reinterpret_cast<int32_t*>(yq), int64_t(rows), int64_t(cols),
+      int64_t(n), ds, gelu, cur_stream());
+}
+
 namespace {
 
 // The batched matmul over a weight copy that is already on the device. Shared

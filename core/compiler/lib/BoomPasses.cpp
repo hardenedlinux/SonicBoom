@@ -1333,11 +1333,13 @@ public:
 // intermediate and one launch instead of the sibling gemv plus the activation
 // quantize launch.
 //
-// Only the clean decode/verify shape is fused: no `batch` (prefill),
-// no folded bias slots, no residual add inputs on the merged node, exactly two
-// members, and the act node's result must feed only q8_1 matmuls as their
-// first operand. Anything else is left as the sibling gemv plus the separate
-// activation-quantize launch (the graph the pass before it produced).
+// Only the clean decode/verify shape is fused: either the no-`batch` legacy
+// gemv form, or the batched MMQ form (`batch` 1..8 with dim/ds on both the act
+// and the sibling node), with no folded bias slots, no residual add inputs and
+// no gather on the merged node, exactly two members, and the act node's result
+// feeding only q8_1 matmuls as their first operand. Anything else is left as
+// the sibling plus the separate activation-quantize launch (the graph the pass
+// before it produced).
 class FuseGateUpActQuantPass
     : public UnitPass<FuseGateUpActQuantPass> {
 public:
@@ -1388,8 +1390,21 @@ public:
       const bool gelu = name == boomOpName(planner::OpKind::GeluMulQuantize);
       if (!silu && !gelu) continue;
       auto attrs = node.getAttrOfType<mlir::ArrayAttr>("node_attrs");
-      // Prefill mmq form: not this decode fusion.
-      if (!attrs || nodeAttrInt(attrs, "batch")) continue;
+      if (!attrs) continue;
+      // Two supported forms:
+      //  - legacy decode: no `batch` (the sibling gemv + q8_1 act kernel);
+      //  - batched mmq decode/verify: `batch` 1..8 with the act output's
+      //    `dim` (multiple of 128) and `ds` (D4/DS4), matching the sibling
+      //    quantized mmq node's `batch`, `dim` (multiple of 256) and `ds`.
+      const auto act_batch = nodeAttrInt(attrs, "batch");
+      const bool batched = act_batch.has_value();
+      if (batched) {
+        if (*act_batch < 1 || *act_batch > 8) continue;
+        const auto act_dim = nodeAttrInt(attrs, "dim");
+        const auto act_ds = nodeAttrInt(attrs, "ds");
+        if (!act_dim || *act_dim <= 0 || *act_dim % 128 != 0) continue;
+        if (!act_ds || *act_ds < 0 || *act_ds > 1) continue;
+      }
       if (node.getNumOperands() != 2 || node.getNumResults() != 1) continue;
       const int64_t gate_id = view.idOf(node.getOperand(0));
       const int64_t up_id = view.idOf(node.getOperand(1));
@@ -1404,10 +1419,9 @@ public:
       if (sib->getNumResults() != 2 || sib->getNumOperands() != 1) continue;
       auto sib_attrs = sib->getAttrOfType<mlir::ArrayAttr>("node_attrs");
       if (!sib_attrs) continue;
-      // The unsupported epilogue forms stay unfused: prefill, biases and
-      // residuals.
-      if (nodeAttrInt(sib_attrs, "batch") ||
-          nodeAttrInt(sib_attrs, "bias_slot") ||
+      const auto sib_batch = nodeAttrInt(sib_attrs, "batch");
+      // The unsupported epilogue forms stay unfused: biases and residuals.
+      if (nodeAttrInt(sib_attrs, "bias_slot") ||
           nodeAttrInt(sib_attrs, "add_input") ||
           nodeAttrInt(sib_attrs, "s1_bias_slot") ||
           nodeAttrInt(sib_attrs, "s1_add_input") ||
@@ -1415,6 +1429,18 @@ public:
           nodeAttrInt(sib_attrs, "s2_bias_slot") ||
           nodeAttrInt(sib_attrs, "s2_add_input"))
         continue;
+      if (batched) {
+        if (!sib_batch || *sib_batch != *act_batch) continue;
+        if (auto gather = nodeAttrInt(sib_attrs, "gather");
+            gather && *gather != 0)
+          continue;
+        const auto sib_dim = nodeAttrInt(sib_attrs, "dim");
+        const auto sib_ds = nodeAttrInt(sib_attrs, "ds");
+        if (!sib_dim || *sib_dim <= 0 || *sib_dim % 256 != 0) continue;
+        if (!sib_ds || *sib_ds < 0 || *sib_ds > 1) continue;
+      } else if (sib_batch) {
+        continue;
+      }
       const auto slot0 = nodeAttrInt(sib_attrs, "slot");
       const auto slot1 = nodeAttrInt(sib_attrs, "s1_slot");
       if (!slot0 || !slot1) continue;

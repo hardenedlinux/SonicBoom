@@ -128,6 +128,32 @@ bool mmq_up_matmul_gather(const void * weights, MmqUpType type,
 bool mmq_up_quantize(const float * x, int32_t * y_q8, int64_t K, int64_t n,
                      MmqUpType type, cudaStream_t stream);
 
+// CLO Level 2 batched MMQ mega-kernel: for one 128-row output tile per block,
+// compute gate = W_gate @ y_q8, up = W_up @ y_q8, combine act(gate) * up
+// (act = gelu_fp16 when `gelu`, else silu) and quantize the result into
+// block_q8_1_mmq.  The f32 gate/up intermediates stay in shared memory.
+//
+//   gate_weights / up_weights: raw GGUF blocks, M rows x K columns, padded
+//     like the weights passed to mmq_up_matmul.
+//   y_q8:  activation blocks [K/128][n] (same pointer layout mmq_up_matmul
+//     takes), with the same trailing room; n is 1..8.
+//   y_out: [M/128][n] block_q8_1_mmq blocks, index block*n + token; the scale
+//     layout is `ds` (0 = D4, 1 = DS4).
+//   M = output rows of each projection (a multiple of 128), K = input width
+//     (a multiple of 256).
+//
+// The bytes written are identical to the unfused sequence matmul(gate),
+// matmul(up), then the MMQ activation quantize for the same inputs (the fused
+// kernel runs the table's per-output arithmetic at CFG 6, which is bit-neutral
+// for the supported types, and the same quantizer).  Returns false without
+// launching when a type, layout or shape is unsupported; the caller then runs
+// the unfused path.
+bool mmq_up_fused_gate_up_act(const void * gate_weights, MmqUpType gate_type,
+                              const void * up_weights, MmqUpType up_type,
+                              const int32_t * y_q8, int32_t * y_out,
+                              int64_t M, int64_t K, int64_t n, int ds,
+                              bool gelu, cudaStream_t stream);
+
 // Test-only helpers.  These query the imported configuration table; they do
 // not launch anything.
 //

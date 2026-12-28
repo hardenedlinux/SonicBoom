@@ -123,6 +123,20 @@ struct Opts {
   bool upFirst = false;
   int64_t verifyRows = 0;
   bool extraGateReader = false;
+  // Batched MMQ form (decode/verify): x -> RmsNorm -> gate/up (batched
+  // QuantizedMatmul with dim/ds) -> act(gate) * up -> down (batched).
+  bool batchedMmq = false;
+  int64_t batch = 1;
+  int64_t gateBatch = 1;
+  int64_t upBatch = 1;
+  int64_t downBatch = 1;
+  int64_t cols = 512;
+  int64_t rows = 128;
+  int64_t gateDs = 1;
+  int64_t upDs = 1;
+  int64_t downDs = 1;
+  bool gateGather = false;
+  bool gateBias = false;
 };
 
 // x -> gate/up (shared QuantizedMatmul activation) -> act(gate) * up ->
@@ -134,33 +148,63 @@ Built gatedFfn(const Opts &o) {
   b.context = std::make_unique<mlir::MLIRContext>();
   b.context->getOrLoadDialect<boom::BoomDialect>();
   compiler::BoomBuilder builder(b.context.get(), "ffn_test", 0);
-  if (o.verifyRows > 0) builder.set_row_scale(o.verifyRows, "verify");
-  auto x = builder.input("x", {4096}, sx::DType::Float32);
-  auto matmul = [&](mlir::Value in, const char *name, int64_t slot) {
-    return builder.node(planner::OpKind::QuantizedMatmul, {in}, name, {32},
-                        {sx::Attribute{"slot", slot}});
+  if (!o.batchedMmq && o.verifyRows > 0)
+    builder.set_row_scale(o.verifyRows, "verify");
+  const int64_t width = o.batchedMmq ? o.rows : 32;
+  const int64_t in_width = o.batchedMmq ? o.cols : 4096;
+  auto x = builder.input("x", {in_width}, sx::DType::Float32);
+  mlir::Value input = x;
+  if (o.batchedMmq)
+    input = builder.node(planner::OpKind::RmsNorm, {x}, "norm", {in_width},
+                         {sx::Attribute{"slot", int64_t(5)}});
+  auto matmul = [&](mlir::Value in, const char *name, int64_t slot,
+                    int64_t dim_attr, int64_t ds_attr, int64_t batch_attr,
+                    bool gate) {
+    if (!o.batchedMmq)
+      return builder.node(planner::OpKind::QuantizedMatmul, {in}, name,
+                          {width}, {sx::Attribute{"slot", slot}});
+    std::vector<sx::Attribute> attrs{
+        sx::Attribute{"slot", slot},
+        sx::Attribute{"batch", batch_attr},
+        sx::Attribute{"dim", dim_attr},
+        sx::Attribute{"ds", ds_attr},
+        sx::Attribute{"mmq_rows", int64_t(1)}};
+    if (gate && o.gateGather)
+      attrs.push_back(sx::Attribute{"gather", int64_t(1)});
+    if (gate && o.gateBias)
+      attrs.push_back(sx::Attribute{"bias_slot", int64_t(99)});
+    return builder.node(planner::OpKind::QuantizedMatmul, {in}, name, {width},
+                        attrs);
   };
   mlir::Value up, gate;
   if (o.upFirst) {
-    up = matmul(x, "up", 11);
-    gate = matmul(x, "gate", 10);
+    up = matmul(input, "up", 11, in_width, o.upDs,
+                o.batchedMmq ? o.upBatch : 1, false);
+    gate = matmul(input, "gate", 10, in_width, o.gateDs,
+                  o.batchedMmq ? o.gateBatch : 1, true);
   } else {
-    gate = matmul(x, "gate", 10);
-    up = matmul(x, "up", 11);
+    gate = matmul(input, "gate", 10, in_width, o.gateDs,
+                  o.batchedMmq ? o.gateBatch : 1, true);
+    up = matmul(input, "up", 11, in_width, o.upDs,
+                o.batchedMmq ? o.upBatch : 1, false);
   }
   mlir::Value copy;
   if (o.extraGateReader)
-    copy = builder.node(planner::OpKind::Add, {gate, gate}, "gate_copy", {32},
-                        {});
+    copy = builder.node(planner::OpKind::Add, {gate, gate}, "gate_copy",
+                        {width}, {});
   mlir::Value act;
   if (o.gelu)
-    act = builder.node(planner::OpKind::GeluFp16, {gate}, "act_gate", {32}, {});
+    act = builder.node(planner::OpKind::GeluFp16, {gate}, "act_gate",
+                       {width}, {});
   else
-    act = builder.node(planner::OpKind::Silu, {gate}, "act_gate", {32}, {});
-  auto prod = builder.node(planner::OpKind::Mul, {act, up}, "act_mul", {32}, {});
-  auto down = matmul(prod, "down", 12);
+    act = builder.node(planner::OpKind::Silu, {gate}, "act_gate", {width}, {});
+  auto prod = builder.node(planner::OpKind::Mul, {act, up}, "act_mul",
+                           {width}, {});
+  auto down = matmul(prod, "down", 12, o.batchedMmq ? width : in_width,
+                     o.downDs, o.batchedMmq ? o.downBatch : 1, false);
   if (o.extraGateReader) {
-    auto out = builder.node(planner::OpKind::Add, {down, copy}, "out", {32}, {});
+    auto out = builder.node(planner::OpKind::Add, {down, copy}, "out",
+                            {width}, {});
     builder.set_output(out);
   } else {
     builder.set_output(down);
@@ -173,7 +217,8 @@ void testFuses(const Opts &o, const std::string &tag) {
   Built b = gatedFfn(o);
   check(b.module.get() != nullptr, tag + ": graph builds");
   if (!b.module) return;
-  check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Decode),
+  check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Decode, false,
+                                false, o.batchedMmq),
         tag + ": Decode passes succeed");
   auto nodes = nodesOf(graphOf(*b.module));
   mlir::Operation *fused = findOp(nodes, "boom.fused_region");
@@ -198,6 +243,14 @@ void testFuses(const Opts &o, const std::string &tag) {
   if (o.verifyRows > 0) {
     const auto vr = attrInt(fused, "verify");
     check(vr && *vr == o.verifyRows, tag + ": verify row count carried");
+  }
+  if (o.batchedMmq) {
+    const auto nb = attrInt(fused, "batch");
+    const auto dim = attrInt(fused, "dim");
+    const auto ds = attrInt(fused, "ds");
+    check(nb && *nb == o.batch, tag + ": batch attr carried");
+    check(dim && *dim == o.rows, tag + ": dim attr carries M");
+    check(ds && *ds == o.downDs, tag + ": ds attr carries output layout");
   }
 }
 
@@ -251,6 +304,68 @@ void testBlockedStates() {
   }
 }
 
+void testBatchedRejected(const Opts &o, const std::string &tag) {
+  Built b = gatedFfn(o);
+  check(b.module.get() != nullptr, tag + ": graph builds");
+  if (!b.module) return;
+  check(compiler::runBoomPasses(*b.module, planner::IrPassPhase::Decode, false,
+                                false, true),
+        tag + ": Decode passes succeed");
+  auto nodes = nodesOf(graphOf(*b.module));
+  check(countOp(nodes, "boom.fused_region") == 0,
+        tag + ": no fused region");
+  check(countOp(nodes, "boom.silu_mul_quantize") == 1,
+        tag + ": silu_mul_quantize stays");
+}
+
+void testBatchedRejections() {
+  Opts over;
+  over.batchedMmq = true;
+  over.batch = over.gateBatch = over.upBatch = over.downBatch = 9;
+  testBatchedRejected(over, "batched batch>8");
+  Opts mismatch;
+  mismatch.batchedMmq = true;
+  mismatch.gateBatch = mismatch.upBatch = 2;
+  mismatch.downBatch = 1;
+  testBatchedRejected(mismatch, "batched batch mismatch");
+  Opts bad_sib_dim;
+  bad_sib_dim.batchedMmq = true;
+  bad_sib_dim.cols = 384;
+  testBatchedRejected(bad_sib_dim, "batched sibling dim%256");
+  // Out-of-range `ds` values are rejected by BoomVerify at graph
+  // construction, before any pass runs.
+  Opts gather;
+  gather.batchedMmq = true;
+  gather.gateGather = true;
+  testBatchedRejected(gather, "batched gather");
+  Opts bias;
+  bias.batchedMmq = true;
+  bias.gateBias = true;
+  testBatchedRejected(bias, "batched bias epilogue");
+  Opts extra;
+  extra.batchedMmq = true;
+  extra.extraGateReader = true;
+  testBatchedRejected(extra, "batched extra reader");
+  // Env ablation on the batched form.
+  {
+    Opts o;
+    o.batchedMmq = true;
+    Built b = gatedFfn(o);
+    check(b.module.get() != nullptr, "batched disable env: graph builds");
+    if (!b.module) return;
+    ::setenv("SONICBOOM_CLO_FUSED_GATE_UP_ACT", "0", 1);
+    const bool ok = compiler::runBoomPasses(
+        *b.module, planner::IrPassPhase::Decode, false, false, true);
+    ::unsetenv("SONICBOOM_CLO_FUSED_GATE_UP_ACT");
+    check(ok, "batched disable env: Decode passes succeed");
+    auto nodes = nodesOf(graphOf(*b.module));
+    check(countOp(nodes, "boom.fused_region") == 0,
+          "batched disable env: no fused region");
+    check(countOp(nodes, "boom.silu_mul_quantize") == 1,
+          "batched disable env: silu_mul_quantize stays");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -260,6 +375,13 @@ int main() {
   testFuses({.gelu = true, .upFirst = true}, "gelu up-first");
   testFuses({.verifyRows = 3}, "silu verify rows");
   testBlockedStates();
+  testFuses({.batchedMmq = true}, "batched silu decode");
+  testFuses({.gelu = true, .batchedMmq = true}, "batched gelu decode");
+  testFuses({.batchedMmq = true, .batch = 3, .gateBatch = 3,
+             .upBatch = 3, .downBatch = 3},
+            "batched silu n=3");
+  testFuses({.upFirst = true, .batchedMmq = true}, "batched silu up-first");
+  testBatchedRejections();
   if (failures != 0) {
     std::cout << "fuse gate_up act pass: " << failures << " failure(s)\n";
     return 1;
