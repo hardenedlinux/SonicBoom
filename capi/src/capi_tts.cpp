@@ -313,9 +313,10 @@ int tts_native_sample_rate(const boom_tts_model *m) {
   return kSampleRate;
 }
 
-bool tts_native_synthesize_qwen3(boom_tts_model *m,
-                                 const sonicboom::model::Qwen3TtsOptions &qo,
-                                 std::vector<float> *wav, std::string *err) {
+bool tts_native_synthesize_qwen3([[maybe_unused]] boom_tts_model *m,
+                                 [[maybe_unused]] const sonicboom::model::Qwen3TtsOptions &qo,
+                                 [[maybe_unused]] std::vector<float> *wav,
+                                 std::string *err) {
 #if BOOM_BUILD_CUDA_ENABLED
   if (m->native_backend == 1 && m->qwen3)
     return m->qwen3->synthesize(qo, wav, err);
@@ -328,9 +329,10 @@ bool tts_native_synthesize_qwen3(boom_tts_model *m,
   return false;
 }
 
-bool tts_native_synthesize_ming(boom_tts_model *m,
-                                const sonicboom::model::MingTtsOptions &mo,
-                                std::vector<float> *wav, std::string *err) {
+bool tts_native_synthesize_ming([[maybe_unused]] boom_tts_model *m,
+                                [[maybe_unused]] const sonicboom::model::MingTtsOptions &mo,
+                                [[maybe_unused]] std::vector<float> *wav,
+                                std::string *err) {
 #if BOOM_BUILD_CUDA_ENABLED
   if (m->native_backend == 1 && m->ming)
     return m->ming->synthesize(mo, wav, err);

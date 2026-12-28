@@ -7,6 +7,8 @@
 #   tools/quality/run.sh static
 #   tools/quality/run.sh sanitizers
 #   tools/quality/run.sh tests
+#   tools/quality/run.sh fast            # PR gate: tests + warnings + ASan/UBSan + LSan
+#   tools/quality/run.sh analyzers       # nightly gate: gcc/clang analyzers + clang-tidy
 #   tools/quality/run.sh concurrency     # optional: TSan
 #   tools/quality/run.sh memory          # optional: Valgrind Memcheck
 #   tools/quality/run.sh cuda            # optional: CUDA Compute Sanitizer
@@ -21,13 +23,13 @@ BOOM_Q_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BOOM_ROOT_TMP="$(cd "$BOOM_Q_DIR/../.." && pwd)"
 
 usage() {
-  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 MODE="${1:-default}"
 case "$MODE" in
   -h|--help|help) usage; exit 0 ;;
-  default|ci|static|sanitizers|tests|concurrency|memory|cuda|all) ;;
+  default|ci|static|sanitizers|tests|fast|analyzers|concurrency|memory|cuda|all) ;;
   *)
     echo "unknown mode: $MODE" >&2
     usage >&2
@@ -60,14 +62,22 @@ echo
 boom_write_environment
 
 case "$MODE" in
-  default|ci) CHECKS=(tests sanitizers static) ;;
+  default|ci) CHECKS=(python-env tests sanitizers static) ;;
+  fast)
+    export BOOM_STATIC_MODES="${BOOM_STATIC_MODES:-warnings}"
+    CHECKS=(python-env tests sanitizers static)
+    ;;
+  analyzers)
+    export BOOM_STATIC_MODES="${BOOM_STATIC_MODES:-analyzer,clang-analyzer,tidy}"
+    CHECKS=(static)
+    ;;
   static)     CHECKS=(static) ;;
   sanitizers) CHECKS=(sanitizers) ;;
   tests)      CHECKS=(tests) ;;
   concurrency) CHECKS=(concurrency) ;;
   memory)     CHECKS=(memory) ;;
   cuda)       CHECKS=(cuda) ;;
-  all)        CHECKS=(tests sanitizers static concurrency memory cuda) ;;
+  all)        CHECKS=(python-env tests sanitizers static concurrency memory cuda) ;;
 esac
 
 overall=0

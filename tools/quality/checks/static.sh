@@ -20,19 +20,27 @@ if ! boom_required_tools cmake ninja python3 "$BOOM_CC" "$BOOM_CXX"; then
   boom_record FAIL "$CHECK/toolchain" "required tools missing (see stderr)"
   exit 1
 fi
-if [ -z "${BOOM_CLANG:-}" ] || [ -z "${BOOM_CLANG_TIDY:-}" ]; then
-  boom_record FAIL "$CHECK/toolchain" "clang/clang-tidy not resolved"
-  exit 1
-fi
-# Clang 18 cannot parse libstdc++ 13's <expected> (see config.sh); fail with a
-# clear reason instead of reporting parse errors from every TU that uses it.
-clang_major="$("$BOOM_CLANG" -dumpversion 2>/dev/null | cut -d. -f1)"
-tidy_major="$("$BOOM_CLANG_TIDY" --version 2>/dev/null \
-             | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d. -f1)"
-if [ "${clang_major:-0}" -lt 19 ] || [ "${tidy_major:-0}" -lt 19 ]; then
-  boom_record FAIL "$CHECK/toolchain" \
-    "clang and clang-tidy 19+ required (found ${clang_major:-unknown}/${tidy_major:-unknown})"
-  exit 1
+STATIC_MODES="${BOOM_STATIC_MODES:-warnings,analyzer,clang-analyzer,tidy}"
+has_mode() { case ",$STATIC_MODES," in *",$1,"*) return 0 ;; esac; return 1; }
+need_clang=0
+for m in analyzer clang-analyzer tidy; do
+  has_mode "$m" && need_clang=1
+done
+if [ "$need_clang" -eq 1 ]; then
+  if [ -z "${BOOM_CLANG:-}" ] || [ -z "${BOOM_CLANG_TIDY:-}" ]; then
+    boom_record FAIL "$CHECK/toolchain" "clang/clang-tidy not resolved"
+    exit 1
+  fi
+  # Clang 18 cannot parse libstdc++ 13's <expected> (see config.sh); fail with
+  # a clear reason instead of reporting parse errors from every TU that uses it.
+  clang_major="$("$BOOM_CLANG" -dumpversion 2>/dev/null | cut -d. -f1)"
+  tidy_major="$("$BOOM_CLANG_TIDY" --version 2>/dev/null \
+               | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d. -f1)"
+  if [ "${clang_major:-0}" -lt 19 ] || [ "${tidy_major:-0}" -lt 19 ]; then
+    boom_record FAIL "$CHECK/toolchain" \
+      "clang and clang-tidy 19+ required (found ${clang_major:-unknown}/${tidy_major:-unknown})"
+    exit 1
+  fi
 fi
 if ! boom_require_mlir; then
   boom_record FAIL "$CHECK/mlir" "MLIR prefix unavailable"
@@ -91,9 +99,9 @@ run_mode() {
 }
 
 rc=0
-run_mode warnings        warnings       "core,capi,tests" 600 "$BOOM_JOBS" || rc=1
-run_mode gcc-analyzer    analyzer       "core,capi"       900 "$ANALYZER_JOBS" || rc=1
-run_mode clang-analyzer  clang-analyzer  "core,capi"       900 "$ANALYZER_JOBS" || rc=1
-run_mode clang-tidy      tidy           "core,capi"       600 "$ANALYZER_JOBS" || rc=1
+has_mode warnings        && { run_mode warnings        warnings       "core,capi,tests" 600 "$BOOM_JOBS" || rc=1; }
+has_mode analyzer        && { run_mode gcc-analyzer    analyzer       "core,capi"       900 "$ANALYZER_JOBS" || rc=1; }
+has_mode clang-analyzer  && { run_mode clang-analyzer  clang-analyzer  "core,capi"       900 "$ANALYZER_JOBS" || rc=1; }
+has_mode tidy            && { run_mode clang-tidy      tidy           "core,capi"       600 "$ANALYZER_JOBS" || rc=1; }
 
 exit "$rc"

@@ -17,13 +17,16 @@ import sys
 import tempfile
 from pathlib import Path
 
+from python_test_env import clean_env
+
 ROOT = Path(__file__).resolve().parents[1]
 GEN = ROOT / "tools" / "sbom" / "generate-sbom.py"
 VER = ROOT / "tools" / "sbom" / "verify-sbom.py"
 
 
 def run(cmd, cwd=None):
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                          env=clean_env())
 
 
 def must(proc, what):

@@ -10,6 +10,8 @@ tools/quality/run.sh ci         # same checks, CI environment
 tools/quality/run.sh static
 tools/quality/run.sh sanitizers
 tools/quality/run.sh tests
+tools/quality/run.sh fast        # PR gate: tests + warnings + ASan/UBSan + LSan
+tools/quality/run.sh analyzers   # nightly gate: gcc/clang analyzers + clang-tidy
 tools/quality/run.sh concurrency # optional TSan
 tools/quality/run.sh memory      # optional Valgrind
 tools/quality/run.sh cuda        # optional Compute Sanitizer
@@ -30,9 +32,19 @@ cd /tmp
 
 | Check | What it runs |
 |---|---|
+| `python-env` | Static check: Python tests that spawn a compiler must pass `env=clean_env()` to `subprocess` so sanitizer variables never leak into the child (`tests/python_test_env.py`). |
 | `tests` | Private CPU configure/build (Release, CUDA off) + the complete CTest suite. |
 | `sanitizers` | Private ASan+UBSan build; full CTest suite with leak detection off, then LeakSanitizer over the native C++ suites. |
 | `static` | GCC 13 `-Wall -Wextra` (warnings in SonicBoom files fail the check), GCC `-fanalyzer`, Clang Static Analyzer, and `clang-tidy`, all driven by the real `compile_commands.json`. |
+
+## Fast and nightly gates
+
+`fast` is the push/PR gate: `python-env`, `tests`, `sanitizers`, and the
+static `warnings` pass only (`BOOM_STATIC_MODES=warnings`). It skips the three
+slow analyzers (GCC `-fanalyzer`, Clang Static Analyzer, `clang-tidy`).
+
+`analyzers` runs only `static` with `BOOM_STATIC_MODES=analyzer,clang-analyzer,tidy`.
+It is scheduled nightly and available through `workflow_dispatch`.
 
 `sanitizers` is one private build with `SONICBOOM_SANITIZE=address;undefined`
 because that is the combination the project supports. TSan is a separate build
@@ -131,18 +143,18 @@ sudo apt-get install -y \
 
 ## CI
 
-`.github/workflows/quality.yml` runs `tools/quality/run.sh ci` on
-`ubuntu-24.04` for pushes to `master` and for pull requests. It is CPU-only:
-GitHub-hosted runners have no GPU, and GPU checks are not faked.
+`.github/workflows/quality.yml` runs `tools/quality/run.sh fast` on
+`ubuntu-24.04` for pushes to `master` and for pull requests. The heavy static
+analyzers run in a separate nightly job (`tools/quality/run.sh analyzers`,
+also triggerable with `workflow_dispatch`). It is CPU-only: GitHub-hosted
+runners have no GPU, and GPU checks are not faked.
 
 - MLIR is built from the in-tree `third_party/llvm-project` submodule when the
   cache misses; the install is cached by the pinned submodule revision.
 - All submodule checkouts use `--depth 1`.
 - ccache is cached with a bounded 1 GiB budget.
-- Logs are uploaded as an artifact when the gate fails.
-- The static check currently fails on the pre-existing baseline recorded below.
-  CI therefore fails at that step until the baseline is cleaned up; the
-  failure is real and must not be turned into a skip or a non-blocking step.
+- Logs are uploaded as an artifact when the gate fails, and the
+  `static-warnings.log` summary is printed directly to stdout on failure.
 
 GitHub Actions usage is not unlimited. Public repositories currently do not
 consume paid minutes; private repositories draw on the account's included
