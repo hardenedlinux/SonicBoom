@@ -647,6 +647,12 @@ if(SONICBOOM_USE_CUDA)
   set_tests_properties(test_decode_gemv_wp PROPERTIES
     SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram)
 
+  add_executable(test_soa128_gemv test_soa128_gemv.cpp)
+  target_link_libraries(test_soa128_gemv PRIVATE sonicboom CUDA::cudart)
+  boom_add_cpp_test(test_soa128_gemv)
+  set_tests_properties(test_soa128_gemv PROPERTIES
+    SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu_vram)
+
   add_executable(test_fuse_gate_up_act_cuda test_fuse_gate_up_act_cuda.cpp)
   target_link_libraries(test_fuse_gate_up_act_cuda PRIVATE sonicboom
                         CUDA::cudart)
@@ -801,5 +807,5 @@ boom_mark_gpu(
   test_capi_expert_unpin test_capi_unload_lifecycle test_guarantees
   test_prefill_large_ctx test_plan_record_smoke test_wan_dit_cuda
   test_moss_vae_encode test_matte test_foley test_boom_fattn_full
-  test_decode_gemv_wp test_fuse_gate_up_act_cuda
+  test_decode_gemv_wp test_soa128_gemv test_fuse_gate_up_act_cuda
   test_fuse_proj_residual_norm_cuda test_decode_attn_coop_cuda)

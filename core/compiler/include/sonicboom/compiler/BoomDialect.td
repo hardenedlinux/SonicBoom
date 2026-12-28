@@ -170,6 +170,36 @@ def Boom_Node : AttrDef<Boom_Dialect, "Node"> {
 // produce — its inputs, constants and externals) and op results (whose ids are
 // the op's `result_ids`). Without constants there would be no SSA value for a
 // model-bound weight, and a node reading one could not be expressed.
+// One tensor's storage layout in memory. The persistent (GGUF) form of a
+// weight is an on-disk contract and never changes; a backend may keep a
+// device-resident copy in a repacked layout that better matches its access
+// pattern. The attribute names the layout kind and its alignment so a rewrite
+// or lowering can state which form an operand is in:
+//
+//   #boom.layout<aos, 64>       row-major blocks, alignment in bytes
+//   #boom.layout<soa128, 128>   128-byte-aligned warp-interleaved SoA planes
+//
+// `alignment` is a positive power of two; a layout whose name embeds an
+// alignment (`soa128`) additionally requires it to be a multiple of 128.
+class Boom_KeywordStringParameter<string desc> : StringRefParameter<desc> {
+  let printer = [{ $_printer << $_self; }];
+  let parser = [{ ::sonicboom::compiler::boom::parseBoomLayoutKind($_parser) }];
+}
+
+def Boom_Layout : AttrDef<Boom_Dialect, "Layout"> {
+  let mnemonic = "layout";
+
+  let summary = "a tensor's device memory layout (kind + byte alignment)";
+
+  let parameters = (ins
+    Boom_KeywordStringParameter<"layout kind (aos, soa128)">:$kind,
+    "int64_t":$alignment);
+
+  let assemblyFormat = "`<` $kind `,` $alignment `>`";
+
+  let genVerifyDecl = 1;
+}
+
 def Boom_TensorDesc : AttrDef<Boom_Dialect, "TensorDesc"> {
   let mnemonic = "tensor_desc";
 

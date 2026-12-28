@@ -161,6 +161,12 @@ bool gemv_q8_1_batched_dev(const QuantizedTensor& W, const BlockQ8_1* xq,
                            float* y, int n, std::span<const float> bias = {},
                            const float* add = nullptr);
 
+// Whether gemv_q8_1_dev currently holds W's Q4_K/Q5_K bytes in the 128B-aligned
+// warp-interleaved SoA device copy (load-time repack, gated by VRAM headroom).
+// Test/diagnostic hook: false for an unsupported type, a headroom-gated refusal,
+// or when SONICBOOM_SOA128=0.
+bool soa128_weight_active(const QuantizedTensor& W);
+
 // Row-gathered lm head (grammar-constrained decode): the compact logits of one
 // step.  y[r] / Y[col][r] for r < m is the dense row idx[r], computed by that
 // lm head's own kernel and arithmetic — the dense value bit for bit.  idx is a

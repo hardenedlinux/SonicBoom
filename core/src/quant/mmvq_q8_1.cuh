@@ -2230,4 +2230,289 @@ __global__ void gemv_legacy_siblings_batched_q8_1_wp(
   }
 }
 
+
+// --- SoA128 weight layout (load-time repack) --------------------------------
+//
+// The on-disk GGUF block layout is row-major AoS: one 144-byte (Q4_K) or
+// 176-byte (Q5_K) block per 256 values, with d/dmin/scales and the quant bytes
+// adjacent. A backend may keep a second device copy in this warp-interleaved
+// SoA form, built once at first use (see cuda_quant_matmul.cu), with every
+// row stride and plane base 128-byte aligned:
+//
+//   qs plane    [row][pair][32 lanes * 8 B]: for block 2*p+ib each lane of the
+//               half warp gets its two ints (v0 at the reference's
+//               qs + 32*g + 4*r, v1 at +16) contiguous as one 64-bit load.
+//   meta plane  [row][pair][2 blocks * 16 B]: d, dmin, scales[12] verbatim.
+//   qh plane    [row][pair][2 blocks * 32 B] (Q5_K only): qh verbatim.
+//
+// The kernels below are the reference gemv_q4_K_q8_1 / gemv_q5_K_q8_1 with only
+// the weight addresses changed: lane mapping, scale unpacking, dp4a order, and
+// the block-pair walk all match, so their output is bit-identical to the
+// unpacked kernels for the same launch geometry.
+struct Soa128Layout {
+  const uint8_t* qs;
+  const uint8_t* meta;
+  const uint8_t* qh;  // null for Q4_K
+  int pairs;
+  int blocks_per_row;
+  int qs_stride;
+  int meta_stride;
+  int qh_stride;
+};
+
+__device__ __forceinline__ float vec_dot_q4_K_q8_1_soa(
+    const uint8_t* __restrict__ qs_lane, const uint8_t* __restrict__ meta,
+    const block_q8_1* __restrict__ yb, int iqs) {
+  const uint8_t* scales = meta + 4;
+  const float d = half_to_float(ld_u16(meta + 0));
+  const float dmin = half_to_float(ld_u16(meta + 2));
+
+  int v[2];
+  int u[2 * QR4_K];
+  float d8[QR4_K];
+
+  const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
+  const int2 q4 = *reinterpret_cast<const int2*>(qs_lane);
+  v[0] = q4.x;
+  v[1] = q4.y;
+
+  const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(scales);
+  const int j = bq8_offset / 2;
+  const int jm = j & 1;
+  const uint32_t s0 = sc16[jm + 0];
+  const uint32_t s2 = sc16[jm + 2];
+  const uint32_t s4 = sc16[jm + 4];
+  const uint32_t hi = (uint32_t)-(int32_t)(j >= 2);
+  uint16_t aux[2];
+  aux[0] = (uint16_t)(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+  aux[1] = (uint16_t)(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+  const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
+  const uint8_t* m = sc + 2;
+
+  #pragma unroll
+  for (int i = 0; i < QR4_K; ++i) {
+    const block_q8_1* bq8i = yb + bq8_offset + i;
+    d8[i] = bq8i->d;
+    const int* q8 = reinterpret_cast<const int*>(bq8i->qs) + ((iqs / 2) % 4);
+    u[2 * i + 0] = q8[0];
+    u[2 * i + 1] = q8[4];
+  }
+
+  float sumf_d = 0.0f, sumf_m = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < QR4_K; ++i) {
+    const int v0i = (v[0] >> (4 * i)) & 0x0F0F0F0F;
+    const int v1i = (v[1] >> (4 * i)) & 0x0F0F0F0F;
+    const int dot1 = __dp4a(v1i, u[2 * i + 1], __dp4a(v0i, u[2 * i + 0], 0));
+    const int dot2 = __dp4a(0x01010101, u[2 * i + 1], __dp4a(0x01010101, u[2 * i + 0], 0));
+    sumf_d += d8[i] * (dot1 * sc[i]);
+    sumf_m += d8[i] * (dot2 * m[i]);
+  }
+  return d * sumf_d - dmin * sumf_m;
+}
+
+__device__ __forceinline__ float vec_dot_q5_K_q8_1_soa(
+    const uint8_t* __restrict__ ql_lane,
+    const uint8_t* __restrict__ qh_block,
+    const uint8_t* __restrict__ meta, const block_q8_1* __restrict__ yb,
+    int iqs) {
+  const uint8_t* scales = meta + 4;
+  const float d = half_to_float(ld_u16(meta + 0));
+  const float dmin = half_to_float(ld_u16(meta + 2));
+
+  int vl[2], vh[2];
+  int u[2 * QR5_K];
+  float d8[QR5_K];
+
+  const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+  const int2 ql = *reinterpret_cast<const int2*>(ql_lane);
+  const int* qh32 = reinterpret_cast<const int*>(qh_block);
+  vl[0] = ql.x;
+  vl[1] = ql.y;
+  vh[0] = qh32[0] >> bq8_offset;
+  vh[1] = qh32[4] >> bq8_offset;
+
+  const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(scales);
+  const int j = bq8_offset / 2;
+  const int jm = j & 1;
+  const uint32_t s0 = sc16[jm + 0];
+  const uint32_t s2 = sc16[jm + 2];
+  const uint32_t s4 = sc16[jm + 4];
+  const uint32_t hi = (uint32_t)-(int32_t)(j >= 2);
+  uint16_t aux[2];
+  aux[0] = (uint16_t)(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+  aux[1] = (uint16_t)(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+  const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
+  const uint8_t* m = sc + 2;
+
+  #pragma unroll
+  for (int i = 0; i < QR5_K; ++i) {
+    const block_q8_1* bq8i = yb + bq8_offset + i;
+    d8[i] = bq8i->d;
+    const int* q8 = reinterpret_cast<const int*>(bq8i->qs) + ((iqs / 2) % 4);
+    u[2 * i + 0] = q8[0];
+    u[2 * i + 1] = q8[4];
+  }
+
+  float sumf_d = 0.0f, sumf_m = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < QR5_K; ++i) {
+    const int vl0i = (vl[0] >> (4 * i)) & 0x0F0F0F0F;
+    const int vl1i = (vl[1] >> (4 * i)) & 0x0F0F0F0F;
+    const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
+    const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
+    const int v0i = vl0i | vh0i;
+    const int v1i = vl1i | vh1i;
+    const int dot1 = __dp4a(v0i, u[2 * i + 0], __dp4a(v1i, u[2 * i + 1], 0));
+    const int dot2 = __dp4a(0x01010101, u[2 * i + 0], __dp4a(0x01010101, u[2 * i + 1], 0));
+    sumf_d += d8[i] * (dot1 * sc[i]);
+    sumf_m += d8[i] * (dot2 * m[i]);
+  }
+  return d * sumf_d - dmin * sumf_m;
+}
+
+template <int WP>
+__device__ __forceinline__ float gemv_q4_K_q8_1_soa128_partial_wp(
+    const Soa128Layout& L, const block_q8_1* __restrict__ y, int row,
+    int lane, int wsub) {
+  static_assert(WP == 1 || WP == 2 || WP == 4, "WP must be 1, 2 or 4");
+  const int iqs = 2 * (lane & 15);
+  const int ib = lane >> 4;
+  const uint8_t* qs_lane = L.qs + (size_t)row * L.qs_stride + lane * 8;
+  const uint8_t* meta_blk =
+      L.meta + (size_t)row * L.meta_stride + ib * 16;
+  float sum = 0.0f;
+  for (int p = wsub; p < L.pairs; p += WP) {
+    const int b = 2 * p + ib;
+    if (b >= L.blocks_per_row) break;
+    const block_q8_1* yb = y + (size_t)b * (QK_K / QK8_1);
+    sum += vec_dot_q4_K_q8_1_soa(qs_lane + (size_t)p * 256,
+                                 meta_blk + (size_t)p * 32, yb, iqs);
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+  return sum;
+}
+
+template <int WP>
+__device__ __forceinline__ float gemv_q5_K_q8_1_soa128_partial_wp(
+    const Soa128Layout& L, const block_q8_1* __restrict__ y, int row,
+    int lane, int wsub) {
+  static_assert(WP == 1 || WP == 2 || WP == 4, "WP must be 1, 2 or 4");
+  const int iqs = 2 * (lane & 15);
+  const int ib = lane >> 4;
+  const int r = lane & 3;  // (iqs/2) % 4 == (lane & 15) % 4 == lane & 3
+  const uint8_t* ql_lane = L.qs + (size_t)row * L.qs_stride + lane * 8;
+  const uint8_t* meta_blk =
+      L.meta + (size_t)row * L.meta_stride + ib * 16;
+  const uint8_t* qh_blk =
+      L.qh + (size_t)row * L.qh_stride + ib * 32 + r * 4;
+  float sum = 0.0f;
+  for (int p = wsub; p < L.pairs; p += WP) {
+    const int b = 2 * p + ib;
+    if (b >= L.blocks_per_row) break;
+    const block_q8_1* yb = y + (size_t)b * (QK_K / QK8_1);
+    sum += vec_dot_q5_K_q8_1_soa(ql_lane + (size_t)p * 256,
+                                 qh_blk + (size_t)p * 64,
+                                 meta_blk + (size_t)p * 32, yb, iqs);
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+  return sum;
+}
+
+__global__ void gemv_q4_K_q8_1_soa128(
+    const Soa128Layout L, const block_q8_1* __restrict__ y,
+    float* __restrict__ dst, int num_rows, const float* __restrict__ bias,
+    const float* __restrict__ add) {
+  const int lane = threadIdx.x;
+  const int row = blockIdx.y * blockDim.y + threadIdx.y;
+  if (row >= num_rows) return;
+  const int iqs = 2 * (lane & 15);
+  const int ib = lane >> 4;
+  const uint8_t* qs_lane = L.qs + (size_t)row * L.qs_stride + lane * 8;
+  const uint8_t* meta_blk =
+      L.meta + (size_t)row * L.meta_stride + ib * 16;
+  float sum = 0.0f;
+  for (int p = 0; p < L.pairs; ++p) {
+    const int b = 2 * p + ib;
+    if (b >= L.blocks_per_row) break;
+    sum += vec_dot_q4_K_q8_1_soa(qs_lane + (size_t)p * 256,
+                                 meta_blk + (size_t)p * 32,
+                                 y + (size_t)b * (QK_K / QK8_1), iqs);
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+  if (lane == 0) {
+    float v = sum;
+    if (bias) v += bias[row];
+    if (add) v += add[row];
+    dst[row] = v;
+  }
+}
+
+__global__ void gemv_q5_K_q8_1_soa128(
+    const Soa128Layout L, const block_q8_1* __restrict__ y,
+    float* __restrict__ dst, int num_rows, const float* __restrict__ bias,
+    const float* __restrict__ add) {
+  const int lane = threadIdx.x;
+  const int row = blockIdx.y * blockDim.y + threadIdx.y;
+  if (row >= num_rows) return;
+  const int iqs = 2 * (lane & 15);
+  const int ib = lane >> 4;
+  const int r = lane & 3;
+  const uint8_t* ql_lane = L.qs + (size_t)row * L.qs_stride + lane * 8;
+  const uint8_t* meta_blk =
+      L.meta + (size_t)row * L.meta_stride + ib * 16;
+  const uint8_t* qh_blk =
+      L.qh + (size_t)row * L.qh_stride + ib * 32 + r * 4;
+  float sum = 0.0f;
+  for (int p = 0; p < L.pairs; ++p) {
+    const int b = 2 * p + ib;
+    if (b >= L.blocks_per_row) break;
+    sum += vec_dot_q5_K_q8_1_soa(ql_lane + (size_t)p * 256,
+                                 qh_blk + (size_t)p * 64,
+                                 meta_blk + (size_t)p * 32,
+                                 y + (size_t)b * (QK_K / QK8_1), iqs);
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+  if (lane == 0) {
+    float v = sum;
+    if (bias) v += bias[row];
+    if (add) v += add[row];
+    dst[row] = v;
+  }
+}
+
+#define SONICBOOM_DEFINE_SOA128_WP_KERNEL(suffix)                              \
+  template <int WP>                                                            \
+  __global__ void gemv_##suffix##_q8_1_soa128_wp(                              \
+      const Soa128Layout L, const block_q8_1* __restrict__ y,                  \
+      float* __restrict__ dst, int num_rows, const float* __restrict__ bias,   \
+      const float* __restrict__ add) {                                         \
+    const int lane = threadIdx.x;                                              \
+    const int warp = threadIdx.y;                                              \
+    const int wsub = warp % WP;                                                \
+    const int row = blockIdx.y * (8 / WP) + warp / WP;                         \
+    __shared__ float part[8];                                                  \
+    const bool valid = row < num_rows;                                         \
+    float p = 0.0f;                                                            \
+    if (valid)                                                                 \
+      p = gemv_##suffix##_q8_1_soa128_partial_wp<WP>(L, y, row, lane, wsub);   \
+    if (lane == 0) part[warp] = p;                                             \
+    __syncthreads();                                                           \
+    if (valid && lane == 0 && wsub == 0) {                                     \
+      float v = 0.0f;                                                          \
+      _Pragma("unroll") for (int i = 0; i < WP; ++i) v += part[warp + i];      \
+      if (bias) v += bias[row];                                                \
+      if (add) v += add[row];                                                  \
+      dst[row] = v;                                                            \
+    }                                                                          \
+  }
+
+SONICBOOM_DEFINE_SOA128_WP_KERNEL(q4_K)
+SONICBOOM_DEFINE_SOA128_WP_KERNEL(q5_K)
+#undef SONICBOOM_DEFINE_SOA128_WP_KERNEL
+
 } // namespace sonicboom::quant::cuda::q8_1

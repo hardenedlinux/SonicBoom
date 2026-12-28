@@ -148,6 +148,26 @@ llvm::LogicalResult Q8_1Type::verify(
   return verifyQuantShape<Q8_1Type>(emitError, shape);
 }
 
+// A layout names a storage arrangement and the byte alignment it guarantees.
+// The kind set is deliberately small: `aos` is the row-major packed form (the
+// artifact format), `soa128` is the warp-interleaved 128-byte-aligned plane
+// form a backend may repack into at load time.
+llvm::LogicalResult LayoutAttr::verify(
+    llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
+    llvm::StringRef kind, int64_t alignment) {
+  if (kind != "aos" && kind != "soa128")
+    return emitError() << "unknown layout kind '" << kind
+                       << "' (expected 'aos' or 'soa128')";
+  if (alignment <= 0 || (alignment & (alignment - 1)) != 0)
+    return emitError() << "layout alignment " << alignment
+                       << " is not a positive power of two";
+  if (kind == "soa128" && alignment % 128 != 0)
+    return emitError() << "the soa128 layout requires an alignment that is a "
+                          "multiple of 128 bytes, got "
+                       << alignment;
+  return llvm::success();
+}
+
 // The layer is the key the backend stores the cache under, so it must name a
 // cache layer — a non-negative index.
 llvm::LogicalResult KvType::verify(

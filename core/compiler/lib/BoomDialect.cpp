@@ -107,4 +107,11 @@ void printDimList(mlir::AsmPrinter &printer, llvm::ArrayRef<int64_t> dims) {
   printer << ']';
 }
 
+llvm::FailureOr<llvm::StringRef> parseBoomLayoutKind(mlir::AsmParser &parser) {
+  llvm::StringRef keyword;
+  if (mlir::failed(parser.parseKeyword(&keyword)))
+    return mlir::failure();
+  return keyword;
+}
+
 } // namespace sonicboom::compiler::boom

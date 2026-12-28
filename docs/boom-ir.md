@@ -87,8 +87,14 @@ element shape; block geometry follows from the format, and the block-contiguous
 enforces it. `!boom.kv<L>` names the backend-owned per-layer cache; it has no
 shape, dtype or tensor-table entry.
 
-Attribute definitions: `#boom.attr<name, value>` is one `sx::Attribute`, and
-`#boom.tensor_desc<...>` is one tensor-table entry.
+Attribute definitions: `#boom.attr<name, value>` is one `sx::Attribute`,
+`#boom.tensor_desc<...>` is one tensor-table entry, and `#boom.layout<kind,
+alignment>` names a tensor's storage layout: `aos` is the row-major packed
+(persistent, GGUF) form at any positive power-of-two alignment, while `soa128`
+is the load-time 128-byte-aligned warp-interleaved plane form a backend may
+repack K-quant weights into in device memory (the on-disk representation never
+changes). The verifier rejects unknown kinds, non-power-of-two alignments, and
+a `soa128` alignment that is not a multiple of 128.
 
 The `value` slot is the attribute's MLIR encoding: a non-empty `ints`/`floats`/
 `strings`/`bools` value is an `ArrayAttr` whose elements carry the kind, and an

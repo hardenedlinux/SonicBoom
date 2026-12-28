@@ -670,6 +670,15 @@ struct CacheKeyHash {
 };
 
 std::unordered_map<CacheKey, DeviceWeight, CacheKeyHash> g_cache;
+// Device copies repacked into the 128B-aligned warp-interleaved SoA layout
+// (Q4_K/Q5_K decode gemv). A null ptr records a refused upload (VRAM headroom
+// gate or allocation failure) so the gate is not re-queried per call.
+struct Soa128Entry {
+  void* ptr = nullptr;
+  size_t bytes = 0;
+  uint64_t owner = 0;
+};
+std::unordered_map<CacheKey, Soa128Entry, CacheKeyHash> g_soa_cache;
 std::mutex g_cache_mutex;
 
 void* g_dx = nullptr;
@@ -863,6 +872,187 @@ const void* upload_bytes(const void* host, size_t bytes) {
   planner::device::note_external("weights", bytes, true);
   return dptr;
 }
+
+// --- 128-byte-aligned SoA weight repack (Q4_K / Q5_K) -----------------------
+//
+// See mmvq_q8_1.cuh's Soa128Layout for the layout. The persistent GGUF bytes are
+// never changed; this builds a second device copy on first decode use. The
+// copy replaces the plain upload for that weight (so the VRAM cost is only the
+// small plane-alignment padding, a few percent), and it is gated on driver
+// headroom: on a tight device (model streaming in an 8 GB card) a weight that
+// cannot bring its copy plus a 1 GiB working reserve is left in the packed AoS
+// path. SONICBOOM_SOA128=0 disables, =1 forces (A/B and tests), unset/auto runs
+// the headroom gate.
+namespace {
+
+constexpr uint64_t kSoa128ReserveBytes = 1ull << 30;
+
+enum class Soa128Mode { Auto, Off, On };
+
+Soa128Mode soa128_mode() {
+  const char* e = std::getenv("SONICBOOM_SOA128");
+  if (!e) return Soa128Mode::Auto;
+  const std::string_view v(e);
+  if (v == "0") return Soa128Mode::Off;
+  if (v == "1") return Soa128Mode::On;
+  return Soa128Mode::Auto;
+}
+
+uint64_t soa128_align128(uint64_t v) { return (v + 127) & ~uint64_t(127); }
+
+struct Soa128Plan {
+  int pairs = 0;
+  int blocks_per_row = 0;
+  int qs_stride = 0;
+  int meta_stride = 0;
+  int qh_stride = 0;
+  uint64_t meta_off = 0;
+  uint64_t qh_off = 0;
+  uint64_t total = 0;
+};
+
+bool soa128_plan_for(const QuantizedTensor& W, Soa128Plan* p) {
+  if (W.type() != QuantType::Q4_K && W.type() != QuantType::Q5_K) return false;
+  if (!W.valid() || W.dims().size() != 2) return false;
+  const uint64_t rows = W.dims()[1];
+  const uint64_t cols = W.dims()[0];
+  if (rows == 0 || cols == 0 || cols % 256 != 0) return false;
+  const uint64_t blocks = cols / 256;
+  const uint64_t pairs = (blocks + 1) / 2;
+  const uint64_t qs_stride = 256 * pairs;
+  const uint64_t meta_stride = soa128_align128(32 * pairs);
+  const uint64_t qh_stride =
+      W.type() == QuantType::Q5_K ? soa128_align128(64 * pairs) : 0;
+  if (rows > uint64_t(INT32_MAX) || qs_stride > uint64_t(INT32_MAX) ||
+      meta_stride > uint64_t(INT32_MAX) || qh_stride > uint64_t(INT32_MAX))
+    return false;
+  // Bounded model sizes: no overflow at these factors, but check anyway.
+  if (rows > (uint64_t(1) << 32) || pairs > (uint64_t(1) << 24)) return false;
+  const uint64_t qs_total = rows * qs_stride;
+  const uint64_t meta_total = rows * meta_stride;
+  const uint64_t qh_total = rows * qh_stride;
+  p->pairs = int(pairs);
+  p->blocks_per_row = int(blocks);
+  p->qs_stride = int(qs_stride);
+  p->meta_stride = int(meta_stride);
+  p->qh_stride = int(qh_stride);
+  p->meta_off = qs_total;
+  p->qh_off = qs_total + meta_total;
+  p->total = qs_total + meta_total + qh_total;
+  return p->total > 0;
+}
+
+void soa128_repack(const QuantizedTensor& W, const Soa128Plan& p,
+                   std::vector<uint8_t>* out) {
+  const bool q5 = W.type() == QuantType::Q5_K;
+  const size_t blk_bytes = q5 ? 176 : 144;
+  const size_t qs_src = q5 ? 48 : 16;
+  const uint64_t rows = W.dims()[1];
+  const uint64_t blocks = W.dims()[0] / 256;
+  const uint8_t* src = reinterpret_cast<const uint8_t*>(W.data().data());
+  out->assign(size_t(p.total), 0);
+  uint8_t* base = out->data();
+  for (uint64_t r = 0; r < rows; ++r) {
+    uint8_t* dst_qs = base + r * uint64_t(p.qs_stride);
+    uint8_t* dst_meta = base + p.meta_off + r * uint64_t(p.meta_stride);
+    uint8_t* dst_qh =
+        q5 ? base + p.qh_off + r * uint64_t(p.qh_stride) : nullptr;
+    for (uint64_t b = 0; b < blocks; ++b) {
+      const uint8_t* sb = src + (r * blocks + b) * blk_bytes;
+      const size_t pair = size_t(b >> 1);
+      const size_t ib = size_t(b & 1);
+      // d, dmin, scales[12] verbatim.
+      std::memcpy(dst_meta + pair * 32 + ib * 16, sb, 16);
+      // Warp-interleaved qs: each lane of the block's half warp holds the two
+      // ints the reference vec_dot loads (qs + 32*g + 4*r and +16 bytes) as one
+      // contiguous 8-byte slot.
+      for (int t = 0; t < 16; ++t) {
+        const int g = t >> 2;
+        const int rr = t & 3;
+        const int lane = int(ib) * 16 + t;
+        uint8_t* dq = dst_qs + pair * 256 + size_t(lane) * 8;
+        std::memcpy(dq, sb + qs_src + 32 * g + 4 * rr, 4);
+        std::memcpy(dq + 4, sb + qs_src + 32 * g + 16 + 4 * rr, 4);
+      }
+      if (q5) std::memcpy(dst_qh + pair * 64 + ib * 32, sb + 16, 32);
+    }
+  }
+}
+
+void soa128_fill_layout(const Soa128Plan& p, const void* dptr,
+                        q8_1::Soa128Layout* L) {
+  const uint8_t* base = static_cast<const uint8_t*>(dptr);
+  L->qs = base;
+  L->meta = base + p.meta_off;
+  L->qh = p.qh_stride ? base + p.qh_off : nullptr;
+  L->pairs = p.pairs;
+  L->blocks_per_row = p.blocks_per_row;
+  L->qs_stride = p.qs_stride;
+  L->meta_stride = p.meta_stride;
+  L->qh_stride = p.qh_stride;
+}
+
+}  // namespace
+}  // namespace
+
+// Build (or look up) the SoA128 device copy of W. Returns null when W is not a
+// repackable format, the mode is off, the headroom gate refuses, or allocation
+// fails (the caller then uses the packed AoS path).
+const void* upload_weight_soa128(const QuantizedTensor& W,
+                                 q8_1::Soa128Layout* layout) {
+  const Soa128Mode mode = soa128_mode();
+  if (mode == Soa128Mode::Off) return nullptr;
+  Soa128Plan plan;
+  if (!soa128_plan_for(W, &plan)) return nullptr;
+  const CacheKey key{W.data().data(), W.byte_size()};
+  std::lock_guard<std::mutex> lk(g_cache_mutex);
+  auto it = g_soa_cache.find(key);
+  if (it != g_soa_cache.end()) {
+    if (it->second.ptr) {
+      soa128_fill_layout(plan, it->second.ptr, layout);
+      return it->second.ptr;
+    }
+    if (mode != Soa128Mode::On) return nullptr;
+    g_soa_cache.erase(it);  // forced mode retries an earlier refused upload
+  }
+  if (mode == Soa128Mode::Auto) {
+    uint64_t avail = 0;
+    if (!planner::device::free_bytes(&avail) ||
+        avail < plan.total + kSoa128ReserveBytes) {
+      g_soa_cache.emplace(key, Soa128Entry{});
+      return nullptr;
+    }
+  }
+  std::vector<uint8_t> repacked;
+  soa128_repack(W, plan, &repacked);
+  void* dptr = nullptr;
+  if (cudaMalloc(&dptr, size_t(plan.total)) != cudaSuccess) {
+    g_soa_cache.emplace(key, Soa128Entry{});
+    return nullptr;
+  }
+  if (!planner::device::upload(repacked.data(), uint64_t(dptr),
+                               plan.total)) {
+    cudaFree(dptr);
+    g_soa_cache.emplace(key, Soa128Entry{});
+    return nullptr;
+  }
+  g_soa_cache.emplace(key,
+                      Soa128Entry{dptr, size_t(plan.total),
+                                  planner::device::current_owner()});
+  planner::device::note_external("weights", plan.total, true);
+  soa128_fill_layout(plan, dptr, layout);
+  return dptr;
+}
+
+bool soa128_weight_active(const QuantizedTensor& W) {
+  if (!W.valid()) return false;
+  const CacheKey key{W.data().data(), W.byte_size()};
+  std::lock_guard<std::mutex> lk(g_cache_mutex);
+  auto it = g_soa_cache.find(key);
+  return it != g_soa_cache.end() && it->second.ptr != nullptr;
+}
+
+namespace {
 
 // --- MMQ1 tensor-core q8_1 weight copy --------------------------------------
 //
@@ -1947,6 +2137,12 @@ void clear_cache() {
                                    kv.second.bytes + kWeightTailPad, false);
   }
   g_cache.clear();
+  for (auto& kv : g_soa_cache) {
+    if (!kv.second.ptr) continue;
+    cudaFree(kv.second.ptr);
+    planner::device::note_external("weights", kv.second.bytes, false);
+  }
+  g_soa_cache.clear();
   for (auto& kv : g_tc_cache) {
     cudaFree(kv.second.q);
     planner::device::note_external("weights", kv.second.bytes, false);
@@ -1979,6 +2175,17 @@ void clear_cache_owner(uint64_t owner) {
       planner::device::note_external("weights",
                                      it->second.bytes + kWeightTailPad, false);
       it = g_cache.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = g_soa_cache.begin(); it != g_soa_cache.end();) {
+    if (it->second.owner == owner) {
+      if (it->second.ptr) {
+        cudaFree(it->second.ptr);
+        planner::device::note_external("weights", it->second.bytes, false);
+      }
+      it = g_soa_cache.erase(it);
     } else {
       ++it;
     }
@@ -4249,6 +4456,78 @@ void launch_gemv_q8_1_from_quantized(QuantType qt, const uint8_t* wp,
                         warps);
 }
 
+// SoA128 launch helpers mirroring launch_gemv_q8_1_rows / rows_wp: same grid
+// and block geometry (and same per-row arithmetic in the kernel), so a row's
+// bytes do not depend on whether the weight is AoS or SoA, or on WP.
+static void launch_gemv_q8_1_soa128_rows(QuantType qt,
+                                         const q8_1::Soa128Layout& L,
+                                         const q8_1::block_q8_1* xq,
+                                         float* yp, int num_rows,
+                                         const float* bias, const float* add,
+                                         int warps) {
+  const dim3 block(32, warps);
+  const dim3 grid(1, (num_rows + warps - 1) / warps);
+  switch (qt) {
+    case QuantType::Q4_K:
+      BOOM_NOTE_LAUNCH(q8_1::gemv_q4_K_q8_1_soa128, grid, block, 0,
+                       cur_stream());
+      q8_1::gemv_q4_K_q8_1_soa128<<<grid, block, 0, cur_stream()>>>(
+          L, xq, yp, num_rows, bias, add);
+      break;
+    case QuantType::Q5_K:
+      BOOM_NOTE_LAUNCH(q8_1::gemv_q5_K_q8_1_soa128, grid, block, 0,
+                       cur_stream());
+      q8_1::gemv_q5_K_q8_1_soa128<<<grid, block, 0, cur_stream()>>>(
+          L, xq, yp, num_rows, bias, add);
+      break;
+    default:
+      break;
+  }
+}
+
+static void launch_gemv_q8_1_soa128_wp(QuantType qt, int wp,
+                                       const q8_1::Soa128Layout& L,
+                                       const q8_1::block_q8_1* xq, float* yp,
+                                       int num_rows, const float* bias,
+                                       const float* add) {
+  int wp_eff = (wp == 2 || wp == 4) ? wp : 1;
+  while (wp_eff > 1 && !decode_wp_launchable(num_rows, wp_eff)) wp_eff /= 2;
+  if (wp_eff == 1) {
+    launch_gemv_q8_1_soa128_rows(qt, L, xq, yp, num_rows, bias, add, 8);
+    return;
+  }
+  const int rpb = 8 / wp_eff;
+  const dim3 block(32, 8);
+  const dim3 grid(1, (num_rows + rpb - 1) / rpb);
+  auto launch = [&](auto tag) {
+    constexpr int WP = decltype(tag)::value;
+    switch (qt) {
+      case QuantType::Q4_K:
+        BOOM_NOTE_LAUNCH_TP(
+            "q8_1::gemv_q4_K_q8_1_soa128_wp",
+            ::sonicboom::planner::plan_detail::tp_label({{"WP", WP}}), grid,
+            block, 0, cur_stream());
+        q8_1::gemv_q4_K_q8_1_soa128_wp<WP><<<grid, block, 0, cur_stream()>>>(
+            L, xq, yp, num_rows, bias, add);
+        break;
+      case QuantType::Q5_K:
+        BOOM_NOTE_LAUNCH_TP(
+            "q8_1::gemv_q5_K_q8_1_soa128_wp",
+            ::sonicboom::planner::plan_detail::tp_label({{"WP", WP}}), grid,
+            block, 0, cur_stream());
+        q8_1::gemv_q5_K_q8_1_soa128_wp<WP><<<grid, block, 0, cur_stream()>>>(
+            L, xq, yp, num_rows, bias, add);
+        break;
+      default:
+        break;
+    }
+  };
+  if (wp_eff == 4)
+    launch(std::integral_constant<int, 4>{});
+  else
+    launch(std::integral_constant<int, 2>{});
+}
+
 // Weight-side-unpack hoisting for the batched verify gemv (V2). The hoisted
 // kernels are bit-identical to the per-position vec_dot loop they replace (see
 // mmvq_q8_1.cuh); the switch exists only to A/B the launch's instruction count,
@@ -5036,6 +5315,34 @@ bool gemv_q8_1_dev(const QuantizedTensor& W, const BlockQ8_1* xq, float* y,
     if (!d_bias) return false;
   }
   if (add && !gemv_bias_epilogue_supported(W.type())) return false;
+
+  if (soa128_mode() != Soa128Mode::Off &&
+      (W.type() == QuantType::Q4_K || W.type() == QuantType::Q5_K)) {
+    q8_1::Soa128Layout layout{};
+    const void* d_soa = upload_weight_soa128(W, &layout);
+    if (!d_soa) {
+      // fall through to the packed AoS upload when the gate refused
+    } else {
+      const auto* xqp = reinterpret_cast<const q8_1::block_q8_1*>(xq);
+      const int decode_wp = decode_gemv_wp_for(W.type(), int(rows), int(cols));
+      if (decode_wp > 1) {
+        launch_gemv_q8_1_soa128_wp(W.type(), decode_wp, layout, xqp, y,
+                                   int(rows), d_bias, add);
+      } else {
+        const int warps = gemv_warps_for_launch(
+            mlir_tune::gemv_choice(int(blocks_per_row), int(rows)).cfg,
+            int(rows));
+        launch_gemv_q8_1_soa128_rows(W.type(), layout, xqp, y, int(rows),
+                                     d_bias, add, warps);
+      }
+      const cudaError_t se = cudaGetLastError();
+      if (se != cudaSuccess)
+        std::fprintf(stderr, "[gemv-soa128] rows=%llu bpr=%u: %s\n",
+                     (unsigned long long)rows, blocks_per_row,
+                     cudaGetErrorString(se));
+      return se == cudaSuccess;
+    }
+  }
 
   const void* d_w = upload_weight(W);
   if (!d_w) return false;

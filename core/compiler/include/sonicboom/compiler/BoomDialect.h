@@ -70,6 +70,9 @@ mlir::LogicalResult parseDimList(mlir::AsmParser &parser,
                                  llvm::SmallVector<int64_t> &dims);
 void printDimList(mlir::AsmPrinter &printer, llvm::ArrayRef<int64_t> dims);
 
+// A layout kind is a bare keyword (`aos`, `soa128`), not a quoted string.
+llvm::FailureOr<llvm::StringRef> parseBoomLayoutKind(mlir::AsmParser &parser);
+
 // Load the Boom dialect into `context`. A non-inline call so runtime TUs do
 // not instantiate MLIRContext::getOrLoadDialect<BoomDialect> themselves: that
 // weak template symbol would be exported from libsonicboom.so and could

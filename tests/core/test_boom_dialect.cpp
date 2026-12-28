@@ -199,6 +199,43 @@ int main() {
   check(mlir::parseAttribute(printed(node_attr), &context) == node_attr,
         "#boom.attr round-trips: " + printed(node_attr));
 
+  // DataLayout attributes: parse the printed spelling, print it back, and
+  // require the two to agree.
+  {
+    const std::string aos_text = "#boom.layout<aos, 64>";
+    const mlir::Attribute aos_attr =
+        mlir::parseAttribute(aos_text, &context);
+    const auto aos_layout = llvm::dyn_cast_or_null<boom::LayoutAttr>(aos_attr);
+    check(bool(aos_layout), aos_text + " parses as a #boom.layout");
+    if (aos_layout) {
+      check(aos_layout.getKind() == "aos", "the aos layout keeps its kind");
+      check(aos_layout.getAlignment() == 64,
+            "the aos layout keeps its alignment");
+      check(printed(aos_layout) == aos_text,
+            "the aos layout prints its canonical spelling: " +
+                printed(aos_layout));
+      check(mlir::parseAttribute(printed(aos_layout), &context) == aos_layout,
+            aos_text + " round-trips");
+    }
+    const std::string soa_text = "#boom.layout<soa128, 128>";
+    const mlir::Attribute soa_attr =
+        mlir::parseAttribute(soa_text, &context);
+    const auto soa_layout =
+        llvm::dyn_cast_or_null<boom::LayoutAttr>(soa_attr);
+    check(bool(soa_layout), soa_text + " parses as a #boom.layout");
+    if (soa_layout) {
+      check(soa_layout.getKind() == "soa128",
+            "the soa128 layout keeps its kind");
+      check(soa_layout.getAlignment() == 128,
+            "the soa128 layout keeps its alignment");
+      check(printed(soa_layout) == soa_text,
+            "the soa128 layout prints its canonical spelling: " +
+                printed(soa_layout));
+      check(mlir::parseAttribute(printed(soa_layout), &context) == soa_layout,
+            soa_text + " round-trips");
+    }
+  }
+
   // The typed-attribute names are the vocabulary a node's `node_attrs` and its
   // typed accessors must agree on.
   for (llvm::StringRef name : boom::boomTypedAttrNames())
@@ -245,6 +282,15 @@ int main() {
         "a q5_0 shape whose last dimension is not a multiple of 32 is rejected");
   check(!boom::KvType::getChecked(emit_error, &context, int64_t(-1)),
         "a KV cache handle for a negative layer is rejected");
+
+  check(!mlir::parseAttribute("#boom.layout<aosx, 64>", &context),
+        "an unknown layout kind is rejected");
+  check(!mlir::parseAttribute("#boom.layout<aos, 0>", &context),
+        "a zero layout alignment is rejected");
+  check(!mlir::parseAttribute("#boom.layout<aos, 96>", &context),
+        "a non-power-of-two layout alignment is rejected");
+  check(!mlir::parseAttribute("#boom.layout<soa128, 64>", &context),
+        "soa128 with an alignment that is not a multiple of 128 is rejected");
 
   //--- the generation program: lift a decode graph -------------------------
   //
