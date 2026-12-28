@@ -16,6 +16,7 @@
 
 #include <sonicboom/quant/quantized_matmul_cuda.h>
 
+#include <sonicboom/compiler/CostModel.h>
 #include <sonicboom/numerics.h>
 #include <sonicboom/quant/dequant.h>
 #include <sonicboom/runtime_features.h>
@@ -3463,7 +3464,17 @@ int decode_gemv_wp_for(QuantType qt, int rows, int cols) {
   if (!tune::enabled() || tune::numerics_fixed()) return 1;
   int wp = 1;
   if (decode_wp_map_get(decode_wp_key(qt, rows, cols), &wp)) return wp;
-  return 1;
+  // Uncovered shape: the hardware cost model's occupancy-derived split is the
+  // deterministic fallback (no timing, no tune-table write).
+  const QuantTypeInfo* info = quant_type_info(qt);
+  const int block_size = info ? int(info->block_size) : 32;
+  ::sonicboom::compiler::CostModelHardware hw;
+  hw.sm_count = mmq_sm_count();
+  const int modeled =
+      ::sonicboom::compiler::CostModel(hw).choose_decode_gemv_wp(
+          ::sonicboom::compiler::CostModelShape{rows, cols, 1},
+          block_size > 0 ? cols / block_size : 0);
+  return decode_wp_launchable(rows, modeled) ? modeled : 1;
 }
 
 // The decode WP for a sibling group (2-3 members sharing one activation).
@@ -3482,7 +3493,15 @@ int decode_gemv_wp_group_for(const q8_1::legacy_slot (&slots)[3], int count,
   if (decode_wp_map_get(
           decode_wp_group_key(types, rows, count, blocks_per_row * 32), &wp))
     return wp;
-  return 1;
+  // Uncovered group: same cost-model fallback as the single projection.
+  if (count <= 0 || rows[0] <= 0) return 1;
+  ::sonicboom::compiler::CostModelHardware hw;
+  hw.sm_count = mmq_sm_count();
+  const int modeled =
+      ::sonicboom::compiler::CostModel(hw).choose_decode_gemv_wp(
+          ::sonicboom::compiler::CostModelShape{rows[0], blocks_per_row * 32, 1},
+          blocks_per_row);
+  return decode_wp_launchable(rows[0], modeled) ? modeled : 1;
 }
 
 std::string decode_wp_model_fingerprint_holder;  // keeps symbols local-safe

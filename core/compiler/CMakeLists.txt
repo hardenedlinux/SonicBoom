@@ -88,6 +88,8 @@ add_library(sonicboom_compiler STATIC
   lib/BoomStage.cpp
   lib/BladeToBoom.cpp
   lib/BoomPasses.cpp
+  lib/CostModel.cpp
+  lib/CodegenTarget.cpp
   lib/GlueCodegen.cpp
   lib/AttentionCodegen.cpp
   lib/GemmCodegen.cpp

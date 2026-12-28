@@ -621,6 +621,13 @@ target_link_libraries(test_fuse_gate_up_act_pass PRIVATE sonicboom
                       sonicboom_compiler MLIRAsmParser)
 boom_add_cpp_test(test_fuse_gate_up_act_pass)
 
+# Round 64 Track 1: hardware CostModel decisions across 20/82/188-SM configs
+# and the unified CodegenTarget over the PTX and SPIR-V glue generators.
+add_executable(test_cost_model_codegen_target test_cost_model_codegen_target.cpp)
+target_link_libraries(test_cost_model_codegen_target PRIVATE sonicboom
+                      sonicboom_compiler MLIRAsmParser)
+boom_add_cpp_test(test_cost_model_codegen_target)
+
 # Round 63 Track 2/3 device kernels: the SM-aware WP=1/2/4 decode GEMV and the
 # fused gate/up/activation/quantize mega-kernel against the unfused path.
 if(SONICBOOM_USE_CUDA)

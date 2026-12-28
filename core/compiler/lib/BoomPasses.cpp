@@ -35,6 +35,7 @@
 #include <sonicboom/compiler/BoomPasses.h>
 #include <sonicboom/compiler/BoomDemand.h>
 #include <sonicboom/compiler/BoomTypes.h>
+#include <sonicboom/compiler/CostModel.h>
 #include <sonicboom/planner/device_glue.h>
 #include <sonicboom/planner/ir_passes.h>
 #include <sonicboom/planner/op_kind.h>
@@ -318,6 +319,23 @@ std::optional<double> nodeAttrFloat(mlir::ArrayAttr nodeAttrs,
     return std::nullopt;
   }
   return std::nullopt;
+}
+
+// The shape the hardware cost model compares for a node's result: the last
+// dimension is the projection's row count and `batch` is the position count
+// from the node's `batch` attribute (1 for the decode form). A node whose
+// result tensor is not in the table yields rows = 0, which the model treats as
+// unprofitable.
+CostModelShape costModelShape(GraphEditor &view, mlir::Operation *node,
+                              int64_t batch = 1) {
+  CostModelShape shape;
+  if (!node || node->getNumResults() == 0) return shape;
+  const llvm::ArrayRef<int64_t> ids = GraphEditor::resultIds(*node);
+  if (ids.empty() || !view.hasTensor(ids[0])) return shape;
+  const llvm::ArrayRef<int64_t> dims = view.desc(ids[0]).getShape();
+  if (!dims.empty()) shape.rows = static_cast<int>(dims.back());
+  shape.batch = batch > 0 ? static_cast<int>(batch) : 1;
+  return shape;
 }
 
 // The string a node's attribute record carries for `name`, or nullopt. The
@@ -776,6 +794,7 @@ public:
     GraphEditor view(unit);
     mlir::OpBuilder builder(view.ctx());
     const mlir::Location loc = unit.loc();
+    const CostModel cost_model = cost_model_from_env();
 
     // A projection whose output feeds anything besides the AddBias cannot take
     // the bias over: that reader would read the fused node's output instead
@@ -822,6 +841,11 @@ public:
         continue;
       if (consumers[proj] != 1)
         continue; // the projection has another reader
+      // Cost model gate: the epilogue keeps the projection output on-chip
+      // and removes its launch barrier.
+      const CostModelShape cost_shape = costModelShape(
+          view, &node, nodeAttrInt(mattrs, "batch").value_or(1));
+      if (!cost_model.should_fuse_epilogue(cost_shape)) continue;
       biases.push_back(&node);
       matmulOfBias.insert({&node, m});
       slotOfBias.insert({&node, *biasSlot});
@@ -890,6 +914,7 @@ public:
     GraphEditor view(unit);
     mlir::OpBuilder builder(view.ctx());
     const mlir::Location loc = unit.loc();
+    const CostModel cost_model = cost_model_from_env();
 
     llvm::DenseMap<int64_t, mlir::Operation *> producer;
     llvm::DenseMap<int64_t, unsigned> consumers;
@@ -929,6 +954,10 @@ public:
           continue;
         if (consumers[proj] != 1)
           continue; // the projection has another reader
+        // Cost model gate (same epilogue class as BiasIntoGemvPass).
+        const CostModelShape cost_shape = costModelShape(
+            view, &node, nodeAttrInt(mattrs, "batch").value_or(1));
+        if (!cost_model.should_fuse_epilogue(cost_shape)) continue;
         adds.push_back(&node);
         matmulOfAdd.insert({&node, m});
         residualOfAdd.insert({&node, 1 - s});
@@ -1018,6 +1047,7 @@ public:
     GraphEditor view(unit);
     mlir::OpBuilder builder(view.ctx());
     const mlir::Location loc = unit.loc();
+    const CostModel cost_model = cost_model_from_env();
 
     llvm::DenseMap<int64_t, mlir::Operation *> producer;
     llvm::DenseMap<int64_t, unsigned> consumers;
@@ -1060,6 +1090,9 @@ public:
           continue; // batched (prefill) form: no residual epilogue
         if (consumers[proj] != 1)
           continue; // the norm has another reader
+        // Cost model gate (decode form: batch = 1, batched nodes excluded above).
+        const CostModelShape cost_shape = costModelShape(view, &node, 1);
+        if (!cost_model.should_fuse_epilogue(cost_shape)) continue;
         adds.push_back(&node);
         normOfAdd.insert({&node, m});
         residualOfAdd.insert({&node, 1 - s});
@@ -1366,6 +1399,9 @@ public:
     GraphEditor view(unit);
     mlir::OpBuilder builder(view.ctx());
     const mlir::Location loc = unit.loc();
+    // Hardware cost model consulted for every candidate (read per call, like
+    // the ablation switch above).
+    const CostModel cost_model = cost_model_from_env();
 
     llvm::DenseMap<int64_t, mlir::Operation *> producer;
     llvm::DenseMap<int64_t, unsigned> consumers;
@@ -1474,6 +1510,12 @@ public:
         }
       }
       if (!consumers_ok) continue;
+      // Cost model gate: profit = eliminated DRAM traffic plus the removed
+      // sibling+activation barrier over the shape (rows = output width,
+      // batch = position count).
+      const CostModelShape cost_shape =
+          costModelShape(view, &node, batched ? *act_batch : 1);
+      if (!cost_model.should_fuse_gate_up_act(cost_shape)) continue;
       matches.push_back(Match{&node, sib, gate_slot, up_slot, gelu});
     }
 
