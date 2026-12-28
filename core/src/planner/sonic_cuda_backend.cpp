@@ -2229,6 +2229,79 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         ok = false;
         break;
       }
+      if (region == "gate_up_act_q8_1") {
+        // CLO Level 2: one mega-kernel produces quantize_q8_1(act(gate) * up)
+        // directly from the q8_1 activation, without the f32 gate/up
+        // intermediates. `slot` is the gate weight and `s1_slot` the up
+        // weight; `act` is "silu" or "gelu". When the fused kernel declines
+        // (type or shape outside its support), the exact unfused sequence
+        // runs: the sibling gemv into two f32 scratch buffers followed by the
+        // activation-mul-quantize kernel.
+        int64_t s1_slot = 0;
+        std::string_view act_name;
+        if (!attr_i(*node, "s1_slot", s1_slot) ||
+            !attr_s(*node, "act", act_name)) {
+          ok = false;
+          break;
+        }
+        int64_t vr = 0;
+        const int npos = (verify_attr(vr) && vr > 0) ? int(vr) : 1;
+        note_activation_quant("q8_1");
+        int64_t bias_slot = 0, s1_bias_slot = 0;
+        const bool has_bias = attr_i(*node, "bias_slot", bias_slot);
+        const bool has_s1_bias = attr_i(*node, "s1_bias_slot", s1_bias_slot);
+        const std::span<const float> gb =
+            has_bias ? fweight(static_cast<model::WeightSlot>(bias_slot))
+                     : std::span<const float>{};
+        const std::span<const float> ub =
+            has_s1_bias
+                ? fweight(static_cast<model::WeightSlot>(s1_bias_slot))
+                : std::span<const float>{};
+        const auto& gate_w = qweight(slot);
+        const auto& up_w = qweight(static_cast<model::WeightSlot>(s1_slot));
+        const bool is_gelu = act_name == "gelu";
+        const auto* xq =
+            reinterpret_cast<const quant::cuda::BlockQ8_1*>(dev(in[0]));
+        auto* yq = reinterpret_cast<quant::cuda::BlockQ8_1*>(out);
+        ok = quant::cuda::fused_gate_up_act_q8_1_dev(gate_w, gb, up_w, ub, xq,
+                                                     yq, npos, is_gelu);
+        if (!ok) {
+          const uint64_t rows = gate_w.dims()[1];
+          const uint64_t cols = gate_w.dims()[0];
+          if (rows == 0 || cols % 32 != 0 || rows > uint64_t(INT_MAX)) {
+            ok = false;
+            break;
+          }
+          const uint64_t tmp_bytes = rows * uint64_t(npos) * sizeof(float);
+          const uint64_t tg = device::acquire(tmp_bytes);
+          const uint64_t tu = device::acquire(tmp_bytes);
+          if (!tg || !tu) {
+            if (tg) device::release(tg, tmp_bytes);
+            if (tu) device::release(tu, tmp_bytes);
+            ok = false;
+            break;
+          }
+          float* gp = dev_mut(tg);
+          float* up = dev_mut(tu);
+          quant::cuda::GemvSibling sib[2] = {
+              quant::cuda::GemvSibling{&gate_w, gb, gp},
+              quant::cuda::GemvSibling{&up_w, ub, up}};
+          if (npos == 1)
+            ok = quant::cuda::gemv_q8_1_siblings_dev(sib, xq);
+          else
+            ok = quant::cuda::gemv_q8_1_siblings_batched_dev(sib, xq, npos);
+          if (ok) {
+            ok = is_gelu
+                     ? quant::cuda::gelu_mul_quantize_q8_1_dev(
+                           gp, up, yq, int(rows), npos)
+                     : quant::cuda::silu_mul_quantize_q8_1_dev(
+                           gp, up, yq, int(rows), npos);
+          }
+          device::release(tg, tmp_bytes);
+          device::release(tu, tmp_bytes);
+        }
+        break;
+      }
       if (region == "rms_norm_quantize_q8_1") {
         note_activation_quant("q8_1");
         const std::span<const float> w = fweight(slot);

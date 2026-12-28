@@ -5486,6 +5486,157 @@ bool gemv_q8_1_siblings_batched_dev(std::span<const GemvSibling> siblings,
                               /*batch=*/true, n);
 }
 
+// CLO Level 2: fused gate/up gemv + activation * up + q8_1 quantize.
+//
+// One block produces one complete 32-element block_q8_1 of the intermediate
+// activation directly from the q8_1 input: each of the 8 warps computes 4 rows
+// of the gate and the matching 4 rows of the up projection with the same
+// per-row lane walk and reduction as the merged sibling gemv at WP = 1 (so the
+// values are the same bits the unfused path writes), stores the 32 gate and 32
+// up results in shared memory, and warp 0 applies silu(g)*u or gelu_fp16(g)*u,
+// reduces the amax across its 32 lanes and writes the q8_1 block (scale and
+// quants) with the same arithmetic as silu/gelu_mul_quantize_q8_1_kernel. The
+// f32 gate/up intermediates are never materialized, and the three launches of
+// the unfused path (sibling gemv, act_mul_quantize) become one.
+//
+// ACT: 0 = silu (SwiGLU), 1 = gelu_fp16 (GeGLU). `outp` is [npos, rows/32]
+// block_q8_1, position-major, matching the q8_1 activation layout; `y` is
+// [npos, blocks_per_row]. grid = (rows/32, npos), block = 256.
+template <int ACT>
+__global__ void fused_gate_up_act_q8_1_kernel(
+    q8_1::legacy_slot gate, q8_1::legacy_slot up,
+    const q8_1::block_q8_1* __restrict__ y, int blocks_per_row,
+    q8_1::block_q8_1* __restrict__ outp, int npos) {
+  const int ib = blockIdx.x;
+  const int p = blockIdx.y;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int r0 = ib * 32;
+  const q8_1::block_q8_1* yp = y + (size_t)p * blocks_per_row;
+  __shared__ float sg[32];
+  __shared__ float su[32];
+  for (int l = warp; l < 32; l += 8) {
+    const int r = r0 + l;
+    float g = q8_1::gemv_sibling_partial_wp<1>(gate, r, yp, blocks_per_row,
+                                               lane, 0);
+    float u = q8_1::gemv_sibling_partial_wp<1>(up, r, yp, blocks_per_row,
+                                               lane, 0);
+    if (lane == 0) {
+      if (gate.bias) g += gate.bias[r];
+      if (up.bias) u += up.bias[r];
+      sg[l] = g;
+      su[l] = u;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const float g = sg[lane];
+    const float u = su[lane];
+    const float v = (ACT == 0) ? (g / (1.0f + expf(-g))) * u
+                               : gelu_fp16(g) * u;
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const float d = amax / 127.0f;
+    q8_1::block_q8_1* ob =
+        outp + (size_t)p * (gate.rows / 32) + ib;
+    if (lane == 0) ob->d = d;
+    ob->qs[lane] = (d == 0.0f) ? int8_t(0) : int8_t(roundf(v / d));
+  }
+}
+
+bool fused_gate_up_act_q8_1_type_supported(QuantType qt) {
+  switch (qt) {
+    case QuantType::Q3_K:
+    case QuantType::Q4_K:
+    case QuantType::Q5_K:
+    case QuantType::Q6_K:
+    case QuantType::Q8_0:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool fused_gate_up_act_q8_1_dev(const QuantizedTensor& gate,
+                                std::span<const float> gate_bias,
+                                const QuantizedTensor& up,
+                                std::span<const float> up_bias,
+                                const BlockQ8_1* xq, BlockQ8_1* yq, int npos,
+                                bool gelu) {
+  if (!available() || !q8_1_enabled() || !xq || !yq || npos <= 0) return false;
+  if (!gate.valid() || gate.dims().size() != 2) return false;
+  if (!up.valid() || up.dims().size() != 2) return false;
+  if (!fused_gate_up_act_q8_1_type_supported(gate.type())) return false;
+  if (!fused_gate_up_act_q8_1_type_supported(up.type())) return false;
+  const uint64_t cols = gate.dims()[0];
+  const uint64_t rows = gate.dims()[1];
+  if (up.dims()[0] != cols || up.dims()[1] != rows) return false;
+  if (cols == 0 || cols % q8_1::QK8_1 != 0) return false;
+  if (rows == 0 || rows % 32 != 0 || rows > uint64_t(INT_MAX)) return false;
+  // K-quant rows walk 256-element super-blocks.
+  const auto kquant = [](QuantType qt) { return qt != QuantType::Q8_0; };
+  if ((kquant(gate.type()) || kquant(up.type())) &&
+      cols % q8_1::QK_K != 0)
+    return false;
+  const uint64_t blocks_per_row64 = cols / q8_1::QK8_1;
+  if (blocks_per_row64 == 0 || blocks_per_row64 > uint64_t(INT_MAX))
+    return false;
+
+  const float* d_gate_bias = nullptr;
+  if (!gate_bias.empty()) {
+    if (gate_bias.size() != rows) return false;
+    d_gate_bias = static_cast<const float*>(
+        upload_bytes(gate_bias.data(), rows * sizeof(float)));
+    if (!d_gate_bias) return false;
+  }
+  const float* d_up_bias = nullptr;
+  if (!up_bias.empty()) {
+    if (up_bias.size() != rows) return false;
+    d_up_bias = static_cast<const float*>(
+        upload_bytes(up_bias.data(), rows * sizeof(float)));
+    if (!d_up_bias) return false;
+  }
+  const void* d_gate = upload_weight(gate);
+  if (!d_gate) return false;
+  const void* d_up = upload_weight(up);
+  if (!d_up) return false;
+
+  const int gate_type = sibling_slot_type(gate.type());
+  const int up_type = sibling_slot_type(up.type());
+  if (gate_type < 0 || up_type < 0) return false;
+  const q8_1::legacy_slot gs{static_cast<const uint8_t*>(d_gate), d_gate_bias,
+                             nullptr, int(rows), gate_type};
+  const q8_1::legacy_slot us{static_cast<const uint8_t*>(d_up), d_up_bias,
+                             nullptr, int(rows), up_type};
+  const int blocks_per_row = int(blocks_per_row64);
+  const dim3 grid(int(rows / 32), npos);
+  const auto* xqp = reinterpret_cast<const q8_1::block_q8_1*>(xq);
+  auto* yqp = reinterpret_cast<q8_1::block_q8_1*>(yq);
+  if (gelu) {
+    BOOM_NOTE_LAUNCH_TP(
+        "fused_gate_up_act_q8_1_kernel",
+        ::sonicboom::planner::plan_detail::tp_label({{"ACT", 1}}), grid, 256,
+        0, cur_stream());
+    fused_gate_up_act_q8_1_kernel<1><<<grid, 256, 0, cur_stream()>>>(
+        gs, us, xqp, blocks_per_row, yqp, npos);
+  } else {
+    BOOM_NOTE_LAUNCH_TP(
+        "fused_gate_up_act_q8_1_kernel",
+        ::sonicboom::planner::plan_detail::tp_label({{"ACT", 0}}), grid, 256,
+        0, cur_stream());
+    fused_gate_up_act_q8_1_kernel<0><<<grid, 256, 0, cur_stream()>>>(
+        gs, us, xqp, blocks_per_row, yqp, npos);
+  }
+  const cudaError_t e = cudaGetLastError();
+  if (e != cudaSuccess)
+    std::fprintf(stderr, "[fused-gate-up-act] rows=%llu cols=%llu npos=%d: %s\n",
+                 (unsigned long long)rows, (unsigned long long)cols, npos,
+                 cudaGetErrorString(e));
+  return e == cudaSuccess;
+}
+
 bool gemv_q8_1_batched_dev(const QuantizedTensor& W, const BlockQ8_1* xq,
                            float* y, int n, std::span<const float> bias,
                            const float* add) {

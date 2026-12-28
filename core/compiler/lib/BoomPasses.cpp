@@ -1324,6 +1324,174 @@ public:
   }
 };
 
+// fuse_gate_up_act_quant_pass (CLO Level 2), as a Boom IR pass: a merged
+// gate/up projection (two results, from FuseSiblingGemvPass) whose outputs both
+// feed only one gated activation+quantize node (`silu_mul_quantize` for SwiGLU
+// or `gelu_mul_quantize` for GeGLU) becomes one `fused_region`
+// (gate_up_act_q8_1) that computes both projections, the activation product
+// and the q8_1 quantization in a single dedicated CUDA kernel — no f32 gate/up
+// intermediate and one launch instead of the sibling gemv plus the activation
+// quantize launch.
+//
+// Only the clean decode/verify shape is fused: no `batch` (prefill),
+// no folded bias slots, no residual add inputs on the merged node, exactly two
+// members, and the act node's result must feed only q8_1 matmuls as their
+// first operand. Anything else is left as the sibling gemv plus the separate
+// activation-quantize launch (the graph the pass before it produced).
+class FuseGateUpActQuantPass
+    : public UnitPass<FuseGateUpActQuantPass> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseGateUpActQuantPass)
+
+  void runOnOperation() override {
+    // Ablation switch, read on every call: auto (unset) enables the fusion,
+    // 0/off disables it. An unrecognized value warns and reads as auto.
+    const char *clo_env = std::getenv("SONICBOOM_CLO_FUSED_GATE_UP_ACT");
+    if (clo_env != nullptr && *clo_env != '\0') {
+      const std::string_view v(clo_env);
+      if (v == "0" || v == "off") return;
+      if (v != "auto" && v != "1" && v != "on")
+        std::fprintf(stderr,
+                     "SONICBOOM_CLO_FUSED_GATE_UP_ACT: '%s' is not "
+                     "auto/0/1; reading it as auto\n",
+                     clo_env);
+    }
+
+    const unit::Unit unit = unit::Unit::from(getOperation());
+    // canScheduleOn admits only boom.graph and boom.step; a null unit never
+    // reaches a pass.
+    if (!unit) return signalPassFailure();
+    GraphEditor view(unit);
+    mlir::OpBuilder builder(view.ctx());
+    const mlir::Location loc = unit.loc();
+
+    llvm::DenseMap<int64_t, mlir::Operation *> producer;
+    llvm::DenseMap<int64_t, unsigned> consumers;
+    for (mlir::Operation &node : view.body()) {
+      for (int64_t id : GraphEditor::resultIds(node))
+        producer.insert({id, &node});
+      for (mlir::Value operand : node.getOperands())
+        ++consumers[view.idOf(operand)];
+    }
+
+    struct Match {
+      mlir::Operation *act;
+      mlir::Operation *sib;
+      int64_t gate_slot;
+      int64_t up_slot;
+      bool gelu;
+    };
+    llvm::SmallVector<Match> matches;
+    for (mlir::Operation &node : view.body()) {
+      const llvm::StringRef name = node.getName().getStringRef();
+      const bool silu = name == boomOpName(planner::OpKind::SiluMulQuantize);
+      const bool gelu = name == boomOpName(planner::OpKind::GeluMulQuantize);
+      if (!silu && !gelu) continue;
+      auto attrs = node.getAttrOfType<mlir::ArrayAttr>("node_attrs");
+      // Prefill mmq form: not this decode fusion.
+      if (!attrs || nodeAttrInt(attrs, "batch")) continue;
+      if (node.getNumOperands() != 2 || node.getNumResults() != 1) continue;
+      const int64_t gate_id = view.idOf(node.getOperand(0));
+      const int64_t up_id = view.idOf(node.getOperand(1));
+      auto gp = producer.find(gate_id);
+      auto up_p = producer.find(up_id);
+      if (gp == producer.end() || up_p == producer.end()) continue;
+      mlir::Operation *sib = gp->second;
+      if (sib != up_p->second) continue;  // not the two outputs of one merge
+      if (sib->getName().getStringRef() !=
+          boomOpName(planner::OpKind::QuantizedMatmulQ8))
+        continue;
+      if (sib->getNumResults() != 2 || sib->getNumOperands() != 1) continue;
+      auto sib_attrs = sib->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+      if (!sib_attrs) continue;
+      // The unsupported epilogue forms stay unfused: prefill, biases and
+      // residuals.
+      if (nodeAttrInt(sib_attrs, "batch") ||
+          nodeAttrInt(sib_attrs, "bias_slot") ||
+          nodeAttrInt(sib_attrs, "add_input") ||
+          nodeAttrInt(sib_attrs, "s1_bias_slot") ||
+          nodeAttrInt(sib_attrs, "s1_add_input") ||
+          nodeAttrInt(sib_attrs, "s2_slot") ||
+          nodeAttrInt(sib_attrs, "s2_bias_slot") ||
+          nodeAttrInt(sib_attrs, "s2_add_input"))
+        continue;
+      const auto slot0 = nodeAttrInt(sib_attrs, "slot");
+      const auto slot1 = nodeAttrInt(sib_attrs, "s1_slot");
+      if (!slot0 || !slot1) continue;
+      // Both intermediate f32 tensors must have the act node as their only
+      // reader, so replacing them removes no other use.
+      const int64_t r0 = GraphEditor::resultIds(*sib)[0];
+      const int64_t r1 = GraphEditor::resultIds(*sib)[1];
+      if (consumers[r0] != 1 || consumers[r1] != 1) continue;
+      // Operand 0 of the act op is the gate output, operand 1 the up output.
+      int64_t gate_slot = 0, up_slot = 0;
+      if (gate_id == r0 && up_id == r1) {
+        gate_slot = *slot0;
+        up_slot = *slot1;
+      } else if (gate_id == r1 && up_id == r0) {
+        gate_slot = *slot1;
+        up_slot = *slot0;
+      } else {
+        continue;
+      }
+      // The activation's q8_1 output must feed only q8_1 matmuls as their
+      // first operand (the down projection), the same typing the unfused
+      // activation quantize had.
+      const mlir::Value out_val = node.getResult(0);
+      bool consumers_ok = true;
+      for (mlir::Operation *user : out_val.getUsers()) {
+        if (user->getName().getStringRef() !=
+                boomOpName(planner::OpKind::QuantizedMatmulQ8) ||
+            user->getNumOperands() < 1 || user->getOperand(0) != out_val) {
+          consumers_ok = false;
+          break;
+        }
+      }
+      if (!consumers_ok) continue;
+      matches.push_back(Match{&node, sib, gate_slot, up_slot, gelu});
+    }
+
+    for (const Match &m : matches) {
+      mlir::Operation *a = m.act;
+      mlir::Operation *sib = m.sib;
+      auto a_attrs = a->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+      llvm::SmallVector<mlir::Attribute> attrs;
+      if (a_attrs)
+        attrs.assign(a_attrs.getValue().begin(), a_attrs.getValue().end());
+      attrs.push_back(boom::NodeAttr::get(
+          view.ctx(), "fused_region",
+          builder.getStringAttr("gate_up_act_q8_1")));
+      attrs.push_back(boom::NodeAttr::get(
+          view.ctx(), "act",
+          builder.getStringAttr(m.gelu ? "gelu" : "silu")));
+      attrs.push_back(boom::NodeAttr::get(
+          view.ctx(), "slot", builder.getI64IntegerAttr(m.gate_slot)));
+      attrs.push_back(boom::NodeAttr::get(
+          view.ctx(), "s1_slot", builder.getI64IntegerAttr(m.up_slot)));
+
+      auto name = a->getAttrOfType<mlir::StringAttr>("node_name");
+      builder.setInsertionPoint(a);
+      mlir::Operation *fused = buildNode(
+          builder, loc, planner::op_kind_name(planner::OpKind::FusedRegion),
+          GraphEditor::nodeId(*a),
+          name ? name.getValue() : llvm::StringRef("fused_region"),
+          builder.getArrayAttr(attrs), GraphEditor::resultIds(*a),
+          sib->getOperands(), a->getResultTypes(),
+          sib->getAttrOfType<mlir::StringAttr>("backend"));
+
+      a->replaceAllUsesWith(fused);
+      view.noteReplaced(a, fused);
+      const llvm::SmallVector<int64_t> dead(GraphEditor::resultIds(*sib));
+      a->erase();
+      for (int64_t id : dead)
+        view.dropTensor(id);
+      sib->erase();
+    }
+
+    view.commitTable();
+  }
+};
+
 // fuse_sibling_linear_pass: merge linear projections that share one input
 // activation into a single `gemm` node with one result per projection. A
 // traced forward graph writes each linear over a flattened activation as a
@@ -5252,6 +5420,7 @@ struct DisabledPasses {
   bool residual_add_into_gemv = false;
   bool residual_epilogue = false;
   bool sibling_gemv = false;
+  bool gate_up_act_quant = false;
   bool sibling_linear = false;
   bool rms_norm_mmq = false;
   bool gelu_mul_mmq = false;
@@ -5293,6 +5462,7 @@ constexpr PassName kPassNames[] = {
     {"ResidualAddIntoGemvPass", &DisabledPasses::residual_add_into_gemv},
     {"FuseResidualEpiloguePass", &DisabledPasses::residual_epilogue},
     {"FuseSiblingGemvPass", &DisabledPasses::sibling_gemv},
+    {"FuseGateUpActQuantPass", &DisabledPasses::gate_up_act_quant},
     {"FuseSiblingLinearPass", &DisabledPasses::sibling_linear},
     {"FuseGlueRegionsPass", &DisabledPasses::fuse_glue_regions},
     {"FuseAddRmsNormMmqPass", &DisabledPasses::fuse_add_rms_norm_mmq},
@@ -5415,6 +5585,10 @@ void addPasses(mlir::PassManager &pm, planner::IrPassPhase phase,
     // residual. Groups are formed by shared activation, not adjacency, so a
     // projection may be lifted across an unrelated node's position.
     if (!off.sibling_gemv) pm.addPass(std::make_unique<FuseSiblingGemvPass>());
+    // After the sibling merge, whose two-result gate/up node it matches; it
+    // turns the merged gemv plus activation quantize into one mega-kernel.
+    if (!off.gate_up_act_quant)
+      pm.addPass(std::make_unique<FuseGateUpActQuantPass>());
     // Last: it consumes the nodes the folds above produce.
     if (!off.fuse_glue_regions)
       pm.addPass(std::make_unique<FuseGlueRegionsPass>());

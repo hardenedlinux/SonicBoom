@@ -90,6 +90,26 @@ bool gelu_mul_quantize_q8_1_dev(const float* gate, const float* up, BlockQ8_1* y
 bool silu_mul_quantize_q8_1_dev(const float* gate, const float* up, BlockQ8_1* yq,
                                 int n, int rows = 1);
 
+// CLO Level 2: fused gate/up gemv + act(gate)*up + q8_1 quantize in one
+// kernel. `gate`/`up` are the two projections over the same q8_1 activation
+// `xq` ([npos, cols/32] blocks); the result is yq = quantize_q8_1(act(gate) *
+// up) as [npos, rows/32] block_q8_1 blocks, with act = silu when `gelu` is
+// false and gelu_fp16 when true. Both weights must have the same [cols, rows]
+// shape (rows a multiple of 32), support {Q3_K, Q4_K, Q5_K, Q6_K, Q8_0} in any
+// matching or mixed pair, and carry an empty or exact-[rows] bias span. The
+// per-row gemv arithmetic is the unfused merged sibling gemv at WP = 1 and the
+// activation/quantize arithmetic matches the unfused *_mul_quantize_q8_1
+// kernels, so the output bytes are identical to the unfused sequence (and every
+// position of a multi-position verify launch is independent). Device in/out, no
+// host copies. Returns false without writing when the shapes/types do not fit,
+// so the caller falls back to the unfused launches.
+bool fused_gate_up_act_q8_1_dev(const QuantizedTensor& gate,
+                                std::span<const float> gate_bias,
+                                const QuantizedTensor& up,
+                                std::span<const float> up_bias,
+                                const BlockQ8_1* xq, BlockQ8_1* yq, int npos,
+                                bool gelu);
+
 // The K-quant gemv consuming a pre-quantized q8_1 activation (`xq`), no internal
 // quantize. W's packed bytes are uploaded+cached exactly as matvec_f32_dev.
 // blocks_per_row / num_rows are derived from W, so the caller passes only the

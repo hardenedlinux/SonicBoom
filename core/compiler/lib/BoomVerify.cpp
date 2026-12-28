@@ -124,6 +124,23 @@ bool readsQ8_1FirstOperand(llvm::StringRef opName) {
   return opName == "quantized_matmul_q8" || opName == "matmul_q8_tc";
 }
 
+// The CLO Level 2 fused decode region reads the pre-quantized q8_1 activation
+// (its first operand) and produces the q8_1 activation the down projection
+// consumes; FuseGateUpActQuantPass builds it. Recognized by its region name,
+// which is the same string the CUDA backend dispatches on.
+bool isGateUpActRegion(Operation *op) {
+  if (op->getName().getStringRef() != "boom.fused_region") return false;
+  auto attrs = op->getAttrOfType<mlir::ArrayAttr>("node_attrs");
+  if (!attrs) return false;
+  for (Attribute entry : attrs) {
+    auto nodeAttr = mlir::dyn_cast<NodeAttr>(entry);
+    if (!nodeAttr || nodeAttr.getName() != "fused_region") continue;
+    auto region = mlir::dyn_cast<mlir::StringAttr>(nodeAttr.getValue());
+    return region && region.getValue() == "gate_up_act_q8_1";
+  }
+  return false;
+}
+
 // The ops that carry `ds`: the mmq matmuls it selects the activation layout for,
 // and the fused quantizers that produce that layout.
 bool carriesDs(llvm::StringRef opName) {
@@ -678,12 +695,14 @@ mlir::LogicalResult GraphOp::verify() {
       if (llvm::isa<KvType, StateType>(operand.getType()))
         continue;
       // The ops whose point is a pre-quantized activation.
-      if (readsQ8_1FirstOperand(opName) && operand == op.getOperand(0))
+      if ((readsQ8_1FirstOperand(opName) || isGateUpActRegion(&op)) &&
+          operand == op.getOperand(0))
         continue;
       return op.emitOpError()
              << "reads a " << boomQuantFormatName(operand.getType())
-             << " value; only the first operand of boom.quantized_matmul_q8 or "
-                "boom.matmul_q8_tc may be quantized";
+             << " value; only the first operand of boom.quantized_matmul_q8, "
+                "boom.matmul_q8_tc or the gate_up_act_q8_1 fused_region may "
+                "be quantized";
     }
     for (auto [index, type] : llvm::enumerate(op.getResultTypes())) {
       bool consumedAsQ8_1 = false;
@@ -693,7 +712,8 @@ mlir::LogicalResult GraphOp::verify() {
                 llvm::StringRef("boom.").size());
         // Only the graph ops carry node operands; a builtin op that happens to
         // read the value (e.g. a terminator) has no operand 0 to compare.
-        if (readsQ8_1FirstOperand(userName) && user->getNumOperands() > 0 &&
+        if ((readsQ8_1FirstOperand(userName) || isGateUpActRegion(user)) &&
+            user->getNumOperands() > 0 &&
             user->getOperand(0) == op.getResult(index))
           consumedAsQ8_1 = true;
       }
