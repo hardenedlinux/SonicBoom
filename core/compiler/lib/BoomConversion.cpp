@@ -77,17 +77,19 @@ std::optional<BackendTag> backendTagFromName(llvm::StringRef name) {
 //--- value types -------------------------------------------------------------
 
 // The tensor ids the graph declares as the mmq activation layout: the first
-// operand of a node `op_consumes_q8_1` names (a quantized_matmul_q8 node, or
-// the matmul_q8_tc node the prefill dispatch pass may turn it into). The graph
+// operand of a node the q8_1-consumer rule names (a quantized_matmul_q8 node,
+// the matmul_q8_tc node the prefill dispatch pass may turn it into, or the
+// gate_up_act_q8_1 fused_region FuseGateUpActQuantPass builds). The graph
 // itself says nothing more — a `quantize` result could in principle feed an f32
 // path — so this is the whole rule, and it is the same one the graph verifier
-// applies (BoomVerify.cpp). Both ops read the same two layouts (K-quant
-// weights, q8_1 activation), so both keep the operand typed the same way, and
-// `bladeToBoom` reads the rule from the same predicate.
+// applies (BoomVerify.cpp). The fused region reads the same two layouts (K-quant
+// weights, q8_1 activation) the sibling gemv it replaced did, so it keeps the
+// operand typed the same way, and `bladeToBoom` reads the rule from the same
+// predicate.
 llvm::DenseSet<int64_t> q8_1Ids(const Graph &g) {
   llvm::DenseSet<int64_t> ids;
   for (const GraphNodeDesc &n : g.nodes) {
-    if (!op_consumes_q8_1(n.op) || n.inputs.empty())
+    if (!node_consumes_q8_1(n) || n.inputs.empty())
       continue;
     ids.insert(raw(n.inputs.front()));
   }

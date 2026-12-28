@@ -244,13 +244,25 @@ mlir::OwningOpRef<mlir::ModuleOp> bladeToBoom(const sx::Document &doc,
       produced.insert(id);
 
   // The q8_1 activations the graph declares: the first operand of a node the
-  // shared predicate names (a quantized matmul, or the tensor-core form the
-  // prefill dispatch pass turns it into). graphToBoom's q8_1Ids uses the same
-  // predicate, which is what keeps the two routes' typing identical.
+  // shared predicate names (a quantized matmul, the tensor-core form the
+  // prefill dispatch pass turns it into, or the gate_up_act_q8_1 fused region).
+  // graphToBoom's q8_1Ids uses the same predicate, which is what keeps the two
+  // routes' typing identical. A Blade document never carries a fused_region,
+  // but the rule is stated the same way so the routes stay the same if one
+  // ever does.
   llvm::DenseSet<int64_t> q8_1;
-  for (const LoweredNode &n : nodes)
-    if (planner::op_consumes_q8_1(n.op) && !n.inputs.empty())
+  for (const LoweredNode &n : nodes) {
+    if (n.inputs.empty())
+      continue;
+    if (planner::op_consumes_q8_1(n.op))
       q8_1.insert(n.inputs.front());
+    else if (n.op == planner::OpKind::FusedRegion)
+      for (const sx::Attribute &a : n.source->attributes)
+        if (a.name == "fused_region" &&
+            a.kind() == sx::AttrValueKind::String &&
+            std::get<std::string>(a.value) == "gate_up_act_q8_1")
+          q8_1.insert(n.inputs.front());
+  }
 
   llvm::SmallVector<int64_t> free_ids;
   for (const Entry &e : entries)

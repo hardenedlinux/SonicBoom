@@ -102,6 +102,26 @@ struct Graph {
   const GraphNodeDesc* find_node(GraphNodeId id) const noexcept;
 };
 
+// The node-aware q8_1-consumer rule (Boom's `!boom.q8_1` activation layout):
+// the K-quant matmuls, plus the gate_up_act_q8_1 fused_region that
+// FuseGateUpActQuantPass builds. The fused region reads the pre-quantized
+// activation the sibling gemv consumed (its first operand) and produces the
+// q8_1 activation the down projection reads, so it must mark both as q8_1 —
+// BoomVerify recognizes it by the `fused_region` node attribute, and the
+// lowerings (graphToBoom's q8_1Ids, bladeToBoom) must mark the same tensors
+// or a fused decode graph fails verification (BoomVerify.cpp:715-726).
+inline bool node_consumes_q8_1(const GraphNodeDesc& n) noexcept {
+  if (op_consumes_q8_1(n.op))
+    return true;
+  if (n.op != OpKind::FusedRegion || n.inputs.empty())
+    return false;
+  for (const sx::Attribute& a : n.attributes)
+    if (a.name == "fused_region" && a.kind() == sx::AttrValueKind::String &&
+        std::get<std::string>(a.value) == "gate_up_act_q8_1")
+      return true;
+  return false;
+}
+
 // Deterministic 64-bit model fingerprint (FNV-1a over tensors, nodes, and
 // attributes). Non-cryptographic; documented as such.
 uint64_t model_fingerprint(const Graph& g) noexcept;
