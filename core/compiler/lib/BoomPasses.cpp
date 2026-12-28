@@ -33,6 +33,7 @@
 
 #include <sonicboom/compiler/BoomOps.h>
 #include <sonicboom/compiler/BoomPasses.h>
+#include <sonicboom/compiler/BoomArena.h>
 #include <sonicboom/compiler/BoomDemand.h>
 #include <sonicboom/compiler/BoomTypes.h>
 #include <sonicboom/compiler/CostModel.h>
@@ -4192,14 +4193,20 @@ public:
       // already carries the mark (the pass run twice, or over a graph a caller
       // marked) must not end with a duplicate, which the verifier rejects.
       llvm::SmallVector<mlir::Attribute> entries;
+      const mlir::Attribute replacement = boom::NodeAttr::get(
+          view.ctx(), name, builder.getI32IntegerAttr(int32_t(value)));
+      bool replaced = false;
       if (auto attrs = op->getAttrOfType<mlir::ArrayAttr>("node_attrs"))
         for (mlir::Attribute a : attrs) {
           const auto na = mlir::dyn_cast<boom::NodeAttr>(a);
-          if (na && na.getName() == name) continue;
+          if (na && na.getName() == name) {
+            if (!replaced) entries.push_back(replacement);
+            replaced = true;
+            continue;
+          }
           entries.push_back(a);
         }
-      entries.push_back(boom::NodeAttr::get(
-          view.ctx(), name, builder.getI32IntegerAttr(int32_t(value))));
+      if (!replaced) entries.push_back(replacement);
       op->setAttr("node_attrs", builder.getArrayAttr(entries));
     };
 
@@ -4292,6 +4299,17 @@ public:
       }
       ++pos;
     }
+
+    // Pack the classes into one static-offset activation arena. The offsets
+    // are recorded as `buf_offset` / `buf_offset_<r>` so the planner and the
+    // executors read the same layout this pass computed.
+    const ArenaPlan arena = analyzeArena(unit.op(), 256);
+    if (!arena.ok) {
+      unit.emitError() << "arena liveness analysis failed";
+      signalPassFailure();
+      return;
+    }
+    recordArenaPlan(unit.op(), arena);
   }
 };
 

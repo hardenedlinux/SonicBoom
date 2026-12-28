@@ -188,6 +188,10 @@ std::expected<void, PlannerError> PlanValidator::validate(
       if (a.alignment_bytes == 0)
         return std::unexpected(invalid(
             "allocation has zero alignment"));
+      if (a.offset_bytes > UINT64_MAX - a.size_bytes)
+        return std::unexpected(invalid(
+            "allocation offset+size overflows for buffer " +
+            std::to_string(a.buffer.value)));
       for (TensorId t : a.assigned_tensors) {
         if (!plan.find_tensor(t))
           return std::unexpected(invalid(

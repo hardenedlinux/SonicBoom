@@ -25,6 +25,7 @@
 // module text must be identical before and after.
 
 #include "sonicboom/compiler/BoomAnalysis.h"
+#include "sonicboom/compiler/BoomArena.h"
 #include "sonicboom/compiler/BoomBuilder.h"
 #include "sonicboom/compiler/BoomOps.h"
 #include "sonicboom/compiler/BoomPasses.h"
@@ -412,6 +413,71 @@ int main() {
         if (n.find("inplace marks checked: 1 ") == 0) checked = true;
       check(checked, "the pass's in-place mark reaches the analysis");
       check(r.liveness.empty(), "a sound mark produces no liveness row");
+    }
+  }
+
+  // --- static-offset arena packing ---------------------------------------
+  {
+    // Two intervals disjoint in time share offset 0; a third that overlaps
+    // both is placed at an aligned boundary after them.
+    compiler::ArenaInterval a{1, 1024, 0, 2};
+    compiler::ArenaInterval b{2, 1024, 3, 5};
+    compiler::ArenaInterval c{3, 512, 1, 4};
+    const auto p = compiler::packArenaIntervals({a, b, c}, 256);
+    check(p.ok, "arena packing succeeds");
+    if (p.ok) {
+      check(p.offsets.lookup(1) == 0, "first interval at offset 0");
+      check(p.offsets.lookup(2) == 0, "disjoint interval reuses offset 0");
+      const uint64_t off3 = p.offsets.lookup(3);
+      check(off3 % 256 == 0, "overlapping interval is aligned");
+      check(off3 >= 1024, "overlapping interval does not collide with [1]");
+      check(p.total_bytes == off3 + 512, "arena extent covers the placement");
+    }
+  }
+  {
+    // markBufferReuse records both the class (`buf`) and its arena offset
+    // (`buf_offset`); a second run rewrites them in place (no duplicates) and
+    // leaves the module text unchanged.
+    Built b = build([](compiler::BoomBuilder &b) {
+      auto x = b.input("x", {4}, sx::DType::Float32);
+      auto y = b.input("y", {4}, sx::DType::Float32);
+      auto s = b.node(planner::OpKind::Add, {x, y}, "s", {4}, {});
+      auto t = b.node(planner::OpKind::Mul, {s, x}, "tm", {4}, {});
+      auto u = b.node(planner::OpKind::Scale, {t}, "u", {4},
+                      {sx::Attribute{"scale", 2.0}});
+      b.set_output(u);
+    });
+    if (!b.module) {
+      check(false, "arena graph builds");
+    } else {
+      check(compiler::markBufferReuse(*b.module), "arena pass runs");
+      const std::string once = moduleText(*b.module);
+      check(compiler::markBufferReuse(*b.module), "arena pass re-runs");
+      const std::string twice = moduleText(*b.module);
+      check(once == twice, "arena pass is idempotent");
+      size_t offsets = 0, classes = 0;
+      b.module->walk([&](mlir::Operation *op) {
+        if (auto attrs = op->getAttrOfType<mlir::ArrayAttr>("node_attrs")) {
+          for (mlir::Attribute attr : attrs)
+            if (auto na = mlir::dyn_cast<boom::NodeAttr>(attr)) {
+              if (na.getName() == "buf_offset" &&
+                  mlir::isa<mlir::IntegerAttr>(na.getValue()))
+                ++offsets;
+              if (na.getName() == "buf" &&
+                  mlir::isa<mlir::IntegerAttr>(na.getValue()))
+                ++classes;
+            }
+        }
+      });
+      check(classes == 3, "each single-result node has a buffer class");
+      check(offsets == 3, "each class carries a static arena offset");
+      bool has_arena_bytes = false;
+      b.module->walk([&](mlir::Operation *op) {
+        if (op->getName().getStringRef() == "boom.graph" &&
+            op->getAttr("arena_bytes"))
+          has_arena_bytes = true;
+      });
+      check(has_arena_bytes, "unit records the packed arena extent");
     }
   }
 

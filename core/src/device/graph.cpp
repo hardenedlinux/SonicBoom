@@ -54,6 +54,7 @@
 #include "../planner/device_pool.h"
 
 #include "sonicboom/compiler/BladeToBoom.h"
+#include "sonicboom/compiler/BoomArena.h"
 #include "sonicboom/compiler/BoomConversion.h"
 #include "sonicboom/compiler/BoomPasses.h"
 #include "sonicboom/compiler/BoomStage.h"
@@ -3724,7 +3725,10 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
   // operand's slot above leaves its own slot unreferenced, so it is dropped.
   // With an arena, every graph views its non-persistent slots from offset 0:
   // only one graph of the model runs at a time, so each may start where the
-  // previous one's plan ended.
+  // previous one's plan ended. Inside a graph, the static offsets come from
+  // the shared interval packer (BoomArena.h): slots whose live intervals do
+  // not overlap share arena bytes, so the arena extent is the liveness-packed
+  // size rather than the sum of slot sizes.
   std::vector<int64_t> slot_remap(slot_bytes.size(), -1);
   s.buffers.assign(g.tensors.size(), 0);
   s.tensor_slot.assign(g.tensors.size(), -1);
@@ -3739,8 +3743,54 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
   for (std::size_t t = 0; t < g.tensors.size(); ++t)
     if (!external[t] && slot_of[t] >= 0 && input_pos[t] >= 0)
       s.slot_deferred[static_cast<std::size_t>(slot_of[t])] = true;
-  std::vector<bool> slot_seen(slot_bytes.size(), false);
+
+  std::vector<std::uint64_t> slot_arena_offsets(slot_bytes.size(), 0);
   std::uint64_t arena_need = 0;
+  if (s.arena != nullptr) {
+    std::vector<int64_t> producer_pos(g.tensors.size(), -1);
+    for (std::size_t i = 0; i < g.nodes.size(); ++i)
+      for (TensorId out : g.nodes[i].outputs)
+        producer_pos[out.value] = int64_t(i);
+    std::vector<int64_t> slot_begin(slot_bytes.size(), INT64_MAX);
+    std::vector<int64_t> slot_end(slot_bytes.size(), -1);
+    std::vector<bool> slot_used(slot_bytes.size(), false);
+    for (std::size_t t = 0; t < g.tensors.size(); ++t) {
+      if (external[t]) continue;
+      const int64_t sl = slot_of[t];
+      if (sl < 0) continue;
+      const std::size_t six = static_cast<std::size_t>(sl);
+      slot_used[six] = true;
+      const int64_t begin = producer_pos[t] >= 0 ? producer_pos[t] : 0;
+      const int64_t end = is_output[t]
+                              ? INT64_MAX
+                              : std::max(last_use[t], begin);
+      slot_begin[six] = std::min(slot_begin[six], begin);
+      slot_end[six] = std::max(slot_end[six], end);
+    }
+    llvm::SmallVector<compiler::ArenaInterval, 16> intervals;
+    for (std::size_t six = 0; six < slot_bytes.size(); ++six) {
+      if (!slot_used[six] || persistent_slot[six] || s.slot_deferred[six] ||
+          slot_bytes[six] == 0)
+        continue;
+      compiler::ArenaInterval iv;
+      iv.key = static_cast<int64_t>(six);
+      iv.bytes = slot_bytes[six];
+      iv.live_begin = slot_begin[six] == INT64_MAX ? 0 : slot_begin[six];
+      iv.live_end = slot_end[six] < 0 ? iv.live_begin : slot_end[six];
+      intervals.push_back(iv);
+    }
+    const compiler::ArenaPacking packing =
+        compiler::packArenaIntervals(intervals, 256);
+    if (!packing.ok)
+      return std::unexpected("activation arena packing overflow");
+    arena_need = packing.total_bytes;
+    for (std::size_t six = 0; six < slot_bytes.size(); ++six) {
+      auto it = packing.offsets.find(static_cast<int64_t>(six));
+      if (it != packing.offsets.end()) slot_arena_offsets[six] = it->second;
+    }
+  }
+
+  std::vector<bool> slot_seen(slot_bytes.size(), false);
   for (std::size_t t = 0; t < g.tensors.size(); ++t) {
     if (external[t]) continue;
     const int64_t sl = slot_of[t];
@@ -3760,9 +3810,7 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
         std::uint64_t b = 0;
         std::uint64_t offset = 0;
         if (in_arena) {
-          arena_need = (arena_need + 255) & ~std::uint64_t{255};
-          offset = arena_need;
-          arena_need += slot_bytes[six];
+          offset = slot_arena_offsets[six];
         } else {
           b = detail::dev_alloc(slot_bytes[six]);
           if (b == 0)

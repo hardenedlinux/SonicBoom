@@ -201,6 +201,38 @@ bool resident_gemv_q8_1_entries(QuantType qt, const void* base,
                                 uint32_t out_rows, uint32_t cols,
                                 uint32_t blocks_per_row, uint32_t xq_row_div);
 
+// One token-grouped resident projection work item: a contiguous slice of
+// `order` entries that all selected the same expert slot. `count == 0` marks
+// an unused slot in the fixed-capacity work table.
+struct ResidentGroupWork {
+  int32_t slot;
+  int32_t begin;
+  int32_t count;
+};
+
+// Entries per work item in the grouped resident projection: one weight row is
+// loaded into shared memory once and reused across this many selection entries
+// of the same expert.
+inline constexpr int kResidentGroupTile = 16;
+
+// Token-grouped resident routed-expert projection (prefill). `order` is the
+// device list of selection entries grouped by expert; `work[0 .. *n_work)`
+// names each expert's slice of `order` (at most kResidentGroupTile entries
+// sharing one weight-row load, with slot < 0 writing zeros). `xq` is
+// [entries / xq_row_div, cols / 32] q8_1 blocks and `y` is [entries, out_rows]
+// entry-major. Each output uses the dense q8_1 gemv's lane walk and summation
+// order for its quant type. Returns false (without launching) for an
+// unsupported type, bad geometry, or a disabled q8_1 path.
+bool resident_gemv_q8_1_grouped_entries(QuantType qt, const void* base,
+                                        uint64_t slot_stride,
+                                        const int32_t* order,
+                                        const ResidentGroupWork* work,
+                                        const int32_t* n_work,
+                                        const BlockQ8_1* xq, float* y,
+                                        uint32_t max_work, uint32_t out_rows,
+                                        uint32_t cols, uint32_t blocks_per_row,
+                                        uint32_t xq_row_div);
+
 // The warps-per-row split gemv_q8_1_batched_dev uses for this projection and
 // row count: the warm-up's measured pick for (type, rows, cols, n), or 1 (one
 // warp per row, the reference kernel) when nothing has been measured. Every

@@ -780,10 +780,15 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
     }
   }
   device::PurposeScope purpose("expert-pool");
-  pool->handles_[kGate] = device::acquire(pool->n_slots_ * pool->stride_[kGate]);
-  pool->handles_[kUp] = device::acquire(pool->n_slots_ * pool->stride_[kUp]);
+  // The trailing kSlotAlignment bytes after the last slot keep the MMQ tile
+  // read-ahead of the last expert inside the allocation; stride_ and the
+  // per-slot layout are unchanged.
+  pool->handles_[kGate] =
+      device::acquire(pool->n_slots_ * pool->stride_[kGate] + kSlotAlignment);
+  pool->handles_[kUp] =
+      device::acquire(pool->n_slots_ * pool->stride_[kUp] + kSlotAlignment);
   pool->handles_[kDown] =
-      device::acquire(pool->n_slots_ * pool->stride_[kDown]);
+      device::acquire(pool->n_slots_ * pool->stride_[kDown] + kSlotAlignment);
   if (!pool->handles_[kGate] || !pool->handles_[kUp] || !pool->handles_[kDown])
     return std::unexpected(std::string("expert pool: cannot allocate ") +
                            std::to_string(pool_bytes) + " bytes on the device");
@@ -923,6 +928,12 @@ std::expected<void, std::string> ExpertPool::preload_all() {
       slot_of_[key] = int32_t(key);
       lut[key] = int32_t(key);
     }
+  }
+  for (uint32_t role = 0; role < 3; ++role) {
+    if (!put_zero_tail(put, handles_[role] + n_slots_ * stride_[role],
+                       kSlotAlignment))
+      return std::unexpected(
+          std::string("expert pool: cannot zero the array read-ahead tail"));
   }
   if (!lut_handle_ ||
       !put(lut.data(), lut_handle_, uint64_t(total_keys_) * sizeof(int32_t)))

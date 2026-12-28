@@ -170,3 +170,39 @@ static void quantize_mmq_q8_1_upstream(
             break;
     }
 }
+
+// SonicBoom: scatter variant of quantize_mmq_q8_1_upstream.  Every source row
+// (n_rows) is quantized once and written to the n_expert_used destination
+// columns named by ids[row*n_expert_used + slot], in the output layout
+// [ne0/QK8_1_MMQ][ne1].  x rows have stride s02 floats (the reduction length
+// ne0); y must have room for the trailing tile overread.
+static void quantize_mmq_q8_1_scatter_upstream(
+        const float * x, const int32_t * ids, void * vy,
+        const ggml_type type_src0, const int64_t ne00, const int64_t s02,
+        const int64_t ne0, const int64_t ne1, const int64_t n_rows,
+        const int64_t n_expert_used, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % 4 == 0);
+    GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
+    GGML_ASSERT(n_expert_used >= 1);
+
+    const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+    const dim3 num_blocks(static_cast<unsigned>(n_rows), static_cast<unsigned>(block_num_y), 1);
+    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    switch (mmq_get_q8_1_ds_layout(type_src0)) {
+        case MMQ_Q8_1_DS_LAYOUT_D4:
+            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, true>
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, /*s01=*/0, s02, 0, ne0, int(ne1), 1, int(n_expert_used));
+            break;
+        case MMQ_Q8_1_DS_LAYOUT_DS4:
+            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, true>
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, /*s01=*/0, s02, 0, ne0, int(ne1), 1, int(n_expert_used));
+            break;
+        case MMQ_Q8_1_DS_LAYOUT_D2S6:
+            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6, true>
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, /*s01=*/0, s02, 0, ne0, int(ne1), 1, int(n_expert_used));
+            break;
+        default:
+            GGML_ABORT("fatal error");
+            break;
+    }
+}

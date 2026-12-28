@@ -162,26 +162,49 @@ std::expected<void, PlannerError> MemoryPlanner::plan_memory(
   // 2. Buffer allocation. A node's IR `buf` attribute (BufferReusePass) names
   //    the buffer class its result was assigned to by liveness: every tensor in
   //    one class has a lifetime disjoint from the others, so they share one
-  //    buffer of the class's largest size. A tensor the pass did not name — a
-  //    graph input, a constant, a multi-result node's results, or every tensor
-  //    of a whole-graph plan — keeps a buffer of its own. (A whole-graph plan's
-  //    lifetimes fully overlap, so no reuse is possible there: the honest
-  //    static result is N buffers.)
+  //    buffer of the class's largest size. `buf_offset` (BoomArena) gives the
+  //    class's static offset inside the activation arena: classes whose live
+  //    intervals do not overlap may share the same arena bytes, so the peak is
+  //    the arena extent rather than the sum of the classes. A tensor the pass
+  //    did not name — a graph input, a constant, a multi-result node's results,
+  //    or every tensor of a whole-graph plan — keeps a buffer of its own. (A
+  //    whole-graph plan's lifetimes fully overlap, so no reuse is possible
+  //    there: the honest static result is N buffers.)
   std::unordered_map<uint32_t, int64_t> tensor_class;
+  std::unordered_map<uint32_t, uint64_t> tensor_offset;
+  bool any_explicit_offset = false;
   if (!whole_graph) {
+    auto int_attr = [](const ComputeTaskDesc& c, const std::string& name,
+                       int64_t& out) {
+      for (const auto& a : c.attributes) {
+        if (a.name != name || a.kind() != sx::AttrValueKind::Int) continue;
+        out = std::get<int64_t>(a.value);
+        return true;
+      }
+      return false;
+    };
     for (const auto& task : plan.tasks) {
       if (task.kind != TaskKind::Compute)
         continue;
       const auto* c = task.as_compute();
-      // The attribute is stated once per node, so only a one-result node can
-      // name its result's class.
-      if (!c || task.outputs.size() != 1)
+      if (!c)
         continue;
-      for (const auto& a : c->attributes) {
-        if (a.name != "buf" || a.kind() != sx::AttrValueKind::Int)
+      for (std::size_t r = 0; r < task.outputs.size(); ++r) {
+        const std::string class_name =
+            r == 0 ? std::string("buf") : ("buf_" + std::to_string(r));
+        const std::string offset_name =
+            r == 0 ? std::string("buf_offset")
+                   : ("buf_offset_" + std::to_string(r));
+        int64_t cls = 0;
+        if (!int_attr(*c, class_name, cls))
           continue;
-        tensor_class[task.outputs[0].value] = std::get<int64_t>(a.value);
-        break;
+        const TensorId out = task.outputs[r];
+        tensor_class[out.value] = cls;
+        int64_t offset = 0;
+        if (int_attr(*c, offset_name, offset) && offset >= 0) {
+          tensor_offset[out.value] = static_cast<uint64_t>(offset);
+          any_explicit_offset = true;
+        }
       }
     }
   }
@@ -190,6 +213,12 @@ std::expected<void, PlannerError> MemoryPlanner::plan_memory(
   std::unordered_map<uint32_t, uint64_t> aligned_size;
   aligned_size.reserve(plan.tensors.size());
   std::unordered_map<int64_t, uint64_t> class_size;
+  struct ClassOffset {
+    bool seen = false;
+    uint64_t value = 0;
+    bool conflict = false;
+  };
+  std::unordered_map<int64_t, ClassOffset> class_offset;
   for (const auto& t : plan.tensors) {
     auto aligned = align_up(t.size_bytes, align);
     if (!aligned)
@@ -201,25 +230,45 @@ std::expected<void, PlannerError> MemoryPlanner::plan_memory(
     if (auto it = tensor_class.find(t.id.value); it != tensor_class.end()) {
       uint64_t& size = class_size[it->second];
       size = std::max(size, *aligned);
+      if (auto off = tensor_offset.find(t.id.value);
+          off != tensor_offset.end()) {
+        ClassOffset& state = class_offset[it->second];
+        if (!state.seen) {
+          state.seen = true;
+          state.value = off->second;
+        } else if (state.value != off->second) {
+          state.conflict = true;
+        }
+      }
     }
   }
 
   plan.allocations.clear();
   plan.allocations.reserve(plan.tensors.size());
-  uint64_t peak = 0;
+  uint64_t separate_peak = 0;
+  uint64_t arena_peak = 0;
   uint32_t next_buffer = 0;
   double memory_latency_us = 0.0;
   std::unordered_map<int64_t, std::size_t> class_allocation;
 
   auto add_allocation =
-      [&](uint64_t size, TensorId tensor) -> std::expected<std::size_t, PlannerError> {
-    if (size > UINT64_MAX - peak)
-      return std::unexpected(PlannerError(PlannerErrorCode::ArithmeticOverflow,
-                                          "peak memory overflow", Phase::Memory));
+      [&](uint64_t size, TensorId tensor, bool in_arena,
+          uint64_t offset) -> std::expected<std::size_t, PlannerError> {
+    if (in_arena) {
+      if (offset > UINT64_MAX - size)
+        return std::unexpected(PlannerError(
+            PlannerErrorCode::ArithmeticOverflow,
+            "arena extent overflow", Phase::Memory));
+    } else {
+      if (size > UINT64_MAX - separate_peak)
+        return std::unexpected(PlannerError(
+            PlannerErrorCode::ArithmeticOverflow, "peak memory overflow",
+            Phase::Memory));
+    }
     BufferAllocation a;
     a.buffer = BufferId{next_buffer};
     a.memory_space = space_id;
-    a.offset_bytes = 0;
+    a.offset_bytes = in_arena ? offset : 0;
     a.size_bytes = size;
     a.alignment_bytes = align;
     a.assigned_tensors.push_back(tensor);
@@ -232,7 +281,10 @@ std::expected<void, PlannerError> MemoryPlanner::plan_memory(
       return std::unexpected(mc.error());
 
     plan.allocations.push_back(std::move(a));
-    peak += size;
+    if (in_arena)
+      arena_peak = std::max(arena_peak, offset + size);
+    else
+      separate_peak += size;
     if (!next_id(next_buffer))
       return std::unexpected(PlannerError(PlannerErrorCode::InternalError,
                                           "buffer id counter overflow",
@@ -245,7 +297,7 @@ std::expected<void, PlannerError> MemoryPlanner::plan_memory(
     const uint64_t size = aligned_size[t.id.value];
     auto cls = tensor_class.find(t.id.value);
     if (cls == tensor_class.end()) {
-      auto added = add_allocation(size, t.id);
+      auto added = add_allocation(size, t.id, false, 0);
       if (!added)
         return std::unexpected(std::move(added.error()));
       continue;
@@ -255,10 +307,22 @@ std::expected<void, PlannerError> MemoryPlanner::plan_memory(
       plan.allocations[known->second].assigned_tensors.push_back(t.id);
       continue;
     }
-    auto added = add_allocation(class_size[cls->second], t.id);
+    const auto off = class_offset.find(cls->second);
+    const bool in_arena = any_explicit_offset && off != class_offset.end() &&
+                          off->second.seen && !off->second.conflict;
+    auto added = add_allocation(class_size[cls->second], t.id, in_arena,
+                                in_arena ? off->second.value : 0);
     if (!added)
       return std::unexpected(std::move(added.error()));
     class_allocation[cls->second] = *added;
+  }
+
+  uint64_t peak = separate_peak;
+  if (any_explicit_offset) {
+    if (arena_peak > UINT64_MAX - separate_peak)
+      return std::unexpected(PlannerError(PlannerErrorCode::ArithmeticOverflow,
+                                          "peak memory overflow", Phase::Memory));
+    peak = arena_peak + separate_peak;
   }
 
   // 3. Memory summary and budget check.

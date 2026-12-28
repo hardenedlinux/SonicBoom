@@ -2848,8 +2848,7 @@ bool validate_node(const planner::Graph& g, const GraphNodeDesc& n, std::string*
 // The axis operand of a ReduceMean is a constant int64 vector; read it once at
 // compile so dispatch does not depend on the buffers being initialized.
 bool reduce_mean_axes(const planner::Graph& g, const GraphNodeDesc& n,
-                      const std::vector<std::vector<std::byte>>& slot_bytes,
-                      const std::vector<std::int64_t>& slot_of,
+                      const std::vector<std::byte*>& buffers,
                       std::vector<std::int64_t>* axes, std::string* error) {
   if (n.inputs.size() < 2) {
     *error = "reduce_mean requires an explicit axes input in v0";
@@ -2860,23 +2859,26 @@ bool reduce_mean_axes(const planner::Graph& g, const GraphNodeDesc& n,
     *error = "reduce_mean axes must be a constant";
     return false;
   }
-  const std::vector<std::byte>& bytes =
-      slot_bytes[static_cast<std::size_t>(slot_of[t.id.value])];
+  const std::byte* bytes = buffers[t.id.value];
+  if (!bytes) {
+    *error = "reduce_mean axes constant has no storage";
+    return false;
+  }
   const std::int64_t n_axes = numel_of(t.shape);
   axes->clear();
   if (t.dtype == DType::Int64) {
-    if (bytes.size() < static_cast<std::size_t>(n_axes) * sizeof(std::int64_t)) {
+    if (t.size_bytes < static_cast<std::uint64_t>(n_axes) * sizeof(std::int64_t)) {
       *error = "reduce_mean axes constant is too small";
       return false;
     }
-    const auto* p = reinterpret_cast<const std::int64_t*>(bytes.data());
+    const auto* p = reinterpret_cast<const std::int64_t*>(bytes);
     axes->assign(p, p + n_axes);
   } else if (t.dtype == DType::Int32) {
-    if (bytes.size() < static_cast<std::size_t>(n_axes) * sizeof(std::int32_t)) {
+    if (t.size_bytes < static_cast<std::uint64_t>(n_axes) * sizeof(std::int32_t)) {
       *error = "reduce_mean axes constant is too small";
       return false;
     }
-    const auto* p = reinterpret_cast<const std::int32_t*>(bytes.data());
+    const auto* p = reinterpret_cast<const std::int32_t*>(bytes);
     for (std::int64_t i = 0; i < n_axes; ++i) axes->push_back(p[i]);
   } else {
     *error = "reduce_mean axes must be int32 or int64";
@@ -2909,9 +2911,13 @@ bool reduce_mean_axes(const planner::Graph& g, const GraphNodeDesc& n,
 struct Executable::Impl {
   planner::Graph graph;
   // One allocation per buffer slot (BufferReusePass classes share a slot).
+  // Class slots whose static arena offset was recorded by BoomArena are carved
+  // out of `arena` (classes with disjoint live intervals share arena bytes);
+  // all other slots keep their own `slot_bytes` allocation.
   std::vector<std::vector<std::byte>> slot_bytes;
+  std::vector<std::byte> arena;
   std::vector<std::int64_t> slot_of;  // by tensor id
-  std::vector<std::byte*> buffers;    // by tensor id, into slot_bytes
+  std::vector<std::byte*> buffers;    // by tensor id, into slot_bytes/arena
   std::vector<TensorId> input_ids;
   std::vector<TensorId> output_ids;
   std::vector<TensorType> input_types;
@@ -3067,11 +3073,22 @@ std::expected<std::unique_ptr<Executable>, ExecError> Executable::compile(
   // the correct fallback the pass documents.
   std::vector<std::int64_t> slot_of(g.tensors.size(), -1);
   std::vector<std::uint64_t> slot_sizes;
-  auto new_slot = [&](std::uint64_t bytes) {
+  std::vector<std::int64_t> slot_class;  // -1 for a standalone slot
+  auto new_slot = [&](std::uint64_t bytes, std::int64_t cls) {
     slot_sizes.push_back(bytes);
+    slot_class.push_back(cls);
     return static_cast<std::int64_t>(slot_sizes.size()) - 1;
   };
   std::map<std::int64_t, std::int64_t> class_slot;
+  // Static arena offset per buffer class, from BoomArena via `buf_offset`.
+  // A class whose members disagree (or that has no offset attr) is left as its
+  // own slot allocation; otherwise the slot lives inside the shared arena.
+  struct ClassOffsetState {
+    bool seen = false;
+    bool conflict = false;
+    std::uint64_t offset = 0;
+  };
+  std::map<std::int64_t, ClassOffsetState> class_offset;
 
   for (std::size_t i = 0; i < g.nodes.size(); ++i) {
     const GraphNodeDesc& n = g.nodes[i];
@@ -3089,10 +3106,20 @@ std::expected<std::unique_ptr<Executable>, ExecError> Executable::compile(
     if (cls >= 0) {
       auto it = class_slot.find(cls);
       if (it == class_slot.end())
-        it = class_slot.emplace(cls, new_slot(bytes)).first;
+        it = class_slot.emplace(cls, new_slot(bytes, cls)).first;
       slot = it->second;
+      const int64_t off = int_attr(n, "buf_offset", -1);
+      ClassOffsetState& state = class_offset[cls];
+      if (off < 0) {
+        state.conflict = true;
+      } else if (!state.seen) {
+        state.seen = true;
+        state.offset = static_cast<std::uint64_t>(off);
+      } else if (state.offset != static_cast<std::uint64_t>(off)) {
+        state.conflict = true;
+      }
     }
-    if (slot < 0) slot = new_slot(bytes);
+    if (slot < 0) slot = new_slot(bytes, -1);
     slot_of[rid.value] = slot;
     slot_sizes[slot] = std::max(slot_sizes[slot], bytes);
   }
@@ -3103,16 +3130,42 @@ std::expected<std::unique_ptr<Executable>, ExecError> Executable::compile(
           ExecError{ExecErrorKind::Compile,
                     "tensor '" + g.tensors[t].name + "' has no storage"});
     }
-    slot_of[t] = new_slot(g.tensors[t].size_bytes);
+    slot_of[t] = new_slot(g.tensors[t].size_bytes, -1);
   }
 
+  // Coalesce class slots into one static-offset arena. The packer never places
+  // two overlapping-lifetime classes at colliding ranges, so the shared bytes
+  // are safe to alias the same way the executor already aliases a class's own
+  // members.
+  std::vector<std::uint64_t> slot_arena_offset(slot_sizes.size(), 0);
+  std::vector<bool> slot_in_arena(slot_sizes.size(), false);
+  std::uint64_t arena_bytes = 0;
+  for (std::size_t i = 0; i < slot_sizes.size(); ++i) {
+    if (slot_class[i] < 0) continue;
+    auto it = class_offset.find(slot_class[i]);
+    if (it == class_offset.end() || !it->second.seen || it->second.conflict)
+      continue;
+    if (it->second.offset > UINT64_MAX - slot_sizes[i]) {
+      return std::unexpected(
+          ExecError{ExecErrorKind::Compile, "activation arena extent overflow"});
+    }
+    slot_in_arena[i] = true;
+    slot_arena_offset[i] = it->second.offset;
+    arena_bytes = std::max(arena_bytes, it->second.offset + slot_sizes[i]);
+  }
+  s.arena.resize(static_cast<std::size_t>(arena_bytes));
   s.slot_bytes.resize(slot_sizes.size());
   for (std::size_t i = 0; i < slot_sizes.size(); ++i)
-    s.slot_bytes[i].resize(slot_sizes[i]);
+    if (!slot_in_arena[i])
+      s.slot_bytes[i].resize(static_cast<std::size_t>(slot_sizes[i]));
   s.slot_of = slot_of;
   s.buffers.assign(g.tensors.size(), nullptr);
-  for (std::size_t t = 0; t < g.tensors.size(); ++t)
-    s.buffers[t] = s.slot_bytes[static_cast<std::size_t>(slot_of[t])].data();
+  for (std::size_t t = 0; t < g.tensors.size(); ++t) {
+    const std::size_t six = static_cast<std::size_t>(slot_of[t]);
+    s.buffers[t] = slot_in_arena[six]
+                       ? s.arena.data() + slot_arena_offset[six]
+                       : s.slot_bytes[six].data();
+  }
 
   // Constants are materialized into their buffers once.
   for (const TensorDesc& t : g.tensors) {
@@ -3213,8 +3266,7 @@ std::expected<std::unique_ptr<Executable>, ExecError> Executable::compile(
     }
     if (n.op == OpKind::ReduceMean) {
       std::string why;
-      if (!reduce_mean_axes(g, n, s.slot_bytes, s.slot_of, &s.reduce_axes[i],
-                            &why)) {
+      if (!reduce_mean_axes(g, n, s.buffers, &s.reduce_axes[i], &why)) {
         return std::unexpected(
             ExecError{ExecErrorKind::Compile,
                       node_text(n) + ": " + why});

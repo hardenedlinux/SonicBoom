@@ -252,8 +252,8 @@ struct MmqOpts {
   int64_t normBatch = 1;
   int64_t normDim = 256;
   bool noMmqRows = false;
-  std::optional<int64_t> projLayer;
-  std::optional<int64_t> normLayer;
+  std::optional<int64_t> projLayer = std::nullopt;
+  std::optional<int64_t> normLayer = std::nullopt;
 };
 
 Built projResidualNormMmq(const MmqOpts &o) {

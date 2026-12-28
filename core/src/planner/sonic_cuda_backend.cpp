@@ -161,6 +161,19 @@ bool moe_verify_grouped_enabled() {
   return on;
 }
 
+// Prefill grouped resident form (R64): a prefill node on a fully resident
+// expert pool groups its entries on the device and runs one projection launch
+// per role over the work table, with each weight row reused across up to 16
+// entries. SONICBOOM_MOE_RESIDENT_GROUPED=0 falls back to the host-routed
+// streaming grouped form for measurement.
+bool moe_resident_grouped_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("SONICBOOM_MOE_RESIDENT_GROUPED");
+    return !(e && std::string_view(e) == "0");
+  }();
+  return on;
+}
+
 // SONICBOOM_DECODE_FAMILY_TRACE: one line per distinct host call the deployed
 // decode/verify plan makes, so the calls the graph runs can be compared with
 // the warm-up's timed candidates. Deduplicated by (host, type, rows, cols, n,
@@ -3752,6 +3765,37 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
               (*pool)->block_key_base(uint32_t(layer));
           ExpertStageTimer experts_timer(ExpertStageTimer::kExperts);
           ok = nn::cuda::moe_experts_resident_dev(
+              dev(in[0]), reinterpret_cast<const int64_t*>(dev(in[1])),
+              dev(in[2]), views, act, dev_mut(out_handle), rows, k, dim,
+              pooled, lut, key_base);
+          break;
+        }
+      }
+      // Resident grouped prefill: rows >= 16 on a fully resident pool takes
+      // the device-grouped work-table path (one launch per projection, weight
+      // rows reused across entries) so prefill has no host routing round trip
+      // and no per-expert micro-launches. Verify keeps GroupedIdentity, and a
+      // smaller prefill or unsupported geometry falls through to the existing
+      // host-routed grouped form.
+      const bool resident_grouped =
+          resident_fetch && moe_rows == nn::cuda::MoeRows::Grouped &&
+          rows >= 16 && !moe_cpu_misses_ && moe_expert_cpu_ == 0 &&
+          moe_resident_grouped_enabled();
+      if (resident_grouped) {
+        const int32_t* lut = (*pool)->resident_lut();
+        if (lut && nn::cuda::moe_experts_resident_grouped_supported(views,
+                                                                    rows, k,
+                                                                    dim)) {
+          const nn::cuda::MoeExpertPool pooled{
+              (*pool)->data(ExpertPool::kGate), (*pool)->data(ExpertPool::kUp),
+              (*pool)->data(ExpertPool::kDown),
+              (*pool)->slot_bytes(ExpertPool::kGate),
+              (*pool)->slot_bytes(ExpertPool::kUp),
+              (*pool)->slot_bytes(ExpertPool::kDown), nullptr};
+          const uint32_t key_base =
+              (*pool)->block_key_base(uint32_t(layer));
+          ExpertStageTimer experts_timer(ExpertStageTimer::kExperts);
+          ok = nn::cuda::moe_experts_resident_grouped_dev(
               dev(in[0]), reinterpret_cast<const int64_t*>(dev(in[1])),
               dev(in[2]), views, act, dev_mut(out_handle), rows, k, dim,
               pooled, lut, key_base);

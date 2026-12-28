@@ -4242,6 +4242,72 @@ __global__ void gemv_resident_q8_1_kernel(
   if (lane == 0) dst[t] = sum;
 }
 
+// Token-grouped resident projection: each block handles four output rows (one
+// warp per row) of one work item, an expert's slice of up to kResidentGroupTile
+// selection entries. The weight row is staged once into the warp's shared
+// buffer and reused for every entry in the slice; each entry's dot product is
+// the dense gemv's lane walk and summation order, so its output is the same
+// value the per-entry resident kernel computes. The work-item loop strides by
+// gridDim.y, keeping the grid bounded even when the work table is larger.
+template <typename Walk>
+__global__ void gemv_resident_grouped_q8_1_kernel(
+    const uint8_t* __restrict__ w, uint64_t slot_stride,
+    const int32_t* __restrict__ order,
+    const ResidentGroupWork* __restrict__ work,
+    const int32_t* __restrict__ n_work,
+    const q8_1::block_q8_1* __restrict__ xq, float* __restrict__ dst,
+    int blocks_per_row, int xq_blocks, int out_rows, int xq_row_div,
+    int shared_stride) {
+  extern __shared__ uint8_t sh_raw[];
+  const int lane = threadIdx.x;
+  const int row = int(blockIdx.x) * int(blockDim.y) + int(threadIdx.y);
+  if (row >= out_rows) return;
+  const int nw = *n_work;
+  const int row_bytes = blocks_per_row * Walk::bytes;
+  for (int wid = int(blockIdx.y); wid < nw; wid += int(gridDim.y)) {
+    const ResidentGroupWork wi = work[wid];
+    const int count = wi.count;
+    if (count <= 0) continue;
+    if (wi.slot < 0) {
+      if (lane == 0) {
+        for (int t = 0; t < count; ++t) {
+          const int entry = order[wi.begin + t];
+          dst[(size_t)entry * (size_t)out_rows + (size_t)row] = 0.0f;
+        }
+      }
+      continue;
+    }
+    const uint8_t* wslot = w + (size_t)uint32_t(wi.slot) * slot_stride;
+    const uint8_t* wrow =
+        wslot + (size_t)row * (size_t)row_bytes;
+    const uint8_t* wuse = wrow;
+    if (shared_stride > 0) {
+      uint8_t* sh = sh_raw + (size_t)threadIdx.y * (size_t)shared_stride;
+      if ((row_bytes & 3) == 0) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(wrow);
+        uint32_t* sp = reinterpret_cast<uint32_t*>(sh);
+        const int nwords = row_bytes / 4;
+        for (int i = lane; i < nwords; i += 32) sp[i] = src[i];
+      } else {
+        for (int i = lane; i < row_bytes; i += 32) sh[i] = wrow[i];
+      }
+      __syncwarp();
+      wuse = sh;
+    }
+    for (int t = 0; t < count; ++t) {
+      const int entry = order[wi.begin + t];
+      const q8_1::block_q8_1* xrow =
+          xq + (size_t)(entry / xq_row_div) * (size_t)xq_blocks;
+      float sum = Walk::dot(wuse, xrow, blocks_per_row, lane);
+      #pragma unroll
+      for (int o = 16; o > 0; o >>= 1)
+        sum += __shfl_down_sync(0xffffffffu, sum, o);
+      if (lane == 0)
+        dst[(size_t)entry * (size_t)out_rows + (size_t)row] = sum;
+    }
+  }
+}
+
 }  // namespace
 
 // tile_m is the block width in threads — Q1's meaning for the fp32 gemv launch
@@ -5437,6 +5503,70 @@ bool resident_gemv_q8_1_entries(QuantType qt, const void* base,
   if (e != cudaSuccess)
     std::fprintf(stderr, "[gemv-resident] qt=%d entries=%llu rows=%u bpr=%u: %s\n",
                  int(qt), (unsigned long long)entries, out_rows, blocks_per_row,
+                 cudaGetErrorString(e));
+  return e == cudaSuccess;
+}
+
+bool resident_gemv_q8_1_grouped_entries(QuantType qt, const void* base,
+                                        uint64_t slot_stride,
+                                        const int32_t* order,
+                                        const ResidentGroupWork* work,
+                                        const int32_t* n_work,
+                                        const BlockQ8_1* xq, float* y,
+                                        uint32_t max_work, uint32_t out_rows,
+                                        uint32_t cols, uint32_t blocks_per_row,
+                                        uint32_t xq_row_div) {
+  if (!available() || !q8_1_enabled() || !base || !order || !work || !n_work ||
+      !xq || !y)
+    return false;
+  if (max_work == 0 || max_work > 65535u || out_rows == 0 || cols == 0 ||
+      cols % 32 != 0 || blocks_per_row == 0 || xq_row_div == 0)
+    return false;
+  const int bpr = int(blocks_per_row);
+  const int xq_blocks = int(cols / 32);
+  const int out_rows_i = int(out_rows);
+  const int xq_div_i = int(xq_row_div);
+  const int tile_rows = 4;
+  const dim3 block(32, tile_rows);
+  const dim3 grid((out_rows_i + tile_rows - 1) / tile_rows,
+                  int(max_work < 256u ? max_work : 256u));
+  const uint8_t* wp = static_cast<const uint8_t*>(base);
+  const auto* xqp = reinterpret_cast<const q8_1::block_q8_1*>(xq);
+  cudaStream_t st = cur_stream();
+#define BOOM_LAUNCH_RESIDENT_GROUPED(WALK)                                     \
+  do {                                                                         \
+    const int row_bytes = bpr * WALK::bytes;                                   \
+    const int shared_stride = (row_bytes + 15) & ~15;                          \
+    const size_t dyn =                                                         \
+        (size_t(tile_rows) * size_t(shared_stride) <= 48u * 1024u)             \
+            ? size_t(tile_rows) * size_t(shared_stride)                        \
+            : 0u;                                                              \
+    const int stride_arg = dyn != 0 ? shared_stride : 0;                       \
+    BOOM_NOTE_LAUNCH(gemv_resident_grouped_q8_1_kernel<WALK>, grid, block,     \
+                     dyn, st);                                                 \
+    gemv_resident_grouped_q8_1_kernel<WALK><<<grid, block, dyn, st>>>(         \
+        wp, slot_stride, order, work, n_work, xqp, y, bpr, xq_blocks,          \
+        out_rows_i, xq_div_i, stride_arg);                                     \
+  } while (0)
+  switch (qt) {
+    case QuantType::Q3_K: BOOM_LAUNCH_RESIDENT_GROUPED(ResidentWalkQ3_K); break;
+    case QuantType::Q4_K: BOOM_LAUNCH_RESIDENT_GROUPED(ResidentWalkQ4_K); break;
+    case QuantType::Q5_K: BOOM_LAUNCH_RESIDENT_GROUPED(ResidentWalkQ5_K); break;
+    case QuantType::Q6_K: BOOM_LAUNCH_RESIDENT_GROUPED(ResidentWalkQ6_K); break;
+    case QuantType::Q5_0: BOOM_LAUNCH_RESIDENT_GROUPED(ResidentWalkQ5_0); break;
+    case QuantType::Q8_0: BOOM_LAUNCH_RESIDENT_GROUPED(ResidentWalkQ8_0); break;
+    case QuantType::Q4_0: BOOM_LAUNCH_RESIDENT_GROUPED(ResidentWalkQ4_0); break;
+    case QuantType::IQ3_XXS: BOOM_LAUNCH_RESIDENT_GROUPED(ResidentWalkIQ3_XXS); break;
+    case QuantType::IQ3_S: BOOM_LAUNCH_RESIDENT_GROUPED(ResidentWalkIQ3_S); break;
+    case QuantType::IQ2_S: BOOM_LAUNCH_RESIDENT_GROUPED(ResidentWalkIQ2_S); break;
+    default: return false;
+  }
+#undef BOOM_LAUNCH_RESIDENT_GROUPED
+  const cudaError_t e = cudaGetLastError();
+  if (e != cudaSuccess)
+    std::fprintf(stderr,
+                 "[gemv-resident-grouped] qt=%d rows=%u bpr=%u work=%u: %s\n",
+                 int(qt), out_rows, blocks_per_row, max_work,
                  cudaGetErrorString(e));
   return e == cudaSuccess;
 }

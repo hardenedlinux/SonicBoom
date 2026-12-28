@@ -1225,7 +1225,7 @@ static __global__ void mul_mat_q(
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const uint3 ntx, const int nsplit, const float * __restrict__ bias, const float * __restrict__ add,
-        const int * __restrict__ row_idx) {
+        const int * __restrict__ row_idx, const int64_t stride_channel_bytes) {
 
     // Skip unused template specializations for faster compilation:
     if (ggml_cuda_mmq_get_config<CFG>(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT) {
@@ -1305,6 +1305,9 @@ static __global__ void mul_mat_q(
         const int zt = tmp2.y;
         const int jt = blockIdx.x;
         const int it = blockIdx.y;
+        // SonicBoom: resident MoE experts are addressed by byte stride in the
+        // pool, which need not be a multiple of the block size.
+        const char * x_base = x + int64_t(fastdiv(zt, channel_ratio))*stride_channel_bytes;
 
         // Defaults for regular matrix multiplication:
         int col_low    = 0;
@@ -1365,7 +1368,7 @@ static __global__ void mul_mat_q(
         const float * epi_add  = (add  != nullptr && ids_dst == nullptr) ? add  + it*I : nullptr;
         constexpr bool fixup = false;
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, CFG, GATHER>
-            (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+            (x_base, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, epi_bias, epi_add, row_idx, it*I);
         return;
@@ -1395,6 +1398,7 @@ static __global__ void mul_mat_q(
         tmp2 = fast_div_modulo(tmp, nsamples_y);
         const int wt = tmp2.y;
         const int it = tmp2.x;
+        const char * x_base = x + int64_t(fastdiv(zt, channel_ratio))*stride_channel_bytes;
 
         // Defaults for regular matrix multiplication:
         int col_low    = 0;
@@ -1459,7 +1463,7 @@ static __global__ void mul_mat_q(
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, CFG, GATHER>
-            (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+            (x_base, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, nullptr, nullptr, row_idx, it*I);
 
@@ -1484,6 +1488,7 @@ static __global__ void mul_mat_q(
     tmp2 = fast_div_modulo(tmp, nsamples_y);
     const int wt = tmp2.y;
     const int it = tmp2.x;
+    const char * x_base = x + int64_t(fastdiv(zt, channel_ratio))*stride_channel_bytes;
 
     // Defaults for regular matrix multiplication:
     int col_low    = 0;
@@ -1543,7 +1548,7 @@ static __global__ void mul_mat_q(
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, CFG, GATHER>
-        (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+        (x_base, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
          stride_row_x, ncols_y, stride_col_dst,
          tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, nullptr, nullptr, row_idx, it*I);
 }
@@ -1700,6 +1705,9 @@ struct mmq_args {
     // head; nullptr for the dense matmul.  The tile base then holds no row
     // slice and each output row reads the weight row the table names.
     const int * row_idx;
+    // SonicBoom: byte stride between channels (experts) of x; 0 for the
+    // dense single-channel layout.  Added to x before the block-unit offsets.
+    int64_t stride_channel_bytes;
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
@@ -1800,7 +1808,7 @@ static void launch_mul_mat_q_impl(const boom_cuda_props & props, const mmq_args 
                  blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
                  channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
                  sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-                 ntx_fd, split_k_eff, args.bias, args.add, args.row_idx);
+                 ntx_fd, split_k_eff, args.bias, args.add, args.row_idx, args.stride_channel_bytes);
 
             const int64_t n_elem = int64_t(args.nrows_dst)*int64_t(args.ncols_dst);
             const int     reduce_threads = 256;
@@ -1824,7 +1832,7 @@ static void launch_mul_mat_q_impl(const boom_cuda_props & props, const mmq_args 
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntx_fd, 1, args.bias, args.add, args.row_idx);
+             ntx_fd, 1, args.bias, args.add, args.row_idx, args.stride_channel_bytes);
         return;
     }
 
@@ -1853,7 +1861,7 @@ static void launch_mul_mat_q_impl(const boom_cuda_props & props, const mmq_args 
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntx_fd, 1, nullptr, nullptr, args.row_idx);
+         ntx_fd, 1, nullptr, nullptr, args.row_idx, args.stride_channel_bytes);
 
     if (!fixup_needed) {
         return;

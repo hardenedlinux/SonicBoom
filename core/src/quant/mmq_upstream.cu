@@ -290,6 +290,53 @@ bool run_mmq_gather(const void * weights, const int32_t * y_q8, float * dst,
     return true;
 }
 
+// SonicBoom: token-grouped MoE matmul.  The imported mul_mat_q kernel's
+// ids_dst/expert_bounds path consumes y_q8 columns sorted by expert and writes
+// each column back to its original row through ids_dst.  Experts are channels
+// of x addressed by a byte stride so a resident slot stride (256-byte aligned)
+// need not be a multiple of the block size.
+template <ggml_type type>
+bool run_mmq_moe(const void * weights, const int32_t * y_q8, float * dst,
+                 const int32_t * ids_dst, const int32_t * expert_bounds,
+                 int64_t M, int64_t K, int64_t ncols_y, int64_t ncols_max,
+                 int64_t ncols_opt, int64_t n_experts,
+                 int64_t slot_stride_bytes, cudaStream_t stream, int cfg) {
+    const boom_cuda_props props = get_props();
+
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    const bool fallback = M % 128 != 0;
+    const ggml_type gtype = type;
+
+    const int J_best = pick_J(gtype, fallback, ncols_opt, props);
+    if (J_best == 0) {
+        return false;
+    }
+    if (ggml_cuda_mmq_get_config(gtype, J_best, fallback, props.cc).stream_k) {
+        return false;
+    }
+
+    // The kernel's dimension fields are int-width.
+    if (K / qk > INT32_MAX || M > INT32_MAX || ncols_y > INT32_MAX ||
+        ncols_max > INT32_MAX || ncols_opt > INT32_MAX ||
+        ncols_y > INT32_MAX || n_experts > INT32_MAX) {
+        return false;
+    }
+
+    const mmq_args args = {
+        (const char *) weights, gtype, (const int *) y_q8,
+        ids_dst, expert_bounds, dst, nullptr,
+        K, M, ncols_y, K / qk, ncols_y, M,
+        n_experts, n_experts, 0, 0, 0,
+        1, 1, 0, 0, 0,
+        ncols_max, ncols_opt,
+        nullptr, nullptr, nullptr,
+        slot_stride_bytes};
+
+    mul_mat_q_case<type>(props, args, stream, cfg, 1, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 }  // namespace
 
 bool mmq_up_matmul(const void * weights, MmqUpType type, const int32_t * y_q8,
@@ -816,6 +863,74 @@ bool mmq_up_quantize(const float * x, int32_t * y_q8, int64_t K, int64_t n,
                                /*ne1=*/static_cast<int>(n), stream);
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+bool mmq_up_quantize_scatter(const float * x, int32_t * y_q8, int64_t K,
+                             int64_t n_rows, int64_t n_dst, const int32_t * ids,
+                             int64_t n_used, MmqUpType type,
+                             cudaStream_t stream) {
+    if (x == nullptr || y_q8 == nullptr || ids == nullptr) {
+        return false;
+    }
+    if (K <= 0 || n_rows <= 0 || n_dst <= 0 || n_used <= 0 ||
+        n_used > INT32_MAX || n_dst > INT32_MAX || K % 128 != 0) {
+        return false;
+    }
+    const ggml_type gtype = to_ggml_type(type);
+    if (gtype == GGML_TYPE_COUNT) {
+        return false;
+    }
+    if (mmq_up_q8_blocks(K, n_dst) == 0) {
+        return false;
+    }
+    // The kernel reads whole 256-value K iterations; an odd 128-value plane
+    // count reads one plane past the quantizer's output.  Zero it so the
+    // second half of the last iteration contributes zero regardless of what
+    // the weight-side over-read returns (the dense path's zero_pad_planes).
+    const int64_t used = K / 128;
+    const int64_t planes = used + (used & 1);
+    if (planes > used) {
+        char * pad = reinterpret_cast<char *>(y_q8) +
+                     size_t(used) * size_t(n_dst) * kMmqQ8BlockBytes;
+        if (cudaMemsetAsync(pad, 0,
+                            size_t(planes - used) * size_t(n_dst) *
+                                kMmqQ8BlockBytes,
+                            stream) != cudaSuccess) {
+            return false;
+        }
+    }
+    quantize_mmq_q8_1_scatter_upstream(x, ids, y_q8, gtype, K, /*s02=*/K, K,
+                                       n_dst, n_rows, n_used, stream);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool mmq_up_moe_matmul(const void * weights, MmqUpType type,
+                       const int32_t * y_q8, float * dst,
+                       const int32_t * ids_dst, const int32_t * expert_bounds,
+                       int64_t M, int64_t K, int64_t ncols_y,
+                       int64_t ncols_max, int64_t ncols_opt,
+                       int64_t n_experts, int64_t slot_stride_bytes,
+                       cudaStream_t stream, int cfg) {
+    if (weights == nullptr || y_q8 == nullptr || dst == nullptr ||
+        ids_dst == nullptr || expert_bounds == nullptr) {
+        return false;
+    }
+    if (M <= 0 || K <= 0 || ncols_y <= 0 || ncols_max <= 0 || ncols_opt <= 0 ||
+        n_experts <= 0 || slot_stride_bytes <= 0 || K % 128 != 0) {
+        return false;
+    }
+    const ggml_type gtype = to_ggml_type(type);
+    switch (gtype) {
+        case GGML_TYPE_Q3_K: return run_mmq_moe<GGML_TYPE_Q3_K>(weights, y_q8, dst, ids_dst, expert_bounds, M, K, ncols_y, ncols_max, ncols_opt, n_experts, slot_stride_bytes, stream, cfg);
+        case GGML_TYPE_Q4_K: return run_mmq_moe<GGML_TYPE_Q4_K>(weights, y_q8, dst, ids_dst, expert_bounds, M, K, ncols_y, ncols_max, ncols_opt, n_experts, slot_stride_bytes, stream, cfg);
+        case GGML_TYPE_Q5_K: return run_mmq_moe<GGML_TYPE_Q5_K>(weights, y_q8, dst, ids_dst, expert_bounds, M, K, ncols_y, ncols_max, ncols_opt, n_experts, slot_stride_bytes, stream, cfg);
+        case GGML_TYPE_Q6_K: return run_mmq_moe<GGML_TYPE_Q6_K>(weights, y_q8, dst, ids_dst, expert_bounds, M, K, ncols_y, ncols_max, ncols_opt, n_experts, slot_stride_bytes, stream, cfg);
+        case GGML_TYPE_Q5_0: return run_mmq_moe<GGML_TYPE_Q5_0>(weights, y_q8, dst, ids_dst, expert_bounds, M, K, ncols_y, ncols_max, ncols_opt, n_experts, slot_stride_bytes, stream, cfg);
+        case GGML_TYPE_Q8_0: return run_mmq_moe<GGML_TYPE_Q8_0>(weights, y_q8, dst, ids_dst, expert_bounds, M, K, ncols_y, ncols_max, ncols_opt, n_experts, slot_stride_bytes, stream, cfg);
+        case GGML_TYPE_Q4_0: return run_mmq_moe<GGML_TYPE_Q4_0>(weights, y_q8, dst, ids_dst, expert_bounds, M, K, ncols_y, ncols_max, ncols_opt, n_experts, slot_stride_bytes, stream, cfg);
+        default:             return false;
+    }
 }
 
 // ---------------------------------------------------------------------------

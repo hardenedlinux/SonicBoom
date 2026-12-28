@@ -154,6 +154,26 @@ bool moe_experts_resident_dev(const float* x, const int64_t* ids_dev,
                               const MoeExpertPool& pool, const int32_t* lut,
                               uint32_t key_base, void* stream = nullptr);
 
+// Token-grouped resident prefill form: like moe_experts_resident_dev, but the
+// selection entries are grouped by expert on the device and each projection is
+// one launch whose work items reuse a weight row over a tile of up to 16
+// entries of the same expert. No host routing round trip, no per-expert
+// micro-launch; the left column layout matches the fixed-launch form and the
+// weighted sum keeps the ascending-j accumulation. The supported() predicate
+// requires the resident geometry plus a bounded group work table; a false
+// result means the caller falls back to the streaming grouped path.
+bool moe_experts_resident_grouped_supported(const MoeExpertWeights& experts,
+                                            uint64_t rows, uint64_t k,
+                                            uint64_t d);
+bool moe_experts_resident_grouped_dev(const float* x, const int64_t* ids_dev,
+                                      const float* weights_dev,
+                                      const MoeExpertWeights& experts,
+                                      MoeActivation activation, float* y,
+                                      uint64_t rows, uint64_t k, uint64_t d,
+                                      const MoeExpertPool& pool,
+                                      const int32_t* lut, uint32_t key_base,
+                                      void* stream = nullptr);
+
 // --- split decode form (CPU/GPU bit-exact expert compute) -------------------
 //
 // The decode PerRow path is these two calls with every entry's slot >= 0:

@@ -56,6 +56,22 @@ enum class MmqUpType : int {
 // theirs the same way.
 inline constexpr size_t kMmqWeightTailPad = 256;
 
+// One block_q8_1_mmq activation block: 128 int8 values (128 B) plus the
+// transposed scale/sum payload padded to 16 B.
+inline constexpr size_t kMmqQ8BlockBytes = 144;
+
+// Number of block_q8_1_mmq elements an mmq_up_quantize[_scatter] output needs
+// for K columns and ncols destination columns.  The kernel consumes whole
+// 256-value K iterations, so an odd 128-value plane count gets one trailing
+// zero plane (the quantize_scatter entry point zeroes it), and 128 blocks
+// trail for the J_max column over-read.  K must be a multiple of 128.
+inline size_t mmq_up_q8_blocks(int64_t K, int64_t ncols) {
+    if (K <= 0 || ncols <= 0 || K % 128 != 0) return 0;
+    const int64_t used = K / 128;
+    const int64_t planes = used + (used & 1);
+    return size_t(planes) * size_t(ncols) + 128;
+}
+
 // Probe-buffer allocation for the tuners that price candidates against
 // synthetic weights (the per-shape tile sweep, the group split/use probes, the
 // decode-family probes and the verify split probes).  Returns false on failure
@@ -122,11 +138,45 @@ bool mmq_up_matmul_gather(const void * weights, MmqUpType type,
                           cudaStream_t stream, int cfg = 0, int split_k = 1);
 
 // Quantize x [n][K] (row-contiguous, row stride K) into the upstream
-// block_q8_1_mmq layout [K/128][n] blocks.  y_q8 must have room for
-// (K/128)*n + 128 blocks.  K must be a multiple of 128.  The bytes written are
-// the upstream quantize_mmq_q8_1 output for the same input.
+// block_q8_1_mmq layout [K/128][n] blocks, with n blocks of trailing room for
+// the J_max over-read.  K must be a multiple of 128; a K that is not a
+// multiple of 256 needs its trailing zero plane handled by the caller (see
+// mmq_q8_blocks / zero_pad_planes and mmq_up_q8_blocks).  The bytes written
+// are the upstream quantize_mmq_q8_1 output for the same input.
 bool mmq_up_quantize(const float * x, int32_t * y_q8, int64_t K, int64_t n,
                      MmqUpType type, cudaStream_t stream);
+
+// Quantize n_rows source rows [n_rows][K] (row stride K) once and scatter each
+// to n_used destination columns given by the device table
+// ids[row*n_used + slot]; the output is the upstream block_q8_1_mmq layout
+// [K/128][n_dst] blocks.  The caller sizes y_q8 with mmq_up_q8_blocks(K,
+// n_dst): an odd 128-value plane count gets its trailing zero plane zeroed
+// here, and 128 blocks trail for the J_max over-read.  K must be a multiple
+// of 128.
+bool mmq_up_quantize_scatter(const float * x, int32_t * y_q8, int64_t K,
+                             int64_t n_rows, int64_t n_dst, const int32_t * ids,
+                             int64_t n_used, MmqUpType type,
+                             cudaStream_t stream);
+
+// Token-grouped MoE matmul for a resident expert pool on one launch per
+// projection: expert e's weights live at weights + e*slot_stride_bytes (M rows
+// x K columns, row stride K/qk blocks, with a zeroed tail after the last
+// expert), and the y_q8 activation columns are sorted by expert:
+// expert_bounds[e]..expert_bounds[e+1]-1 name the columns of expert e, and
+// ids_dst[col] maps a sorted column back to its output row index in dst.
+// dst is [ncols_y][M] float32 (dst[ids_dst[col]*M + row]); columns past an
+// expert's slice are not written, so the caller handles entries the expert
+// pool cannot serve.  ncols_max bounds the largest expert slice (the launch
+// grid covers it); ncols_opt is the width the tile selection optimizes for.
+// Returns false for unsupported types, malformed dimensions, or when a
+// configuration selects stream-K.
+bool mmq_up_moe_matmul(const void * weights, MmqUpType type,
+                       const int32_t * y_q8, float * dst,
+                       const int32_t * ids_dst, const int32_t * expert_bounds,
+                       int64_t M, int64_t K, int64_t ncols_y,
+                       int64_t ncols_max, int64_t ncols_opt,
+                       int64_t n_experts, int64_t slot_stride_bytes,
+                       cudaStream_t stream, int cfg = 0);
 
 // CLO Level 2 batched MMQ mega-kernel: for one 128-row output tile per block,
 // compute gate = W_gate @ y_q8, up = W_up @ y_q8, combine act(gate) * up

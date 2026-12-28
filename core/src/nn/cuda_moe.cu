@@ -24,6 +24,7 @@
 #include <cuda_runtime.h>
 
 #include "../quant/cuda_resident.h"
+#include "../quant/mmq_upstream.h"
 #include "cuda_resident.h"
 #include "cuda_scratch_epoch.h"
 #include "cuda_stream.h"
@@ -31,6 +32,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -123,6 +127,11 @@ enum ScratchSlot {
   kWeightOf,         // prefill f32 weight per entry
   kResQ8x,           // resident MoE: q8_1 activation [rows, d]
   kResQ8h,           // resident MoE: q8_1 hidden [rows*k, ff]
+  kResOrder,         // resident grouped MoE: int32 entry order [rows*k]
+  kResWork,          // resident grouped MoE: ResidentGroupWork[max_work]
+  kResWorkCount,     // resident grouped MoE: int32 active work item count
+  kResInv,           // resident grouped MMQ: int32 compact position per entry
+  kResBounds,        // resident grouped MMQ: int32 expert bounds [e_count + 1]
   kScratchSlots
 };
 
@@ -644,6 +653,175 @@ bool moe_experts_decode(const float* x, const int64_t* ids_host,
 
 namespace {
 
+// Build the token-grouped work table for the resident grouped projection. One
+// block bucket-sorts the selection entries by expert id: valid entries whose
+// resident LUT slot is >= 0 go to bucket e, every other entry goes to the
+// trailing invalid bucket (slot -1 -> zero output). Thread 0 computes the
+// bucket offsets and work prefixes; each work item names a contiguous slice of
+// up to `tile` entries sharing one expert slot. The within-bucket order is
+// arbitrary (outputs are per-entry independent), which keeps the kernel free of
+// a sort.
+__global__ void resident_group_build_kernel(
+    const int64_t* __restrict__ ids, int32_t entries,
+    const int32_t* __restrict__ lut, uint32_t key_base, uint32_t n_experts,
+    int32_t tile, int32_t* __restrict__ order,
+    quant::cuda::ResidentGroupWork* __restrict__ work,
+    int32_t* __restrict__ n_work) {
+  extern __shared__ int32_t sh[];
+  const int B = int(n_experts) + 1;
+  int32_t* counts = sh;
+  int32_t* cursor = sh + B;
+  int32_t* bprefix = sh + 2 * B;
+  int32_t* wprefix = sh + 2 * B + (B + 1);
+  for (int b = int(threadIdx.x); b < B; b += int(blockDim.x)) counts[b] = 0;
+  __syncthreads();
+  for (int i = int(threadIdx.x); i < entries; i += int(blockDim.x)) {
+    const int64_t e = ids[i];
+    int b = B - 1;
+    if (e >= 0 && e < int64_t(n_experts) &&
+        lut[key_base + uint32_t(e)] >= 0)
+      b = int(e);
+    atomicAdd(&counts[b], 1);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int32_t off = 0;
+    int32_t wo = 0;
+    for (int b = 0; b < B; ++b) {
+      const int32_t c = counts[b];
+      bprefix[b] = off;
+      wprefix[b] = wo;
+      cursor[b] = off;
+      off += c;
+      wo += (c + tile - 1) / tile;
+    }
+    bprefix[B] = off;
+    wprefix[B] = wo;
+    *n_work = wo;
+  }
+  __syncthreads();
+  for (int i = int(threadIdx.x); i < entries; i += int(blockDim.x)) {
+    const int64_t e = ids[i];
+    int b = B - 1;
+    if (e >= 0 && e < int64_t(n_experts) &&
+        lut[key_base + uint32_t(e)] >= 0)
+      b = int(e);
+    const int32_t pos = atomicAdd(&cursor[b], 1);
+    order[pos] = i;
+  }
+  const int32_t total_work = *n_work;
+  for (int w = int(threadIdx.x); w < total_work; w += int(blockDim.x)) {
+    int lo = 0;
+    int hi = B;
+    while (lo + 1 < hi) {
+      const int mid = (lo + hi) >> 1;
+      if (wprefix[mid] <= w)
+        lo = mid;
+      else
+        hi = mid;
+    }
+    const int b = lo;
+    const int chunk = w - wprefix[b];
+    const int begin = bprefix[b] + chunk * tile;
+    int count = counts[b] - chunk * tile;
+    if (count > tile) count = tile;
+    int32_t slot = -1;
+    if (b < int(n_experts)) slot = lut[key_base + uint32_t(b)];
+    work[w] = quant::cuda::ResidentGroupWork{slot, begin, count};
+  }
+}
+
+// Build the expert-sorted column layout for the MMQ MoE matmul.  Valid entries
+// (expert id in range and a resident LUT slot) are bucket-sorted by expert in
+// ascending order; every other entry lands in a trailing invalid bucket that
+// the expert bounds leave out.  order[sorted] = original entry, inv[original]
+// = sorted position, bounds[e]..bounds[e+1] is expert e's slice (bounds has
+// e_count + 1 entries; the invalid tail starts at bounds[e_count]).  The order
+// tail past `entries` is zeroed because the imported tile loader reads a full
+// J-wide column window without wrapping.
+__global__ void resident_group_build_mmq_kernel(
+    const int64_t* __restrict__ ids, int32_t entries,
+    const int32_t* __restrict__ lut, uint32_t key_base, uint32_t n_experts,
+    int32_t* __restrict__ order, int32_t* __restrict__ inv,
+    int32_t* __restrict__ bounds) {
+  extern __shared__ int32_t sh[];
+  const int B = int(n_experts) + 1;
+  int32_t* counts = sh;
+  int32_t* cursor = sh + B;
+  int32_t* bprefix = sh + 2 * B;
+  for (int b = int(threadIdx.x); b < B; b += int(blockDim.x)) counts[b] = 0;
+  __syncthreads();
+  for (int i = int(threadIdx.x); i < entries; i += int(blockDim.x)) {
+    const int64_t e = ids[i];
+    int b = B - 1;
+    if (e >= 0 && e < int64_t(n_experts) &&
+        lut[key_base + uint32_t(e)] >= 0)
+      b = int(e);
+    atomicAdd(&counts[b], 1);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int32_t off = 0;
+    for (int b = 0; b < B; ++b) {
+      bprefix[b] = off;
+      cursor[b] = off;
+      off += counts[b];
+    }
+    for (uint32_t e = 0; e < n_experts; ++e) bounds[e] = bprefix[e];
+    bounds[n_experts] = bprefix[n_experts];
+  }
+  __syncthreads();
+  for (int i = int(threadIdx.x); i < entries; i += int(blockDim.x)) {
+    const int64_t e = ids[i];
+    int b = B - 1;
+    if (e >= 0 && e < int64_t(n_experts) &&
+        lut[key_base + uint32_t(e)] >= 0)
+      b = int(e);
+    const int32_t pos = atomicAdd(&cursor[b], 1);
+    order[pos] = i;
+    inv[i] = pos;
+  }
+  for (int p = entries + int(threadIdx.x); p < entries + 128;
+       p += int(blockDim.x)) {
+    order[p] = 0;
+  }
+}
+
+std::optional<quant::cuda::MmqUpType> resident_mmq_type_of(
+    quant::QuantType qt) {
+  switch (qt) {
+    case quant::QuantType::Q3_K: return quant::cuda::MmqUpType::Q3_K;
+    case quant::QuantType::Q4_K: return quant::cuda::MmqUpType::Q4_K;
+    case quant::QuantType::Q5_K: return quant::cuda::MmqUpType::Q5_K;
+    case quant::QuantType::Q6_K: return quant::cuda::MmqUpType::Q6_K;
+    case quant::QuantType::Q5_0: return quant::cuda::MmqUpType::Q5_0;
+    case quant::QuantType::Q8_0: return quant::cuda::MmqUpType::Q8_0;
+    case quant::QuantType::Q4_0: return quant::cuda::MmqUpType::Q4_0;
+    default: return std::nullopt;
+  }
+}
+
+bool resident_mmq_enabled() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("SONICBOOM_MOE_RESIDENT_MMQ");
+    return e == nullptr || *e == '\0' || std::strcmp(e, "0") != 0;
+  }();
+  return enabled;
+}
+
+// Zero the output rows of entries the resident pool could not serve (the
+// invalid bucket, positions bounds[e_count]..entries-1).
+__global__ void resident_mmq_zero_invalid_kernel(
+    const int32_t* __restrict__ order, const int32_t* __restrict__ bounds,
+    uint32_t n_experts, float* __restrict__ out, int32_t d) {
+  const int32_t p = int32_t(blockIdx.x);
+  if (p < bounds[n_experts]) return;
+  const int32_t entry = order[p];
+  float* row = out + size_t(entry) * size_t(d);
+  for (int32_t i = int32_t(threadIdx.x); i < d; i += int32_t(blockDim.x))
+    row[i] = 0.0f;
+}
+
 bool resident_quant_supported(quant::QuantType qt) {
   switch (qt) {
     case quant::QuantType::Q3_K:
@@ -779,6 +957,213 @@ bool moe_experts_resident_dev(const float* x, const int64_t* ids_dev,
           dw0.type(), pool.down_bytes, pool.down_stride, lut, key_base,
           uint32_t(e_count), ids_dev, q8h, out, entries, uint32_t(d),
           uint32_t(ff), bpr_down, 1))
+    return false;
+  return moe_weighted_sum_dev(out, weights_dev, y, rows, k, d, s);
+}
+
+bool moe_experts_resident_grouped_supported(const MoeExpertWeights& experts,
+                                            uint64_t rows, uint64_t k,
+                                            uint64_t d) {
+  if (!moe_experts_resident_supported(experts, rows, k, d)) return false;
+  const uint64_t e_count = experts.gate.size();
+  if (e_count == 0 || e_count > 1024) return false;
+  const uint64_t entries = rows * k;
+  const uint64_t max_work =
+      entries / uint64_t(quant::cuda::kResidentGroupTile) + e_count + 2;
+  if (max_work > 65535u) return false;
+  const uint64_t ff = experts.gate[0].dims()[1];
+  if (ff > uint64_t(INT32_MAX) || d > uint64_t(INT32_MAX)) return false;
+  if (entries > uint64_t(INT32_MAX)) return false;
+  return true;
+}
+
+bool moe_experts_resident_grouped_dev(const float* x, const int64_t* ids_dev,
+                                      const float* weights_dev,
+                                      const MoeExpertWeights& experts,
+                                      MoeActivation activation, float* y,
+                                      uint64_t rows, uint64_t k, uint64_t d,
+                                      const MoeExpertPool& pool,
+                                      const int32_t* lut, uint32_t key_base,
+                                      void* stream) {
+  if (!moe_experts_resident_grouped_supported(experts, rows, k, d) || !x ||
+      !ids_dev || !weights_dev || !y || !lut)
+    return false;
+  if (!pool.gate_bytes || !pool.up_bytes || !pool.down_bytes) return false;
+  const uint64_t e_count = experts.gate.size();
+  const uint64_t entries = rows * k;
+  const uint64_t ff = experts.gate[0].dims()[1];
+  const quant::QuantizedTensor& gw0 = experts.gate[0];
+  const quant::QuantizedTensor& uw0 = experts.up[0];
+  const quant::QuantizedTensor& dw0 = experts.down[0];
+  const uint64_t tile_u = uint64_t(quant::cuda::kResidentGroupTile);
+  const uint64_t max_work64 = entries / tile_u + e_count + 2;
+  const uint32_t max_work = uint32_t(max_work64);
+
+  const cudaStream_t s =
+      stream ? static_cast<cudaStream_t>(stream)
+             : sonicboom::cuda::boom_current_stream();
+  sonicboom::cuda::StreamScope scope(s);
+  const int gelu = activation == MoeActivation::GeluFp16 ? 1 : 0;
+
+  // Token-grouped tensor-core MMQ form: the imported MoE tile path consumes
+  // the expert-sorted activation columns and writes each back to its original
+  // entry through the order table.  Requires the resident geometry to match
+  // the MMQ K-block (128) and the format to be one of the seven MMQ types;
+  // every other case keeps the dp4a grouped gemv below.
+  const std::optional<quant::cuda::MmqUpType> gt =
+      resident_mmq_type_of(gw0.type());
+  const std::optional<quant::cuda::MmqUpType> ut =
+      resident_mmq_type_of(uw0.type());
+  const std::optional<quant::cuda::MmqUpType> dt =
+      resident_mmq_type_of(dw0.type());
+  const bool use_mmq =
+      resident_mmq_enabled() && gt && ut && dt && d % 128 == 0 &&
+      ff % 128 == 0 && d <= uint64_t(INT32_MAX) &&
+      ff <= uint64_t(INT32_MAX) && entries <= uint64_t(INT32_MAX) &&
+      entries * ff <= uint64_t(INT32_MAX) && pool.gate_stride > 0 &&
+      pool.up_stride > 0 && pool.down_stride > 0;
+  if (use_mmq) {
+    const size_t xblocks =
+        quant::cuda::mmq_up_q8_blocks(int64_t(d), int64_t(entries));
+    const size_t hblocks =
+        quant::cuda::mmq_up_q8_blocks(int64_t(ff), int64_t(entries));
+    if (xblocks == 0 || hblocks == 0) return false;
+    if (xblocks > SIZE_MAX / quant::cuda::kMmqQ8BlockBytes ||
+        hblocks > SIZE_MAX / quant::cuda::kMmqQ8BlockBytes)
+      return false;
+    int32_t* q8x = static_cast<int32_t*>(
+        scratch(kResQ8x, xblocks * quant::cuda::kMmqQ8BlockBytes));
+    int32_t* q8h = static_cast<int32_t*>(
+        scratch(kResQ8h, hblocks * quant::cuda::kMmqQ8BlockBytes));
+    float* gate =
+        static_cast<float*>(scratch(kA, entries * ff * sizeof(float)));
+    float* up = static_cast<float*>(scratch(kB, entries * ff * sizeof(float)));
+    float* out = moe_decode_out(rows, k, d);
+    int32_t* order = static_cast<int32_t*>(
+        scratch(kResOrder, (entries + 128) * sizeof(int32_t)));
+    int32_t* inv = static_cast<int32_t*>(
+        scratch(kResInv, entries * sizeof(int32_t)));
+    int32_t* bounds = static_cast<int32_t*>(
+        scratch(kResBounds, (e_count + 1) * sizeof(int32_t)));
+    if (!q8x || !q8h || !gate || !up || !out || !order || !inv || !bounds)
+      return false;
+
+    const int B = int(e_count) + 1;
+    const size_t sh_bytes = size_t(3 * B) * sizeof(int32_t);
+    resident_group_build_mmq_kernel<<<1, 256, sh_bytes, s>>>(
+        ids_dev, int32_t(entries), lut, key_base, uint32_t(e_count), order,
+        inv, bounds);
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    if (!quant::cuda::mmq_up_quantize_scatter(
+            x, q8x, int64_t(d), int64_t(rows), int64_t(entries), inv,
+            int64_t(k), *gt, s))
+      return false;
+
+    const char* gate0 = static_cast<const char*>(pool.gate_bytes) +
+                        size_t(key_base) * pool.gate_stride;
+    const char* up0 = static_cast<const char*>(pool.up_bytes) +
+                      size_t(key_base) * pool.up_stride;
+    const char* down0 = static_cast<const char*>(pool.down_bytes) +
+                        size_t(key_base) * pool.down_stride;
+    const int64_t avg =
+        (int64_t(entries) + int64_t(e_count) - 1) / int64_t(e_count);
+    const int64_t ncols_opt =
+        std::min<int64_t>(int64_t(rows), std::max<int64_t>(8, avg));
+
+    if (!quant::cuda::mmq_up_moe_matmul(
+            gate0, *gt, q8x, gate, order, bounds, int64_t(ff), int64_t(d),
+            int64_t(entries), int64_t(rows), ncols_opt, int64_t(e_count),
+            int64_t(pool.gate_stride), s))
+      return false;
+    if (!quant::cuda::mmq_up_moe_matmul(
+            up0, *ut, q8x, up, order, bounds, int64_t(ff), int64_t(d),
+            int64_t(entries), int64_t(rows), ncols_opt, int64_t(e_count),
+            int64_t(pool.up_stride), s))
+      return false;
+
+    const int64_t hidden_n = int64_t(entries * ff);
+    moe_act_mul_kernel<<<moe_grid(hidden_n), 256, 0, s>>>(
+        gate, up, gate, hidden_n, gelu);
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    if (!quant::cuda::mmq_up_quantize_scatter(
+            gate, q8h, int64_t(ff), int64_t(entries), int64_t(entries), inv,
+            1, *dt, s))
+      return false;
+    if (!quant::cuda::mmq_up_moe_matmul(
+            down0, *dt, q8h, out, order, bounds, int64_t(d), int64_t(ff),
+            int64_t(entries), int64_t(rows), ncols_opt, int64_t(e_count),
+            int64_t(pool.down_stride), s))
+      return false;
+
+    resident_mmq_zero_invalid_kernel<<<unsigned(entries), 256, 0, s>>>(
+        order, bounds, uint32_t(e_count), out, int32_t(d));
+    if (cudaGetLastError() != cudaSuccess) return false;
+    return moe_weighted_sum_dev(out, weights_dev, y, rows, k, d, s);
+  }
+
+  const size_t q8x_bytes =
+      size_t((rows * d) / 32) * sizeof(quant::cuda::BlockQ8_1);
+  const size_t q8h_bytes =
+      size_t((entries * ff) / 32) * sizeof(quant::cuda::BlockQ8_1);
+  auto* q8x = static_cast<quant::cuda::BlockQ8_1*>(scratch(kResQ8x, q8x_bytes));
+  auto* q8h = static_cast<quant::cuda::BlockQ8_1*>(scratch(kResQ8h, q8h_bytes));
+  float* gate = static_cast<float*>(scratch(kA, entries * ff * sizeof(float)));
+  float* up = static_cast<float*>(scratch(kB, entries * ff * sizeof(float)));
+  float* out = moe_decode_out(rows, k, d);
+  int32_t* order =
+      static_cast<int32_t*>(scratch(kResOrder, entries * sizeof(int32_t)));
+  auto* work = static_cast<quant::cuda::ResidentGroupWork*>(
+      scratch(kResWork, max_work64 * sizeof(quant::cuda::ResidentGroupWork)));
+  int32_t* n_work = static_cast<int32_t*>(scratch(kResWorkCount, sizeof(int32_t)));
+  if (!q8x || !q8h || !gate || !up || !out || !order || !work || !n_work)
+    return false;
+
+  if (!quant::cuda::quantize_q8_1_dev(x, q8x, int((rows * d) / 32)))
+    return false;
+
+  const uint32_t batches = uint32_t(e_count) + 1;
+  const size_t sh_bytes = size_t(4u * batches + 2u) * sizeof(int32_t);
+  resident_group_build_kernel<<<1, 256, sh_bytes, s>>>(
+      ids_dev, int32_t(entries), lut, key_base, uint32_t(e_count),
+      int32_t(quant::cuda::kResidentGroupTile), order, work, n_work);
+  if (cudaGetLastError() != cudaSuccess) return false;
+
+  if (!quant::cuda::resident_gemv_q8_1_grouped_entries(
+          gw0.type(), pool.gate_bytes, pool.gate_stride, order, work, n_work,
+          q8x, gate, max_work, uint32_t(ff), uint32_t(d),
+          uint32_t(d / gw0.block_size()), uint32_t(k)))
+    return false;
+  if (!quant::cuda::resident_gemv_q8_1_grouped_entries(
+          uw0.type(), pool.up_bytes, pool.up_stride, order, work, n_work, q8x,
+          up, max_work, uint32_t(ff), uint32_t(d),
+          uint32_t(d / uw0.block_size()), uint32_t(k)))
+    return false;
+
+  const uint64_t q8h_row_blocks = ff / 32;
+  const uint64_t kChunkRows = 65535;
+  for (uint64_t roff = 0; roff < entries; roff += kChunkRows) {
+    const uint64_t chunk = std::min<uint64_t>(entries - roff, kChunkRows);
+    const bool ok_act =
+        activation == MoeActivation::GeluFp16
+            ? quant::cuda::gelu_mul_quantize_q8_1_dev(
+                  gate + size_t(roff) * size_t(ff),
+                  up + size_t(roff) * size_t(ff),
+                  q8h + size_t(roff) * size_t(q8h_row_blocks), int(ff),
+                  int(chunk))
+            : quant::cuda::silu_mul_quantize_q8_1_dev(
+                  gate + size_t(roff) * size_t(ff),
+                  up + size_t(roff) * size_t(ff),
+                  q8h + size_t(roff) * size_t(q8h_row_blocks), int(ff),
+                  int(chunk));
+    if (!ok_act) return false;
+  }
+
+  if (!quant::cuda::resident_gemv_q8_1_grouped_entries(
+          dw0.type(), pool.down_bytes, pool.down_stride, order, work, n_work,
+          q8h, out, max_work, uint32_t(d), uint32_t(ff),
+          uint32_t(ff / dw0.block_size()), 1))
     return false;
   return moe_weighted_sum_dev(out, weights_dev, y, rows, k, d, s);
 }
