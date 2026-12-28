@@ -37,7 +37,10 @@ export LC_ALL=C LANG=C
 #                    [--vulkan] [--jobs N] [--cuda PREFIX] [--build-root DIR]
 #                    [--force] [--keep-build]
 #
-#   --version V     release version (required; must match project(VERSION))
+#   --version V     release version (required; must match project(VERSION)).
+#                   A pre-release label VERSION-dev (e.g. 0.3.0-dev) is accepted
+#                   for snapshot packages; the library itself still reports the
+#                   checked-out project(VERSION) and git tag.
 #   --out DIR       output directory for the packages (default: ./dist)
 #   --archs LIST    space-separated variants to build (default: CUDA all four;
 #                   add "vulkan" or pass --vulkan for the Vulkan build)
@@ -113,8 +116,16 @@ fi
 
 PROJECT_VERSION="$(sed -n 's/^  VERSION \([0-9][0-9.]*\)$/\1/p' "$ROOT/CMakeLists.txt" | head -1)"
 [ -n "$PROJECT_VERSION" ] || die "cannot read project VERSION from CMakeLists.txt"
-[ "$PROJECT_VERSION" = "$VERSION" ] \
-  || die "CMakeLists.txt says $PROJECT_VERSION, asked to package $VERSION"
+if [ "$PROJECT_VERSION" != "$VERSION" ]; then
+  case "$VERSION" in
+    *-dev)
+      _base="${VERSION%-dev}"
+      [[ "$_base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || die "invalid dev version: $VERSION"
+      ;;
+    *) die "CMakeLists.txt says $PROJECT_VERSION, asked to package $VERSION" ;;
+  esac
+fi
 
 # The pinned MLIR/LLVM installation comes from the main build tree.
 cache_get() { sed -n "s/^$1:[A-Z]*=//p" "$ROOT/build/CMakeCache.txt" 2>/dev/null | head -1; }
@@ -126,6 +137,11 @@ LLVM_DIR="${LLVM_DIR:-$(cache_get LLVM_DIR)}"
   || die "LLVM_DIR not found (build/CMakeCache.txt or environment)"
 MLIR_PREFIX="${MLIR_DIR%/lib/cmake/mlir}"
 LLVM_INCLUDE="${LLVM_INCLUDE:-$MLIR_PREFIX/include}"
+
+COMMIT="${SONICBOOM_COMMIT:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}"
+MLIR_VERSION="${MLIR_VERSION:-$(sed -n 's/^set(PACKAGE_VERSION "\([^"]*\)")/\1/p' \
+  "$MLIR_DIR/MLIRConfigVersion.cmake" 2>/dev/null | head -1)}"
+[ -n "$MLIR_VERSION" ] || MLIR_VERSION="unknown"
 
 CXX="${CXX:-g++-13}"
 command -v "$CXX" >/dev/null || die "$CXX not found"
@@ -179,6 +195,60 @@ CUDA_PKGS="cuda-cudart-13-0, libcublas-13-0, libcusolver-13-0, libcusparse-13-0,
 
 # ---------------------------------------------------------------------------
 # staging
+
+sbom_stage() {
+  # $1 = variant, $2 = stage root matching the package layout,
+  # $3 = SBOM output directory (inside /share/sonicboom/sbom of the stage).
+  local variant="$1" stage_root="$2" out_dir="$3"
+  local svariant cuda=0
+  if [ "$variant" = vulkan ]; then
+    svariant="linux-x86_64-vulkan"
+  else
+    svariant="linux-x86_64-cuda13-${variant}"
+    cuda=1
+  fi
+  mkdir -p "$out_dir"
+  python3 "$ROOT/tools/sbom/generate-sbom.py" \
+    --stage-dir "$stage_root" \
+    --variant "$svariant" \
+    --version "$VERSION" \
+    --commit "$COMMIT" \
+    --arch x86_64 \
+    --mlir-version "$MLIR_VERSION" \
+    --with-guile 1 \
+    --with-cuda "$cuda" \
+    --readelf readelf \
+    --out-dir "$out_dir"
+  if [ "$variant" = vulkan ]; then
+    python3 "$ROOT/tools/sbom/verify-sbom.py" \
+      --stage-dir "$stage_root" \
+      --sbom-dir "$out_dir" \
+      --readelf readelf \
+      --require-libre
+  else
+    python3 "$ROOT/tools/sbom/verify-sbom.py" \
+      --stage-dir "$stage_root" \
+      --sbom-dir "$out_dir" \
+      --readelf readelf
+    python3 - "$out_dir" "$VERSION" "$svariant" <<'PY'
+import json, sys
+out_dir, version, variant = sys.argv[1:4]
+spdx_path = "%s/sonicboom-%s-%s.spdx.json" % (out_dir, version, variant)
+cdx_path = "%s/sonicboom-%s-%s.cdx.json" % (out_dir, version, variant)
+with open(spdx_path, encoding="utf-8") as f:
+    spdx = json.load(f)
+if not any("LicenseRef-NVIDIA-CUDA-EULA" in (p.get("licenseDeclared") or "")
+           for p in spdx.get("packages", [])):
+    sys.exit("SBOM CUDA check failed: LicenseRef-NVIDIA-CUDA-EULA not recorded")
+with open(cdx_path, encoding="utf-8") as f:
+    cdx = json.load(f)
+props = {p.get("name"): p.get("value") for p in cdx.get("properties", [])
+         if isinstance(p, dict)}
+if props.get("sonicboom:libre_stack_verified") != "false":
+    sys.exit("SBOM CUDA check failed: libre_stack_verified must be false for CUDA builds")
+PY
+  fi
+}
 
 copy_common() {
   # $1 = destination prefix (tarball root or deb staging root)
@@ -478,15 +548,19 @@ verify_variant() {
   esac
   # (No grep -q here either: an early exit SIGPIPEs strings and, with pipefail,
   # turns a match into a failed pipeline.)
+  local check_version="$VERSION"
+  case "$VERSION" in
+    *-dev) check_version="$PROJECT_VERSION" ;;
+  esac
   if [ "$variant" = vulkan ]; then
     # The CUDA build's " sonicboom=<ver>" banner comes from a CUDA tuning
     # kernel; the Vulkan/CUDA-free library carries the git tag instead.
-    if ! strings -a "$top/lib/libsonicboom.so" | grep -F "v$VERSION" >/dev/null; then
-      echo "  build info does not report $VERSION" >&2
+    if ! strings -a "$top/lib/libsonicboom.so" | grep -F "v$check_version" >/dev/null; then
+      echo "  build info does not report $check_version" >&2
       return 1
     fi
-  elif ! strings -a "$top/lib/libsonicboom.so" | grep -F "sonicboom=$VERSION" >/dev/null; then
-    echo "  build info does not report $VERSION" >&2
+  elif ! strings -a "$top/lib/libsonicboom.so" | grep -F "sonicboom=$check_version" >/dev/null; then
+    echo "  build info does not report $check_version" >&2
     return 1
   fi
 
@@ -587,6 +661,9 @@ for variant in $ARCHS; do
     "$TT/share/doc/sonicboom/"
   cp -a "$ROOT/LICENSES" "$TT/share/doc/sonicboom/"
 
+  say "$variant: generating and verifying SBOM"
+  sbom_stage "$variant" "$TT" "$TT/share/sonicboom/sbom"
+
   say "$variant: writing $tarname"
   tar -C "$STAGE/tarball" --sort=name --owner=0 --group=0 --numeric-owner \
       -cf - "$(basename "$TT")" | gzip -9n > "$tarball"
@@ -601,6 +678,9 @@ for variant in $ARCHS; do
   install -m 0644 "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/NOTICE" \
     "$DD/usr/share/doc/$pkg/"
   cp -a "$ROOT/LICENSES" "$DD/usr/share/doc/$pkg/"
+
+  say "$variant: generating and verifying SBOM (deb)"
+  sbom_stage "$variant" "$DD/usr" "$DD/usr/share/sonicboom/sbom"
 
   deb_size="$(du -sk --exclude=DEBIAN "$DD" | cut -f1)"
   if [ "$variant" = vulkan ]; then

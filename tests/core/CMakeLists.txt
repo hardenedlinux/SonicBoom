@@ -221,6 +221,13 @@ find_package(Python3 COMPONENTS Interpreter)
 if(NOT Python3_EXECUTABLE)
   set(Python3_EXECUTABLE python3)
 endif()
+
+# SBOM generator/verifier unit test (stdlib-only Python; builds mock staged
+# packages with the host C compiler; no model or GPU needed).
+add_test(NAME test_sbom
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_sbom.py
+                 --cc ${CMAKE_C_COMPILER} --readelf readelf)
+set_tests_properties(test_sbom PROPERTIES LABELS "quick;cpu")
 set(BOOM_RESNET18_PYTHON "${CMAKE_SOURCE_DIR}/models/.venv/bin/python")
 if(NOT EXISTS "${BOOM_RESNET18_PYTHON}")
   set(BOOM_RESNET18_PYTHON "${Python3_EXECUTABLE}")
