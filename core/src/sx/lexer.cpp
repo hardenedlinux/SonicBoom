@@ -18,6 +18,7 @@
 
 #include <cctype>
 #include <charconv>
+#include <cstdlib>
 #include <system_error>
 #include <utility>
 
@@ -197,9 +198,18 @@ std::expected<Token, Error> Lexer::read_number() {
     double v = 0.0;
     const char* b = atom.data();
     const char* e = atom.data() + atom.size();
+#if defined(__ANDROID__)
+    // Android's libc++ (NDK r27) ships integral from_chars only; use strtod
+    // over the already-delimited atom and require a full consume.
+    char* end = nullptr;
+    v = std::strtod(atom.c_str(), &end);
+    bool ok = end == atom.c_str() + atom.size() && end != atom.c_str();
+#else
     auto [p, ec] =
         std::from_chars(b, e, v, std::chars_format::general);
-    if (ec == std::errc{} && p == e) {
+    bool ok = ec == std::errc{} && p == e;
+#endif
+    if (ok) {
       Token t;
       t.kind = TokenKind::Float;
       t.loc = loc;

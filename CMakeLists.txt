@@ -53,6 +53,19 @@ option(SONICBOOM_BUILD_GUILE "Build Guile Scheme bindings and boom CLI" ON)
 # with -fvisibility=hidden and a linker version script (capi/sonicboom.map).
 option(SONICBOOM_EXPORT_CAPI_ONLY "Export only boom_* C ABI symbols from libsonicboom.so" OFF)
 
+# Lightweight embedded runtime (mobile/Android cross builds): skips the host
+# MLIR/LLVM compiler (Boom IR lowering and the MLIR→SPIR-V glue codegen) and
+# the desktop-only tools/tests. MLIR-backed C ABI entry points stay in the
+# symbol table and return BOOM_ERR_UNSUPPORTED; the Vulkan runtime uses its
+# embedded pre-compiled GLSL→SPIR-V shaders. OFF by default: desktop builds
+# keep MLIR, CLO codeglue and the full runtime.
+option(SONICBOOM_EMBEDDED_RUNTIME "Build lightweight embedded runtime without the host MLIR compiler" OFF)
+
+# PNG/JPEG/WebP codecs for capi_image_io (boom_image_read_file). ON by default;
+# OFF keeps the full boom_* C ABI and returns BOOM_ERR_UNSUPPORTED from the
+# codec-backed decoders (PNG/JPEG/WebP) while PPM/PGM and PNG writing remain.
+option(SONICBOOM_USE_IMAGE_CODECS "Link PNG/JPEG/WebP image codecs for capi_image_io" ON)
+
 # Optional out-of-tree test suites. Empty by default: the public build and its
 # tests reference no path outside this repository. When a developer points this
 # at an out-of-tree tests/ directory, that directory's suites are built and
@@ -217,6 +230,10 @@ endif()
 # Either way the third_party/llvm-project submodule is NOT needed: the
 # submodule is only an input to tools/mlir/build-mlir.sh, which produces the
 # install. A build with the submodule empty is the supported external case.
+# Embedded runtime: no MLIR/LLVM is discovered or linked at all (the compiler
+# lives outside the cross-compiled library). The discovery below is skipped.
+if(NOT SONICBOOM_EMBEDDED_RUNTIME)
+
 set(MLIR_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/build/llvm-mlir-install"
     CACHE PATH "Prefix where tools/mlir/build-mlir.sh installed LLVM/MLIR")
 
@@ -261,12 +278,6 @@ if(NOT EXISTS "${MLIR_DIR}/MLIRConfig.cmake")
 endif()
 
 find_package(MLIR CONFIG REQUIRED)
-# Standard image codecs for the C ABI image I/O surface (boom_image_read_file /
-# boom_image_write_png_rgba). System libraries; installed by quality.yml.
-find_package(PNG REQUIRED)
-find_package(JPEG REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
 
 # The MLIR path is developed and tested against one LLVM major. A different
 # one is a warning, not an error: the failure mode is a lowering that needs
@@ -276,6 +287,17 @@ if(LLVM_VERSION_MAJOR AND NOT LLVM_VERSION_MAJOR EQUAL 23)
     "SonicBoom's MLIR path is tested with LLVM/MLIR 23; this build uses "
     "${LLVM_PACKAGE_VERSION}. The lowering may need changes for this version; "
     "treat resulting compile/runtime failures as untriaged until it runs on 23.")
+endif()
+
+endif()  # NOT SONICBOOM_EMBEDDED_RUNTIME
+
+# Standard image codecs for the C ABI image I/O surface (boom_image_read_file /
+# boom_image_write_png_rgba). System libraries; installed by quality.yml.
+if(SONICBOOM_USE_IMAGE_CODECS)
+  find_package(PNG REQUIRED)
+  find_package(JPEG REQUIRED)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
 endif()
 
 # Build info. Everything boom_build_info() reports is compiled into the library,
@@ -401,21 +423,23 @@ endif()
 set(SONICBOOM_BUILD_LLVM_VERSION "none")
 set(SONICBOOM_BUILD_LLVM_MAJOR "0")
 set(SONICBOOM_BUILD_LLVM_ORIGIN "none")
-if(LLVM_PACKAGE_VERSION)
-  set(SONICBOOM_BUILD_LLVM_VERSION "${LLVM_PACKAGE_VERSION}")
-else()
-  set(SONICBOOM_BUILD_LLVM_VERSION "unknown")
-endif()
-if(LLVM_VERSION_MAJOR)
-  set(SONICBOOM_BUILD_LLVM_MAJOR "${LLVM_VERSION_MAJOR}")
-endif()
-# 'bundled' = the install tools/mlir/build-mlir.sh produces inside this source
-# tree; anything else is an external LLVM/MLIR.
-string(FIND "${MLIR_INSTALL_PREFIX}" "${CMAKE_SOURCE_DIR}" _boom_prefix_in_src)
-if(_boom_prefix_in_src EQUAL 0)
-  set(SONICBOOM_BUILD_LLVM_ORIGIN "bundled")
-else()
-  set(SONICBOOM_BUILD_LLVM_ORIGIN "external")
+if(NOT SONICBOOM_EMBEDDED_RUNTIME)
+  if(LLVM_PACKAGE_VERSION)
+    set(SONICBOOM_BUILD_LLVM_VERSION "${LLVM_PACKAGE_VERSION}")
+  else()
+    set(SONICBOOM_BUILD_LLVM_VERSION "unknown")
+  endif()
+  if(LLVM_VERSION_MAJOR)
+    set(SONICBOOM_BUILD_LLVM_MAJOR "${LLVM_VERSION_MAJOR}")
+  endif()
+  # 'bundled' = the install tools/mlir/build-mlir.sh produces inside this source
+  # tree; anything else is an external LLVM/MLIR.
+  string(FIND "${MLIR_INSTALL_PREFIX}" "${CMAKE_SOURCE_DIR}" _boom_prefix_in_src)
+  if(_boom_prefix_in_src EQUAL 0)
+    set(SONICBOOM_BUILD_LLVM_ORIGIN "bundled")
+  else()
+    set(SONICBOOM_BUILD_LLVM_ORIGIN "external")
+  endif()
 endif()
 
 # SonicBoom stable C ABI (Layer 3). Built as an object library and linked into
@@ -426,12 +450,16 @@ add_subdirectory(capi)
 # (core/layer1/). Pure C++23; no external tensor library.
 add_subdirectory(core)
 
-# Public benchmark tools (C ABI).
-add_subdirectory(tools/bench)
-add_subdirectory(tools/output-decay)
+# Desktop tools/tests are skipped in an embedded cross build: they link the
+# MLIR compiler archive and target the host toolchain.
+if(NOT SONICBOOM_EMBEDDED_RUNTIME)
+  # Public benchmark tools (C ABI).
+  add_subdirectory(tools/bench)
+  add_subdirectory(tools/output-decay)
 
-# M2 Layer 2 boundary tests.
-add_subdirectory(tests/core)
+  # M2 Layer 2 boundary tests.
+  add_subdirectory(tests/core)
+endif()
 
 # Guile binding (Layer 3): Scheme sources + tests. The binding targets Guile
 # 3.0.9+. Skipped entirely when SONICBOOM_BUILD_GUILE is OFF.
@@ -441,4 +469,6 @@ endif()
 
 # Python proof of concept (Layer 3): a stdlib-only ctypes client showing that
 # the .def format and the C ABI are language-neutral. Not a supported binding.
-add_subdirectory(bindings/python)
+if(NOT SONICBOOM_EMBEDDED_RUNTIME)
+  add_subdirectory(bindings/python)
+endif()

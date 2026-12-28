@@ -16,6 +16,7 @@
 
 #include <sonicboom/nn/softmax.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 

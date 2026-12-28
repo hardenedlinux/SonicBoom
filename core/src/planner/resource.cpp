@@ -16,7 +16,9 @@
 
 #include <sonicboom/planner/resource.h>
 
+#ifndef SONICBOOM_EMBEDDED_RUNTIME
 #include <sonicboom/compiler/BoomPasses.h>
+#endif
 #include <sonicboom/quant/quantized_matmul.h>
 
 #include "async_prefetch.h"
@@ -405,8 +407,10 @@ std::expected<ResourceSnapshot, PlannerError> CpuResourceProvider::snapshot(
     // dispatch is enabled (PrefillDispatchPass rewrites nothing when it is off),
     // so the default snapshot's ops list, resource fingerprint and plan ids stay
     // the pre-MMQ1 ones.
+#ifndef SONICBOOM_EMBEDDED_RUNTIME
     if (compiler::mmq_tc_mode() != compiler::MmqTcMode::Off)
       gpu.capability.supported_ops.push_back(OpKind::MatmulQ8Tc);
+#endif
     // VS1 prefetch markers: handled by the backend before any kernel launch
     // (prefetch-stream bookkeeping only). Same switch-gated registration as the
     // CPU device above.

@@ -30,6 +30,24 @@
 
 namespace sonicboom::vulkan {
 
+#ifdef SONICBOOM_EMBEDDED_RUNTIME
+// No MLIR compiler in the embedded runtime: the glue kernels are not generated
+// at run time. vk_clo_resolve passes shader names through unchanged, so the
+// Vulkan runtime dispatches its embedded pre-compiled GLSL→SPIR-V shaders.
+bool vk_clo_prewarm(VkContext&, std::string* error) {
+  if (error) {
+    *error =
+        "MLIR CLO SPIR-V glue codegen is unavailable in this embedded runtime "
+        "build (SONICBOOM_EMBEDDED_RUNTIME=ON); use the embedded shaders";
+  }
+  return false;
+}
+
+const char* vk_clo_resolve(VkContext&, const char* shader, uint32_t) {
+  return shader;
+}
+#else
+
 namespace {
 
 constexpr uint32_t kSpirvMagic = 0x07230203u;
@@ -223,5 +241,6 @@ const char* vk_clo_resolve(VkContext& ctx, const char* shader,
     return entry.registered_name.c_str();
   return shader;
 }
+#endif  // SONICBOOM_EMBEDDED_RUNTIME
 
 }  // namespace sonicboom::vulkan

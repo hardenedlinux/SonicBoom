@@ -44,6 +44,13 @@ list(REMOVE_ITEM SONICBOOM_PLANNER_SOURCES
 list(REMOVE_ITEM SONICBOOM_PLANNER_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/vulkan_backend.cpp)
 
+# Embedded runtime: the CUDA glue JIT includes the MLIR codegen headers and
+# the compiler archive is not built. Nothing kept references its symbols.
+if(SONICBOOM_EMBEDDED_RUNTIME)
+  list(REMOVE_ITEM SONICBOOM_PLANNER_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/planner/glue_jit.cpp)
+endif()
+
 # Minimal autograd (core/src/autograd/). Layer 2 only: it dispatches through
 # the nt:: adapter, so it belongs to the same public library surface as the
 # planner/sx code above.
@@ -141,6 +148,24 @@ file(GLOB_RECURSE SONICBOOM_TRAINING_SOURCES CONFIGURE_DEPENDS
 file(GLOB_RECURSE SONICBOOM_DEVICE_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/device/*.cpp)
 
+# Embedded runtime (no MLIR/LLVM): exclude the translation units that lower
+# through Boom IR / emit device plans. Their entry points are implemented as
+# clean BOOM_ERR_UNSUPPORTED stubs in src/embedded/embedded_stubs.cpp so the
+# C ABI keeps its full boom_* symbol surface and links with zero MLIR.
+if(SONICBOOM_EMBEDDED_RUNTIME)
+  list(REMOVE_ITEM SONICBOOM_EXEC_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/exec/cpu_executor.cpp)
+  list(REMOVE_ITEM SONICBOOM_DEVICE_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/device/graph.cpp)
+  list(REMOVE_ITEM SONICBOOM_MODEL_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/gemma4_plan.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_emit.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_moe.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_spec.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/moss_dit_plan.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_plan.cpp)
+endif()
+
 # libsonicboom.so is SonicBoom's final published core library (SHARED).
 # MLIR is statically linked into it. The stable C ABI
 # (sonicboom_capi object library) is folded in so its `extern "C"` symbols are
@@ -160,8 +185,19 @@ add_library(sonicboom SHARED
   ${SONICBOOM_THREADPOOL_SOURCES}
   ${SONICBOOM_TRAINING_SOURCES}
   ${SONICBOOM_DEVICE_SOURCES}
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/mlir/smoke.cpp
   $<TARGET_OBJECTS:sonicboom_capi>)
+
+if(SONICBOOM_EMBEDDED_RUNTIME)
+  target_sources(sonicboom PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/embedded/embedded_stubs.cpp)
+  target_compile_definitions(sonicboom PRIVATE SONICBOOM_EMBEDDED_RUNTIME=1)
+  # ReduceMode.h is header-only but lives under compiler/include.
+  target_include_directories(sonicboom PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/compiler/include)
+else()
+  target_sources(sonicboom PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/mlir/smoke.cpp)
+endif()
 
 # SONICBOOM_SANITIZE: instrument SonicBoom's own runtime code. The MLIR static
 # libraries linked below stay uninstrumented (root CMakeLists.txt explains why).
@@ -208,7 +244,9 @@ target_include_directories(sonicboom
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
          ${CMAKE_SOURCE_DIR}/capi/include)
 # Standard image codecs used by capi_image_io.cpp (PNG, JPEG, WebP).
-target_link_libraries(sonicboom PRIVATE PNG::PNG JPEG::JPEG PkgConfig::WEBP)
+if(SONICBOOM_USE_IMAGE_CODECS)
+  target_link_libraries(sonicboom PRIVATE PNG::PNG JPEG::JPEG PkgConfig::WEBP)
+endif()
 
 # CUDA: define the adapter's build-time switch (guards cuda_available() and the
 # CUDA tensor factory in core/layer1/adapter/tensor.cpp) and link the CUDA
@@ -454,6 +492,10 @@ if(SONICBOOM_USE_VULKAN)
   set_target_properties(sonicboom_vulkan PROPERTIES POSITION_INDEPENDENT_CODE ON)
   sonicboom_sanitize(sonicboom_vulkan)
   target_compile_definitions(sonicboom_vulkan PRIVATE SONICBOOM_USE_VULKAN=1)
+  if(SONICBOOM_EMBEDDED_RUNTIME)
+    target_compile_definitions(sonicboom_vulkan PRIVATE
+      SONICBOOM_EMBEDDED_RUNTIME=1)
+  endif()
   target_include_directories(sonicboom_vulkan PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -476,18 +518,21 @@ endif()
 # (this mirrors mlir/examples/standalone, which uses ${MLIR_INCLUDE_DIRS}).
 # ${MLIR_INCLUDE_DIRS} = <install-prefix>/include, covering both mlir/ and llvm/.
 #
-# MLIR is required (root CMakeLists.txt), so this is unconditional.
-target_link_libraries(sonicboom PRIVATE MLIRIR)
-target_include_directories(sonicboom PRIVATE ${MLIR_INCLUDE_DIRS})
+# MLIR is required (root CMakeLists.txt), so this is unconditional except for
+# the embedded runtime, which has no host compiler at all.
+if(NOT SONICBOOM_EMBEDDED_RUNTIME)
+  target_link_libraries(sonicboom PRIVATE MLIRIR)
+  target_include_directories(sonicboom PRIVATE ${MLIR_INCLUDE_DIRS})
 
-# The compiler library: the Boom MLIR dialect and the Boom IR passes
-# (core/compiler/). A separate static library, linked into the runtime because
-# the Boom IR rewrite pipeline is the runtime's only rewrite path
-# (<sonicboom/compiler/BoomPasses.h>, run by the plan emitter). PRIVATE, like
-# MLIR itself — the passes are
-# behind Layer 2, and no MLIR type reaches a public header.
-add_subdirectory(compiler)
-target_link_libraries(sonicboom PRIVATE sonicboom_compiler)
+  # The compiler library: the Boom MLIR dialect and the Boom IR passes
+  # (core/compiler/). A separate static library, linked into the runtime because
+  # the Boom IR rewrite pipeline is the runtime's only rewrite path
+  # (<sonicboom/compiler/BoomPasses.h>, run by the plan emitter). PRIVATE, like
+  # MLIR itself — the passes are
+  # behind Layer 2, and no MLIR type reaches a public header.
+  add_subdirectory(compiler)
+  target_link_libraries(sonicboom PRIVATE sonicboom_compiler)
+endif()
 
 # The published artifact of `cmake --install': the shared library the Guile
 # binding, the C API consumers and `boom' load.

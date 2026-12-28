@@ -685,7 +685,13 @@ boom_status boom_compile(const boom_document *doc, const char *base_dir,
         if (!doc || !exe_out)
           return fail_arg(err_out);
         *exe_out = nullptr;
-
+#if defined(SONICBOOM_EMBEDDED_RUNTIME) && SONICBOOM_EMBEDDED_RUNTIME
+        set_error(err_out, BOOM_ERRKIND_RUNTIME,
+                  "boom_compile: the S-Expr CPU compiler (Boom IR/MLIR) is "
+                  "unavailable in this embedded runtime build "
+                  "(SONICBOOM_EMBEDDED_RUNTIME=ON)");
+        return BOOM_ERR_UNSUPPORTED;
+#else
         auto weights =
             sx::load_external_weights(doc->doc, base_dir ? base_dir : "");
         if (!weights) {
@@ -707,6 +713,7 @@ boom_status boom_compile(const boom_document *doc, const char *base_dir,
         out->exe = std::shared_ptr<sx::Executable>(std::move(*exe));
         *exe_out = out;
         return BOOM_OK;
+#endif
       },
       err_out);
 }
@@ -723,7 +730,12 @@ boom_status compile_device_mode(
         if (!doc || !exe_out)
           return fail_arg(err_out);
         *exe_out = nullptr;
-
+#if defined(SONICBOOM_EMBEDDED_RUNTIME) && SONICBOOM_EMBEDDED_RUNTIME
+        set_error(err_out, BOOM_ERRKIND_RUNTIME,
+                  "device graph compilation is unavailable in this embedded "
+                  "runtime build (SONICBOOM_EMBEDDED_RUNTIME=ON)");
+        return BOOM_ERR_UNSUPPORTED;
+#else
         auto graph = sonicboom::device::DeviceGraph::compile(
             doc->doc, inference ? sonicboom::device::DeviceGraph::Mode::Inference
                                 : sonicboom::device::DeviceGraph::Mode::Training,
@@ -737,6 +749,7 @@ boom_status compile_device_mode(
         out->device = std::move(*graph);
         *exe_out = out;
         return BOOM_OK;
+#endif
       },
       err_out);
 }
@@ -3205,9 +3218,15 @@ boom_status boom_llm_model_memory_plan(const boom_llm_model *model,
         const std::string text = model::memory_plan_text(
             model->bundle->model, n_ctx, free_bytes_known != 0, free_bytes);
         if (text.empty()) {
+#if defined(SONICBOOM_EMBEDDED_RUNTIME) && SONICBOOM_EMBEDDED_RUNTIME
+          set_error(err_out, BOOM_ERRKIND_RUNTIME,
+                    "boom_llm_model_memory_plan is unavailable in this "
+                    "embedded runtime build (SONICBOOM_EMBEDDED_RUNTIME=ON)");
+#else
           set_error(err_out, BOOM_ERRKIND_RUNTIME,
                     "no device memory figure; pass free_bytes_known with a "
                     "free-bytes value");
+#endif
           return BOOM_ERR_UNSUPPORTED;
         }
         return sonicboom::capi_private::copy_json_document(

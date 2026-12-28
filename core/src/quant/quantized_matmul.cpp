@@ -32,7 +32,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#define SONICBOOM_X86_AVX2 1
+#endif
 #include <vector>
 
 // Scalar reference quantized matvec/matmul. Two activation modes:
@@ -124,6 +127,7 @@ void dequantize_block(QuantType type, std::span<const std::byte> block,
 
 
 
+#if defined(SONICBOOM_X86_AVX2)
 // --- AVX2 fast path -------------------------------------------------------
 //
 // Same fixed-point arithmetic and 8-lane int32 accumulation order as the scalar
@@ -370,6 +374,7 @@ void dot_q5_K_block_avx2(const std::byte* wp, const Q8KBlock& q8, float sums[8],
   const float dminq = dmin * q8.d;
   sumf -= dminq * float(sumi);
 }
+#endif  // SONICBOOM_X86_AVX2
 
 // Shared validation for the matmul variants: shape, non-zero batch, and
 // X/Y sizes. Fills *cols/*rows (W's GGUF-order dims).
@@ -459,6 +464,7 @@ BlockDotFn block_dot_for(QuantType type) {
   // Runtime dispatch: AVX2 kernels are bit-exact with the scalar reference, so
   // the only behavioural difference is speed. Guard with __builtin_cpu_supports
   // so the same libsonicboom.so runs on pre-AVX2 CPUs via the scalar path.
+#if defined(SONICBOOM_X86_AVX2)
   if (__builtin_cpu_supports("avx2")) {
     switch (type) {
       case QuantType::Q3_K: return dot_q3_K_block_avx2;
@@ -478,6 +484,7 @@ BlockDotFn block_dot_for(QuantType type) {
     }
     return nullptr;
   }
+#endif
   switch (type) {
     case QuantType::Q3_K: return dot_q3_K_block;
     case QuantType::Q4_K: return dot_q4_K_block;

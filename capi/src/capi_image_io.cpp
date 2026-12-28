@@ -23,9 +23,11 @@
 
 #include "capi_private.h"
 
+#if defined(SONICBOOM_USE_IMAGE_CODECS) && SONICBOOM_USE_IMAGE_CODECS
 #include <jpeglib.h>
 #include <png.h>
 #include <webp/decode.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -68,6 +70,7 @@ bool read_all(const char *path, std::vector<uint8_t> &out, std::string &err) {
   return true;
 }
 
+#if defined(SONICBOOM_USE_IMAGE_CODECS) && SONICBOOM_USE_IMAGE_CODECS
 bool decode_png(const uint8_t *data, size_t len, uint32_t &w, uint32_t &h,
                 std::vector<uint8_t> &rgb, std::string &err) {
   png_image image;
@@ -205,6 +208,7 @@ bool decode_webp(const uint8_t *data, size_t len, uint32_t &w, uint32_t &h,
   WebPFree(decoded);
   return true;
 }
+#endif  // SONICBOOM_USE_IMAGE_CODECS
 
 // PPM/PGM token parser: skips whitespace and '#' comments to end of line.
 bool ppm_next_token(const uint8_t *data, size_t len, size_t &pos,
@@ -386,20 +390,41 @@ extern "C" boom_status boom_image_read_file(const char *path, uint8_t *rgb,
         uint32_t w = 0, h = 0;
         std::vector<uint8_t> pixels;
         bool ok = false;
-        if (data.size() >= 8 && data[0] == 137 && data[1] == 80 &&
-            data[2] == 78 && data[3] == 71) {
+        const bool is_png = data.size() >= 8 && data[0] == 137 &&
+                            data[1] == 80 && data[2] == 78 && data[3] == 71;
+        const bool is_jpeg =
+            data.size() >= 2 && data[0] == 0xff && data[1] == 0xd8;
+        const bool is_webp =
+            data.size() >= 12 && std::memcmp(data.data(), "RIFF", 4) == 0 &&
+            std::memcmp(data.data() + 8, "WEBP", 4) == 0;
+        const bool is_ppm =
+            data.size() >= 2 && data[0] == 'P' &&
+            (data[1] == '6' || data[1] == '5');
+#if defined(SONICBOOM_USE_IMAGE_CODECS) && SONICBOOM_USE_IMAGE_CODECS
+        if (is_png) {
           ok = decode_png(data.data(), data.size(), w, h, pixels, err);
-        } else if (data.size() >= 2 && data[0] == 0xff && data[1] == 0xd8) {
+        } else if (is_jpeg) {
           ok = decode_jpeg(data.data(), data.size(), w, h, pixels, err);
-        } else if (data.size() >= 12 && std::memcmp(data.data(), "RIFF", 4) == 0 &&
-                   std::memcmp(data.data() + 8, "WEBP", 4) == 0) {
+        } else if (is_webp) {
           ok = decode_webp(data.data(), data.size(), w, h, pixels, err);
-        } else if (data.size() >= 2 && data[0] == 'P' &&
-                   (data[1] == '6' || data[1] == '5')) {
+        } else if (is_ppm) {
           ok = decode_ppm(data.data(), data.size(), w, h, pixels, err);
         } else {
           err = "unsupported image format (need PNG, JPEG, WebP or PPM/PGM)";
         }
+#else
+        if (is_png || is_jpeg || is_webp) {
+          set_error(err_out, BOOM_ERRKIND_RUNTIME,
+                    "PNG/JPEG/WebP image decoding is unavailable in this build "
+                    "(SONICBOOM_USE_IMAGE_CODECS=OFF)");
+          return BOOM_ERR_UNSUPPORTED;
+        }
+        if (is_ppm) {
+          ok = decode_ppm(data.data(), data.size(), w, h, pixels, err);
+        } else {
+          err = "unsupported image format (need PPM/PGM in this build)";
+        }
+#endif
         if (!ok) {
           set_error(err_out, BOOM_ERRKIND_RUNTIME, err.c_str());
           return BOOM_ERR_RUNTIME;

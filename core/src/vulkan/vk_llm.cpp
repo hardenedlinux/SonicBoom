@@ -1267,7 +1267,14 @@ struct VkLlmSession::Impl {
     {
       std::string clo_err;
       if (!vk_clo_prewarm(*ctx_, &clo_err)) {
+#ifdef SONICBOOM_EMBEDDED_RUNTIME
+        // The embedded runtime has no MLIR CLO compiler: vk_clo_prewarm
+        // returns false and vk_clo_resolve keeps the embedded shader names,
+        // so the pre-compiled GLSL→SPIR-V shaders are used.
+        (void)clo_err;
+#else
         return fail(clo_err.empty() ? "CLO SPIR-V prewarm failed" : clo_err);
+#endif
       }
     }
 
