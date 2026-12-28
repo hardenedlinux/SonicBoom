@@ -160,6 +160,16 @@ std::optional<std::string> lower_gpu_module_to_ptx(std::string_view mlir_text,
                                                    bool link_libdevice,
                                                    std::string_view what);
 
+// The NVPTX subtarget feature string pinning the PTX ISA version the generated
+// kernels target for compute capability `sm_arch` (86 = sm_86): "+ptx78" for
+// sm_86 and older, "+ptx80" for sm_89/sm_90, "+ptx86" (or the LLVM 23 minimum
+// when higher) for sm_100+. LLVM's own default is the minimum PTX version of
+// the target SM, which can still emit syntax or directives newer drivers
+// reject; pinning the feature makes the emitted `.version` independent of the
+// backend's default. Shared by every NVVM codegen (glue, attention, dense gemm,
+// mmq_tc).
+std::string ptx_feature_for_sm(int sm_arch);
+
 // The identity of the compiler that produces that PTX: the linked LLVM version
 // plus this generator's revision. The JIT disk cache stamps it into every entry
 // and ignores an entry written by anything else — a PTX file cached by a

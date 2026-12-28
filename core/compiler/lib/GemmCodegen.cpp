@@ -367,7 +367,7 @@ std::string gemm_region_text(const DenseGemmShape &sh, int sm_arch) {
 
   std::string text = "module attributes {gpu.container_module} {\n";
   text += "  gpu.module @gemm [#nvvm.target<chip = \"sm_" + s(sm_arch) +
-          "\">] {\n";
+          "\", features = \"" + ptx_feature_for_sm(sm_arch) + "\">] {\n";
   text += "      " + FUNC + "\n" + e.body + "\n";
   text += "  }\n}\n";
   return text;
@@ -406,8 +406,9 @@ std::optional<std::string> generate_dense_gemm_ptx(const DenseGemmShape &shape,
 
 std::string dense_gemm_codegen_version() {
   // gemm2: padded shared staging (conflict-free ldmatrix); gemm3: scalar
-  // scale epilogue (the folded `scale` consumer).
-  return std::string("llvm-") + LLVM_VERSION_STRING + "-gemm3";
+  // scale epilogue (the folded `scale` consumer); gemm4: explicit PTX ISA
+  // version pinned per target SM (`features`).
+  return std::string("llvm-") + LLVM_VERSION_STRING + "-gemm4";
 }
 
 } // namespace sonicboom::compiler

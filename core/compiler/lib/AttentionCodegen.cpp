@@ -1436,7 +1436,8 @@ std::string attention_region_text(const AttentionShape &sh, int sm_arch) {
   e.op("}");
 
   std::string text = "module attributes {gpu.container_module} {\n";
-  text += "  gpu.module @fa [#nvvm.target<chip = \"sm_" + s(sm_arch) + "\">] {\n";
+  text += "  gpu.module @fa [#nvvm.target<chip = \"sm_" + s(sm_arch) +
+          "\", features = \"" + ptx_feature_for_sm(sm_arch) + "\">] {\n";
   text += "      " + FUNC + "\n";
   text += e.body;
   text += "  }\n}\n";
@@ -2097,7 +2098,8 @@ std::string attention_decode_region_text(const AttentionShape &sh, int sm_arch) 
   f.op("}");
 
   std::string text = "module attributes {gpu.container_module} {\n";
-  text += "  gpu.module @fa [#nvvm.target<chip = \"sm_" + s(sm_arch) + "\">] {\n";
+  text += "  gpu.module @fa [#nvvm.target<chip = \"sm_" + s(sm_arch) +
+          "\", features = \"" + ptx_feature_for_sm(sm_arch) + "\">] {\n";
   text += e.body;
   text += f.body;
   text += "  }\n}\n";
@@ -2264,7 +2266,8 @@ std::string attention_codegen_version() {
   // attn20 (never shipped): unroll factor eight, measured 0.7% slower than
   // four at depth 16K; attn21 restores four. attn22 is the experiment arm with
   // no unroll (kKeyUnroll = 1).
-  return std::string("llvm-") + LLVM_VERSION_STRING + "-attn22";
+  // attn23: explicit PTX ISA version pinned per target SM (`features`).
+  return std::string("llvm-") + LLVM_VERSION_STRING + "-attn23";
 }
 
 } // namespace sonicboom::compiler

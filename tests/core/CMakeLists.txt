@@ -604,6 +604,14 @@ boom_add_cpp_test(test_wan_pipeline)
 # (sonicboom_compiler), which is always built — MLIR is a required dependency
 # (root CMakeLists.txt) — and it is a compiler-side test: nothing here runs Boom
 # IR through the runtime.
+# Round 63 Track 1: NVVM target PTX ISA version pinning per SM (sm_86 -> 7.8,
+# sm_89/90 -> 8.0, sm_120 -> 8.7 LLVM 23 minimum) across the glue, dense GEMM,
+# mmq_tc and attention code generators. CPU-only (no device needed).
+add_executable(test_ptx_target test_ptx_target.cpp)
+target_link_libraries(test_ptx_target PRIVATE sonicboom sonicboom_compiler
+                                                  MLIRAsmParser)
+boom_add_cpp_test(test_ptx_target)
+
 add_executable(test_boom_dialect test_boom_dialect.cpp)
 target_link_libraries(test_boom_dialect PRIVATE sonicboom sonicboom_compiler
                                              MLIRAsmParser)

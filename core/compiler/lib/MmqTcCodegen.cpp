@@ -495,7 +495,7 @@ std::string mmq_tc_region_text(const MmqTcShape &sh, int sm_arch) {
 
   std::string text = "module attributes {gpu.container_module} {\n";
   text += "  gpu.module @mmq_tc [#nvvm.target<chip = \"sm_" + s(sm_arch) +
-          "\">] {\n";
+          "\", features = \"" + ptx_feature_for_sm(sm_arch) + "\">] {\n";
   text += "      " + FUNC + "\n" + e.body + "\n";
   text += "  }\n}\n";
   return text;
@@ -531,7 +531,8 @@ std::optional<std::string> generate_mmq_tc_ptx(const MmqTcShape &shape,
 }
 
 std::string mmq_tc_codegen_version() {
-  return std::string("llvm-") + LLVM_VERSION_STRING + "-mmqtc1";
+  // mmqtc2: explicit PTX ISA version pinned per target SM (`features`).
+  return std::string("llvm-") + LLVM_VERSION_STRING + "-mmqtc2";
 }
 
 }  // namespace sonicboom::compiler

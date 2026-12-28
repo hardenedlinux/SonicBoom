@@ -103,7 +103,7 @@ namespace {
 // row length n is a runtime argument, so one compiled kernel serves every
 // norm width of a model.
 constexpr const char *kRmsNormQuantizeQ8_1 = R"MLIR(module attributes {gpu.container_module} {
-  gpu.module @glue [#nvvm.target<chip = "%CHIP%">] {
+  gpu.module @glue [#nvvm.target<chip = "%CHIP%", features = "%PTX_FEATURE%">] {
     gpu.func @rms_norm_q8_1(%x: !llvm.ptr, %w: !llvm.ptr, %y: !llvm.ptr, %n: i32, %eps: f32) kernel {
       %tid = gpu.thread_id x
       %tid_i = arith.index_cast %tid : index to i32
@@ -350,7 +350,7 @@ constexpr const char *kRmsNormQuantizeQ8_1 = R"MLIR(module attributes {gpu.conta
 // (d_inv = 127/amax); the DS4 layout additionally stores the exp-scaled sum as
 // a half2, exactly as quantize_mmq_q8_1_block does.
 constexpr const char *kAddRmsNormQuantizeMmqQ8_1 = R"MLIR(module attributes {gpu.container_module} {
-  gpu.module @glue [#nvvm.target<chip = "%CHIP%">] {
+  gpu.module @glue [#nvvm.target<chip = "%CHIP%", features = "%PTX_FEATURE%">] {
     gpu.func @add_rms_norm_q8_1_mmq(%a: !llvm.ptr, %b: !llvm.ptr, %w: !llvm.ptr, %y: !llvm.ptr, %res: !llvm.ptr, %dim: i32, %n: i32, %ds: i32, %eps: f32) kernel {
       %token = gpu.block_id x
       %tid = gpu.thread_id x
@@ -756,7 +756,7 @@ constexpr const char *kAddRmsNormQuantizeMmqQ8_1 = R"MLIR(module attributes {gpu
 // scale_kernel did — so the graph's value is unchanged; a caller with no folded
 // scale passes 1.0f, which leaves the output bit-identical (x * 1.0f == x).
 constexpr const char *kRmsNormAdd = R"MLIR(module attributes {gpu.container_module} {
-  gpu.module @glue [#nvvm.target<chip = "%CHIP%">] {
+  gpu.module @glue [#nvvm.target<chip = "%CHIP%", features = "%PTX_FEATURE%">] {
     gpu.func @rms_norm_add(%x: !llvm.ptr, %r: !llvm.ptr, %w: !llvm.ptr, %y: !llvm.ptr, %dim: i32, %eps: f32, %scale: f32) kernel {
       %token = gpu.block_id x
       %tid = gpu.thread_id x
@@ -997,7 +997,7 @@ constexpr const char *kRmsNormAdd = R"MLIR(module attributes {gpu.container_modu
 // `do_store` (1 = K, 2 = V, 0 = not a cache-writing chain) gates it; the
 // address is (slot * row_elems) + head * head_dim + i.
 constexpr const char *kHeadsNormRopeCast = R"MLIR(module attributes {gpu.container_module} {
-  gpu.module @glue [#nvvm.target<chip = "%CHIP%">] {
+  gpu.module @glue [#nvvm.target<chip = "%CHIP%", features = "%PTX_FEATURE%">] {
     gpu.func @heads_norm_rope_cast(%x: !llvm.ptr, %w: !llvm.ptr, %has_w: i32,
                                    %y: !llvm.ptr, %pos: !llvm.ptr,
                                    %head_dim: i32, %eps: f32, %freq_scale: f32,
@@ -1329,7 +1329,7 @@ constexpr const char *kHeadsNormRopeCast = R"MLIR(module attributes {gpu.contain
 // i64 exactly as the reference's size_t expression is; the values are identical
 // so the region's output is byte-identical to the two-kernel chain.
 constexpr const char *kSliceScale = R"MLIR(module attributes {gpu.container_module} {
-  gpu.module @glue [#nvvm.target<chip = "%CHIP%">] {
+  gpu.module @glue [#nvvm.target<chip = "%CHIP%", features = "%PTX_FEATURE%">] {
     gpu.func @slice_scale(%x: !llvm.ptr, %y: !llvm.ptr, %rows: i32, %length: i32,
                           %offset: i32, %stride: i32, %scale: f32) kernel {
       %c256i = arith.constant 256 : i32
@@ -1375,7 +1375,7 @@ constexpr const char *kSliceScale = R"MLIR(module attributes {gpu.container_modu
 // conversion __float2half_rn/__half2float perform). tanh goes through libdevice
 // (MathToNVVM).
 constexpr const char *kGeluMul = R"MLIR(module attributes {gpu.container_module} {
-  gpu.module @glue [#nvvm.target<chip = "%CHIP%">] {
+  gpu.module @glue [#nvvm.target<chip = "%CHIP%", features = "%PTX_FEATURE%">] {
     gpu.func @gelu_mul(%gate: !llvm.ptr, %up: !llvm.ptr, %y: !llvm.ptr, %n: i32) kernel {
       %c256i = arith.constant 256 : i32
       %bid = gpu.block_id x
@@ -1437,7 +1437,7 @@ constexpr const char *kGeluMul = R"MLIR(module attributes {gpu.container_module}
 // emits for expf), then mul_kernel's y *= up. No reduction, so the ReduceMode
 // variants do not differ.
 constexpr const char *kSiluMul = R"MLIR(module attributes {gpu.container_module} {
-  gpu.module @glue [#nvvm.target<chip = "%CHIP%">] {
+  gpu.module @glue [#nvvm.target<chip = "%CHIP%", features = "%PTX_FEATURE%">] {
     gpu.func @silu_mul(%gate: !llvm.ptr, %up: !llvm.ptr, %y: !llvm.ptr, %n: i32) kernel {
       %c256i = arith.constant 256 : i32
       %bid = gpu.block_id x
@@ -2012,22 +2012,27 @@ std::string region_text(GlueRegionKind kind, int sm_arch, ReduceMode mode,
     if (variant.empty()) return {};
   }
   const std::string chip = "sm_" + std::to_string(sm_arch);
-  std::string out;
-  out.reserve(variant.size() + chip.size());
-  const std::string_view view(variant);
-  const std::string_view placeholder = "%CHIP%";
-  std::size_t pos = 0;
-  while (true) {
-    const std::size_t at = view.find(placeholder, pos);
-    if (at == std::string_view::npos) {
-      out.append(view.substr(pos));
-      break;
+  const std::string ptx = ptx_feature_for_sm(sm_arch);
+  auto substitute = [](const std::string &text, std::string_view placeholder,
+                       std::string_view value) {
+    std::string out;
+    out.reserve(text.size() + value.size());
+    const std::string_view view(text);
+    std::size_t pos = 0;
+    while (true) {
+      const std::size_t at = view.find(placeholder, pos);
+      if (at == std::string_view::npos) {
+        out.append(view.substr(pos));
+        break;
+      }
+      out.append(view.substr(pos, at - pos));
+      out.append(value);
+      pos = at + placeholder.size();
     }
-    out.append(view.substr(pos, at - pos));
-    out.append(chip);
-    pos = at + placeholder.size();
-  }
-  return out;
+    return out;
+  };
+  return substitute(substitute(variant, "%CHIP%", chip), "%PTX_FEATURE%",
+                    ptx);
 }
 
 // The NVPTX target's serialization (gpu.module -> binary with the assembly
@@ -2281,6 +2286,40 @@ std::optional<std::string> lower_gpu_module_to_ptx(std::string_view mlir_text,
   return ptx;
 }
 
+std::string ptx_feature_for_sm(int sm_arch) {
+  // PTX ISA target per SM class. The generated kernels use mma.sync /
+  // ldmatrix (PTX 7.0), cp.async (7.0) and standard libdevice math, so 7.8 is
+  // enough through sm_86; sm_89/sm_90 pin 8.0. LLVM 23's minimum PTX per SM
+  // (NVPTXSubtarget.cpp getMinPTXVersionForSM) is higher for some sm_100+
+  // parts: sm_100/101 -> 8.6, sm_120 -> 8.7, sm_103/121 -> 8.8, sm_110 -> 9.0.
+  // Requesting below that minimum is a hard subtarget error, so clamp up to
+  // it. The `.version` in the emitted PTX is the chosen version.
+  int ptx = 78;
+  if (sm_arch > 86) ptx = 80;
+  if (sm_arch >= 100) {
+    ptx = 86;
+    switch (sm_arch) {
+      case 120:
+        ptx = 87;
+        break;
+      case 103:
+      case 121:
+        ptx = 88;
+        break;
+      case 110:
+        ptx = 90;
+        break;
+      default:
+        // sm_100, sm_101 and any unlisted newer part keep the 8.6 floor;
+        // LLVM rejects an unsupported SM before the PTX version matters.
+        break;
+    }
+  } else if (sm_arch == 88) {
+    ptx = 90;
+  }
+  return "+ptx" + std::to_string(ptx);
+}
+
 std::string glue_codegen_version() {
   // The linked LLVM is what turns the NVVM IR into PTX, so its version is the
   // compiler half of the cache key. The suffix is this generator's own
@@ -2288,7 +2327,8 @@ std::string glue_codegen_version() {
   // does not record. (The cache also stores a hash of the generated text and
   // ignores an entry whose body does not match, so a stale entry cannot run
   // even without a bump; this keeps the two checks independent.)
-  return std::string("llvm-") + LLVM_VERSION_STRING + "-glue4";
+  // glue5: explicit PTX ISA version pinned per target SM (`features`).
+  return std::string("llvm-") + LLVM_VERSION_STRING + "-glue5";
 }
 
 } // namespace sonicboom::compiler
