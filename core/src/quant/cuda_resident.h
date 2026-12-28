@@ -138,6 +138,24 @@ bool matmul_mmq_q8_gather_dev(const QuantizedTensor& W, const BlockQ8_1Mmq* yq,
 bool gemv_q8_1_gather_dev(const QuantizedTensor& W, const BlockQ8_1* xq,
                           const int* row_idx, float* y, int m);
 
+// Resident routed-expert projection: one warp per (selection entry, weight
+// row), where each entry's expert id is read from the device `ids` table and
+// mapped to its expert-pool slot through the resident `lut` (slot =
+// lut[key_base + ids[entry]]). `base` is the role's slot array (stride
+// `slot_stride` bytes per slot); `xq` is [entries / xq_row_div, cols / 32]
+// q8_1 blocks and `y` is [entries, out_rows] (entry-major). Each output uses
+// the dense q8_1 gemv's lane walk and summation order for its quant type, so
+// it is bit-identical to matvec_f32_dev_device_weight on that expert's data.
+// Returns false (without launching) for an unsupported type, bad geometry, or
+// a disabled q8_1 path; the caller then takes the host-routed streaming form.
+bool resident_gemv_q8_1_entries(QuantType qt, const void* base,
+                                uint64_t slot_stride, const int32_t* lut,
+                                uint32_t key_base, uint32_t n_experts,
+                                const int64_t* ids, const BlockQ8_1* xq,
+                                float* y, uint64_t entries,
+                                uint32_t out_rows, uint32_t cols,
+                                uint32_t blocks_per_row, uint32_t xq_row_div);
+
 // The warps-per-row split gemv_q8_1_batched_dev uses for this projection and
 // row count: the warm-up's measured pick for (type, rows, cols, n), or 1 (one
 // warp per row, the reference kernel) when nothing has been measured. Every

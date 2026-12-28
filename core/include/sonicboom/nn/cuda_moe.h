@@ -135,6 +135,25 @@ bool moe_experts_dev(const float* x, const int64_t* ids_host,
                      void* stream = nullptr,
                      const uint64_t* entry_events = nullptr);
 
+// Fixed-launch device-routed form for a fully resident expert pool: the ids
+// stay on the device and each projection maps expert id -> slot through the
+// pool's resident LUT, so no host routing round trip or per-entry launch
+// happens and a decode step is CUDA-graph capturable. Every expert of each
+// role must share its quant type and shape, the geometry must be q8_1 aligned
+// (d and ff multiples of 32), and the q8_1 dispatch must be enabled; the
+// supported() predicate reports exactly that. The per-element arithmetic is
+// the streaming PerRow path's (same quantize, dense q8_1 gemv lane walk,
+// activation, down projection, weighted sum), so the outputs are bit-identical.
+bool moe_experts_resident_supported(const MoeExpertWeights& experts,
+                                    uint64_t rows, uint64_t k, uint64_t d);
+bool moe_experts_resident_dev(const float* x, const int64_t* ids_dev,
+                              const float* weights_dev,
+                              const MoeExpertWeights& experts,
+                              MoeActivation activation, float* y,
+                              uint64_t rows, uint64_t k, uint64_t d,
+                              const MoeExpertPool& pool, const int32_t* lut,
+                              uint32_t key_base, void* stream = nullptr);
+
 // --- split decode form (CPU/GPU bit-exact expert compute) -------------------
 //
 // The decode PerRow path is these two calls with every entry's slot >= 0:

@@ -69,6 +69,14 @@ class GdnStateDev {
     return (hist_floats_ == 0 || static_cast<bool>(hist_)) &&
            (mem_floats_ == 0 || static_cast<bool>(mem_));
   }
+  const hal::Buffer& hist_buf() const noexcept { return hist_; }
+  const hal::Buffer& mem_buf() const noexcept { return mem_; }
+  // A captured decode graph advances the committed device buffers on replay
+  // without running the host commit() that owns the position bookkeeping, so
+  // the decode loop reports the replayed rows here.
+  void advance_replayed(uint64_t rows) noexcept {
+    if (pending_ == 0) pos_ += rows;
+  }
 
   // Scan `rows` rows of device memory with the position of the first one,
   // updating the committed state in place. `out` receives the rows' outputs.
@@ -158,6 +166,9 @@ class PleStateDev {
     return (hist_floats_ == 0 || static_cast<bool>(hist_)) &&
            (ids_count_ == 0 || static_cast<bool>(ids_));
   }
+  void advance_replayed(uint64_t rows) noexcept {
+    if (pending_ == 0) pos_ += rows;
+  }
   hal::Buffer& hist_buf() noexcept { return hist_; }
   const hal::Buffer& hist_buf() const noexcept { return hist_; }
   hal::Buffer& ids_buf() noexcept { return ids_; }
@@ -234,6 +245,9 @@ class QsaStateDev {
   bool valid() const noexcept {
     return (pooled_floats_ == 0 || static_cast<bool>(pooled_)) &&
            (raw_floats_ == 0 || static_cast<bool>(raw_));
+  }
+  void advance_replayed(uint64_t rows) noexcept {
+    if (pending_ == 0) pos_ += rows;
   }
   hal::Buffer& pooled_buf() noexcept { return pooled_; }
   const hal::Buffer& pooled_buf() const noexcept { return pooled_; }
@@ -394,6 +408,12 @@ class StateSetDev {
   uint64_t pos() const noexcept;
   bool valid() const noexcept;  // every state's committed buffers exist
   uint64_t pending(size_t index) const noexcept;
+  // Identity of the committed device buffers (the handles a captured graph
+  // bakes in). False/moved when the set is replaced or a buffer reallocates.
+  uint64_t device_signature() const noexcept;
+  // Report rows a replayed captured graph advanced in the committed device
+  // buffers; the host position twin follows without another device launch.
+  void advance_replayed_rows(uint64_t rows) noexcept;
 
   std::expected<void, std::string> commit(
       size_t index, uint32_t layer, uint64_t pos, const nn::GdnWeights& weights,

@@ -380,6 +380,14 @@ public:
     uint64_t mtp_hin = 0;
     uint64_t mtp_hcap = 0;
     uint64_t scratch_epoch = 0;
+    // Recurrent state buffers baked into the step (0 when the recipe has no
+    // recurrent state), and the resident routed-expert pool handles: 0 when
+    // the capture did not use the fixed-launch resident MoE path.
+    uint64_t states_signature = 0;
+    uint64_t resident_lut = 0;
+    uint64_t resident_gate = 0;
+    uint64_t resident_up = 0;
+    uint64_t resident_down = 0;
   };
   const CaptureResources& capture_resources() const noexcept {
     return capture_res_;
@@ -391,6 +399,18 @@ public:
   // capture recorded, and the process-global kernel scratch either did not
   // change or is retained (scratch retention keeps the baked pointers valid).
   bool capture_resources_ok(uint64_t expected_cache_id) const noexcept;
+
+  // A replayed captured step advances the recurrent state's committed device
+  // buffers without running the host commit() node; advance the host position
+  // twin by the replayed rows. No-op for a recipe with no state set.
+  void advance_replayed_state(uint64_t rows) noexcept {
+    if (states_ && states_->size() != 0) states_->advance_replayed_rows(rows);
+  }
+  // True when the host state positions stand at `pos` (always true without a
+  // state set). A captured recurrent step checks it before replay.
+  bool state_position_ok(uint64_t pos) const noexcept {
+    return !states_ || states_->size() == 0 || states_->pos() == pos;
+  }
 
   // Test seam (B4): copy one KV layer's K or V row for absolute position `pos`
   // into `out` (n_heads_kv * head_dim floats). The row's slot is `pos %

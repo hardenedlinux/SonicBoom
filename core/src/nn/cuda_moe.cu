@@ -23,6 +23,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "../quant/cuda_resident.h"
 #include "cuda_resident.h"
 #include "cuda_scratch_epoch.h"
 #include "cuda_stream.h"
@@ -120,6 +121,8 @@ enum ScratchSlot {
   kKwOf,             // prefill int32 r*k+j per entry (weights_dev index)
   kOffsets,          // prefill int32 per-expert start (e_count + 1)
   kWeightOf,         // prefill f32 weight per entry
+  kResQ8x,           // resident MoE: q8_1 activation [rows, d]
+  kResQ8h,           // resident MoE: q8_1 hidden [rows*k, ff]
   kScratchSlots
 };
 
@@ -637,6 +640,147 @@ bool moe_experts_decode(const float* x, const int64_t* ids_host,
     }
   }
   return true;
+}
+
+namespace {
+
+bool resident_quant_supported(quant::QuantType qt) {
+  switch (qt) {
+    case quant::QuantType::Q3_K:
+    case quant::QuantType::Q4_K:
+    case quant::QuantType::Q5_K:
+    case quant::QuantType::Q6_K:
+    case quant::QuantType::Q5_0:
+    case quant::QuantType::Q8_0:
+    case quant::QuantType::Q4_0:
+    case quant::QuantType::IQ3_XXS:
+    case quant::QuantType::IQ3_S:
+    case quant::QuantType::IQ2_S:
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+bool moe_experts_resident_supported(const MoeExpertWeights& experts,
+                                    uint64_t rows, uint64_t k, uint64_t d) {
+  if (!quant::cuda::available() || !quant::cuda::q8_1_enabled()) return false;
+  if (rows == 0 || k == 0 || d == 0 || d % 32 != 0) return false;
+  const uint64_t e_count = experts.gate.size();
+  if (e_count == 0 || experts.up.size() != e_count ||
+      experts.down.size() != e_count)
+    return false;
+  if (rows * k > uint64_t(INT32_MAX)) return false;
+  quant::QuantType gt = quant::QuantType::Q3_K;
+  quant::QuantType ut = quant::QuantType::Q3_K;
+  quant::QuantType dt = quant::QuantType::Q3_K;
+  uint64_t ff = 0;
+  for (uint64_t e = 0; e < e_count; ++e) {
+    const quant::QuantizedTensor& gw = experts.gate[e];
+    const quant::QuantizedTensor& uw = experts.up[e];
+    const quant::QuantizedTensor& dw = experts.down[e];
+    if (!gw.valid() || !uw.valid() || !dw.valid() ||
+        gw.dims().size() != 2 || uw.dims().size() != 2 ||
+        dw.dims().size() != 2)
+      return false;
+    if (gw.dims()[0] != d || uw.dims()[0] != d || dw.dims()[1] != d)
+      return false;
+    const uint64_t gff = gw.dims()[1];
+    if (gff == 0 || gff % 32 != 0 || uw.dims()[1] != gff ||
+        dw.dims()[0] != gff)
+      return false;
+    if (e == 0) {
+      ff = gff;
+      gt = gw.type();
+      ut = uw.type();
+      dt = dw.type();
+    } else if (gff != ff || gw.type() != gt || uw.type() != ut ||
+               dw.type() != dt) {
+      return false;
+    }
+  }
+  if (ff == 0 || rows * k > uint64_t(INT32_MAX) ||
+      (rows * k * ff) / 32 > uint64_t(INT32_MAX) ||
+      (rows * d) / 32 > uint64_t(INT32_MAX))
+    return false;
+  if (!resident_quant_supported(gt) || !resident_quant_supported(ut) ||
+      !resident_quant_supported(dt))
+    return false;
+  if (d % experts.gate[0].block_size() != 0 ||
+      ff % experts.gate[0].block_size() != 0 ||
+      d % experts.up[0].block_size() != 0 ||
+      ff % experts.up[0].block_size() != 0 ||
+      ff % experts.down[0].block_size() != 0)
+    return false;
+  return true;
+}
+
+bool moe_experts_resident_dev(const float* x, const int64_t* ids_dev,
+                              const float* weights_dev,
+                              const MoeExpertWeights& experts,
+                              MoeActivation activation, float* y,
+                              uint64_t rows, uint64_t k, uint64_t d,
+                              const MoeExpertPool& pool, const int32_t* lut,
+                              uint32_t key_base, void* stream) {
+  if (!moe_experts_resident_supported(experts, rows, k, d) || !x ||
+      !ids_dev || !weights_dev || !y || !lut)
+    return false;
+  if (!pool.gate_bytes || !pool.up_bytes || !pool.down_bytes) return false;
+  const uint64_t e_count = experts.gate.size();
+  if (e_count > uint64_t(UINT32_MAX)) return false;
+  const uint64_t entries = rows * k;
+  const uint64_t ff = experts.gate[0].dims()[1];
+  const quant::QuantizedTensor& gw0 = experts.gate[0];
+  const quant::QuantizedTensor& uw0 = experts.up[0];
+  const quant::QuantizedTensor& dw0 = experts.down[0];
+
+  const cudaStream_t s =
+      stream ? static_cast<cudaStream_t>(stream)
+             : sonicboom::cuda::boom_current_stream();
+  sonicboom::cuda::StreamScope scope(s);
+  const int gelu = activation == MoeActivation::GeluFp16 ? 1 : 0;
+
+  const size_t q8x_bytes =
+      size_t((rows * d) / 32) * sizeof(quant::cuda::BlockQ8_1);
+  const size_t q8h_bytes =
+      size_t((entries * ff) / 32) * sizeof(quant::cuda::BlockQ8_1);
+  auto* q8x = static_cast<quant::cuda::BlockQ8_1*>(scratch(kResQ8x, q8x_bytes));
+  auto* q8h = static_cast<quant::cuda::BlockQ8_1*>(scratch(kResQ8h, q8h_bytes));
+  float* gate = static_cast<float*>(scratch(kA, entries * ff * sizeof(float)));
+  float* up = static_cast<float*>(scratch(kB, entries * ff * sizeof(float)));
+  float* out = moe_decode_out(rows, k, d);
+  if (!q8x || !q8h || !gate || !up || !out) return false;
+
+  if (!quant::cuda::quantize_q8_1_dev(x, q8x, int((rows * d) / 32)))
+    return false;
+  const uint32_t bpr_gate = uint32_t(d / gw0.block_size());
+  const uint32_t bpr_up = uint32_t(d / uw0.block_size());
+  if (!quant::cuda::resident_gemv_q8_1_entries(
+          gw0.type(), pool.gate_bytes, pool.gate_stride, lut, key_base,
+          uint32_t(e_count), ids_dev, q8x, gate, entries, uint32_t(ff),
+          uint32_t(d), bpr_gate, uint32_t(k)))
+    return false;
+  if (!quant::cuda::resident_gemv_q8_1_entries(
+          uw0.type(), pool.up_bytes, pool.up_stride, lut, key_base,
+          uint32_t(e_count), ids_dev, q8x, up, entries, uint32_t(ff),
+          uint32_t(d), bpr_up, uint32_t(k)))
+    return false;
+  const int64_t hidden_n = int64_t(entries * ff);
+  if (hidden_n > int64_t(INT32_MAX)) return false;
+  moe_act_mul_kernel<<<moe_grid(hidden_n), 256, 0, s>>>(
+      gate, up, gate, hidden_n, gelu);
+  if (cudaGetLastError() != cudaSuccess) return false;
+  if (!quant::cuda::quantize_q8_1_dev(gate, q8h, int((entries * ff) / 32)))
+    return false;
+  const uint32_t bpr_down = uint32_t(ff / dw0.block_size());
+  if (!quant::cuda::resident_gemv_q8_1_entries(
+          dw0.type(), pool.down_bytes, pool.down_stride, lut, key_base,
+          uint32_t(e_count), ids_dev, q8h, out, entries, uint32_t(d),
+          uint32_t(ff), bpr_down, 1))
+    return false;
+  return moe_weighted_sum_dev(out, weights_dev, y, rows, k, d, s);
 }
 
 bool moe_weighted_sum_dev(const float* out, const float* weights_dev, float* y,

@@ -1051,6 +1051,47 @@ uint64_t StateSetDev::pending(size_t index) const noexcept {
   return s.qsa.pending();
 }
 
+uint64_t StateSetDev::device_signature() const noexcept {
+  uint64_t h = 1469598103934665603ULL;
+  auto mix = [&h](uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+  };
+  mix(slots_.size());
+  for (const Slot& s : slots_) {
+    if (s.kind == StateKind::Gdn) {
+      mix(1);
+      mix(s.gdn.dims().heads_k);
+      mix(s.gdn.dims().heads_v);
+      mix(s.gdn.dims().dim);
+      mix(s.gdn.dims().kernel);
+      mix(s.gdn.hist_buf().id);
+      mix(s.gdn.mem_buf().id);
+    } else if (s.kind == StateKind::Ple) {
+      mix(2);
+      mix(s.ple.hist_buf().id);
+      mix(s.ple.ids_buf().id);
+      mix(s.ple.hist_floats());
+      mix(s.ple.ids_count());
+    } else {
+      mix(3);
+      mix(s.qsa.pooled_buf().id);
+      mix(s.qsa.raw_buf().id);
+      mix(s.qsa.pooled_floats());
+      mix(s.qsa.raw_floats());
+    }
+  }
+  return h;
+}
+
+void StateSetDev::advance_replayed_rows(uint64_t rows) noexcept {
+  for (Slot& s : slots_) {
+    if (s.kind == StateKind::Gdn) s.gdn.advance_replayed(rows);
+    else if (s.kind == StateKind::Ple) s.ple.advance_replayed(rows);
+    else s.qsa.advance_replayed(rows);
+  }
+}
+
 std::expected<void, std::string> StateSetDev::commit(
     size_t index, uint32_t layer, uint64_t pos, const nn::GdnWeights& weights,
     const float* qkv, const float* bl, const float* al, int rows,

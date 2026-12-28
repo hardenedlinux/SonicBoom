@@ -17,6 +17,10 @@
 
 #include "cuda_plan_internal.h"
 
+#ifdef SONICBOOM_USE_CUDA
+#include <sonicboom/nn/cuda_moe.h>
+#endif
+
 namespace sonicboom::model {
 
 
@@ -175,6 +179,54 @@ bool model_has_routed_experts(const Gemma4Model& m) {
 
 bool model_has_recurrent_state(const Gemma4Model& m) {
   return has_recurrent_state(recipe_for(m));
+}
+
+
+static bool moe_host_decode_env_requested() {
+  const char* miss = std::getenv("SONICBOOM_MOE_CPU_MISSES");
+  const bool cpu_misses =
+      miss && *miss && std::strcmp(miss, "0") != 0 &&
+      std::strcmp(miss, "off") != 0;
+  const char* cpu = std::getenv("SONICBOOM_EXPERT_CPU");
+  const bool expert_cpu =
+      cpu && *cpu &&
+      (std::strcmp(cpu, "all") == 0 || std::strcmp(cpu, "on") == 0 ||
+       std::strcmp(cpu, "auto") == 0);
+  return cpu_misses || expert_cpu;
+}
+
+bool model_resident_moe_capturable(const Gemma4Model& m) {
+  const Recipe r = recipe_for(m);
+  if (!has_routed_experts(r)) return true;
+  // Host-compute debug paths keep the host-routed executor uncaptured.
+  if (moe_host_decode_env_requested()) return false;
+  auto pool = planner::expert_pool_for(m.weights);
+  if (!pool || !(*pool)->resident() || !(*pool)->resident_lut()) return false;
+  for (uint32_t l = 0; l < r.blocks.size(); ++l) {
+    const auto* moe = std::get_if<MoeFfn>(&r.blocks[l].ffn);
+    if (!moe) continue;
+    if (l >= m.weights.blocks.size()) return false;
+    std::vector<quant::QuantizedTensor> gates, ups, downs;
+    gates.reserve(moe->experts);
+    ups.reserve(moe->experts);
+    downs.reserve(moe->experts);
+    for (uint32_t e = 0; e < moe->experts; ++e) {
+      gates.push_back(model::weight_quant(
+          m.weights, {model::WeightSlot::ExpertGate, l, e}));
+      ups.push_back(model::weight_quant(
+          m.weights, {model::WeightSlot::ExpertUp, l, e}));
+      downs.push_back(model::weight_quant(
+          m.weights, {model::WeightSlot::ExpertDown, l, e}));
+    }
+    const nn::MoeExpertWeights views{
+        std::span<const quant::QuantizedTensor>(gates.data(), gates.size()),
+        std::span<const quant::QuantizedTensor>(ups.data(), ups.size()),
+        std::span<const quant::QuantizedTensor>(downs.data(), downs.size())};
+    if (!nn::cuda::moe_experts_resident_supported(views, 1, moe->used,
+                                                  r.width))
+      return false;
+  }
+  return true;
 }
 
 

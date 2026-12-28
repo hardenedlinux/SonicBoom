@@ -179,7 +179,7 @@ class MaxFlow {
 // The expert views of one block are the three stacked tensors split per
 // expert; they must agree on the expert count and each be a usable quantized
 // matrix.
-uint32_t block_experts(const model::BlockWeights& block, uint32_t layer) {
+uint32_t block_expert_count(const model::BlockWeights& block, uint32_t layer) {
   const size_t n = block.expert_gate.size();
   if (n == 0 || block.expert_up.size() != n || block.expert_down.size() != n)
     return 0;
@@ -516,6 +516,11 @@ const void* ExpertPool::selection() const noexcept {
   return reinterpret_cast<const void*>(sel_handle_);  // NOLINT(performance-no-int-to-ptr)
 }
 
+const int32_t* ExpertPool::resident_lut() const noexcept {
+  if (!resident_ || !lut_handle_) return nullptr;
+  return reinterpret_cast<const int32_t*>(lut_handle_);  // NOLINT(performance-no-int-to-ptr)
+}
+
 ExpertPool::Stats ExpertPool::stats() const {
   std::lock_guard<std::mutex> lk(mutex_);
   return stats_;
@@ -549,6 +554,8 @@ ExpertPool::~ExpertPool() {
   }
   if (sel_handle_) device::release(sel_handle_, 0);
   sel_handle_ = 0;
+  if (lut_handle_) device::release(lut_handle_, 0);
+  lut_handle_ = 0;
 }
 
 std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
@@ -570,7 +577,7 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
                                        ? weights.blocks[layer]
                                        : weights.mtp_block;
     pool->blocks_[layer].key_base = key_base;
-    const uint32_t n = block_experts(b, layer);
+    const uint32_t n = block_expert_count(b, layer);
     if (n == 0) continue;  // a dense block has no routed experts
     pool->blocks_[layer].experts = n;
     for (uint32_t e = 0; e < n; ++e) {
@@ -780,6 +787,13 @@ std::expected<std::unique_ptr<ExpertPool>, std::string> ExpertPool::create(
   if (!pool->handles_[kGate] || !pool->handles_[kUp] || !pool->handles_[kDown])
     return std::unexpected(std::string("expert pool: cannot allocate ") +
                            std::to_string(pool_bytes) + " bytes on the device");
+  if (pool->resident_) {
+    pool->lut_handle_ =
+        device::acquire(uint64_t(pool->total_keys_) * sizeof(int32_t));
+    if (!pool->lut_handle_)
+      return std::unexpected(
+          std::string("expert pool: cannot allocate the resident LUT"));
+  }
 
   // The arrays start zeroed once; select() then only has to keep the tail of a
   // slot zero, where a smaller matrix follows a larger one. A resident pool is
@@ -881,6 +895,7 @@ std::expected<void, std::string> ExpertPool::preload_all() {
     if (staging_) return device::staging_upload(staging_, host, handle, bytes);
     return device::upload(host, handle, bytes);
   };
+  std::vector<int32_t> lut(total_keys_, 0);
   for (uint32_t layer = 0; layer < blocks_.size(); ++layer) {
     const BlockInfo& info = blocks_[layer];
     for (uint32_t e = 0; e < info.experts; ++e) {
@@ -906,8 +921,13 @@ std::expected<void, std::string> ExpertPool::preload_all() {
       }
       owner_[key] = int64_t(key);
       slot_of_[key] = int32_t(key);
+      lut[key] = int32_t(key);
     }
   }
+  if (!lut_handle_ ||
+      !put(lut.data(), lut_handle_, uint64_t(total_keys_) * sizeof(int32_t)))
+    return std::unexpected(
+        std::string("expert pool: cannot upload the resident LUT"));
   if (staged) {
     if (!device::staging_commit(staging_))
       return std::unexpected(
@@ -2287,8 +2307,13 @@ std::expected<void, std::string> ExpertPool::resize_arrays(uint64_t target) {
     n_slots_ = target;
     // A trim (make_room) can take a resident pool below one slot per key;
     // from then on a key without a slot streams again. The arithmetic is
-    // unchanged -- the pool is a cache -- but it is no longer complete.
-    if (target < total_keys_) resident_ = false;
+    // unchanged -- the pool is a cache -- but it is no longer complete. The
+    // resident LUT belongs to the complete layout and is dropped with it.
+    if (target < total_keys_ && resident_) {
+      resident_ = false;
+      if (lut_handle_) device::release(lut_handle_, 0);
+      lut_handle_ = 0;
+    }
     owner_.resize(size_t(target));
     stamp_.resize(size_t(target));
     pinned_.resize(size_t(target));
@@ -2406,6 +2431,11 @@ std::expected<void, std::string> ExpertPool::resize_arrays(uint64_t target) {
 
 void ExpertPool::clear() {
   std::lock_guard<std::mutex> lk(mutex_);
+  if (resident_ && lut_handle_) {
+    device::release(lut_handle_, 0);
+    lut_handle_ = 0;
+    resident_ = false;
+  }
   std::fill(owner_.begin(), owner_.end(), -1);
   std::fill(stamp_.begin(), stamp_.end(), 0);
   std::fill(slot_of_.begin(), slot_of_.end(), -1);

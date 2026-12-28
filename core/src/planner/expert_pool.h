@@ -183,6 +183,21 @@ class ExpertPool {
   // unless a KV set later needs the memory and make_room() trims it, after
   // which the trimmed keys stream again (a cache decision, never a result).
   bool resident() const noexcept { return resident_; }
+  // The resident pool's fixed expert-id -> slot lookup table, filled once by
+  // preload_all() (slot i holds key i). Null unless resident() and not cleared
+  // or trimmed. The table lets a device kernel map a routed expert id to its
+  // slot without a host round trip, so a resident decode step is capturable.
+  const int32_t* resident_lut() const noexcept;
+  uint64_t resident_lut_handle() const noexcept { return lut_handle_; }
+  // Block geometry: block_count() indexes the model's layers (dense blocks
+  // have zero experts); block_key_base(l) is the global key of expert 0.
+  uint32_t block_count() const noexcept { return uint32_t(blocks_.size()); }
+  uint32_t block_key_base(uint32_t block) const noexcept {
+    return block < blocks_.size() ? blocks_[block].key_base : 0;
+  }
+  uint32_t block_experts(uint32_t block) const noexcept {
+    return block < blocks_.size() ? blocks_[block].experts : 0;
+  }
 
   // The three device arrays (slot s of role r starts at data(r) + s *
   // slot_bytes(r)).
@@ -508,6 +523,9 @@ class ExpertPool {
 
   uint64_t handles_[3] = {0, 0, 0};
   uint64_t stride_[3] = {0, 0, 0};
+  // Resident expert-id -> slot table (int32 per global key); zero when the
+  // pool is streaming or was trimmed.
+  uint64_t lut_handle_ = 0;
   std::vector<uint8_t> pinned_;
   std::vector<int32_t> sel_host_;
   // Per global key: 1 when prefetch() brought it in and no select() has used it

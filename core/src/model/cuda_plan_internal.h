@@ -373,6 +373,7 @@ static int64_t greedy_step(DecodeRuntime& rt, uint64_t token, uint64_t pos,
                            hal::StepProgram** timed_prog = nullptr) {
   if (!rt.cuda->set_pos(pos)) return -1;
   if (replay_ok) {
+    if (!rt.cuda->state_position_ok(pos)) return -1;
     hal::StepProgram* step_prog = rt.step_at(pos);
     // Timing is opt-in (the speculative loop's cost refinement): the default
     // decode path records no events, so it pays nothing for the measurement.
@@ -384,6 +385,7 @@ static int64_t greedy_step(DecodeRuntime& rt, uint64_t token, uint64_t pos,
     if (time_step && timed_prog) *timed_prog = step_prog;
     const bool timed = time_step && step_prog->timing_begin();
     if (!step_prog->replay()) return -1;
+    rt.cuda->advance_replayed_state(1);
     if (timed) step_prog->timing_end();
     after_launch();
     float next_f = -1.0f;
@@ -589,6 +591,9 @@ void log_capture_refusal(const char* where, const Gemma4Model& m,
 bool kv_pages_enabled();
 bool model_has_routed_experts(const Gemma4Model& m);
 bool model_has_recurrent_state(const Gemma4Model& m);
+// A routed-expert recipe whose pool is resident and whose expert geometry the
+// fixed-launch resident decode kernels serve; false for streaming pools.
+bool model_resident_moe_capturable(const Gemma4Model& m);
 bool model_has_shared_kv(const Gemma4Model& m);
 void rebalance_pool_at_request(const Gemma4Model& m,
                                       const planner::KvCacheSession* session,

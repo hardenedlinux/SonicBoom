@@ -608,8 +608,15 @@ static void log_plain_loop(const Gemma4Model& m) {
   static std::atomic<bool> logged{false};
   if (logged.exchange(true, std::memory_order_relaxed)) return;
   std::cerr << "[loop] guarded recipe (model=" << &m << "):";
-  if (model_has_routed_experts(m))
-    std::cerr << " no captured steps (routed experts)";
+  if (model_has_routed_experts(m)) {
+    const planner::ExpertPool* pool =
+        planner::expert_pool_if_exists(m.weights);
+    const bool resident_capture =
+        pool && pool->resident() && pool->resident_lut() &&
+        model_resident_moe_capturable(m);
+    if (!resident_capture)
+      std::cerr << " no captured steps (routed experts)";
+  }
   if (model_has_recurrent_state(m))
     std::cerr << (spec_enabled_for(m) ? " tentative verifies (recurrent state)"
                                       : " no speculation (recurrent state)");
@@ -674,9 +681,11 @@ static uint64_t run_program_steps(
       for (uint32_t j = 0; j < chunk; ++j) positions[j] = pos + j;
       const std::string name = "decode_chunk_" + std::to_string(step);
       if (nvtx_enabled()) nvtxRangePushA(name.c_str());
-      const bool ok = rt.cuda->stage_chunk(*rt.prog, carry, positions) &&
+      const bool ok = rt.cuda->state_position_ok(pos) &&
+                      rt.cuda->stage_chunk(*rt.prog, carry, positions) &&
                       rt.prog->replay() &&
                       rt.cuda->read_chunk_tokens(out.data(), chunk);
+      if (ok) rt.cuda->advance_replayed_state(chunk);
       if (nvtx_enabled()) nvtxRangePop();
       if (!ok) {
         std::cerr << "[program] chunk at step " << step << " failed\n";
@@ -796,6 +805,21 @@ bool cuda_graph_decode_enabled() {
 }
 
 
+// Whether a recipe's decode step can be recorded as a CUDA Graph. Routed
+// experts require a fully resident pool: the fixed-launch indexed gemv path
+// reads the resident LUT on device and never needs the host between the router
+// and the experts. Gated DeltaNet recurrence is captured with the state
+// position saved and restored around warm-up/capture, then advanced on each
+// replay. Extended state (PLE/QSA) and streaming routed experts keep the
+// uncaptured executor.
+static bool decode_capture_recipe_ok(const Gemma4Model& m) {
+  const Recipe& r = recipe_for(m);
+  if (has_extended_state(r)) return false;
+  if (has_routed_experts(r) && !model_resident_moe_capturable(m)) return false;
+  return true;
+}
+
+
 static bool cuda_graph_prefill_enabled() {
   return runtime::feature_enabled(runtime::Feature::CudaGraphPrefill);
 }
@@ -887,12 +911,38 @@ DecodeRuntime* get_decode_runtime(const Gemma4Model& m, uint64_t n_ctx,
   }
 
   // Capture the greedy decode step once (the warm-up run allocates every pooled
-  // device buffer and weight-upload so the capture pass only records). A recipe
-  // with routed experts or recurrent state is never captured (§10): the pool
-  // needs the host between the router and the experts, and the warm-up run
-  // would advance a recurrent state.
-  if (cuda_graph_decode_enabled() && !model_has_routed_experts(m) &&
-      !model_has_recurrent_state(m)) {
+  // device buffer and weight-upload so the capture pass only records). Routed
+  // experts are captured when the pool is whole-model resident (the fixed-launch
+  // indexed kernels read the resident LUT on device); Gated DeltaNet models
+  // snapshot and restore their recurrent state around the warm-up and capture
+  // passes, and every replay advances the host position twin. Streaming routed
+  // experts and extended-state recipes keep the uncaptured executor.
+  if (cuda_graph_decode_enabled() && decode_capture_recipe_ok(m)) {
+    const bool recurrent = model_has_recurrent_state(m);
+    std::shared_ptr<planner::StateSetDev> capture_states;
+    std::vector<planner::GdnStateSnapshot> capture_state_snapshot;
+    uint64_t capture_state_pos = 0;
+    bool state_ready = true;
+    if (recurrent) {
+      capture_states = rt->cuda->states();
+      if (!capture_states || capture_states->size() == 0) {
+        state_ready = false;
+      } else {
+        capture_state_pos = capture_states->pos();
+        capture_state_snapshot = capture_states->save();
+      }
+    }
+    auto restore_capture_state = [&]() -> bool {
+      if (!recurrent) return true;
+      if (!capture_states) return false;
+      if (auto r = capture_states->restore(capture_state_snapshot); !r) {
+        std::cerr << "[capture] recurrent state restore failed: "
+                  << r.error() << "\n";
+        return false;
+      }
+      return true;
+    };
+
     // The warm-up run executes the step but has its KV stores suppressed (see
     // set_kv_write_suppressed): a session that already holds history must not
     // have any live row overwritten, and on a sliding-window ring the tail
@@ -905,12 +955,13 @@ DecodeRuntime* get_decode_runtime(const Gemma4Model& m, uint64_t n_ctx,
     // pooled buffer the capture records is already allocated.
     rt->cuda->enable_decode_chunking(decode_chunk_size());
     const uint32_t k = rt->cuda->decode_chunk();
-    auto run_steps = [&]() {
+    const uint64_t host_pos = recurrent ? capture_state_pos : 0;
+    auto run_steps = [&](uint64_t pos_in) {
       for (uint32_t j = 0; j < k; ++j) {
         if (!rt->cuda->set_step_index(j)) return false;
         std::vector<sx::Bytes> in;
         in.push_back(encode_i64(0));
-        in.push_back(encode_i64(0));
+        in.push_back(encode_i64(pos_in));
         rt->add_steer(in);
         auto res = rt->exec->execute(rt->plan, rt->snap, in);
         if (!res) return false;
@@ -923,8 +974,11 @@ DecodeRuntime* get_decode_runtime(const Gemma4Model& m, uint64_t n_ctx,
     // the warm-up allocates the pooled buffers and the split-KV partial scratch
     // for that tier's grid (grow_scratch frees the old buffer, which a graph
     // captured earlier would still point at) and loads the JIT'd module.
+    // Recurrent models stay on the single-graph path because every warm-up and
+    // capture pass is bracketed by a state snapshot/restore.
     bool captured = false;
-    if (k == 1 && nn::cuda::decode_multigraph_enabled()) {
+    if (state_ready && k == 1 && !recurrent &&
+        nn::cuda::decode_multigraph_enabled()) {
       const auto t0 = std::chrono::steady_clock::now();
       uint64_t caps[nn::cuda::kDecodeTierCount];
       const int nt = nn::cuda::decode_tier_caps(n_ctx, caps);
@@ -936,7 +990,8 @@ DecodeRuntime* get_decode_runtime(const Gemma4Model& m, uint64_t n_ctx,
       rt->cuda->set_kv_write_suppressed(true);
       for (int t = 0; t < nt && ok; ++t) {
         rt->cuda->set_capture_tier(t);
-        ok = rt->cuda->seed_token(0) && rt->cuda->set_pos(warm_pos) && run_steps();
+        ok = rt->cuda->seed_token(0) && rt->cuda->set_pos(warm_pos) &&
+             run_steps(host_pos);
         rt->cuda->synchronize();
       }
       rt->cuda->set_kv_write_suppressed(false);
@@ -948,7 +1003,7 @@ DecodeRuntime* get_decode_runtime(const Gemma4Model& m, uint64_t n_ctx,
             ok = false;
             break;
           }
-          progs[t] = rt->cuda->record_step([&]() { return run_steps(); });
+          progs[t] = rt->cuda->record_step([&]() { return run_steps(host_pos); });
           if (!progs[t]) {
             ok = false;
             break;
@@ -973,19 +1028,22 @@ DecodeRuntime* get_decode_runtime(const Gemma4Model& m, uint64_t n_ctx,
       }
     }
 
-    if (!captured) {
+    if (state_ready && !captured) {
       // The single-graph path (unchanged default): one capture covering every
       // position, with the class schedule. Also the fallback when a tier
       // capture failed.
       rt->cuda->set_kv_write_suppressed(true);
       rt->cuda->seed_token(0);
       rt->cuda->set_pos(warm_pos);
-      const bool warmed = run_steps();
+      const bool warmed = run_steps(host_pos);
       rt->cuda->set_kv_write_suppressed(false);
-      if (warmed) {
-        rt->cuda->synchronize();
-        rt->cuda->seed_token(0);
-        rt->prog = rt->cuda->record_step([&]() { return run_steps(); });
+      bool ok = warmed;
+      if (ok) rt->cuda->synchronize();
+      if (ok && recurrent) ok = restore_capture_state();
+      if (ok) {
+        ok = bool(rt->cuda->seed_token(0));
+        if (ok)
+          rt->prog = rt->cuda->record_step([&]() { return run_steps(host_pos); });
         if (rt->prog) rt->prog_cache = rt->cuda->cache_identity();
         // Constrained decoding's one-step view of the same chunked backend: step
         // 0 reads the staged carry token and position 0, writes token 0.
@@ -1002,6 +1060,22 @@ DecodeRuntime* get_decode_runtime(const Gemma4Model& m, uint64_t n_ctx,
           if (rt->prog_one) rt->prog_one_cache = rt->cuda->cache_identity();
         }
       }
+      // The capture pass runs the GdnScan host commit (advancing only the host
+      // position; its kernels are recorded, not executed), so putting the
+      // snapshot back leaves the sequence exactly where the caller's position
+      // expects it. A failed restore refuses the capture.
+      if (recurrent && !restore_capture_state()) {
+        rt->prog.reset();
+        rt->prog_one.reset();
+        rt->prog_cache.reset();
+      }
+    }
+    if (rt->prog && (model_has_routed_experts(m) || recurrent)) {
+      std::cerr << "[capture] decode step captured (model=" << &m << "):";
+      if (model_has_routed_experts(m))
+        std::cerr << " resident routed experts";
+      if (recurrent) std::cerr << " recurrent state";
+      std::cerr << "\n";
     }
     // No re-playable graph (capture failed, e.g. a plan whose decode step has a
     // host task): the executor loop stages the single pos/token slots itself,
@@ -1124,29 +1198,67 @@ static SampledRuntime* get_sampled_runtime(const Gemma4Model& m, uint64_t n_ctx,
   // onto a live prompt slot. The captured graph (recorded with the flag
   // cleared) carries the session cache's pointers and stores normally on
   // replay; the warm-up only allocates and loads what the capture records.
-  // Routed experts and recurrent state are never captured (§10, see
-  // build_decode_runtime above).
-  if (cuda_graph_decode_enabled() && !model_has_routed_experts(m) &&
-      !model_has_recurrent_state(m)) {
-    const uint64_t warm_pos = n_ctx > 0 ? n_ctx - 1 : 0;
-    std::vector<sx::Bytes> warm_in{encode_i64(0), encode_i64(warm_pos)};
-    rt->add_steer(warm_in);
-    auto warm_run = [&]() -> bool {
-      return bool(rt->exec->execute(rt->plan, rt->snap, warm_in));
+  // Routed experts are captured when the pool is whole-model resident; GDN
+  // recurrence snapshots and restores its state around warm-up and capture.
+  // Streaming routed experts and extended state stay uncaptured.
+  if (cuda_graph_decode_enabled() && decode_capture_recipe_ok(m)) {
+    const bool recurrent = model_has_recurrent_state(m);
+    std::shared_ptr<planner::StateSetDev> capture_states;
+    std::vector<planner::GdnStateSnapshot> capture_state_snapshot;
+    uint64_t capture_state_pos = 0;
+    bool state_ready = true;
+    if (recurrent) {
+      capture_states = rt->cuda->states();
+      if (!capture_states || capture_states->size() == 0) {
+        state_ready = false;
+      } else {
+        capture_state_pos = capture_states->pos();
+        capture_state_snapshot = capture_states->save();
+      }
+    }
+    auto restore_capture_state = [&]() -> bool {
+      if (!recurrent) return true;
+      if (!capture_states) return false;
+      if (auto r = capture_states->restore(capture_state_snapshot); !r) {
+        std::cerr << "[capture] recurrent state restore failed: "
+                  << r.error() << "\n";
+        return false;
+      }
+      return true;
     };
-    rt->cuda->set_kv_write_suppressed(true);
-    const bool warmed =
-        rt->cuda->seed_token(0) && rt->cuda->set_pos(warm_pos) && warm_run();
-    rt->cuda->set_kv_write_suppressed(false);
-    if (warmed) {
-      rt->cuda->synchronize();
-      std::vector<sx::Bytes> in{encode_i64(0), encode_i64(0)};
-      rt->add_steer(in);
-      auto run = [&]() -> bool {
-        return bool(rt->exec->execute(rt->plan, rt->snap, in));
+    if (state_ready) {
+      const uint64_t warm_pos = n_ctx > 0 ? n_ctx - 1 : 0;
+      const uint64_t host_pos = recurrent ? capture_state_pos : 0;
+      std::vector<sx::Bytes> warm_in{encode_i64(0), encode_i64(host_pos)};
+      rt->add_steer(warm_in);
+      auto warm_run = [&]() -> bool {
+        return bool(rt->exec->execute(rt->plan, rt->snap, warm_in));
       };
-      if (rt->cuda->seed_token(0) && rt->cuda->set_pos(0))
-        rt->prog = rt->cuda->record_step(run);
+      rt->cuda->set_kv_write_suppressed(true);
+      const bool warmed =
+          rt->cuda->seed_token(0) && rt->cuda->set_pos(warm_pos) && warm_run();
+      rt->cuda->set_kv_write_suppressed(false);
+      bool ok = warmed;
+      if (ok) rt->cuda->synchronize();
+      if (ok && recurrent) ok = restore_capture_state();
+      if (ok) {
+        std::vector<sx::Bytes> in{encode_i64(0), encode_i64(host_pos)};
+        rt->add_steer(in);
+        auto run = [&]() -> bool {
+          return bool(rt->exec->execute(rt->plan, rt->snap, in));
+        };
+        if (rt->cuda->seed_token(0) && rt->cuda->set_pos(0))
+          rt->prog = rt->cuda->record_step(run);
+      }
+      if (recurrent && !restore_capture_state()) rt->prog.reset();
+      if (rt->prog && (model_has_routed_experts(m) || recurrent)) {
+        std::cerr << "[capture] sampled decode step captured (model=" << &m
+                  << "):";
+        if (model_has_routed_experts(m))
+          std::cerr << " resident routed experts";
+        if (recurrent) std::cerr << " recurrent state";
+        std::cerr << "\n";
+      }
     }
   }
 
@@ -1396,9 +1508,11 @@ int64_t sampled_step_cuda(const Gemma4Model& m, uint64_t token,
   if (rt->prog && !replay_ok)
     log_capture_refusal("sampled", m, session.n_ctx, session.cache_id);
   if (replay_ok) {
-    if (!rt->cuda->stage_sample(*rt->prog, sampling, history) ||
+    if (!rt->cuda->state_position_ok(position) ||
+        !rt->cuda->stage_sample(*rt->prog, sampling, history) ||
         !rt->prog->replay())
       return -1;
+    rt->cuda->advance_replayed_state(1);
   } else {
     // CUDA graphs disabled (or the capture resource check failed): run the same
     // graph through the executor. The parameters are staged synchronously; the
@@ -2017,13 +2131,16 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
       // token slot 0 out. (The chunk graph cannot take a per-step host mask,
       // which is why this second capture exists.)
       std::vector<uint64_t> positions(rt->cuda->decode_chunk(), pos);
-      ok = rt->cuda->stage_chunk(*rt->prog_one, float(token), positions) &&
+      ok = rt->cuda->state_position_ok(pos) &&
+           rt->cuda->stage_chunk(*rt->prog_one, float(token), positions) &&
            rt->prog_one->replay() &&
            rt->cuda->read_chunk_tokens(&next_f, 1);
+      if (ok) rt->cuda->advance_replayed_state(1);
     } else if (replay_ok && rt->step_at(pos)) {
       hal::StepProgram* step_prog = rt->step_at(pos);
-      ok = rt->cuda->set_pos(pos) && step_prog->replay() &&
-           rt->cuda->read_token(&next_f);
+      ok = rt->cuda->state_position_ok(pos) && rt->cuda->set_pos(pos) &&
+           step_prog->replay() && rt->cuda->read_token(&next_f);
+      if (ok) rt->cuda->advance_replayed_state(1);
     } else {
       std::vector<sx::Bytes> in;
       in.push_back(encode_i64(token));
@@ -2108,13 +2225,15 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
       for (uint32_t j = 0; j < chunk; ++j) positions[j] = pos + j;
       const std::string name = "decode_chunk_" + std::to_string(step);
       if (nvtx_enabled()) nvtxRangePushA(name.c_str());
-      if (!rt->cuda->stage_chunk(*rt->prog, carry, positions) ||
+      if (!rt->cuda->state_position_ok(pos) ||
+          !rt->cuda->stage_chunk(*rt->prog, carry, positions) ||
           !rt->prog->replay() ||
           !rt->cuda->read_chunk_tokens(out.data(), chunk)) {
         if (nvtx_enabled()) nvtxRangePop();
         std::cerr << "[spine] chunk at step " << step << " failed\n";
         break;
       }
+      rt->cuda->advance_replayed_state(chunk);
       if (nvtx_enabled()) nvtxRangePop();
       bool stopped = false;
       for (uint32_t j = 0; j < chunk && step < tokens.size(); ++j) {
@@ -2138,11 +2257,13 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
       if (nvtx_enabled()) nvtxRangePushA(step_name.c_str());
       rt->cuda->set_pos(pos);
       hal::StepProgram* step_prog = rt->step_at(pos);
-      if (!step_prog || !step_prog->replay()) {
+      if (!step_prog || !rt->cuda->state_position_ok(pos) ||
+          !step_prog->replay()) {
         if (nvtx_enabled()) nvtxRangePop();
         std::cerr << "[spine] step " << step << " graph replay failed\n";
         break;
       }
+      rt->cuda->advance_replayed_state(1);
       float next_f = -1.0f;
       rt->cuda->read_token(&next_f);
       if (nvtx_enabled()) nvtxRangePop();
@@ -3720,9 +3841,11 @@ static uint64_t prefill_decode_cuda_impl(
       for (uint32_t j = 0; j < chunk; ++j) positions[j] = pos + j;
       const std::string name = "decode_chunk_" + std::to_string(step);
       if (nvtx_enabled()) nvtxRangePushA(name.c_str());
-      const bool ok = rt->cuda->stage_chunk(*rt->prog, carry, positions) &&
+      const bool ok = rt->cuda->state_position_ok(pos) &&
+                      rt->cuda->stage_chunk(*rt->prog, carry, positions) &&
                       rt->prog->replay() &&
                       rt->cuda->read_chunk_tokens(out.data(), chunk);
+      if (ok) rt->cuda->advance_replayed_state(chunk);
       if (nvtx_enabled()) nvtxRangePop();
       if (!ok) {
         std::cerr << "[prefill-spine-cuda] chunk at step " << step
@@ -3744,11 +3867,13 @@ static uint64_t prefill_decode_cuda_impl(
     for (; step < tokens.size(); ++step) {
       rt->cuda->set_pos(pos);
       hal::StepProgram* step_prog = rt->step_at(pos);
-      if (!step_prog || !step_prog->replay()) {
+      if (!step_prog || !rt->cuda->state_position_ok(pos) ||
+          !step_prog->replay()) {
         std::cerr << "[prefill-spine-cuda] step " << step
                   << " graph replay failed\n";
         break;
       }
+      rt->cuda->advance_replayed_state(1);
       float next_f = -1.0f;
       rt->cuda->read_token(&next_f);
       const int64_t next = int64_t(next_f);

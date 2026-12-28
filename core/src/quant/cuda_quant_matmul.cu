@@ -3340,6 +3340,211 @@ static void launch_gemv_gather_rows(QuantType qt, const uint8_t* wp,
   }
 }
 
+// --- resident expert-pool projection ---------------------------------------
+// The same per-row lane walks and shuffle reduction as the dense q8_1 gemv
+// kernels, but the weight row is chosen at runtime per (entry, row) through
+// the device ids and the resident expert-pool LUT. Every warp's output is the
+// dense kernel's value bit for bit; only the address of the weight row and the
+// destination differ.
+namespace {
+
+struct ResidentWalkQ3_K {
+  static constexpr int bytes = 110;
+  __device__ static float dot(const uint8_t* __restrict__ wrow,
+                              const q8_1::block_q8_1* __restrict__ xrow,
+                              int blocks_per_row, int lane) {
+    const int iqs = lane & 15;
+    const int ib = lane >> 4;
+    float sum = 0.0f;
+    for (int b = ib; b < blocks_per_row; b += 2) {
+      const uint8_t* wb = wrow + (size_t)b * bytes;
+      const q8_1::block_q8_1* yb =
+          xrow + (size_t)b * (q8_1::QK_K / q8_1::QK8_1);
+      sum += q8_1::vec_dot_q3_K_q8_1(wb, yb, iqs);
+    }
+    return sum;
+  }
+};
+
+struct ResidentWalkQ4_K {
+  static constexpr int bytes = 144;
+  __device__ static float dot(const uint8_t* __restrict__ wrow,
+                              const q8_1::block_q8_1* __restrict__ xrow,
+                              int blocks_per_row, int lane) {
+    const int iqs = 2 * (lane & 15);
+    const int ib = lane >> 4;
+    float sum = 0.0f;
+    for (int b = ib; b < blocks_per_row; b += 2) {
+      const uint8_t* wb = wrow + (size_t)b * bytes;
+      const q8_1::block_q8_1* yb =
+          xrow + (size_t)b * (q8_1::QK_K / q8_1::QK8_1);
+      sum += q8_1::vec_dot_q4_K_q8_1(wb, yb, iqs);
+    }
+    return sum;
+  }
+};
+
+struct ResidentWalkQ5_K {
+  static constexpr int bytes = 176;
+  __device__ static float dot(const uint8_t* __restrict__ wrow,
+                              const q8_1::block_q8_1* __restrict__ xrow,
+                              int blocks_per_row, int lane) {
+    const int iqs = 2 * (lane & 15);
+    const int ib = lane >> 4;
+    float sum = 0.0f;
+    for (int b = ib; b < blocks_per_row; b += 2) {
+      const uint8_t* wb = wrow + (size_t)b * bytes;
+      const q8_1::block_q8_1* yb =
+          xrow + (size_t)b * (q8_1::QK_K / q8_1::QK8_1);
+      sum += q8_1::vec_dot_q5_K_q8_1(wb, yb, iqs);
+    }
+    return sum;
+  }
+};
+
+struct ResidentWalkQ6_K {
+  static constexpr int bytes = 210;
+  __device__ static float dot(const uint8_t* __restrict__ wrow,
+                              const q8_1::block_q8_1* __restrict__ xrow,
+                              int blocks_per_row, int lane) {
+    const int iqs = lane;
+    float sum = 0.0f;
+    for (int b = 0; b < blocks_per_row; ++b) {
+      const uint8_t* wb = wrow + (size_t)b * bytes;
+      const q8_1::block_q8_1* yb =
+          xrow + (size_t)b * (q8_1::QK_K / q8_1::QK8_1);
+      sum += q8_1::vec_dot_q6_K_q8_1(wb, yb, iqs);
+    }
+    return sum;
+  }
+};
+
+struct ResidentWalkQ5_0 {
+  static constexpr int bytes = 22;
+  __device__ static float dot(const uint8_t* __restrict__ wrow,
+                              const q8_1::block_q8_1* __restrict__ xrow,
+                              int blocks_per_row, int lane) {
+    float sum = 0.0f;
+    for (int b = lane; b < blocks_per_row; b += 32) {
+      const uint8_t* wb = wrow + (size_t)b * bytes;
+      sum += q8_1::vec_dot_q5_0_q8_1(wb, xrow + b);
+    }
+    return sum;
+  }
+};
+
+struct ResidentWalkQ8_0 {
+  static constexpr int bytes = 34;
+  __device__ static float dot(const uint8_t* __restrict__ wrow,
+                              const q8_1::block_q8_1* __restrict__ xrow,
+                              int blocks_per_row, int lane) {
+    float sum = 0.0f;
+    for (int b = lane; b < blocks_per_row; b += 32) {
+      const uint8_t* wb = wrow + (size_t)b * bytes;
+      sum += q8_1::vec_dot_q8_0_q8_1(wb, xrow + b);
+    }
+    return sum;
+  }
+};
+
+struct ResidentWalkQ4_0 {
+  static constexpr int bytes = 18;
+  __device__ static float dot(const uint8_t* __restrict__ wrow,
+                              const q8_1::block_q8_1* __restrict__ xrow,
+                              int blocks_per_row, int lane) {
+    float sum = 0.0f;
+    for (int b = lane; b < blocks_per_row; b += 32) {
+      const uint8_t* wb = wrow + (size_t)b * bytes;
+      sum += q8_1::vec_dot_q4_0_q8_1(wb, xrow + b);
+    }
+    return sum;
+  }
+};
+
+struct ResidentWalkIQ3_XXS {
+  static constexpr int bytes = 98;
+  __device__ static float dot(const uint8_t* __restrict__ wrow,
+                              const q8_1::block_q8_1* __restrict__ xrow,
+                              int blocks_per_row, int lane) {
+    const int iqs = 2 * (lane & 7);
+    float sum = 0.0f;
+    for (int b = lane >> 3; b < blocks_per_row; b += 4) {
+      const uint8_t* wb = wrow + (size_t)b * bytes;
+      const q8_1::block_q8_1* yb =
+          xrow + (size_t)b * (q8_1::QK_K / q8_1::QK8_1);
+      sum += q8_1::vec_dot_iq3_xxs_q8_1(wb, yb, iqs);
+    }
+    return sum;
+  }
+};
+
+struct ResidentWalkIQ3_S {
+  static constexpr int bytes = 110;
+  __device__ static float dot(const uint8_t* __restrict__ wrow,
+                              const q8_1::block_q8_1* __restrict__ xrow,
+                              int blocks_per_row, int lane) {
+    const int iqs = 2 * (lane & 7);
+    float sum = 0.0f;
+    for (int b = lane >> 3; b < blocks_per_row; b += 4) {
+      const uint8_t* wb = wrow + (size_t)b * bytes;
+      const q8_1::block_q8_1* yb =
+          xrow + (size_t)b * (q8_1::QK_K / q8_1::QK8_1);
+      sum += q8_1::vec_dot_iq3_s_q8_1(wb, yb, iqs);
+    }
+    return sum;
+  }
+};
+
+struct ResidentWalkIQ2_S {
+  static constexpr int bytes = 82;
+  __device__ static float dot(const uint8_t* __restrict__ wrow,
+                              const q8_1::block_q8_1* __restrict__ xrow,
+                              int blocks_per_row, int lane) {
+    const int iqs = 2 * (lane & 7);
+    float sum = 0.0f;
+    for (int b = lane >> 3; b < blocks_per_row; b += 4) {
+      const uint8_t* wb = wrow + (size_t)b * bytes;
+      const q8_1::block_q8_1* yb =
+          xrow + (size_t)b * (q8_1::QK_K / q8_1::QK8_1);
+      sum += q8_1::vec_dot_iq2_s_q8_1(wb, yb, iqs);
+    }
+    return sum;
+  }
+};
+
+template <typename Walk>
+__global__ void gemv_resident_q8_1_kernel(
+    const uint8_t* __restrict__ w, uint64_t slot_stride,
+    const int32_t* __restrict__ lut, uint32_t key_base, uint32_t n_experts,
+    const int64_t* __restrict__ ids, const q8_1::block_q8_1* __restrict__ xq,
+    float* __restrict__ dst, int blocks_per_row, int xq_blocks,
+    int out_rows, int xq_row_div, int total) {
+  const int lane = threadIdx.x;
+  const int t = blockIdx.y * blockDim.y + threadIdx.y;
+  if (t >= total) return;
+  const int eidx = t / out_rows;
+  const int row = t - eidx * out_rows;
+  const int64_t e = ids[eidx];
+  int32_t slot = -1;
+  if (e >= 0 && e < int64_t(n_experts)) slot = lut[key_base + uint32_t(e)];
+  if (slot < 0) {
+    if (lane == 0) dst[t] = 0.0f;
+    return;
+  }
+  const uint8_t* wslot = w + (size_t)uint32_t(slot) * slot_stride;
+  const uint8_t* wrow =
+      wslot + (size_t)row * (size_t)blocks_per_row * (size_t)Walk::bytes;
+  const q8_1::block_q8_1* xrow =
+      xq + (size_t)(eidx / xq_row_div) * (size_t)xq_blocks;
+  float sum = Walk::dot(wrow, xrow, blocks_per_row, lane);
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+    sum += __shfl_down_sync(0xffffffffu, sum, o);
+  if (lane == 0) dst[t] = sum;
+}
+
+}  // namespace
+
 // tile_m is the block width in threads — Q1's meaning for the fp32 gemv launch
 // — so 128 and 512 threads are 4 and 16 rows per block; anything else is the
 // pre-Q1 (32, 8).
@@ -4371,6 +4576,59 @@ bool gemv_q8_1_gather_dev(const QuantizedTensor& W, const BlockQ8_1* xq,
   if (e != cudaSuccess)
     std::fprintf(stderr, "[gemv-gather] rows=%llu m=%d bpr=%u: %s\n",
                  (unsigned long long)rows, m, blocks_per_row,
+                 cudaGetErrorString(e));
+  return e == cudaSuccess;
+}
+
+bool resident_gemv_q8_1_entries(QuantType qt, const void* base,
+                                uint64_t slot_stride, const int32_t* lut,
+                                uint32_t key_base, uint32_t n_experts,
+                                const int64_t* ids, const BlockQ8_1* xq,
+                                float* y, uint64_t entries,
+                                uint32_t out_rows, uint32_t cols,
+                                uint32_t blocks_per_row, uint32_t xq_row_div) {
+  if (!available() || !q8_1_enabled() || !base || !lut || !ids || !xq || !y)
+    return false;
+  if (entries == 0 || out_rows == 0 || cols == 0 || cols % 32 != 0 ||
+      blocks_per_row == 0 || xq_row_div == 0)
+    return false;
+  const uint64_t total64 = entries * uint64_t(out_rows);
+  if (total64 > uint64_t(INT32_MAX)) return false;
+  const int total = int(total64);
+  const int bpr = int(blocks_per_row);
+  const int xq_blocks = int(cols / 32);
+  const int out_rows_i = int(out_rows);
+  const int xq_div_i = int(xq_row_div);
+  const int warps = gemv_warps_for_launch(
+      mlir_tune::gemv_choice(bpr, out_rows_i).cfg, total);
+  const dim3 block(32, warps);
+  const dim3 grid(1, (total + warps - 1) / warps);
+  const uint8_t* wp = static_cast<const uint8_t*>(base);
+  const auto* xqp = reinterpret_cast<const q8_1::block_q8_1*>(xq);
+  cudaStream_t st = cur_stream();
+#define BOOM_LAUNCH_RESIDENT(WALK)                                             \
+  BOOM_NOTE_LAUNCH(gemv_resident_q8_1_kernel<WALK>, grid, block, 0, st);       \
+  gemv_resident_q8_1_kernel<WALK><<<grid, block, 0, st>>>(                     \
+      wp, slot_stride, lut, key_base, n_experts, ids, xqp, y, bpr, xq_blocks,  \
+      out_rows_i, xq_div_i, total)
+  switch (qt) {
+    case QuantType::Q3_K: BOOM_LAUNCH_RESIDENT(ResidentWalkQ3_K); break;
+    case QuantType::Q4_K: BOOM_LAUNCH_RESIDENT(ResidentWalkQ4_K); break;
+    case QuantType::Q5_K: BOOM_LAUNCH_RESIDENT(ResidentWalkQ5_K); break;
+    case QuantType::Q6_K: BOOM_LAUNCH_RESIDENT(ResidentWalkQ6_K); break;
+    case QuantType::Q5_0: BOOM_LAUNCH_RESIDENT(ResidentWalkQ5_0); break;
+    case QuantType::Q8_0: BOOM_LAUNCH_RESIDENT(ResidentWalkQ8_0); break;
+    case QuantType::Q4_0: BOOM_LAUNCH_RESIDENT(ResidentWalkQ4_0); break;
+    case QuantType::IQ3_XXS: BOOM_LAUNCH_RESIDENT(ResidentWalkIQ3_XXS); break;
+    case QuantType::IQ3_S: BOOM_LAUNCH_RESIDENT(ResidentWalkIQ3_S); break;
+    case QuantType::IQ2_S: BOOM_LAUNCH_RESIDENT(ResidentWalkIQ2_S); break;
+    default: return false;
+  }
+#undef BOOM_LAUNCH_RESIDENT
+  const cudaError_t e = cudaGetLastError();
+  if (e != cudaSuccess)
+    std::fprintf(stderr, "[gemv-resident] qt=%d entries=%llu rows=%u bpr=%u: %s\n",
+                 int(qt), (unsigned long long)entries, out_rows, blocks_per_row,
                  cudaGetErrorString(e));
   return e == cudaSuccess;
 }
