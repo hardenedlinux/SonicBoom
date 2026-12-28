@@ -53,9 +53,15 @@ The default is **fixed numerics**:
   shape key)`. The table is generated offline by
   `tools/gen-canonical-tune.py` from a validated tuning archive. A key with no
   entry takes one fixed fallback, the same for every process.
-- An affecting table is never written at runtime. `SONICBOOM_TUNE=offline` is
-  the only mode that times affecting candidates; it is the mode that produces a
-  new archive and a new canonical table, never a consumer run.
+- The shipped table is keyed by the SM architecture it was tuned on. On any
+  other architecture it covers no key, and the fixed fallbacks are tuned for
+  the table's device, not for every GPU; an uncovered architecture therefore
+  keeps timing affecting candidates at runtime (the pre-table behavior) rather
+  than forcing sm_86-tuned family/split-K choices onto it.
+- On a covered architecture an affecting table is never written at runtime.
+  `SONICBOOM_TUNE=offline` is the only mode that times affecting candidates; it
+  is the mode that produces a new archive and a new canonical table, never a
+  consumer run.
 - Neutral tables keep their runtime tuning: they are timed on first use, the
   record is stored once per build, and every later process reuses it.
 - `SONICBOOM_TUNE=canonical` ignores measurements entirely and uses each

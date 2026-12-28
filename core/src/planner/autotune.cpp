@@ -518,10 +518,21 @@ bool offline_mode() {
   return e != nullptr && std::strcmp(e, "offline") == 0;
 }
 
-// Fixed numerics is the default: an arithmetic-changing pick is read from the
-// shipped table, never timed. The offline tuner is the one mode that measures
-// such candidates, and it is the only one that may write their records.
-bool numerics_fixed() { return !offline_mode(); }
+// Fixed numerics is the default on an architecture the shipped table covers:
+// an arithmetic-changing pick is read from the table, never timed. On an
+// architecture the table does not cover (e.g. sm_120 when the table holds
+// sm_86 records) the fixed fallbacks are tuned for the table's device, so the
+// runtime keeps timing those picks instead, as it did before the table.
+// SONICBOOM_TUNE=offline is the other mode that measures them and the only one
+// that may write their records.
+bool numerics_fixed() {
+  if (offline_mode()) return false;
+  static const bool covered = [] {
+    const int arch = ::sonicboom::planner::device_arch();
+    return arch <= 0 || canonical_table_covers_arch(arch);
+  }();
+  return covered;
+}
 
 bool numerics_neutral(std::string_view op) {
   return numerics_class(op) == NumericsClass::Neutral;

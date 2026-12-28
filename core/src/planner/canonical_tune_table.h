@@ -35,4 +35,9 @@ bool canonical_table_lookup(int arch, std::string_view op,
                             std::string_view key,
                             std::map<std::string, int> &out);
 
+// True when this build ships at least one entry for `arch` (the architecture
+// the table was tuned on). An architecture the table does not cover has no
+// canonical answer for any key and keeps runtime tuning.
+bool canonical_table_covers_arch(int arch);
+
 } // namespace sonicboom::tune

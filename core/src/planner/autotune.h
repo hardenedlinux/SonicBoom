@@ -70,12 +70,13 @@ bool force();
 bool canonical();
 void set_canonical(bool on);
 
-// Fixed numerics (the default): a table whose pick changes arithmetic is never
-// timed at runtime. Its value comes from the shipped canonical table
-// (canonical_record()) or, when the table has no entry for the (shape, arch),
-// from the caller's one fixed fallback. Only SONICBOOM_TUNE=offline turns this
-// off: the offline tuner measures such candidates, writes records and is the
-// only mode that may produce a new shipped table.
+// Fixed numerics (the default on an architecture the shipped table covers): a
+// table whose pick changes arithmetic is never timed at runtime. Its value
+// comes from the shipped canonical table (canonical_record()) or, when the
+// table has no entry for the (shape, arch), from the caller's one fixed
+// fallback. An architecture the table does not cover keeps runtime tuning, as
+// does SONICBOOM_TUNE=offline (the offline tuner, which is the only mode that
+// may write affecting records and produce a new shipped table).
 bool numerics_fixed();
 bool offline_mode();
 

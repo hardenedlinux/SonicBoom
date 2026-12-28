@@ -129,6 +129,14 @@ bool canonical_table_lookup(int arch, std::string_view op,
   return false;
 }
 
+bool canonical_table_covers_arch(int arch) {
+  if (arch <= 0) return false;
+  for (const Entry &e : kEntries) {
+    if (e.arch == arch) return true;
+  }
+  return false;
+}
+
 } // namespace sonicboom::tune
 """
 
