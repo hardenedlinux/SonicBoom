@@ -588,14 +588,12 @@ static bool spec_enabled() {
 // the union of its experts is fetched once per layer instead of once per
 // chunk. Chunk-major stays the reference: it is the fallback (dense recipes,
 // shared K/V, steering, reproduction mode) and the comparison in the tests.
-// The switch defaults on for routed recipes (round 21, 4d): the reused-turn
-// code-edit TTFT measured 4465 ms against chunk-major's 5767 ms (−22.6%) and
-// cold whole-call pp2048 290.2 tok/s against 174.3 (1.67×), so both 4d
-// criteria hold with margin. SONICBOOM_CLO_LAYER_MAJOR=0 turns it off.
-static bool layer_major_enabled() {
-  static const bool v = [] {
-    const char* e = std::getenv("SONICBOOM_CLO_LAYER_MAJOR");
-    return !(e && *e && std::strcmp(e, "0") == 0);
+// Auto enables it only while the pool streams (a resident pool has nothing to
+// fetch); SONICBOOM_CLO_LAYER_MAJOR=0 forces it off and =1 forces it on.
+static planner::expert_pool_policy::LayerMajorMode layer_major_mode() {
+  static const auto v = [] {
+    return planner::expert_pool_policy::parse_layer_major_mode(
+        std::getenv("SONICBOOM_CLO_LAYER_MAJOR"));
   }();
   return v;
 }
@@ -3189,8 +3187,13 @@ static uint64_t prefill_decode_cuda_impl(
     // tokens_hash with the sweep on and off) — and with the checkpoints the
     // sweep also reuses a prefix: the suffix is the unit below, so a reused
     // turn sweeps only the tokens it added.
+    const planner::ExpertPool* expert_pool =
+        planner::expert_pool_if_exists(m.weights);
+    const bool pool_resident = expert_pool && expert_pool->resident();
     const bool layer_major =
-        layer_major_enabled() && n > chunk && !repro_prefill && !mtp_active &&
+        planner::expert_pool_policy::layer_major_gate(layer_major_mode(),
+                                                      pool_resident) &&
+        n > chunk && !repro_prefill && !mtp_active &&
         recipe_for(m).hyper_streams == 0 && model_has_routed_experts(m) &&
         !model_has_shared_kv(m) && !rt->steers;
     if (layer_major) {

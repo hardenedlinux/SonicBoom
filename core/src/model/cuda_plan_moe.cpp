@@ -107,6 +107,7 @@ std::string memory_plan_text(const Gemma4Model& m, uint64_t n_ctx,
     in.free_bytes = f;
   }
   in.non_expert_bytes = planner::non_expert_weight_bytes(m.weights);
+  in.lm_head_bytes = planner::lm_head_weight_bytes(m.weights);
   const planner::KvCacheSpec spec = kv_cache_spec(m.config);
   in.kv_bytes = kv_set_bytes(spec, n_ctx);
 
@@ -496,6 +497,11 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
       const uint64_t upload_pending = non_expert - resident_non_expert;
       const uint64_t verify_bytes =
           slot_bytes * planner::kExpertPoolBlockSlots;
+      // Headroom for the lazily uploaded lm_head and the prefill workspace
+      // estimate's error; the same reserve the planner takes above its tiers
+      // so make_room and the plan trim the pool to the same figure.
+      const uint64_t headroom =
+          planner::prefill_headroom_bytes(planner::lm_head_weight_bytes(m.weights));
       // make_room() must leave room for everything tiers 1-3 reserve out of
       // the budget, not only the KV growth and segment workspace: the
       // non-expert weights are uploaded lazily after this point, and the
@@ -515,7 +521,7 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
                      (unsigned long long)(kv_want >> 20),
                      (unsigned long long)(chunk_bytes >> 20));
         planner::expert_pool_make_room(m.weights,
-                                       yield_need + chunk_bytes);
+                                       yield_need + headroom + chunk_bytes);
       } else {
         planner::LlmMemoryInputs in;
         in.free_bytes = free_now;
@@ -526,6 +532,7 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
         // for them yet and tier 1 reserves their space from it.
         in.held_bytes = pool_held + kv_held;
         in.non_expert_bytes = non_expert;
+        in.lm_head_bytes = planner::lm_head_weight_bytes(m.weights);
         in.kv_bytes = kv_want;
         in.verify_bytes = slot_bytes * planner::kExpertPoolBlockSlots;
         in.hidden = hidden;
@@ -556,7 +563,7 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
         const uint64_t chunk_bytes =
             planner::prefill_chunk_bytes(chunk, hidden, ffn);
         planner::expert_pool_make_room(m.weights,
-                                       yield_need + chunk_bytes);
+                                       yield_need + headroom + chunk_bytes);
       }
     }
   }

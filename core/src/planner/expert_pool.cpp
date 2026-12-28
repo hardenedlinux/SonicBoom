@@ -2300,10 +2300,18 @@ std::expected<void, std::string> ExpertPool::resize_arrays(uint64_t target) {
     enforce_protected_cap();
   };
   // Fast path: the smaller arrays fit beside the old ones; copy the surviving
-  // prefix device-to-device and let the old arrays go afterwards.
+  // prefix device-to-device and let the old arrays go afterwards. Ask the
+  // device first: a doomed cudaMalloc attempt logs an OOM and the slow path
+  // stages through host memory anyway, so skip the transient request when the
+  // live arrays plus all three fresh ones cannot coexist.
   uint64_t fresh[3] = {0, 0, 0};
   bool all = true;
-  for (uint32_t r = 0; r < 3; ++r) {
+  uint64_t avail = 0;
+  if (!device::available_bytes(&avail) ||
+      avail < new_bytes[0] + new_bytes[1] + new_bytes[2]) {
+    all = false;
+  }
+  for (uint32_t r = 0; all && r < 3; ++r) {
     fresh[r] = device::acquire(new_bytes[r]);
     if (!fresh[r]) {
       all = false;

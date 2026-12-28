@@ -228,6 +228,28 @@ inline bool mtp_gate_enabled(MtpGateMode mode, bool has_tower,
   return mtp_auto_residency_ok(max_slots, total_expert_keys);
 }
 
+// Layer-major prefill (SONICBOOM_CLO_LAYER_MAJOR): the sweep exists to fetch
+// a layer's routed experts once per layer instead of once per chunk, so it is
+// useful only while the pool streams. When the pool keeps every expert
+// resident, auto leaves it off; "0" forces off and "1" forces on.
+enum class LayerMajorMode { Off, On, Auto };
+
+inline LayerMajorMode parse_layer_major_mode(const char* env) noexcept {
+  if (!env || !*env) return LayerMajorMode::Auto;
+  if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0)
+    return LayerMajorMode::Off;
+  if (std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0)
+    return LayerMajorMode::On;
+  return LayerMajorMode::Auto;  // "auto" or anything unrecognized
+}
+
+inline bool layer_major_gate(LayerMajorMode mode,
+                             bool pool_resident) noexcept {
+  if (mode == LayerMajorMode::Off) return false;
+  if (mode == LayerMajorMode::On) return true;
+  return !pool_resident;
+}
+
 }  // namespace sonicboom::planner::expert_pool_policy
 
 #endif  // SONICBOOM_PLANNER_EXPERT_POOL_POLICY_H

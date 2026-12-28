@@ -329,6 +329,28 @@ int main() {
   CHECK(!mtp_gate_enabled(MtpGateMode::On, false, false, 0, 0));
   CHECK(!mtp_gate_enabled(MtpGateMode::Auto, false, false, 0, 0));
 
+  // Layer-major prefill gate (SONICBOOM_CLO_LAYER_MAJOR): auto runs the
+  // sweep only while the routed-expert pool streams; resident experts skip
+  // it unless explicitly forced on, and "0" always forces it off.
+  using sonicboom::planner::expert_pool_policy::LayerMajorMode;
+  using sonicboom::planner::expert_pool_policy::layer_major_gate;
+  using sonicboom::planner::expert_pool_policy::parse_layer_major_mode;
+  CHECK(parse_layer_major_mode(nullptr) == LayerMajorMode::Auto);
+  CHECK(parse_layer_major_mode("") == LayerMajorMode::Auto);
+  CHECK(parse_layer_major_mode("auto") == LayerMajorMode::Auto);
+  CHECK(parse_layer_major_mode("0") == LayerMajorMode::Off);
+  CHECK(parse_layer_major_mode("off") == LayerMajorMode::Off);
+  CHECK(parse_layer_major_mode("1") == LayerMajorMode::On);
+  CHECK(parse_layer_major_mode("on") == LayerMajorMode::On);
+  // Auto: streaming pool -> on, fully resident pool -> off.
+  CHECK(layer_major_gate(LayerMajorMode::Auto, /*pool_resident=*/false));
+  CHECK(!layer_major_gate(LayerMajorMode::Auto, /*pool_resident=*/true));
+  // Explicit off wins even when streaming; explicit on forces it resident.
+  CHECK(!layer_major_gate(LayerMajorMode::Off, false));
+  CHECK(!layer_major_gate(LayerMajorMode::Off, true));
+  CHECK(layer_major_gate(LayerMajorMode::On, false));
+  CHECK(layer_major_gate(LayerMajorMode::On, true));
+
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);
     return 1;

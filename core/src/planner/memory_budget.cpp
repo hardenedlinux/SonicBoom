@@ -54,6 +54,10 @@ constexpr uint64_t kChunkWorkspaceFloor = uint64_t{8} << 20;
 
 } // namespace
 
+uint64_t lm_head_weight_bytes(const model::Gemma4Weights& weights) {
+  return tensor_bytes(weights.output);
+}
+
 uint64_t non_expert_weight_bytes(const model::Gemma4Weights& weights) {
   uint64_t n = tensor_bytes(weights.token_embd) +
                tensor_bytes(weights.per_layer_token_embd) +
@@ -151,6 +155,12 @@ std::string format_memory_plan(const LlmMemoryPlan& p) {
                 "[mem-plan] tier2 kv + verify = %llu MiB\n",
                 (unsigned long long)mib(p.tier2_bytes));
   out += line;
+  if (p.headroom_bytes != 0) {
+    std::snprintf(line, sizeof line,
+                  "[mem-plan] headroom lm_head + prefill reserve = %llu MiB\n",
+                  (unsigned long long)mib(p.headroom_bytes));
+    out += line;
+  }
   if (p.chunk_tokens != 0 || p.tier3_bytes != 0) {
     std::snprintf(line, sizeof line,
                   "[mem-plan] tier3 prefill chunk %llu tokens, workspace "
@@ -203,14 +213,27 @@ LlmMemoryPlan plan_llm_memory(const LlmMemoryInputs& in) {
     p.fits = false;
   }
 
-  // Tier 3: the largest chunk whose workspace fits what tiers 1-2 left. One
-  // block of experts is held back from it, because tier 4's floor is a
-  // correctness bound (a block's selected experts must all be resident at
-  // once) and an infeasible floor is an error, not a smaller pool. A zero
-  // ceiling means "no chunk tier yet": pool creation runs before any session,
-  // so the whole remainder below the floor is the pool's.
+  // Headroom above tiers 1-2 for the lazily uploaded lm_head and for the
+  // prefill workspace estimate's error. It is reserved before tier 3 picks a
+  // chunk, so a full expert pool cannot crowd the head out on a long-context
+  // session.
+  p.headroom_bytes = prefill_headroom_bytes(in.lm_head_bytes);
+  uint64_t usable = remain;
+  if (usable >= p.headroom_bytes) {
+    usable -= p.headroom_bytes;
+  } else {
+    usable = 0;
+    p.fits = false;
+  }
+
+  // Tier 3: the largest chunk whose workspace fits what tiers 1-2 and the
+  // headroom left. One block of experts is held back from it, because tier
+  // 4's floor is a correctness bound (a block's selected experts must all be
+  // resident at once) and an infeasible floor is an error, not a smaller pool.
+  // A zero ceiling means "no chunk tier yet": pool creation runs before any
+  // session, so the whole remainder below the floor is the pool's.
   if (!in.has_experts) {
-    p.chunk_tokens = choose_prefill_chunk(remain, in.hidden, in.ffn,
+    p.chunk_tokens = choose_prefill_chunk(usable, in.hidden, in.ffn,
                                           in.chunk_pref);
     p.tier3_bytes = prefill_chunk_bytes(p.chunk_tokens, in.hidden, in.ffn);
     p.tier4_bytes = 0;
@@ -220,16 +243,16 @@ LlmMemoryPlan plan_llm_memory(const LlmMemoryInputs& in) {
   } else {
     p.pool_floor_slots = in.max_experts_per_block;
     const uint64_t floor_bytes = in.slot_bytes * in.max_experts_per_block;
-    const uint64_t chunk_space = remain > floor_bytes ? remain - floor_bytes : 0;
+    const uint64_t chunk_space = usable > floor_bytes ? usable - floor_bytes : 0;
     p.chunk_tokens =
         choose_prefill_chunk(chunk_space, in.hidden, in.ffn, in.chunk_pref);
     p.tier3_bytes = prefill_chunk_bytes(p.chunk_tokens, in.hidden, in.ffn);
     if (in.chunk_pref != 0 && p.chunk_tokens == 0) p.fits = false;
 
-    // Tier 4: what the first three tiers left, at least the block floor. The
-    // floor comes out of the margin on a card too small to hold both, exactly
-    // as the pool's creation-time rule always did.
-    uint64_t pool = remain > p.tier3_bytes ? remain - p.tier3_bytes : 0;
+    // Tier 4: what the first three tiers and the headroom left, at least the
+    // block floor. The floor comes out of the margin on a card too small to
+    // hold both, exactly as the pool's creation-time rule always did.
+    uint64_t pool = usable > p.tier3_bytes ? usable - p.tier3_bytes : 0;
     if (in.slot_bytes == 0) {
       pool = 0;
     } else {
@@ -251,6 +274,13 @@ LlmMemoryPlan plan_llm_memory(const LlmMemoryInputs& in) {
       p.pool_slots = std::max(p.pool_slots, in.total_expert_keys);
     }
   }
+  // A plan that allocates more than the card holds is infeasible even when
+  // the arithmetic above somehow left room: the caller logs the shortfall.
+  const uint64_t planned_pool =
+      p.pool_slots * in.slot_bytes;
+  if (p.tier1_bytes + p.tier2_bytes + p.headroom_bytes +
+          p.tier3_bytes + planned_pool > p.total_bytes)
+    p.fits = false;
 
   p.text = format_memory_plan(p);
   return p;

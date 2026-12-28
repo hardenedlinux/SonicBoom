@@ -112,6 +112,12 @@ add_executable(test_expert_pool_policy test_expert_pool_policy.cpp)
 target_link_libraries(test_expert_pool_policy PRIVATE sonicboom)
 boom_add_cpp_test(test_expert_pool_policy)
 
+# Device-memory budget planner: 24 GB / 17.28 GiB resident experts / pp32768
+# headroom and chunk bounding (issue #8). CPU-only.
+add_executable(test_memory_budget test_memory_budget.cpp)
+target_link_libraries(test_memory_budget PRIVATE sonicboom)
+boom_add_cpp_test(test_memory_budget)
+
 add_executable(test_model_def test_model_def.cpp)
 target_link_libraries(test_model_def PRIVATE sonicboom)
 target_compile_definitions(test_model_def PRIVATE

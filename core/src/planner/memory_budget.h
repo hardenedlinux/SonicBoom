@@ -43,6 +43,7 @@
 
 #include <sonicboom/model/weights.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -53,6 +54,19 @@ namespace sonicboom::planner {
 // Tier 1's fixed margin. The same figure the pool used before the planner
 // existed, so its creation-time numbers do not move.
 inline constexpr uint64_t kMemorySafetyMargin = uint64_t{1} << 30;
+
+// Headroom held above the planned tiers for the lazily uploaded lm_head
+// weight and the prefill workspace's estimate error. The headroom is at least
+// max(kMinPrefillHeadroom, lm_head_bytes + kPrefillHeadroomMargin): a 515 MiB
+// output weight reserves a little over 1 GiB, which keeps a late lm_head
+// upload from landing on a full card.
+inline constexpr uint64_t kPrefillHeadroomMargin = uint64_t{512} << 20;
+inline constexpr uint64_t kMinPrefillHeadroom = uint64_t{1} << 30;
+
+inline uint64_t prefill_headroom_bytes(uint64_t lm_head_bytes) {
+  return std::max(kMinPrefillHeadroom,
+                  lm_head_bytes + kPrefillHeadroomMargin);
+}
 
 // Tier 4 grows and shrinks in whole blocks of this many expert slots. It is
 // also the spec verify runtime's reserve, so a spec-off and a spec-auto
@@ -67,6 +81,11 @@ inline constexpr uint64_t kPrefillChunkDefault = 512;
 // the lazily uploaded shared/norm tensors the pool creation path already
 // reserved. One definition, shared by the pool and the plan text.
 uint64_t non_expert_weight_bytes(const model::Gemma4Weights& weights);
+
+// The lazy lm_head (output weight) upload size: part of non_expert_weight_bytes,
+// but not uploaded until the head runs, so the budget reserves headroom for it
+// above the planned tiers.
+uint64_t lm_head_weight_bytes(const model::Gemma4Weights& weights);
 
 // The device bytes one prefill segment of `chunk` tokens holds: its activation
 // buffers, the layer-major residual and the token staging slots. An estimate
@@ -102,6 +121,10 @@ struct LlmMemoryInputs {
   // pool's creation-time call): tier 3 reserves nothing and tier 4 takes the
   // whole remainder.
   uint64_t chunk_pref = kPrefillChunkSizes[0];
+  // The lm_head (output) weight bytes uploaded at the head, used to size the
+  // headroom reserve (prefill_headroom_bytes). Zero still reserves the 1 GiB
+  // minimum when tier 3 is active.
+  uint64_t lm_head_bytes = 0;
   bool has_experts = true;
   uint64_t slot_bytes = 0;             // gate+up+down for one expert
   uint64_t max_experts_per_block = 0;  // the pool's non-negotiable floor
@@ -112,6 +135,7 @@ struct LlmMemoryPlan {
   uint64_t total_bytes = 0;
   uint64_t tier1_bytes = 0;  // non-expert + margin
   uint64_t tier2_bytes = 0;  // kv + verify
+  uint64_t headroom_bytes = 0;  // lm_head + prefill-estimate reserve
   uint64_t chunk_tokens = 0; // tier 3's chosen segment
   uint64_t tier3_bytes = 0;  // its workspace estimate
   uint64_t tier4_bytes = 0;  // the expert pool's budget
