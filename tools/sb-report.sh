@@ -171,8 +171,24 @@ fi
 [ -r /proc/meminfo ] && emit host.memory "$(awk '/MemTotal/{printf "%.1f GiB", $2/1048576}' /proc/meminfo)"
 
 # --- GPU --------------------------------------------------------------------
+# A single-device CUDA_VISIBLE_DEVICES (index or UUID) scopes the nvidia-smi
+# query to the card CUDA actually uses; a list/mask or unset leaves the default.
+NVIDIA_SMI_DEVICE=""
+if [ -n "${CUDA_VISIBLE_DEVICES-}" ]; then
+  case "$CUDA_VISIBLE_DEVICES" in
+    *[!0-9A-Za-z_-]*) ;;
+    GPU-*|[0-9]*) NVIDIA_SMI_DEVICE="$CUDA_VISIBLE_DEVICES" ;;
+  esac
+fi
+nvsmi() {
+  if [ -n "$NVIDIA_SMI_DEVICE" ]; then
+    nvidia-smi -i "$NVIDIA_SMI_DEVICE" "$@"
+  else
+    nvidia-smi "$@"
+  fi
+}
 if have nvidia-smi; then
-  IFS=',' read -r gname gdrv gmem gcap < <(nvidia-smi \
+  IFS=',' read -r gname gdrv gmem gcap < <(nvsmi \
     --query-gpu=name,driver_version,memory.total,compute_cap --format=csv,noheader 2>/dev/null | head -n1)
   emit gpu.name "${gname:-unknown}"; emit gpu.driver "${gdrv:-}"; emit gpu.vram "${gmem:-}"; emit gpu.compute_cap "${gcap:-}"
 else

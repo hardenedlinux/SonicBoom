@@ -71,7 +71,20 @@
              (web response)
              (web uri))
 
-(define port-number 18080)
+(define (env-port name default)
+  (let ((s (getenv name)))
+    (if (and s (not (string-null? s)))
+        (let ((n (string->number s)))
+          (if (and n (integer? n) (> n 0) (< n 65536))
+              n
+              (begin
+                (format (current-error-port)
+                        "~a: ignoring ~a='~a' (expected 1..65535), using ~a~%"
+                        name name s default)
+                default)))
+        default)))
+
+(define port-number (env-port "SONICBOOM_LLAMA_PORT" 18080))
 (define data-dir #f)
 (define out-dir #f)
 (define arm-name #f)

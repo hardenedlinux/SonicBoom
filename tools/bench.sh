@@ -364,12 +364,31 @@ CLOCK_WINDOW_NAME=""
 # only, not the loading, warm-up and idle time around it.
 CLOCK_ALL=$(mktemp "${TMPDIR:-/tmp}/boom-sm-clock-all.XXXXXX" 2>/dev/null || true)
 
+# Scope every nvidia-smi query and clock-lock command to the card CUDA will
+# actually use when CUDA_VISIBLE_DEVICES names a single device (an index like
+# `1` or a UUID like `GPU-xxxx`). A list/mask or an unset variable leaves
+# nvidia-smi's default device selection alone.
+NVIDIA_SMI_DEVICE=""
+if [ -n "${CUDA_VISIBLE_DEVICES-}" ]; then
+  case "$CUDA_VISIBLE_DEVICES" in
+    *[!0-9A-Za-z_-]*) ;;  # comma list, mask or whitespace
+    GPU-*|[0-9]*) NVIDIA_SMI_DEVICE="$CUDA_VISIBLE_DEVICES" ;;
+  esac
+fi
+nvsmi() {
+  if [ -n "$NVIDIA_SMI_DEVICE" ]; then
+    nvidia-smi -i "$NVIDIA_SMI_DEVICE" "$@"
+  else
+    nvidia-smi "$@"
+  fi
+}
+
 sm_clock_mhz() { # current SM clock in MHz, empty when unreadable
   # sed reads the whole stream, unlike `head -1`: under `set -o pipefail` an
   # early-exiting head turns nvidia-smi's SIGPIPE into a 141 status and, on a
   # Blackwell card (whose clocks.max.gr query prints a cosmetic warning), that
   # used to kill the script from the EXIT trap.
-  nvidia-smi --query-gpu=clocks.sm --format=csv,noheader,nounits 2>/dev/null |
+  nvsmi --query-gpu=clocks.sm --format=csv,noheader,nounits 2>/dev/null |
     sed -n '1p' | tr -d ' '
 }
 
@@ -384,7 +403,7 @@ measure_begin() { # NAME
     CLOCK_SAMPLES=""; return 0; }
   (
     while :; do
-      nvidia-smi --query-gpu=clocks.sm,clocks.mem --format=csv,noheader,nounits \
+      nvsmi --query-gpu=clocks.sm,clocks.mem --format=csv,noheader,nounits \
         2>/dev/null >> "$CLOCK_SAMPLES" || true
       sleep 0.5
     done
@@ -440,7 +459,7 @@ report_sm_clock() { # summary over every measurement window of the run
 restore_clocks() {
   report_sm_clock
   if [ -n "$CLOCK_LOCKED" ]; then
-    nvidia-smi -rgc >/dev/null 2>&1 || true
+    nvsmi -rgc >/dev/null 2>&1 || true
     echo "gpu clock: released (nvidia-smi -rgc)" >&2
   fi
 }
@@ -456,7 +475,7 @@ lock_clocks() {
     echo "gpu clock: not pinned (--no-lock-clocks: readings are unlocked)"
     return 0
   fi
-  if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
+  if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvsmi -L >/dev/null 2>&1; then
     echo "gpu clock: no NVIDIA device visible — readings are unlocked"
     return 0
   fi
@@ -464,7 +483,7 @@ lock_clocks() {
     # `|| true`: the script runs under `set -e`, and a driver that cannot
     # answer clocks.max.gr (or a non-root query that fails) must not abort the
     # whole benchmark — that failure mode is exactly what this branch handles.
-    CLOCK_MHZ=$(nvidia-smi --query-gpu=clocks.max.gr --format=csv,noheader,nounits \
+    CLOCK_MHZ=$(nvsmi --query-gpu=clocks.max.gr --format=csv,noheader,nounits \
                   2>/dev/null | sed -n '1p' | tr -d ' ' || true)
   fi
   case "$CLOCK_MHZ" in
@@ -472,7 +491,7 @@ lock_clocks() {
       echo "gpu clock: could not read clocks.max.gr — readings are unlocked"
       return 0 ;;
   esac
-  if nvidia-smi -lgc "$CLOCK_MHZ" >/dev/null 2>&1; then
+  if nvsmi -lgc "$CLOCK_MHZ" >/dev/null 2>&1; then
     CLOCK_LOCKED=1
     echo "gpu clock: pinned to ${CLOCK_MHZ} MHz (nvidia-smi -lgc), released on exit"
   else
