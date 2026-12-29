@@ -390,6 +390,21 @@ enum class OpKind : uint8_t {
   //   rides on node_attrs.
   MtpPrelude,
   MtpCapture,
+
+  // Forward-mode 2-D convolution primitives (Round 67) of the EAR_VAE2
+  // spectrogram decoder `.def`. Like the round-25 forward vocabulary they are
+  // dispatched by the CPU interpreter and the device inference graph.
+  //
+  // conv2d: NCHW grouped 2-D cross-correlation. Operands [x [B,C,H,W],
+  //   weight [O,C/groups,kH,kW], optional bias [O]]; attributes `stride`,
+  //   `padding` and `dilation` are `(H W)` pairs (a scalar is accepted as the
+  //   same value on both axes) and `groups` is an integer.
+  // conv_transpose2d: NCHW grouped transposed 2-D convolution. Operands
+  //   [x [B,C,H,W], weight [C,O/groups,kH,kW], optional bias [O]]; attributes
+  //   `stride`, `padding`, `output_padding` and `groups`. Dilation is 1.
+  // Appended last to keep the numeric values above stable.
+  Conv2d,
+  ConvTranspose2d,
 };
 
 // Map a canonical operator name (e.g. "conv", "rms_norm") to its OpKind;

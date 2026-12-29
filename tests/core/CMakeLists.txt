@@ -124,6 +124,13 @@ target_compile_definitions(test_model_def PRIVATE
   SONICBOOM_SRC_DIR="${CMAKE_SOURCE_DIR}")
 boom_add_cpp_test(test_model_def)
 
+# Numeric checks for the generic conv2d, conv_transpose2d and gdn_recurrence
+# `.def` operators: CPU via the C ABI, plus CUDA device-graph execution and
+# BF16/F32 safetensors weight binding when the build has CUDA.
+add_executable(test_model_def_ops test_model_def_ops.cpp)
+target_link_libraries(test_model_def_ops PRIVATE sonicboom)
+boom_add_cpp_test(test_model_def_ops)
+
 # The LLM `.def` conformance suite (docs/model-definitions.md, "LLM model
 # definitions"): the corpus under tests/data/def-conformance/llm always runs;
 # the recipe-identity check against the C++ path runs when the Qwen3.6
@@ -147,6 +154,8 @@ if(SONICBOOM_USE_CUDA)
   target_compile_definitions(test_nn PRIVATE BOOM_TEST_CUDA=1)
   target_link_libraries(test_nn PRIVATE CUDA::cudart)
   set_tests_properties(test_nn PROPERTIES RESOURCE_LOCK gpu_vram)
+  target_compile_definitions(test_model_def_ops PRIVATE BOOM_TEST_CUDA=1)
+  set_tests_properties(test_model_def_ops PROPERTIES RESOURCE_LOCK gpu_vram)
 endif()
 
 # The host-only tests that read a real GGUF (dequantization diff, model load,

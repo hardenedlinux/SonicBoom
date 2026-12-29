@@ -171,6 +171,18 @@ std::vector<std::int64_t> ints_attr(const GraphNodeDesc& node,
   return {};
 }
 
+// A spatial attribute: one integer broadcast to both axes or a two-integer
+// `(H W)` list.
+std::pair<std::int64_t, std::int64_t>
+int_pair_attr(const GraphNodeDesc& node, std::string_view name,
+              std::int64_t fallback_h, std::int64_t fallback_w) {
+  const auto v = ints_attr(node, name);
+  if (v.empty()) return {fallback_h, fallback_w};
+  if (v.size() == 1) return {v[0], v[0]};
+  if (v.size() == 2) return {v[0], v[1]};
+  return {fallback_h, fallback_w};
+}
+
 std::string op_text(const GraphNodeDesc& node) {
   return std::string(planner::op_kind_name(node.op));
 }
@@ -1787,6 +1799,42 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
         return fail("kernel launch failed");
       return true;
     }
+    case OpKind::Conv2d: {
+      if (n.inputs.size() != 2 && n.inputs.size() != 3)
+        return fail("conv2d expects 2 or 3 inputs");
+      if (n.outputs.size() != 1) return fail("conv2d expects one result");
+      const auto x = shape(n.inputs[0]);
+      const auto w = shape(n.inputs[1]);
+      const auto out = shape(n.outputs[0]);
+      const auto s = int_pair_attr(n, "stride", 1, 1);
+      const auto p = int_pair_attr(n, "padding", 0, 0);
+      const auto d = int_pair_attr(n, "dilation", 1, 1);
+      if (!detail::graph_conv2d(
+              buf(n.outputs[0]), buf(n.inputs[0]), buf(n.inputs[1]),
+              n.inputs.size() == 3 ? buf(n.inputs[2]) : 0, x[0], x[1], x[2],
+              x[3], out[1], w[2], w[3], out[2], out[3], s.first, s.second,
+              p.first, p.second, d.first, d.second, int_attr(n, "groups", 1)))
+        return fail("kernel launch failed");
+      return true;
+    }
+    case OpKind::ConvTranspose2d: {
+      if (n.inputs.size() != 2 && n.inputs.size() != 3)
+        return fail("conv_transpose2d expects 2 or 3 inputs");
+      if (n.outputs.size() != 1)
+        return fail("conv_transpose2d expects one result");
+      const auto x = shape(n.inputs[0]);
+      const auto w = shape(n.inputs[1]);
+      const auto out = shape(n.outputs[0]);
+      const auto s = int_pair_attr(n, "stride", 1, 1);
+      const auto p = int_pair_attr(n, "padding", 0, 0);
+      if (!detail::graph_conv_transpose2d(
+              buf(n.outputs[0]), buf(n.inputs[0]), buf(n.inputs[1]),
+              n.inputs.size() == 3 ? buf(n.inputs[2]) : 0, x[0], x[1], x[2],
+              x[3], out[1], w[2], w[3], out[2], out[3], s.first, s.second,
+              p.first, p.second, int_attr(n, "groups", 1)))
+        return fail("kernel launch failed");
+      return true;
+    }
     case OpKind::Conv1dBwd: {
       if (!arity(3, 1)) return false;
       const auto x = shape(n.inputs[0]);
@@ -2637,6 +2685,103 @@ bool validate_node(const Graph& g, const GraphNodeDesc& n, std::string* error) {
            dtype(n.outputs[0]) == sx::DType::Float32
                ? true
                : fail("conv1d operates on float32");
+  }
+  case OpKind::Conv2d: {
+    if (n.inputs.size() != 2 && n.inputs.size() != 3)
+      return fail("conv2d expects 2 or 3 inputs");
+    if (n.outputs.size() != 1) return fail("conv2d expects one result");
+    const auto& x = shape(n.inputs[0]);
+    const auto& w = shape(n.inputs[1]);
+    if (x.size() != 4 || w.size() != 4)
+      return fail("conv2d expects [B, C, H, W] input and [O, C/groups, kH, kW] "
+                  "weight");
+    for (const char* name : {"stride", "padding", "dilation"}) {
+      const auto v = ints_attr(n, name);
+      if (!v.empty() && v.size() != 1 && v.size() != 2)
+        return fail("conv2d spatial attributes must be integers or (H W) "
+                    "pairs");
+    }
+    const auto s = int_pair_attr(n, "stride", 1, 1);
+    const auto p = int_pair_attr(n, "padding", 0, 0);
+    const auto d = int_pair_attr(n, "dilation", 1, 1);
+    const std::int64_t groups = int_attr(n, "groups", 1);
+    if (s.first <= 0 || s.second <= 0 || d.first <= 0 || d.second <= 0 ||
+        groups <= 0 || p.first < 0 || p.second < 0)
+      return fail("conv2d stride/dilation/groups must be positive, padding "
+                  "non-negative");
+    if (w[0] % groups != 0 || x[1] != w[1] * groups)
+      return fail("conv2d groups do not match the channels");
+    const std::int64_t hout =
+        (x[2] + 2 * p.first - d.first * (w[2] - 1) - 1) / s.first + 1;
+    const std::int64_t wout =
+        (x[3] + 2 * p.second - d.second * (w[3] - 1) - 1) / s.second + 1;
+    if (hout <= 0 || wout <= 0)
+      return fail("conv2d kernel is larger than the input");
+    const auto& out = shape(n.outputs[0]);
+    if (out.size() != 4 || out[0] != x[0] || out[1] != w[0] ||
+        out[2] != hout || out[3] != wout)
+      return fail("conv2d result shape does not match the convolution");
+    if (n.inputs.size() == 3)
+      if (shape(n.inputs[2]).size() != 1 || shape(n.inputs[2])[0] != w[0])
+        return fail("conv2d bias must be one vector of the output channels");
+    if (dtype(n.inputs[0]) != sx::DType::Float32 ||
+        dtype(n.inputs[1]) != sx::DType::Float32 ||
+        dtype(n.outputs[0]) != sx::DType::Float32 ||
+        (n.inputs.size() == 3 && dtype(n.inputs[2]) != sx::DType::Float32))
+      return fail("conv2d operates on float32");
+    return true;
+  }
+  case OpKind::ConvTranspose2d: {
+    if (n.inputs.size() != 2 && n.inputs.size() != 3)
+      return fail("conv_transpose2d expects 2 or 3 inputs");
+    if (n.outputs.size() != 1)
+      return fail("conv_transpose2d expects one result");
+    const auto& x = shape(n.inputs[0]);
+    const auto& w = shape(n.inputs[1]);
+    if (x.size() != 4 || w.size() != 4)
+      return fail("conv_transpose2d expects [B, C, H, W] input and "
+                  "[C, O/groups, kH, kW] weight");
+    for (const char* name : {"stride", "padding", "output_padding"}) {
+      const auto v = ints_attr(n, name);
+      if (!v.empty() && v.size() != 1 && v.size() != 2)
+        return fail("conv_transpose2d spatial attributes must be integers or "
+                    "(H W) pairs");
+    }
+    const auto s = int_pair_attr(n, "stride", 1, 1);
+    const auto p = int_pair_attr(n, "padding", 0, 0);
+    const auto op = int_pair_attr(n, "output_padding", 0, 0);
+    const std::int64_t groups = int_attr(n, "groups", 1);
+    if (s.first <= 0 || s.second <= 0 || groups <= 0 || p.first < 0 ||
+        p.second < 0 || op.first < 0 || op.second < 0)
+      return fail("conv_transpose2d stride/groups must be positive, padding "
+                  "non-negative");
+    if (op.first >= s.first || op.second >= s.second)
+      return fail("conv_transpose2d output_padding must be smaller than "
+                  "stride");
+    if (w[0] != x[1] || x[1] % groups != 0)
+      return fail("conv_transpose2d groups do not match the channels");
+    const std::int64_t cout = w[1] * groups;
+    const std::int64_t hout =
+        (x[2] - 1) * s.first - 2 * p.first + (w[2] - 1) + op.first + 1;
+    const std::int64_t wout =
+        (x[3] - 1) * s.second - 2 * p.second + (w[3] - 1) + op.second + 1;
+    if (hout <= 0 || wout <= 0)
+      return fail("conv_transpose2d output spatial dims are not positive");
+    const auto& out = shape(n.outputs[0]);
+    if (out.size() != 4 || out[0] != x[0] || out[1] != cout ||
+        out[2] != hout || out[3] != wout)
+      return fail("conv_transpose2d result shape does not match the "
+                  "convolution");
+    if (n.inputs.size() == 3)
+      if (shape(n.inputs[2]).size() != 1 || shape(n.inputs[2])[0] != cout)
+        return fail("conv_transpose2d bias must be one vector of the output "
+                    "channels");
+    if (dtype(n.inputs[0]) != sx::DType::Float32 ||
+        dtype(n.inputs[1]) != sx::DType::Float32 ||
+        dtype(n.outputs[0]) != sx::DType::Float32 ||
+        (n.inputs.size() == 3 && dtype(n.inputs[2]) != sx::DType::Float32))
+      return fail("conv_transpose2d operates on float32");
+    return true;
   }
   case OpKind::Cumsum: {
     if (!arity(1, 1)) return false;

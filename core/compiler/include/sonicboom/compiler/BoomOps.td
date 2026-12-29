@@ -628,6 +628,10 @@ def Boom_FusedRegionOp : Boom_Op<"fused_region",
 // are strings/integers on node_attrs, like every op's.
 def Boom_Conv1dOp : Boom_Op<"conv1d",
     "forward-mode 1-D convolution (groups/stride/padding/dilation)">;
+def Boom_Conv2dOp : Boom_Op<"conv2d",
+    "forward-mode 2-D convolution (groups/stride/padding/dilation)">;
+def Boom_ConvTranspose2dOp : Boom_Op<"conv_transpose2d",
+    "forward-mode 2-D transposed convolution (groups/stride/padding/output_padding)">;
 def Boom_PadOp : Boom_Op<"pad",
     "constant padding (split-halves pads, value on node_attrs)">;
 def Boom_RepeatInterleaveOp : Boom_Op<"repeat_interleave",

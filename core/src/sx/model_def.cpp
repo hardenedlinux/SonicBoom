@@ -23,6 +23,7 @@
 #include <sonicboom/sx/model_def.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -1201,6 +1202,7 @@ const char* const kBuiltinOps[] = {
     "repeat_interleave",     "chunk",    "l2_normalize",
     "scale",    "add_bias",  "elu",      "cumsum",  "greater",
     "stft",     "overlap_add", "remainder", "clamp", "sub", "div",
+    "conv2d",   "conv_transpose2d", "gdn_recurrence",
 };
 
 bool is_builtin(std::string_view name) {
@@ -1579,6 +1581,24 @@ std::expected<std::vector<std::int64_t>, Error> attr_ints(const AttrList& attrs,
                                      std::string(name) +
                                      " must be a list of integers"));
   return a->ints;
+}
+
+// A `(H W)` integer pair attribute: either a literal list of exactly two
+// integers, or a single integer broadcast to both axes.
+std::expected<std::array<std::int64_t, 2>, Error>
+attr_int_pair(const AttrList& attrs, std::string_view name,
+              std::array<std::int64_t, 2> fallback, SourceLocation loc,
+              std::string_view op) {
+  const AttrV* a = find_attr(attrs, name);
+  if (!a) return fallback;
+  if (a->kind == AttrV::Kind::Int)
+    return std::array<std::int64_t, 2>{a->i, a->i};
+  if (a->kind == AttrV::Kind::Ints && a->ints.size() == 2)
+    return std::array<std::int64_t, 2>{a->ints[0], a->ints[1]};
+  return std::unexpected(mkerr(ErrorCategory::Semantic, loc,
+                               std::string(op) + ": attribute " +
+                                   std::string(name) +
+                                   " must be an integer pair (H W)"));
 }
 
 std::expected<double, Error> attr_float(const AttrList& attrs,
@@ -1980,6 +2000,161 @@ std::expected<Value, Error> apply_builtin(std::string_view op,
       ins.push_back(*bias);
     }
     return emit_node(st, op, ins, t, attrs);
+  }
+  if (op == "conv2d") {
+    if (!need_args(2, 3)) return fail("conv2d: expects 2 or 3 inputs");
+    auto x = tensor(0);
+    auto w = tensor(1);
+    if (!x) return std::unexpected(x.error());
+    if (!w) return std::unexpected(w.error());
+    if (x->type.shape.dims.size() != 4 || w->type.shape.dims.size() != 4)
+      return fail("conv2d: input must be [B, C, H, W] and weight "
+                  "[O, C/g, kH, kW]");
+    auto stride = attr_int_pair(attrs, "stride", {1, 1}, loc, op);
+    auto padding = attr_int_pair(attrs, "padding", {0, 0}, loc, op);
+    auto dilation = attr_int_pair(attrs, "dilation", {1, 1}, loc, op);
+    auto groups = attr_int(attrs, "groups", 1, loc, op);
+    if (!stride) return std::unexpected(stride.error());
+    if (!padding) return std::unexpected(padding.error());
+    if (!dilation) return std::unexpected(dilation.error());
+    if (!groups) return std::unexpected(groups.error());
+    if ((*stride)[0] <= 0 || (*stride)[1] <= 0 || (*dilation)[0] <= 0 ||
+        (*dilation)[1] <= 0 || *groups <= 0 || (*padding)[0] < 0 ||
+        (*padding)[1] < 0)
+      return fail("conv2d: stride/dilation/groups must be positive and "
+                  "padding non-negative");
+    const auto& xd = x->type.shape.dims;
+    const auto& wd = w->type.shape.dims;
+    if (wd[0] % *groups != 0 || xd[1] != wd[1] * *groups)
+      return fail("conv2d: input channels do not match groups * weight "
+                  "in-channels");
+    const std::int64_t hout =
+        (xd[2] + 2 * (*padding)[0] - (*dilation)[0] * (wd[2] - 1) - 1) /
+            (*stride)[0] +
+        1;
+    const std::int64_t wout =
+        (xd[3] + 2 * (*padding)[1] - (*dilation)[1] * (wd[3] - 1) - 1) /
+            (*stride)[1] +
+        1;
+    if (hout <= 0 || wout <= 0)
+      return fail("conv2d: output spatial dims are not positive");
+    if (args.size() == 3) {
+      auto bias = tensor(2);
+      if (!bias) return std::unexpected(bias.error());
+      if (bias->type.shape.dims.size() != 1 ||
+          bias->type.shape.dims[0] != wd[0])
+        return fail("conv2d: bias must have out_channels elements");
+    }
+    TensorV t =
+        make_tensor(st, DType::Float32, {xd[0], wd[0], hout, wout});
+    std::vector<TensorV> ins{*x, *w};
+    if (args.size() == 3) {
+      auto bias = tensor(2);
+      ins.push_back(*bias);
+    }
+    return emit_node(st, op, ins, t, attrs);
+  }
+  if (op == "conv_transpose2d") {
+    if (!need_args(2, 3))
+      return fail("conv_transpose2d: expects 2 or 3 inputs");
+    auto x = tensor(0);
+    auto w = tensor(1);
+    if (!x) return std::unexpected(x.error());
+    if (!w) return std::unexpected(w.error());
+    if (x->type.shape.dims.size() != 4 || w->type.shape.dims.size() != 4)
+      return fail("conv_transpose2d: input must be [B, C, H, W] and weight "
+                  "[C, O/g, kH, kW]");
+    auto stride = attr_int_pair(attrs, "stride", {1, 1}, loc, op);
+    auto padding = attr_int_pair(attrs, "padding", {0, 0}, loc, op);
+    auto out_pad = attr_int_pair(attrs, "output_padding", {0, 0}, loc, op);
+    auto groups = attr_int(attrs, "groups", 1, loc, op);
+    if (!stride) return std::unexpected(stride.error());
+    if (!padding) return std::unexpected(padding.error());
+    if (!out_pad) return std::unexpected(out_pad.error());
+    if (!groups) return std::unexpected(groups.error());
+    if ((*stride)[0] <= 0 || (*stride)[1] <= 0 || *groups <= 0 ||
+        (*padding)[0] < 0 || (*padding)[1] < 0 || (*out_pad)[0] < 0 ||
+        (*out_pad)[1] < 0)
+      return fail("conv_transpose2d: stride/groups must be positive and "
+                  "padding/output_padding non-negative");
+    if ((*out_pad)[0] >= (*stride)[0] || (*out_pad)[1] >= (*stride)[1])
+      return fail("conv_transpose2d: output_padding must be smaller than "
+                  "stride");
+    const auto& xd = x->type.shape.dims;
+    const auto& wd = w->type.shape.dims;
+    if (wd[0] != xd[1] || xd[1] % *groups != 0)
+      return fail("conv_transpose2d: input channels do not match the weight");
+    const std::int64_t cout = wd[1] * *groups;
+    const std::int64_t hout =
+        (xd[2] - 1) * (*stride)[0] - 2 * (*padding)[0] + (wd[2] - 1) +
+        (*out_pad)[0] + 1;
+    const std::int64_t wout =
+        (xd[3] - 1) * (*stride)[1] - 2 * (*padding)[1] + (wd[3] - 1) +
+        (*out_pad)[1] + 1;
+    if (hout <= 0 || wout <= 0)
+      return fail("conv_transpose2d: output spatial dims are not positive");
+    if (args.size() == 3) {
+      auto bias = tensor(2);
+      if (!bias) return std::unexpected(bias.error());
+      if (bias->type.shape.dims.size() != 1 ||
+          bias->type.shape.dims[0] != cout)
+        return fail("conv_transpose2d: bias must have out_channels elements");
+    }
+    TensorV t =
+        make_tensor(st, DType::Float32, {xd[0], cout, hout, wout});
+    std::vector<TensorV> ins{*x, *w};
+    if (args.size() == 3) {
+      auto bias = tensor(2);
+      ins.push_back(*bias);
+    }
+    return emit_node(st, op, ins, t, attrs);
+  }
+  if (op == "gdn_recurrence") {
+    if (!need_args(7, 7))
+      return fail("gdn_recurrence: expects 7 inputs");
+    auto qn = tensor(0);
+    auto kn = tensor(1);
+    auto v = tensor(2);
+    auto br = tensor(3);
+    auto ar = tensor(4);
+    auto al = tensor(5);
+    auto db = tensor(6);
+    if (!qn) return std::unexpected(qn.error());
+    if (!kn) return std::unexpected(kn.error());
+    if (!v) return std::unexpected(v.error());
+    if (!br) return std::unexpected(br.error());
+    if (!ar) return std::unexpected(ar.error());
+    if (!al) return std::unexpected(al.error());
+    if (!db) return std::unexpected(db.error());
+    auto hk = attr_int(attrs, "key_heads", 0, loc, op);
+    auto hv = attr_int(attrs, "value_heads", 0, loc, op);
+    auto dk = attr_int(attrs, "key_dim", 0, loc, op);
+    auto dv = attr_int(attrs, "value_dim", 0, loc, op);
+    if (!hk) return std::unexpected(hk.error());
+    if (!hv) return std::unexpected(hv.error());
+    if (!dk) return std::unexpected(dk.error());
+    if (!dv) return std::unexpected(dv.error());
+    if (*hk <= 0 || *hv <= 0 || *dk <= 0 || *dv <= 0 || *hv % *hk != 0)
+      return fail("gdn_recurrence: head attributes are invalid");
+    const auto& qd = qn->type.shape.dims;
+    const auto& kd = kn->type.shape.dims;
+    const auto& vd = v->type.shape.dims;
+    const auto& brd = br->type.shape.dims;
+    const auto& ard = ar->type.shape.dims;
+    const auto& ald = al->type.shape.dims;
+    const auto& dbd = db->type.shape.dims;
+    if (qd.size() != 2 || kd.size() != 2 || vd.size() != 2 ||
+        brd.size() != 2 || ard.size() != 2 || ald.size() != 1 ||
+        dbd.size() != 1)
+      return fail("gdn_recurrence: operand rank mismatch");
+    const std::int64_t T = qd[0];
+    if (T <= 0 || qd[1] != *hk * *dk || kd[0] != T || kd[1] != *hk * *dk ||
+        vd[0] != T || vd[1] != *hv * *dv || brd[0] != T || brd[1] != *hv ||
+        ard[0] != T || ard[1] != *hv || ald[0] != *hv || dbd[0] != *hv)
+      return fail("gdn_recurrence: operand shape mismatch");
+    TensorV t =
+        make_tensor(st, DType::Float32, {T, *hv * *dv});
+    return emit_node(st, op, {*qn, *kn, *v, *br, *ar, *al, *db}, t, attrs);
   }
   if (op == "pad") {
     if (!need_args(1, 1)) return fail("pad: expects 1 input");

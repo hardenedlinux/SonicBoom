@@ -1,0 +1,13 @@
+(model-def
+  :version 1
+  :name "conv-transpose2d-shapes"
+  :params ((B 2))
+  :inputs ((x float32 (B 4 5 7)))
+  :outputs ((y float32 (B 6 11 14)))
+  :body ((conv_transpose2d x
+            (weight "deconv.weight" float32 (4 3 4 3))
+            (weight "deconv.bias" float32 (6))
+            :stride (2 2)
+            :padding (1 1)
+            :output_padding (1 1)
+            :groups 2)))

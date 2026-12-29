@@ -103,6 +103,8 @@ inline BackendTag route_op(OpKind op) noexcept {
     case OpKind::LmHeadLoss:
     case OpKind::LmHeadLossBwd:
     case OpKind::Conv1d:
+    case OpKind::Conv2d:
+    case OpKind::ConvTranspose2d:
     case OpKind::L2Normalize:
     case OpKind::Conv1dBwd:
     case OpKind::L2NormBwd:

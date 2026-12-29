@@ -185,6 +185,9 @@ is reported at compile rather than silently miscompiled.
 | `rms_norm` | 1–2 (`x`, scale) | `axis`, `epsilon` | same shape |
 | `embedding` | indices (int32/int64), table `[rows,dim]` | — | `indices.dims + [dim]` |
 | `conv1d` | `[B,C,L]`, `[O,C/groups,k]`, optional bias `[O]` | `stride`, `padding`, `dilation`, `groups`, `compensated` | `[B,O,Lout]` |
+| `conv2d` | `[B,C,H,W]`, `[O,C/groups,kH,kW]`, optional bias `[O]` | `stride`, `padding`, `dilation` (integer or `(H W)` pair), `groups` | `[B,O,Hout,Wout]` |
+| `conv_transpose2d` | `[B,C,H,W]`, `[C,O/groups,kH,kW]`, optional bias `[O]` | `stride`, `padding`, `output_padding` (integer or `(H W)` pair), `groups` | `[B,O,Hout,Wout]` |
+| `gdn_recurrence` | 7 float32: `qn`,`kn` `[T,hk·dk]`, `v` `[T,hv·dv]`, `beta_raw`,`a_raw` `[T,hv]`, `a_log`,`dt_bias` `[hv]` | `key_heads`, `value_heads`, `key_dim`, `value_dim` | `[T,hv·dv]` |
 | `pad` | 1 | `pads` (2·rank non-negative), `value` | constant-padded shape |
 | `repeat_interleave` | 1 | `repeats` (>0), `axis` (default 0) | axis × repeats |
 | `chunk` | 1 | `chunks` (>0), `axis` (default 0) | tuple, ONNX split sizes |
@@ -199,6 +202,17 @@ is reported at compile rather than silently miscompiled.
 | `overlap_add` | frames `[B,TT,n]`, window `[n]` | `hop` | `[B,1,hop·(TT−1)]` |
 
 `conv1d` computes `Lout = (L + 2·padding − dilation·(k−1) − 1) / stride + 1`.
+`conv2d` is grouped NCHW cross-correlation:
+`Hout = (H + 2·pH − dH·(kH−1) − 1) / sH + 1` (likewise `Wout`); a spatial
+attribute given as one integer applies to both axes and `(H W)` gives the pair.
+`conv_transpose2d` is the grouped NCHW transposed form (dilation 1) with weight
+`[C, O/groups, kH, kW]` and
+`Hout = (H−1)·sH − 2·pH + (kH−1) + oH + 1`, where `output_padding` `o` must be
+smaller than `stride`; extra rows/cols carry the bias only. `gdn_recurrence`
+runs the gated delta-rule recurrence over `T` positions, one state per
+value head: `beta = sigmoid(beta_raw)`,
+`decay = exp(−exp(a_log)·softplus(a_raw + dt_bias))`, with the output scaled by
+`1/sqrt(key_dim)`; `value_heads` must be a multiple of `key_heads`.
 `compensated` (default 0) runs the direct FP32 kernel with Kahan compensation:
 one accumulator per output element in the same ascending `(channel, tap)`
 order, never the TF32 tensor-core path. It is the escape hatch for a

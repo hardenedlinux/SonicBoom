@@ -1,0 +1,17 @@
+(model-def
+  :version 1
+  :name "gdn-recurrence-shapes"
+  :params ((T 5))
+  :inputs
+    ( (qn float32 (T 16)) (kn float32 (T 16)) (v float32 (T 16))
+      (beta_raw float32 (T 4)) (a_raw float32 (T 4)) (a_log float32 (4))
+      (dt_bias float32 (4))
+    )
+  :outputs ((y float32 (T 16)))
+  :body
+    (
+      (gdn_recurrence qn kn v beta_raw a_raw a_log dt_bias :key_heads 2
+        :value_heads 4 :key_dim 8 :value_dim 4
+      )
+    )
+)

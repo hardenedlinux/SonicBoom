@@ -39,15 +39,17 @@ namespace sonicboom::compiler {
 namespace {
 
 // The typed view of a node's attributes: the names ODS declares, which are the
-// ones the plan emitters and the fusion passes read. An attribute in that
-// vocabulary whose value is neither an integer nor a float has no typed
-// attribute to set, and the graph verifier would reject the mismatch, so it is
-// reported here — naming the node and the attribute — instead of producing an op
-// whose two views of the same attribute disagree.
+// ones the plan emitters and the fusion passes read. Only an integer or a
+// float has a typed attribute to set; a list-valued attribute that happens to
+// share a name with that vocabulary (conv2d's `stride (sH sW)` next to slice's
+// scalar `stride`) stays in the authoritative `node_attrs` record alone, which
+// is exactly the int/float subset the verifier expects the typed view to be.
 bool addTypedAttributes(mlir::MLIRContext *context, mlir::Location loc,
                         llvm::StringRef node_name,
                         llvm::ArrayRef<sx::Attribute> attributes,
                         llvm::SmallVectorImpl<mlir::NamedAttribute> &attrs) {
+  (void)loc;
+  (void)node_name;
   for (llvm::StringRef name : boom::boomTypedAttrNames()) {
     const sx::Attribute *found = nullptr;
     for (const sx::Attribute &a : attributes)
@@ -67,10 +69,7 @@ bool addTypedAttributes(mlir::MLIRContext *context, mlir::Location loc,
                                    std::get<double>(found->value)));
       break;
     default:
-      mlir::emitError(loc)
-          << "node '" << node_name << "' carries the attribute '" << name
-          << "', which the dialect declares with an integer or float type";
-      return false;
+      break;
     }
   }
   return true;

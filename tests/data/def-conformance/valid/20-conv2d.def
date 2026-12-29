@@ -1,0 +1,13 @@
+(model-def
+  :version 1
+  :name "conv2d-shapes"
+  :params ((B 2))
+  :inputs ((x float32 (B 4 9 7)))
+  :outputs ((y float32 (B 8 4 6)))
+  :body ((conv2d x
+            (weight "conv.weight" float32 (8 2 3 2))
+            (weight "conv.bias" float32 (8))
+            :stride (2 1)
+            :padding (1 0)
+            :dilation (2 1)
+            :groups 2)))

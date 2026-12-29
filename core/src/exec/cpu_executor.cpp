@@ -167,6 +167,18 @@ std::vector<std::int64_t> ints_attr_or(const GraphNodeDesc& node,
   return fallback;
 }
 
+// A spatial attribute: either a single integer applied to both axes or a
+// two-integer `(H W)` list.
+std::pair<std::int64_t, std::int64_t>
+int_pair_attr(const GraphNodeDesc& node, std::string_view name,
+              std::int64_t fallback_h, std::int64_t fallback_w) {
+  const auto v = ints_attr(node, name);
+  if (v.empty()) return {fallback_h, fallback_w};
+  if (v.size() == 1) return {v[0], v[0]};
+  if (v.size() == 2) return {v[0], v[1]};
+  return {fallback_h, fallback_w};
+}
+
 std::string node_text(const GraphNodeDesc& node) {
   return "node #" + std::to_string(node.id.value) + " '" + node.name + "' (" +
          planner::op_kind_name(node.op) + ")";
@@ -535,6 +547,95 @@ void conv1d_kernel(const float* x, const float* w, const float* bias,
         }
         if (bias != nullptr) acc += static_cast<double>(bias[o]);
         out[(b * O + o) * Lout + l] = static_cast<float>(acc);
+      }
+    }
+  }
+}
+
+// Grouped 2-D convolution (cross-correlation), NCHW layout, weight
+// [O, C/groups, kH, kW]. Accumulation is double in fixed (channel, kh, kw)
+// order and padded taps contribute nothing.
+void conv2d_kernel(const float* x, const float* w, const float* bias,
+                   float* out, std::int64_t B, std::int64_t C,
+                   std::int64_t H, std::int64_t W, std::int64_t O,
+                   std::int64_t kH, std::int64_t kW, std::int64_t Hout,
+                   std::int64_t Wout, std::int64_t sH, std::int64_t sW,
+                   std::int64_t pH, std::int64_t pW, std::int64_t dH,
+                   std::int64_t dW, std::int64_t groups) {
+  const std::int64_t cpg = C / groups;
+  const std::int64_t opg = O / groups;
+  for (std::int64_t b = 0; b < B; ++b) {
+    for (std::int64_t o = 0; o < O; ++o) {
+      const std::int64_t c0 = (o / opg) * cpg;
+      for (std::int64_t oh = 0; oh < Hout; ++oh) {
+        for (std::int64_t ow = 0; ow < Wout; ++ow) {
+          double acc = 0.0;
+          for (std::int64_t c = 0; c < cpg; ++c) {
+            const float* xr = x + ((b * C + c0 + c) * H) * W;
+            const float* wr = w + ((o * cpg + c) * kH) * kW;
+            for (std::int64_t kh = 0; kh < kH; ++kh) {
+              const std::int64_t ih = oh * sH - pH + kh * dH;
+              if (ih < 0 || ih >= H) continue;
+              for (std::int64_t kw = 0; kw < kW; ++kw) {
+                const std::int64_t iw = ow * sW - pW + kw * dW;
+                if (iw < 0 || iw >= W) continue;
+                acc += static_cast<double>(xr[ih * W + iw]) *
+                       static_cast<double>(wr[kh * kW + kw]);
+              }
+            }
+          }
+          if (bias != nullptr) acc += static_cast<double>(bias[o]);
+          out[((b * O + o) * Hout + oh) * Wout + ow] =
+              static_cast<float>(acc);
+        }
+      }
+    }
+  }
+}
+
+// Grouped transposed 2-D convolution, NCHW layout, weight
+// [C, O/groups, kH, kW], dilation 1. Output-gather formulation so every output
+// element accumulates in a fixed (channel, kh, kw) order.
+void conv_transpose2d_kernel(const float* x, const float* w,
+                             const float* bias, float* out, std::int64_t B,
+                             std::int64_t C, std::int64_t H, std::int64_t W,
+                             std::int64_t O, std::int64_t kH, std::int64_t kW,
+                             std::int64_t Hout, std::int64_t Wout,
+                             std::int64_t sH, std::int64_t sW,
+                             std::int64_t pH, std::int64_t pW,
+                             std::int64_t groups) {
+  const std::int64_t ipg = C / groups;
+  const std::int64_t opg = O / groups;
+  for (std::int64_t b = 0; b < B; ++b) {
+    for (std::int64_t oc = 0; oc < O; ++oc) {
+      const std::int64_t g = oc / opg;
+      const std::int64_t ocg = oc % opg;
+      for (std::int64_t oh = 0; oh < Hout; ++oh) {
+        for (std::int64_t ow = 0; ow < Wout; ++ow) {
+          double acc = 0.0;
+          for (std::int64_t icl = 0; icl < ipg; ++icl) {
+            const std::int64_t ic = g * ipg + icl;
+            const float* xr = x + ((b * C + ic) * H) * W;
+            const float* wr = w + ((ic * opg + ocg) * kH) * kW;
+            for (std::int64_t kh = 0; kh < kH; ++kh) {
+              const std::int64_t t = oh + pH - kh;
+              if (t < 0 || t % sH != 0) continue;
+              const std::int64_t ih = t / sH;
+              if (ih >= H) continue;
+              for (std::int64_t kw = 0; kw < kW; ++kw) {
+                const std::int64_t u = ow + pW - kw;
+                if (u < 0 || u % sW != 0) continue;
+                const std::int64_t iw = u / sW;
+                if (iw >= W) continue;
+                acc += static_cast<double>(xr[ih * W + iw]) *
+                       static_cast<double>(wr[kh * kW + kw]);
+              }
+            }
+          }
+          if (bias != nullptr) acc += static_cast<double>(bias[oc]);
+          out[((b * O + oc) * Hout + oh) * Wout + ow] =
+              static_cast<float>(acc);
+        }
       }
     }
   }
@@ -1559,6 +1660,41 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
                   int_attr(n, "dilation", 1), groups);
     return true;
   }
+  case OpKind::Conv2d: {
+    if (n.inputs.size() != 2 && n.inputs.size() != 3)
+      return fail("conv2d expects 2 or 3 inputs");
+    if (n.outputs.size() != 1) return fail("conv2d expects one result");
+    const auto x = shape(n.inputs[0]);
+    const auto w = shape(n.inputs[1]);
+    const auto out = shape(n.outputs[0]);
+    const auto s = int_pair_attr(n, "stride", 1, 1);
+    const auto p = int_pair_attr(n, "padding", 0, 0);
+    const auto d = int_pair_attr(n, "dilation", 1, 1);
+    conv2d_kernel(f32c(n.inputs[0]), f32c(n.inputs[1]),
+                  n.inputs.size() == 3 ? f32c(n.inputs[2]) : nullptr,
+                  f32(n.outputs[0]), x[0], x[1], x[2], x[3], out[1], w[2],
+                  w[3], out[2], out[3], s.first, s.second, p.first, p.second,
+                  d.first, d.second, int_attr(n, "groups", 1));
+    return true;
+  }
+  case OpKind::ConvTranspose2d: {
+    if (n.inputs.size() != 2 && n.inputs.size() != 3)
+      return fail("conv_transpose2d expects 2 or 3 inputs");
+    if (n.outputs.size() != 1)
+      return fail("conv_transpose2d expects one result");
+    const auto x = shape(n.inputs[0]);
+    const auto w = shape(n.inputs[1]);
+    const auto out = shape(n.outputs[0]);
+    const auto s = int_pair_attr(n, "stride", 1, 1);
+    const auto p = int_pair_attr(n, "padding", 0, 0);
+    conv_transpose2d_kernel(f32c(n.inputs[0]), f32c(n.inputs[1]),
+                            n.inputs.size() == 3 ? f32c(n.inputs[2]) : nullptr,
+                            f32(n.outputs[0]), x[0], x[1], x[2], x[3],
+                            out[1], w[2], w[3], out[2], out[3], s.first,
+                            s.second, p.first, p.second,
+                            int_attr(n, "groups", 1));
+    return true;
+  }
   case OpKind::Cumsum: {
     if (!arity(1, 1)) return false;
     const auto in = shape(n.inputs[0]);
@@ -2267,6 +2403,97 @@ bool validate_node(const planner::Graph& g, const GraphNodeDesc& n, std::string*
       if (shape(n.inputs[2]).size() != 1 || shape(n.inputs[2])[0] != w[0])
         return fail("conv1d bias must be one vector of the output channels");
     return f32_in(n.inputs[0]) && f32_in(n.inputs[1]) && f32_in(n.outputs[0]);
+  }
+  case OpKind::Conv2d: {
+    if (n.inputs.size() != 2 && n.inputs.size() != 3)
+      return fail("conv2d expects 2 or 3 inputs");
+    if (n.outputs.size() != 1) return fail("conv2d expects one result");
+    const auto& x = shape(n.inputs[0]);
+    const auto& w = shape(n.inputs[1]);
+    if (x.size() != 4 || w.size() != 4)
+      return fail("conv2d expects [B, C, H, W] input and [O, C/groups, kH, kW] "
+                  "weight");
+    for (const char* name : {"stride", "padding", "dilation"}) {
+      const auto v = ints_attr(n, name);
+      if (!v.empty() && v.size() != 1 && v.size() != 2)
+        return fail("conv2d spatial attributes must be integers or (H W) "
+                    "pairs");
+    }
+    const auto s = int_pair_attr(n, "stride", 1, 1);
+    const auto p = int_pair_attr(n, "padding", 0, 0);
+    const auto d = int_pair_attr(n, "dilation", 1, 1);
+    const std::int64_t groups = int_attr(n, "groups", 1);
+    if (s.first <= 0 || s.second <= 0 || d.first <= 0 || d.second <= 0 ||
+        groups <= 0 || p.first < 0 || p.second < 0)
+      return fail("conv2d stride/dilation/groups must be positive, padding "
+                  "non-negative");
+    if (w[0] % groups != 0 || x[1] != w[1] * groups)
+      return fail("conv2d groups do not match the channels");
+    const std::int64_t hout =
+        (x[2] + 2 * p.first - d.first * (w[2] - 1) - 1) / s.first + 1;
+    const std::int64_t wout =
+        (x[3] + 2 * p.second - d.second * (w[3] - 1) - 1) / s.second + 1;
+    if (hout <= 0 || wout <= 0)
+      return fail("conv2d kernel is larger than the input");
+    const auto& out = shape(n.outputs[0]);
+    if (out.size() != 4 || out[0] != x[0] || out[1] != w[0] ||
+        out[2] != hout || out[3] != wout)
+      return fail("conv2d result shape does not match the convolution");
+    if (n.inputs.size() == 3)
+      if (shape(n.inputs[2]).size() != 1 || shape(n.inputs[2])[0] != w[0])
+        return fail("conv2d bias must be one vector of the output channels");
+    if (!f32_in(n.inputs[0]) || !f32_in(n.inputs[1]) || !f32_in(n.outputs[0]))
+      return false;
+    return n.inputs.size() != 3 || f32_in(n.inputs[2]);
+  }
+  case OpKind::ConvTranspose2d: {
+    if (n.inputs.size() != 2 && n.inputs.size() != 3)
+      return fail("conv_transpose2d expects 2 or 3 inputs");
+    if (n.outputs.size() != 1)
+      return fail("conv_transpose2d expects one result");
+    const auto& x = shape(n.inputs[0]);
+    const auto& w = shape(n.inputs[1]);
+    if (x.size() != 4 || w.size() != 4)
+      return fail("conv_transpose2d expects [B, C, H, W] input and "
+                  "[C, O/groups, kH, kW] weight");
+    for (const char* name : {"stride", "padding", "output_padding"}) {
+      const auto v = ints_attr(n, name);
+      if (!v.empty() && v.size() != 1 && v.size() != 2)
+        return fail("conv_transpose2d spatial attributes must be integers or "
+                    "(H W) pairs");
+    }
+    const auto s = int_pair_attr(n, "stride", 1, 1);
+    const auto p = int_pair_attr(n, "padding", 0, 0);
+    const auto op = int_pair_attr(n, "output_padding", 0, 0);
+    const std::int64_t groups = int_attr(n, "groups", 1);
+    if (s.first <= 0 || s.second <= 0 || groups <= 0 || p.first < 0 ||
+        p.second < 0 || op.first < 0 || op.second < 0)
+      return fail("conv_transpose2d stride/groups must be positive, padding "
+                  "non-negative");
+    if (op.first >= s.first || op.second >= s.second)
+      return fail("conv_transpose2d output_padding must be smaller than "
+                  "stride");
+    if (w[0] != x[1] || x[1] % groups != 0)
+      return fail("conv_transpose2d groups do not match the channels");
+    const std::int64_t cout = w[1] * groups;
+    const std::int64_t hout =
+        (x[2] - 1) * s.first - 2 * p.first + (w[2] - 1) + op.first + 1;
+    const std::int64_t wout =
+        (x[3] - 1) * s.second - 2 * p.second + (w[3] - 1) + op.second + 1;
+    if (hout <= 0 || wout <= 0)
+      return fail("conv_transpose2d output spatial dims are not positive");
+    const auto& out = shape(n.outputs[0]);
+    if (out.size() != 4 || out[0] != x[0] || out[1] != cout ||
+        out[2] != hout || out[3] != wout)
+      return fail("conv_transpose2d result shape does not match the "
+                  "convolution");
+    if (n.inputs.size() == 3)
+      if (shape(n.inputs[2]).size() != 1 || shape(n.inputs[2])[0] != cout)
+        return fail("conv_transpose2d bias must be one vector of the output "
+                    "channels");
+    if (!f32_in(n.inputs[0]) || !f32_in(n.inputs[1]) || !f32_in(n.outputs[0]))
+      return false;
+    return n.inputs.size() != 3 || f32_in(n.inputs[2]);
   }
   case OpKind::Cumsum: {
     if (!arity(1, 1)) return false;

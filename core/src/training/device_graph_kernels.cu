@@ -912,6 +912,102 @@ __global__ void conv1d_kahan_kernel(float* __restrict__ out,
   }
 }
 
+// Grouped 2-D convolution, NCHW layout. One thread per output element and a
+// fixed ascending (channel, kh, kw) accumulation order (R1/R2/R3).
+__global__ void conv2d_kernel(float* __restrict__ out,
+                              const float* __restrict__ x,
+                              const float* __restrict__ w,
+                              const float* __restrict__ bias, std::int64_t B,
+                              std::int64_t C, std::int64_t H,
+                              std::int64_t W, std::int64_t O,
+                              std::int64_t kH, std::int64_t kW,
+                              std::int64_t Hout, std::int64_t Wout,
+                              std::int64_t sH, std::int64_t sW,
+                              std::int64_t pH, std::int64_t pW,
+                              std::int64_t dH, std::int64_t dW,
+                              std::int64_t groups) {
+  const std::int64_t total = B * O * Hout * Wout;
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  const std::int64_t cpg = C / groups;
+  const std::int64_t opg = O / groups;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < total; i += step) {
+    const std::int64_t ow = i % Wout;
+    const std::int64_t oh = (i / Wout) % Hout;
+    const std::int64_t o = (i / (Wout * Hout)) % O;
+    const std::int64_t b = i / (Wout * Hout * O);
+    const std::int64_t c0 = (o / opg) * cpg;
+    float acc = 0.0f;
+    det_mma_k_ascending<1>(cpg, [&](std::int64_t c) {
+      const float* xr = x + ((b * C + c0 + c) * H) * W;
+      const float* wr = w + ((o * cpg + c) * kH) * kW;
+      det_mma_k_ascending<1>(kH, [&](std::int64_t kh) {
+        const std::int64_t ih = oh * sH - pH + kh * dH;
+        if (ih < 0 || ih >= H) return;
+        det_mma_k_ascending<1>(kW, [&](std::int64_t kw) {
+          const std::int64_t iw = ow * sW - pW + kw * dW;
+          if (iw < 0 || iw >= W) return;
+          acc = fmaf(xr[ih * W + iw], wr[kh * kW + kw], acc);
+        });
+      });
+    });
+    if (bias != nullptr) acc += bias[o];
+    out[i] = acc;
+  }
+}
+
+// Grouped transposed 2-D convolution, NCHW layout, dilation 1. Output-gather
+// with a fixed ascending (channel, kh, kw) accumulation order.
+__global__ void conv_transpose2d_kernel(float* __restrict__ out,
+                                        const float* __restrict__ x,
+                                        const float* __restrict__ w,
+                                        const float* __restrict__ bias,
+                                        std::int64_t B, std::int64_t C,
+                                        std::int64_t H, std::int64_t W,
+                                        std::int64_t O, std::int64_t kH,
+                                        std::int64_t kW, std::int64_t Hout,
+                                        std::int64_t Wout, std::int64_t sH,
+                                        std::int64_t sW, std::int64_t pH,
+                                        std::int64_t pW,
+                                        std::int64_t groups) {
+  const std::int64_t total = B * O * Hout * Wout;
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  const std::int64_t ipg = C / groups;
+  const std::int64_t opg = O / groups;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < total; i += step) {
+    const std::int64_t ow = i % Wout;
+    const std::int64_t oh = (i / Wout) % Hout;
+    const std::int64_t oc = (i / (Wout * Hout)) % O;
+    const std::int64_t b = i / (Wout * Hout * O);
+    const std::int64_t g = oc / opg;
+    const std::int64_t ocg = oc % opg;
+    float acc = 0.0f;
+    det_mma_k_ascending<1>(ipg, [&](std::int64_t icl) {
+      const std::int64_t ic = g * ipg + icl;
+      const float* xr = x + ((b * C + ic) * H) * W;
+      const float* wr = w + ((ic * opg + ocg) * kH) * kW;
+      det_mma_k_ascending<1>(kH, [&](std::int64_t kh) {
+        const std::int64_t t = oh + pH - kh;
+        if (t < 0 || t % sH != 0) return;
+        const std::int64_t ih = t / sH;
+        if (ih >= H) return;
+        det_mma_k_ascending<1>(kW, [&](std::int64_t kw) {
+          const std::int64_t u = ow + pW - kw;
+          if (u < 0 || u % sW != 0) return;
+          const std::int64_t iw = u / sW;
+          if (iw >= W) return;
+          acc = fmaf(xr[ih * W + iw], wr[kh * kW + kw], acc);
+        });
+      });
+    });
+    if (bias != nullptr) acc += bias[oc];
+    out[i] = acc;
+  }
+}
+
 struct PadRef {
   std::int64_t out_dims[kMaxRank];
   std::int64_t in_dims[kMaxRank];
@@ -2667,6 +2763,46 @@ bool graph_conv1d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
       ptr<float>(out), ptr<const float>(x), ptr<const float>(w),
       bias != 0 ? ptr<const float>(bias) : nullptr, B, C, L, O, K, Lout,
       stride, padding, dilation, groups);
+  return ok();
+}
+
+bool graph_conv2d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
+                  std::int64_t C, std::int64_t H, std::int64_t W,
+                  std::int64_t O, std::int64_t kH, std::int64_t kW,
+                  std::int64_t Hout, std::int64_t Wout, std::int64_t sH,
+                  std::int64_t sW, std::int64_t pH, std::int64_t pW,
+                  std::int64_t dH, std::int64_t dW, std::int64_t groups) {
+  if (B <= 0 || C <= 0 || H <= 0 || W <= 0 || O <= 0 || kH <= 0 || kW <= 0 ||
+      Hout <= 0 || Wout <= 0)
+    return false;
+  if (sH <= 0 || sW <= 0 || pH < 0 || pW < 0 || dH <= 0 || dW <= 0 ||
+      groups <= 0)
+    return false;
+  if (C % groups != 0 || O % groups != 0) return false;
+  conv2d_kernel<<<grid_for(B * O * Hout * Wout), kThreads, 0, cur_stream()>>>(
+      ptr<float>(out), ptr<const float>(x), ptr<const float>(w),
+      bias != 0 ? ptr<const float>(bias) : nullptr, B, C, H, W, O, kH, kW,
+      Hout, Wout, sH, sW, pH, pW, dH, dW, groups);
+  return ok();
+}
+
+bool graph_conv_transpose2d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias,
+                            std::int64_t B, std::int64_t C, std::int64_t H,
+                            std::int64_t W, std::int64_t O, std::int64_t kH,
+                            std::int64_t kW, std::int64_t Hout,
+                            std::int64_t Wout, std::int64_t sH,
+                            std::int64_t sW, std::int64_t pH,
+                            std::int64_t pW, std::int64_t groups) {
+  if (B <= 0 || C <= 0 || H <= 0 || W <= 0 || O <= 0 || kH <= 0 || kW <= 0 ||
+      Hout <= 0 || Wout <= 0)
+    return false;
+  if (sH <= 0 || sW <= 0 || pH < 0 || pW < 0 || groups <= 0) return false;
+  if (C % groups != 0 || O % groups != 0) return false;
+  conv_transpose2d_kernel<<<grid_for(B * O * Hout * Wout), kThreads, 0,
+                            cur_stream()>>>(
+      ptr<float>(out), ptr<const float>(x), ptr<const float>(w),
+      bias != 0 ? ptr<const float>(bias) : nullptr, B, C, H, W, O, kH, kW,
+      Hout, Wout, sH, sW, pH, pW, groups);
   return ok();
 }
 

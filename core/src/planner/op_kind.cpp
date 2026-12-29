@@ -215,6 +215,10 @@ std::optional<OpKind> op_kind_from_name(std::string_view name) noexcept {
     return OpKind::MtpPrelude;
   if (name == "mtp_capture")
     return OpKind::MtpCapture;
+  if (name == "conv2d")
+    return OpKind::Conv2d;
+  if (name == "conv_transpose2d")
+    return OpKind::ConvTranspose2d;
   return std::nullopt;
 }
 
@@ -319,6 +323,8 @@ const char* op_kind_name(OpKind k) noexcept {
     case OpKind::QsaAttention: return "qsa_attention";
     case OpKind::MtpPrelude: return "mtp_prelude";
     case OpKind::MtpCapture: return "mtp_capture";
+    case OpKind::Conv2d: return "conv2d";
+    case OpKind::ConvTranspose2d: return "conv_transpose2d";
   }
   return "?";
 }

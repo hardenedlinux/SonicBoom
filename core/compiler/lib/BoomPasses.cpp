@@ -277,9 +277,11 @@ mlir::Operation *buildNode(mlir::OpBuilder &builder, mlir::Location loc,
       auto attr = mlir::cast<boom::NodeAttr>(entry);
       if (attr.getName() != name)
         continue;
-      // The graph was verified on the way in, so a name in this vocabulary
-      // already carries an integer or a float (BoomVerify.cpp:340-357).
-      attrs.emplace_back(name, attr.getValue());
+      // Only an integer or a float has a typed view; a list-valued attribute
+      // under a vocabulary name (conv2d's stride) stays in node_attrs alone.
+      if (llvm::isa<mlir::IntegerAttr>(attr.getValue()) ||
+          llvm::isa<mlir::FloatAttr>(attr.getValue()))
+        attrs.emplace_back(name, attr.getValue());
       break;
     }
   }

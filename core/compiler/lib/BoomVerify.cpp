@@ -663,11 +663,11 @@ mlir::LogicalResult GraphOp::verify() {
         continue;
       const bool isInteger = llvm::isa<mlir::IntegerAttr>(attr.getValue());
       const bool isFloat = llvm::isa<mlir::FloatAttr>(attr.getValue());
+      // A list-valued attribute sharing a name with the typed vocabulary
+      // (conv2d's `stride (sH sW)`) has no scalar typed view and stays in
+      // `node_attrs` alone.
       if (!isInteger && !isFloat)
-        return op.emitOpError()
-               << "attribute '" << attr.getName()
-               << "' is in the dialect's typed vocabulary but its value "
-               << attr.getValue() << " is neither an integer nor a float";
+        continue;
       expected.push_back(attr);
     }
 
