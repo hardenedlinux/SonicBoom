@@ -22,6 +22,7 @@
 #include "sonicboom/model/music_audio_decoder.h"
 
 #include "music_audio_engine.h"
+#include "music_dit_engine.h"
 
 #if defined(SONICBOOM_USE_CUDA) && SONICBOOM_USE_CUDA
 #include "qwen3_tts_kernels.h"
@@ -274,6 +275,31 @@ float musicIstftWindow(uint32_t n) {
   if (n >= kMusicFftSize) return 0.0f;
   return windowTable()[n];
 }
+
+namespace detail {
+
+uint64_t music_backend_peak_bytes(
+    ::sonicboom::model::MusicAudioBackend backend) {
+  switch (backend) {
+    case ::sonicboom::model::MusicAudioBackend::Cpu:
+      return 0;
+    case ::sonicboom::model::MusicAudioBackend::Cuda:
+#if defined(SONICBOOM_USE_CUDA) && SONICBOOM_USE_CUDA
+      return static_cast<uint64_t>(cuda_rt::device_used_bytes());
+#else
+      return 0;
+#endif
+    case ::sonicboom::model::MusicAudioBackend::Vulkan:
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+      return vulkan_music_peak_bytes();
+#else
+      return 0;
+#endif
+  }
+  return 0;
+}
+
+}  // namespace detail
 
 bool musicAudioBackendAvailable(MusicAudioBackend backend) {
   switch (backend) {

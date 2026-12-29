@@ -382,6 +382,15 @@ struct PcLoopedAttn {
   uint32_t pad0, pad1, pad2;
 };
 
+struct PcMusicAttn {
+  uint32_t tokens;
+  uint32_t heads;
+  uint32_t head_dim;
+  uint32_t pad0;
+  float scale;
+  uint32_t pad1, pad2, pad3;
+};
+
 }  // namespace
 
 TtsOps::TtsOps(VkContext* ctx) : ctx_(ctx ? ctx : &VkContext::get()) {
@@ -1122,6 +1131,24 @@ bool TtsOps::looped_attention_f32(VkDeviceBuffer* q, VkDeviceBuffer* k,
   PcLoopedAttn pc{tokens, heads, head_dim, past, scale, 0, 0, 0};
   return dispatch("looped_attn_f32", {q, k, v, o, scores}, &pc,
                   pc_size<PcLoopedAttn>(), static_cast<uint32_t>(blocks), 1, 1,
+                  64, 24u);
+}
+
+bool TtsOps::music_attn_bidir_f32(VkDeviceBuffer* q, VkDeviceBuffer* k,
+                                  VkDeviceBuffer* v, VkDeviceBuffer* o,
+                                  VkDeviceBuffer* scores, uint32_t tokens,
+                                  uint32_t heads, uint32_t head_dim,
+                                  float scale) {
+  if (failed_) return false;
+  if (tokens == 0 || heads == 0 || head_dim == 0) return true;
+  const uint64_t blocks = uint64_t(tokens) * heads;
+  if (blocks == 0 || blocks > 0xffffffffull) {
+    record_error("Vulkan music_attn_bidir_f32 size out of range");
+    return false;
+  }
+  PcMusicAttn pc{tokens, heads, head_dim, 0, scale, 0, 0, 0};
+  return dispatch("music_attn_bidir_f32", {q, k, v, o, scores}, &pc,
+                  pc_size<PcMusicAttn>(), static_cast<uint32_t>(blocks), 1, 1,
                   64, 24u);
 }
 

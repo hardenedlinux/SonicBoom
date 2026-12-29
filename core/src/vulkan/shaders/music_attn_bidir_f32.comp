@@ -1,0 +1,72 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader for the Flow-Matching music DiT.
+// Bidirectional FP32 multi-head attention: every query token attends every key
+// token. One workgroup per (token, head); keys are scored in parallel, then
+// softmax runs as a fixed tree reduction and the value accumulation walks keys
+// in ascending order so the result is deterministic on every workgroup size.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float k[]; };
+layout(set = 0, binding = 2) readonly buffer V { float v[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 4) buffer S { float sc[]; };
+layout(push_constant) uniform PC {
+  uint tokens;
+  uint heads;
+  uint head_dim;
+  uint pad0;
+  float scale;
+  uint pad1;
+  uint pad2;
+  uint pad3;
+} pc;
+shared float red[64];
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  uint bh = gl_WorkGroupID.x;
+  uint t = bh / pc.heads;
+  uint h = bh % pc.heads;
+  if (t >= pc.tokens) return;
+  uint hd = pc.head_dim;
+  uint nkeys = pc.tokens;
+  uint qbase = (t * pc.heads + h) * hd;
+  uint sbase = bh * nkeys;
+  for (uint j = tid; j < nkeys; j += lsize) {
+    uint kbase = (j * pc.heads + h) * hd;
+    float dot = 0.0;
+    for (uint d = 0; d < hd; ++d) dot += q[qbase + d] * k[kbase + d];
+    sc[sbase + j] = dot * pc.scale;
+  }
+  barrier();
+  float lmax = -1.0e30;
+  for (uint j = tid; j < nkeys; j += lsize) lmax = max(lmax, sc[sbase + j]);
+  red[tid] = lmax;
+  barrier();
+  for (uint off = lsize >> 1u; off > 0u; off >>= 1u) {
+    if (tid < off) red[tid] = max(red[tid], red[tid + off]);
+    barrier();
+  }
+  float m = red[0];
+  barrier();
+  float lsum = 0.0;
+  for (uint j = tid; j < nkeys; j += lsize)
+    lsum += exp(sc[sbase + j] - m);
+  red[tid] = lsum;
+  barrier();
+  for (uint off = lsize >> 1u; off > 0u; off >>= 1u) {
+    if (tid < off) red[tid] += red[tid + off];
+    barrier();
+  }
+  float inv_l = red[0] > 0.0 ? 1.0 / red[0] : 0.0;
+  for (uint d = tid; d < hd; d += lsize) {
+    float acc = 0.0;
+    for (uint j = 0; j < nkeys; ++j) {
+      float w = exp(sc[sbase + j] - m);
+      acc += w * v[(j * pc.heads + h) * hd + d];
+    }
+    o[qbase + d] = acc * inv_l;
+  }
+}

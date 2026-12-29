@@ -26,6 +26,7 @@
     ("tts"     "synthesize speech from a TTS model directory")
     ("matte"   "remove image background and write an RGBA PNG")
     ("foley"   "synthesize Foley sound effects from video or text")
+    ("music"   "generate 48 kHz stereo music from a prompt")
     ("classify" "classify JSONL records with a multi-head XLM-R model")
     ("prep"    "tokenize ChatML JSONL into training shards")
     ("train"   "LoRA fine-tune, export merged weights or an adapter")
@@ -43,7 +44,7 @@ Usage: boom [--remote URL] COMMAND [OPTIONS]
 SonicBoom native runtime command line.
 
   --remote URL   send the command to a running `boom serve' server
-                 (chat, image, tts, matte, foley, classify, video, models)
+                 (chat, image, tts, matte, foley, music, classify, video, models)
 
 Commands:
 ")

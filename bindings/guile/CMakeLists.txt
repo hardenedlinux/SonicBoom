@@ -772,6 +772,36 @@ if(GUILE_EXECUTABLE)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test-cli-tts.scm)
   set_tests_properties(guile-cli-tts PROPERTIES LABELS quick)
 
+  # guile-cli-music checks `boom music' help and a synthetic-weights
+  # end-to-end WAV generation through the C ABI (no model directory needed).
+  add_test(
+    NAME guile-cli-music
+    COMMAND ${CMAKE_COMMAND} -E env
+            GUILE_AUTO_COMPILE=0
+            LD_LIBRARY_PATH=$<TARGET_FILE_DIR:sonicboom>
+            ${GUILE_EXECUTABLE} --no-auto-compile
+            -L ${CMAKE_CURRENT_SOURCE_DIR}/scheme
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test-cli-music.scm)
+  set_tests_properties(guile-cli-music PROPERTIES LABELS quick)
+
+  add_test(
+    NAME boom-cli-music-help
+    COMMAND ${BOOM_BUILD_BIN} help music)
+  set_tests_properties(boom-cli-music-help PROPERTIES
+    LABELS quick
+    PASS_REGULAR_EXPRESSION "Usage: boom music"
+    ENVIRONMENT_MODIFICATION
+      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+
+  add_test(
+    NAME boom-cli-help-lists-music
+    COMMAND ${BOOM_BUILD_BIN} --help)
+  set_tests_properties(boom-cli-help-lists-music PROPERTIES
+    LABELS quick
+    PASS_REGULAR_EXPRESSION "music +generate 48 kHz stereo music"
+    ENVIRONMENT_MODIFICATION
+      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+
   # guile-cli-classify checks `boom classify' help and argument validation;
   # no model is loaded, no device is needed.
   add_test(

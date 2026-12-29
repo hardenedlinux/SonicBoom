@@ -578,6 +578,17 @@ PyTorch: none"
                                                               (list '*)))
                (boom_foley_generate_wav . ,(foreign-proc "boom_foley_generate_wav" int
                                                          (list '* '* '* '* '* '*)))
+               ;; Looped Transformer music generation — capi.h boom_music_*
+               (boom_music_create . ,(foreign-proc "boom_music_create" int
+                                                   (list '* '* '*)))
+               (boom_music_destroy . ,(foreign-proc "boom_music_destroy" void
+                                                    (list '*)))
+               (boom_music_generate_wav . ,(foreign-proc "boom_music_generate_wav" int
+                                                         (list '* '* '* '*)))
+               (boom_music_generate_stream . ,(foreign-proc "boom_music_generate_stream" int
+                                                            (list '* '* '* '* '*)))
+               (boom_music_get_stats . ,(foreign-proc "boom_music_get_stats" int
+                                                      (list '* '* '*)))
                ;; Multi-head XLM-R classification training — capi.h
                (boom_classify_train_run . ,(foreign-proc "boom_classify_train_run" int
                                                          (list '* '* '*)))

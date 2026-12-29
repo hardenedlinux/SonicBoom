@@ -169,4 +169,9 @@ std::unique_ptr<MusicAudioBackend> create_vulkan_music_audio_backend(
                                                                    error);
 }
 
+uint64_t vulkan_music_peak_bytes() {
+  if (!sonicboom::vulkan::vulkan_available()) return 0;
+  return sonicboom::vulkan::VkContext::get().memory_stats().peak_bytes;
+}
+
 }  // namespace sonicboom::model::detail

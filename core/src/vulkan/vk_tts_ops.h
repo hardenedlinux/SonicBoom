@@ -212,6 +212,12 @@ class TtsOps {
                             VkDeviceBuffer* scores, uint32_t tokens,
                             uint32_t heads, uint32_t head_dim, uint32_t past,
                             float scale);
+  // Bidirectional attention over [tokens, heads, head_dim]; scores buffer must
+  // hold tokens * heads * tokens floats.
+  bool music_attn_bidir_f32(VkDeviceBuffer* q, VkDeviceBuffer* k,
+                            VkDeviceBuffer* v, VkDeviceBuffer* o,
+                            VkDeviceBuffer* scores, uint32_t tokens,
+                            uint32_t heads, uint32_t head_dim, float scale);
 
   // Audio head / ISTFT.
   bool head_spectrum(VkDeviceBuffer* head, VkDeviceBuffer* spec,

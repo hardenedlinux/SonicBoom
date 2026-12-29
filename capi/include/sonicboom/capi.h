@@ -2122,6 +2122,139 @@ boom_status boom_qlora_train_run(const boom_qlora_train_config *config,
                                  boom_qlora_train_stats *stats,
                                  boom_error **err_out);
 
+/* --- Music generation (Looped Transformer + Flow-Matching DiT) -------------
+ *
+ * Native music generation pipeline: Stage A Looped Transformer music-token
+ * planner (8 + 8xR + 8, R in {1,2,3}), Stage B 16-step Flow-Matching DiT over
+ * the 128-channel 25 Hz latent (Euler or midpoint ODE, optional CFG, 768-frame
+ * windows with 256-frame overlap conditioning), Stage C 48 kHz stereo iSTFT
+ * decoder with raised-cosine OLA streaming. Weights come from an external
+ * ACE-Music-V1-Flash-style directory (config.json + safetensors / sharded
+ * index / GGUF) or from the deterministic built-in synthetic-weight mode
+ * (synthetic_smoke nonzero), which needs no downloaded weights and is used for
+ * correctness tests and real-shape timing. No model weights are embedded.
+ */
+
+typedef struct boom_music_session boom_music_session_t;
+
+/* Session creation options. Fields beyond `struct_size` take their defaults;
+ * the caller sets struct_size = sizeof(boom_music_config_t).
+ *   model_dir        external weight directory when synthetic_smoke is 0;
+ *                    required (non-empty) in that mode.
+ *   synthetic_seed   deterministic synthetic-weight seed (0 selects the
+ *                    built-in default seed).
+ *   backend          0 = CPU, 1 = CUDA (requires a CUDA build and device),
+ *                    2 = Vulkan (requires a Vulkan build and device).
+ *                    A requested backend this build lacks is
+ *                    BOOM_ERR_UNSUPPORTED.
+ *   synthetic_smoke  nonzero selects synthetic weights (smoke-test hidden
+ *                    dimensions unless real_shape is also nonzero).
+ *   passes           loop passes R in {1, 2, 3}; 0 and values > 3 are
+ *                    BOOM_ERR_BINDING. When the field is outside struct_size
+ *                    the default is 2.
+ *   steps            default DiT ODE steps (1..256); 0 selects 16.
+ *   cfg_strength     default classifier-free guidance scale; <= 0 selects 1.0
+ *                    (guidance disabled).
+ *   solver           0 = Euler, 1 = Midpoint.
+ *   real_shape       nonzero with synthetic_smoke selects the Qwen3.5-2B
+ *                    loop geometry and 8-layer hidden-512 DiT shapes for
+ *                    real-shape timing (synthetic weights only).
+ */
+typedef struct boom_music_config_t {
+  size_t struct_size;
+  const char *model_dir;
+  uint64_t synthetic_seed;
+  int32_t backend;
+  int32_t synthetic_smoke;
+  int32_t passes;
+  int32_t steps;
+  float cfg_strength;
+  int32_t solver;
+  int32_t real_shape;
+  int32_t reserved;
+} boom_music_config_t;
+
+/* Generation request. Fields beyond `struct_size` take defaults.
+ *   prompt, lyrics, abc, negative_prompt  conditioning text (NULL/empty ok).
+ *   duration_sec     requested audio duration in seconds (25 Hz frames);
+ *                    <= 0 or absent selects 30.72 s. Must be <= 600 s.
+ *   seed             deterministic latent-noise seed (default 42 when absent).
+ *   steps            0 selects the session default; otherwise 1..256.
+ *   cfg_strength     <= 0 selects the session default; otherwise >= 0.
+ *   solver           0 selects the session default, 1 = Euler, 2 = Midpoint. */
+typedef struct boom_music_request_t {
+  size_t struct_size;
+  const char *prompt;
+  const char *lyrics;
+  const char *abc;
+  const char *negative_prompt;
+  double duration_sec;
+  int64_t seed;
+  int32_t steps;
+  float cfg_strength;
+  int32_t solver;
+  int32_t reserved;
+} boom_music_request_t;
+
+/* Streaming PCM callback: stereo-interleaved float32 chunks at 48 kHz. */
+typedef void (*boom_music_pcm_cb_t)(const float *stereo_interleaved,
+                                    size_t sample_frames, void *user_data);
+
+/* Generation statistics. The caller sets struct_size = sizeof(boom_music_stats_t)
+ * before calling boom_music_get_stats; a smaller struct_size is
+ * BOOM_ERR_BINDING. `backend` reports the resolved backend (0 cpu, 1 cuda,
+ * 2 vulkan). `wav_sha256` is the lowercase hex SHA-256 of the last WAV written
+ * by boom_music_generate_wav (empty after a stream generation). */
+typedef struct boom_music_stats_t {
+  size_t struct_size;
+  double ttfa_ms;
+  double total_ms;
+  double audio_duration_s;
+  double rtf;
+  uint64_t peak_vram_bytes;
+  uint64_t sample_frames;
+  uint32_t loop_passes;
+  uint32_t effective_layers;
+  uint32_t physical_layers;
+  uint32_t sample_rate;
+  uint32_t channels;
+  int32_t backend;
+  char wav_sha256[65];
+  uint8_t reserved[7];
+} boom_music_stats_t;
+
+/* Create a music generation session. Invalid configuration (including
+ * passes outside {1,2,3}, a missing model_dir without synthetic_smoke, or an
+ * invalid backend selector) is BOOM_ERR_BINDING; a missing/corrupt model
+ * directory is BOOM_ERR_WEIGHT; a backend this build cannot run is
+ * BOOM_ERR_UNSUPPORTED. Release with boom_music_destroy. */
+boom_status boom_music_create(const boom_music_config_t *config,
+                              boom_music_session_t **session_out,
+                              boom_error **err_out);
+
+/* Release a music session. NULL is safe. */
+void boom_music_destroy(boom_music_session_t *session);
+
+/* Generate and write a 48 kHz stereo 16-bit PCM WAV to out_wav_path. The same
+ * inputs and seed produce a byte-identical WAV on the same device. */
+boom_status boom_music_generate_wav(boom_music_session_t *session,
+                                    const boom_music_request_t *request,
+                                    const char *out_wav_path,
+                                    boom_error **err_out);
+
+/* Generate and deliver stereo-interleaved float32 PCM chunks to cb. cb may be
+ * NULL to run the pipeline without consuming audio. */
+boom_status boom_music_generate_stream(boom_music_session_t *session,
+                                       const boom_music_request_t *request,
+                                       boom_music_pcm_cb_t cb,
+                                       void *user_data,
+                                       boom_error **err_out);
+
+/* Copy the statistics of the most recent generation in this session. */
+boom_status boom_music_get_stats(const boom_music_session_t *session,
+                                 boom_music_stats_t *stats,
+                                 boom_error **err_out);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
