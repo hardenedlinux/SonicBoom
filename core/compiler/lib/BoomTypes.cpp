@@ -168,6 +168,29 @@ llvm::LogicalResult LayoutAttr::verify(
   return llvm::success();
 }
 
+// A Looped Transformer shares one recurrent weight stack across passes. The
+// geometry is only meaningful when there is at least one recurrent layer and
+// the pass count matches the looped design's {1, 2, 3}: zero passes would run
+// no recurrent layer at all, and more than three passes is outside the
+// supported runtime (the state-slot planner bounds the pass count).
+llvm::LogicalResult LoopSpecAttr::verify(
+    llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
+    int64_t prelude, int64_t recurrent, int64_t coda, int64_t passes) {
+  if (prelude < 0)
+    return emitError() << "loop_spec prelude " << prelude
+                       << " must be non-negative";
+  if (recurrent < 1)
+    return emitError() << "loop_spec recurrent " << recurrent
+                       << " must be at least 1";
+  if (coda < 0)
+    return emitError() << "loop_spec coda " << coda
+                       << " must be non-negative";
+  if (passes < 1 || passes > 3)
+    return emitError() << "loop_spec passes " << passes
+                       << " must be 1, 2, or 3";
+  return llvm::success();
+}
+
 // The layer is the key the backend stores the cache under, so it must name a
 // cache layer — a non-negative index.
 llvm::LogicalResult KvType::verify(

@@ -264,4 +264,55 @@ bool recordArenaPlan(mlir::Operation *unitOp, const ArenaPlan &plan) {
   return true;
 }
 
+LoopedArenaPlan planLoopedArena(int64_t prelude, int64_t recurrent, int64_t coda,
+                                int64_t passes, uint64_t weight_slot_bytes,
+                                uint64_t state_slot_bytes, uint64_t alignment) {
+  LoopedArenaPlan plan;
+  plan.alignment = alignment == 0 ? 1 : alignment;
+  plan.prelude = prelude;
+  plan.recurrent = recurrent;
+  plan.coda = coda;
+  plan.passes = passes;
+  plan.weight_slot_bytes = weight_slot_bytes;
+  plan.state_slot_bytes = state_slot_bytes;
+  // Same geometry contract as #boom.loop_spec.
+  if (prelude < 0 || recurrent < 1 || coda < 0 || passes < 1 || passes > 3)
+    return plan;
+
+  const int64_t physical = prelude + recurrent + coda;
+  const int64_t logical = prelude + passes * recurrent + coda;
+  if (physical > (1 << 20) || logical > (1 << 21)) return plan;
+
+  const int64_t kLiveForever = std::numeric_limits<int64_t>::max();
+  llvm::SmallVector<ArenaInterval, 8> weight_iv;
+  weight_iv.reserve(static_cast<std::size_t>(physical));
+  for (int64_t s = 0; s < physical; ++s)
+    weight_iv.push_back(ArenaInterval{s, weight_slot_bytes, 0, kLiveForever});
+  llvm::SmallVector<ArenaInterval, 8> state_iv;
+  state_iv.reserve(static_cast<std::size_t>(logical));
+  for (int64_t s = 0; s < logical; ++s)
+    state_iv.push_back(ArenaInterval{s, state_slot_bytes, 0, kLiveForever});
+
+  const ArenaPacking wp = packArenaIntervals(weight_iv, plan.alignment);
+  const ArenaPacking sp = packArenaIntervals(state_iv, plan.alignment);
+  if (!wp.ok || !sp.ok) return plan;
+  const auto state_start = alignUp(wp.total_bytes, plan.alignment);
+  if (!state_start || *state_start > std::numeric_limits<uint64_t>::max() - sp.total_bytes)
+    return plan;
+
+  plan.physical_weight_slots = physical;
+  plan.logical_state_slots = logical;
+  plan.weight_region_bytes = wp.total_bytes;
+  plan.state_region_bytes = sp.total_bytes;
+  plan.total_bytes = *state_start + sp.total_bytes;
+  plan.weight_offsets.reserve(static_cast<std::size_t>(physical));
+  for (int64_t s = 0; s < physical; ++s)
+    plan.weight_offsets.push_back(wp.offsets.lookup(s));
+  plan.state_offsets.reserve(static_cast<std::size_t>(logical));
+  for (int64_t s = 0; s < logical; ++s)
+    plan.state_offsets.push_back(*state_start + sp.offsets.lookup(s));
+  plan.ok = true;
+  return plan;
+}
+
 } // namespace sonicboom::compiler

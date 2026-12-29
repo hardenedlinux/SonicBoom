@@ -773,6 +773,16 @@ set_tests_properties(test_boom_conversion_smoke PROPERTIES
 # The suite links the static Vulkan runtime directly so it can drive each
 # internally embedded shader, while CPU references come from libsonicboom.so.
 # It skips (exit 77) when no Vulkan device is available.
+add_executable(test_looped_transformer test_looped_transformer.cpp)
+target_link_libraries(test_looped_transformer PRIVATE
+  sonicboom sonicboom_compiler MLIRAsmParser)
+boom_add_cpp_test(test_looped_transformer)
+if(SONICBOOM_USE_CUDA OR SONICBOOM_USE_VULKAN)
+  set_tests_properties(test_looped_transformer PROPERTIES
+    RESOURCE_LOCK gpu_vram)
+  boom_mark_gpu(test_looped_transformer)
+endif()
+
 if(SONICBOOM_USE_VULKAN)
   find_package(Vulkan REQUIRED)
   add_executable(test_vulkan_ops ${CMAKE_SOURCE_DIR}/tests/test_vulkan_ops.cpp)

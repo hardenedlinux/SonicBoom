@@ -331,6 +331,39 @@ struct PcTanhF32 {
   uint32_t pad;
 };
 
+struct PcGdnConv {
+  uint32_t rows;
+  uint32_t channels;
+  uint32_t kernel;
+  uint32_t pad0;
+};
+
+struct PcGdnL2Norm {
+  uint32_t rows;
+  uint32_t heads_k;
+  uint32_t heads_v;
+  uint32_t dim;
+  float eps;
+  uint32_t pad0, pad1, pad2;
+};
+
+struct PcGdnScan {
+  uint32_t rows;
+  uint32_t heads_k;
+  uint32_t heads_v;
+  uint32_t dim;
+  uint32_t pad0, pad1, pad2, pad3;
+};
+
+struct PcLoopedAttn {
+  uint32_t tokens;
+  uint32_t heads;
+  uint32_t head_dim;
+  uint32_t past;
+  float scale;
+  uint32_t pad0, pad1, pad2;
+};
+
 }  // namespace
 
 TtsOps::TtsOps(VkContext* ctx) : ctx_(ctx ? ctx : &VkContext::get()) {
@@ -1017,6 +1050,61 @@ bool TtsOps::layernorm(VkDeviceBuffer* x, VkDeviceBuffer* w, VkDeviceBuffer* b,
   PcLayernorm pc{n_rows, dim, eps, x_off, w_off, b_off, out_off, 0};
   return dispatch("layernorm", {x, w, b, o}, &pc, pc_size<PcLayernorm>(),
                   n_rows, 1, 1, 128, 8u);
+}
+
+bool TtsOps::gdn_conv_silu(VkDeviceBuffer* hist, VkDeviceBuffer* qkv,
+                           VkDeviceBuffer* conv, VkDeviceBuffer* out,
+                           uint32_t rows, uint32_t channels, uint32_t kernel) {
+  if (failed_) return false;
+  if (rows == 0 || channels == 0) return true;
+  PcGdnConv pc{rows, channels, kernel, 0};
+  return dispatch("gdn_conv_silu", {hist, qkv, conv, out}, &pc,
+                  pc_size<PcGdnConv>(), ceil_div(channels, 64u), 1, 1, 64, 9u);
+}
+
+bool TtsOps::gdn_l2_norm(VkDeviceBuffer* x, VkDeviceBuffer* out,
+                         uint32_t rows, uint32_t heads_k, uint32_t heads_v,
+                         uint32_t dim, float eps) {
+  if (failed_) return false;
+  if (rows == 0 || dim == 0) return true;
+  const uint64_t total = uint64_t(rows) * (2u * heads_k + heads_v);
+  if (total == 0 || total > 0xffffffffull) {
+    record_error("Vulkan gdn_l2_norm size out of range");
+    return false;
+  }
+  PcGdnL2Norm pc{rows, heads_k, heads_v, dim, eps, 0, 0, 0};
+  return dispatch("gdn_l2_norm", {x, out}, &pc, pc_size<PcGdnL2Norm>(),
+                  static_cast<uint32_t>((total + 63u) / 64u), 1, 1, 64, 2u);
+}
+
+bool TtsOps::gdn_scan(VkDeviceBuffer* qkv, VkDeviceBuffer* beta,
+                      VkDeviceBuffer* alpha, VkDeviceBuffer* dt,
+                      VkDeviceBuffer* a, VkDeviceBuffer* mem,
+                      VkDeviceBuffer* out, uint32_t rows, uint32_t heads_k,
+                      uint32_t heads_v, uint32_t dim) {
+  if (failed_) return false;
+  if (rows == 0 || dim == 0) return true;
+  PcGdnScan pc{rows, heads_k, heads_v, dim, 0, 0, 0, 0};
+  return dispatch("gdn_scan", {qkv, beta, alpha, dt, a, mem, out}, &pc,
+                  pc_size<PcGdnScan>(), heads_v, 1, 1, 64, 96u);
+}
+
+bool TtsOps::looped_attention_f32(VkDeviceBuffer* q, VkDeviceBuffer* k,
+                                  VkDeviceBuffer* v, VkDeviceBuffer* o,
+                                  VkDeviceBuffer* scores, uint32_t tokens,
+                                  uint32_t heads, uint32_t head_dim,
+                                  uint32_t past, float scale) {
+  if (failed_) return false;
+  if (tokens == 0 || heads == 0 || head_dim == 0) return true;
+  const uint64_t blocks = uint64_t(tokens) * heads;
+  if (blocks == 0 || blocks > 0xffffffffull) {
+    record_error("Vulkan looped_attention_f32 size out of range");
+    return false;
+  }
+  PcLoopedAttn pc{tokens, heads, head_dim, past, scale, 0, 0, 0};
+  return dispatch("looped_attn_f32", {q, k, v, o, scores}, &pc,
+                  pc_size<PcLoopedAttn>(), static_cast<uint32_t>(blocks), 1, 1,
+                  64, 24u);
 }
 
 bool TtsOps::head_spectrum(VkDeviceBuffer* head, VkDeviceBuffer* spec,

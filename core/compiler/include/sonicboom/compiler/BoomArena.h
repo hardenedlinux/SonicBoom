@@ -38,6 +38,7 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/Operation.h"
 
 #include <cstdint>
@@ -87,5 +88,47 @@ ArenaPlan analyzeArena(mlir::Operation *unit, uint64_t alignment = 256);
 // that carries a `buf` class attribute, and `arena_bytes` on the unit. Replaces
 // existing attributes of the same names, so re-running is idempotent.
 bool recordArenaPlan(mlir::Operation *unit, const ArenaPlan &plan);
+
+//--- Looped Transformer weight/state slot accounting ------------------------
+
+// A Looped Transformer executes `prelude + passes * recurrent + coda` layers
+// but only stores `prelude + recurrent + coda` distinct physical weight slots:
+// the shared recurrent stack is one set of weights read in every pass. Its
+// KV / GDN state, by contrast, is per executed layer — the recurrent layers of
+// pass p own state slots distinct from pass p+1's, never aliased — so there
+// are `prelude + passes * recurrent + coda` logical state slots.
+//
+// The two regions are packed with the same deterministic interval packer as
+// the activation arena. Weight slots and state slots are all live for the whole
+// forward (every slot must have its own byte range), so the packer gives each
+// slot a distinct, aligned offset; `weight_region_bytes` and `state_region_bytes`
+// are the packed extents of the two regions.
+struct LoopedArenaPlan {
+  bool ok = false;
+  uint64_t alignment = 256;
+  int64_t prelude = 0;
+  int64_t recurrent = 0;
+  int64_t coda = 0;
+  int64_t passes = 0;
+  int64_t physical_weight_slots = 0;
+  int64_t logical_state_slots = 0;
+  uint64_t weight_slot_bytes = 0;
+  uint64_t state_slot_bytes = 0;
+  uint64_t weight_region_bytes = 0;
+  uint64_t state_region_bytes = 0;
+  uint64_t total_bytes = 0;
+  // Offsets relative to the arena base, indexed by physical weight slot /
+  // logical state slot.
+  llvm::SmallVector<uint64_t, 8> weight_offsets;
+  llvm::SmallVector<uint64_t, 8> state_offsets;
+};
+
+// Plans the weight and state slot regions for the given geometry. `ok` is false
+// when the geometry violates the loop_spec contract (prelude/coda < 0,
+// recurrent < 1, passes not in {1, 2, 3}) or the slot sizes overflow.
+LoopedArenaPlan planLoopedArena(int64_t prelude, int64_t recurrent, int64_t coda,
+                                int64_t passes, uint64_t weight_slot_bytes,
+                                uint64_t state_slot_bytes,
+                                uint64_t alignment = 256);
 
 } // namespace sonicboom::compiler

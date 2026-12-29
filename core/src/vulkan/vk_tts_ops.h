@@ -194,6 +194,25 @@ class TtsOps {
                  uint32_t x_off = 0, uint32_t w_off = 0,
                  uint32_t b_off = 0, uint32_t out_off = 0);
 
+  // Gated DeltaNet (portable FP32 twins of gdn_state kernels).
+  bool gdn_conv_silu(VkDeviceBuffer* hist, VkDeviceBuffer* qkv,
+                     VkDeviceBuffer* conv, VkDeviceBuffer* out,
+                     uint32_t rows, uint32_t channels, uint32_t kernel);
+  bool gdn_l2_norm(VkDeviceBuffer* x, VkDeviceBuffer* out, uint32_t rows,
+                   uint32_t heads_k, uint32_t heads_v, uint32_t dim,
+                   float eps);
+  bool gdn_scan(VkDeviceBuffer* qkv, VkDeviceBuffer* beta,
+                VkDeviceBuffer* alpha, VkDeviceBuffer* dt, VkDeviceBuffer* a,
+                VkDeviceBuffer* mem, VkDeviceBuffer* out, uint32_t rows,
+                uint32_t heads_k, uint32_t heads_v, uint32_t dim);
+  // Causal attention over a persistent KV cache [past + tokens, heads,
+  // head_dim]; query row t attends keys 0..past+t.
+  bool looped_attention_f32(VkDeviceBuffer* q, VkDeviceBuffer* k,
+                            VkDeviceBuffer* v, VkDeviceBuffer* o,
+                            VkDeviceBuffer* scores, uint32_t tokens,
+                            uint32_t heads, uint32_t head_dim, uint32_t past,
+                            float scale);
+
   // Audio head / ISTFT.
   bool head_spectrum(VkDeviceBuffer* head, VkDeviceBuffer* spec,
                      uint32_t frames, uint32_t head_off = 0,

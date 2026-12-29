@@ -200,6 +200,47 @@ def Boom_Layout : AttrDef<Boom_Dialect, "Layout"> {
   let genVerifyDecl = 1;
 }
 
+// A Looped Transformer's weight-sharing geometry: `prelude` layers run once
+// before the loop, `recurrent` layers are shared across `passes` passes, and
+// `coda` layers run once after the loop. The physical weight stack holds
+// prelude + recurrent + coda layers; the loop reuses the same recurrent weight
+// slots every pass, while each pass keeps its own recurrent KV / GDN state
+// slots so no state is aliased across passes.
+//
+//   #boom.loop_spec<prelude = 8, recurrent = 8, coda = 8, passes = 2>
+//
+// `prelude >= 0`, `recurrent >= 1`, `coda >= 0`, `passes` in {1, 2, 3}.
+def Boom_LoopSpec : AttrDef<Boom_Dialect, "LoopSpec"> {
+  let mnemonic = "loop_spec";
+
+  let summary = "a Looped Transformer's prelude/recurrent/coda/passes geometry";
+
+  let parameters = (ins
+    "int64_t":$prelude,
+    "int64_t":$recurrent,
+    "int64_t":$coda,
+    "int64_t":$passes);
+
+  let assemblyFormat = "`<` `prelude` `=` $prelude `,` `recurrent` `=` $recurrent `,` `coda` `=` $coda `,` `passes` `=` $passes `>`";
+
+  let genVerifyDecl = 1;
+
+  let extraClassDeclaration = [{
+    // Distinct physical weight layers in the stack (never duplicated across
+    // passes).
+    int64_t physicalWeightLayers() const {
+      return getPrelude() + getRecurrent() + getCoda();
+    }
+    // Layers executed per forward: prelude + passes * recurrent + coda.
+    int64_t effectiveDepth() const {
+      return getPrelude() + getPasses() * getRecurrent() + getCoda();
+    }
+    // Independent KV / GDN state slots: one per executed layer, so recurrent
+    // state slots are per-pass and never aliased.
+    int64_t logicalStateSlots() const { return effectiveDepth(); }
+  }];
+}
+
 def Boom_TensorDesc : AttrDef<Boom_Dialect, "TensorDesc"> {
   let mnemonic = "tensor_desc";
 
