@@ -783,6 +783,15 @@ if(SONICBOOM_USE_CUDA OR SONICBOOM_USE_VULKAN)
   boom_mark_gpu(test_looped_transformer)
 endif()
 
+add_executable(test_music_audio_decoder test_music_audio_decoder.cpp)
+target_link_libraries(test_music_audio_decoder PRIVATE sonicboom)
+boom_add_cpp_test(test_music_audio_decoder)
+if(SONICBOOM_USE_CUDA OR SONICBOOM_USE_VULKAN)
+  set_tests_properties(test_music_audio_decoder PROPERTIES
+    RESOURCE_LOCK gpu_vram)
+  boom_mark_gpu(test_music_audio_decoder)
+endif()
+
 if(SONICBOOM_USE_VULKAN)
   find_package(Vulkan REQUIRED)
   add_executable(test_vulkan_ops ${CMAKE_SOURCE_DIR}/tests/test_vulkan_ops.cpp)

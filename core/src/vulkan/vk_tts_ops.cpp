@@ -76,6 +76,24 @@ struct PcGemmF32 {
   uint32_t pad0, pad1, pad2;
 };
 
+struct PcMusicConv {
+  uint32_t frames;
+  uint32_t channels;
+  uint32_t kernel;
+  uint32_t pad;
+};
+
+struct PcMusicIfft {
+  uint32_t frames;
+  uint32_t pad0, pad1, pad2;
+};
+
+struct PcMusicFold {
+  uint32_t frames;
+  uint32_t total_samples;
+  uint32_t pad0, pad1;
+};
+
 struct PcEmbedGather {
   uint32_t n_rows;
   uint32_t dim;
@@ -1156,6 +1174,42 @@ bool TtsOps::head_istft_fold(VkDeviceBuffer* ifft, VkDeviceBuffer* window,
   return dispatch("head_istft_fold", {ifft, window, out}, &pc,
                   pc_size<PcIstftFold>(),
                   ceil_div(static_cast<uint32_t>(total), 256), 1, 1, 256, 4u);
+}
+
+bool TtsOps::music_conv1d(VkDeviceBuffer* x, VkDeviceBuffer* w,
+                          VkDeviceBuffer* bias, VkDeviceBuffer* y,
+                          uint32_t frames, uint32_t channels, uint32_t kernel,
+                          uint32_t pad) {
+  if (failed_) return false;
+  if (frames == 0 || channels == 0 || kernel == 0) return true;
+  PcMusicConv pc{frames, channels, kernel, pad};
+  uint64_t total = static_cast<uint64_t>(frames) * channels;
+  if (total > 0xffffffffull) {
+    record_error("Vulkan music_conv1d size overflow");
+    return false;
+  }
+  return dispatch("music_conv1d", {x, w, bias, y}, &pc, pc_size<PcMusicConv>(),
+                  ceil_div(static_cast<uint32_t>(total), 64), 1, 1, 64, 8u);
+}
+
+bool TtsOps::music_ifft2048(VkDeviceBuffer* spec, VkDeviceBuffer* out,
+                            uint32_t frames) {
+  if (failed_) return false;
+  if (frames == 0) return true;
+  PcMusicIfft pc{frames, 0, 0, 0};
+  return dispatch("music_ifft2048", {spec, out}, &pc, pc_size<PcMusicIfft>(),
+                  frames, 1, 1, 256, 2u);
+}
+
+bool TtsOps::music_istft_fold(VkDeviceBuffer* ifft, VkDeviceBuffer* window,
+                              VkDeviceBuffer* out, uint32_t frames,
+                              uint32_t total_samples) {
+  if (failed_) return false;
+  if (frames == 0 || total_samples == 0) return true;
+  PcMusicFold pc{frames, total_samples, 0, 0};
+  return dispatch("music_istft_fold", {ifft, window, out}, &pc,
+                  pc_size<PcMusicFold>(), ceil_div(total_samples, 64), 1, 1, 64,
+                  4u);
 }
 
 bool TtsOps::leaky_relu(VkDeviceBuffer* x, VkDeviceBuffer* o, uint32_t n,

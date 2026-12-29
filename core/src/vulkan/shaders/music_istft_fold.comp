@@ -1,0 +1,35 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan compute shader. Windowed overlap-add for the 48 kHz music
+// iSTFT: hop 1920, FFT 2048, synthesis window [2048], per-sample window
+// envelope normalization. Frames are accumulated in ascending order matching
+// the CPU and CUDA fold kernels.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Ifft { float ifft[]; };
+layout(set = 0, binding = 1) readonly buffer Window { float window[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float outv[]; };
+layout(push_constant) uniform PC {
+  uint frames;
+  uint total_samples;
+  uint pad0;
+  uint pad1;
+} pc;
+void main() {
+  uint s = gl_GlobalInvocationID.x;
+  if (s >= pc.total_samples) return;
+  uint t0 = 0u;
+  if (s >= 2047u) t0 = (s - 2047u + 1919u) / 1920u;
+  uint t1 = s / 1920u;
+  if (t1 > pc.frames - 1u) t1 = pc.frames - 1u;
+  float sum = 0.0;
+  float env = 0.0;
+  for (uint t = t0; t <= t1; ++t) {
+    uint n = s - t * 1920u;
+    if (n >= 2048u) continue;
+    float w = window[n];
+    sum += w * ifft[t * 2048u + n];
+    env += w;
+  }
+  outv[s] = env > 0.0 ? sum / (env * 2048.0) : 0.0;
+}

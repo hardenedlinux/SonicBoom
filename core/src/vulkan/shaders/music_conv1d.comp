@@ -1,0 +1,35 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan compute shader. Residual conv1d + SiLU for the 48 kHz music
+// decoder: y[t, o] = x[t, o] + SiLU(bias[o] + sum_{k,i} x[t + k - pad, i] *
+// w[o, k, i]). Zero padding outside the sequence; weights [out][k][in].
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) readonly buffer B { float bias[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+  uint frames;
+  uint channels;
+  uint kernel;
+  uint pad;
+} pc;
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint total = pc.frames * pc.channels;
+  if (idx >= total) return;
+  uint t = idx / pc.channels;
+  uint o = idx % pc.channels;
+  float acc = bias[o];
+  for (uint k = 0; k < pc.kernel; ++k) {
+    int ti = int(t) + int(k) - int(pc.pad);
+    if (ti < 0 || ti >= int(pc.frames)) continue;
+    uint xbase = uint(ti) * pc.channels;
+    uint wbase = (o * pc.kernel + k) * pc.channels;
+    for (uint i = 0; i < pc.channels; ++i) {
+      acc += x[xbase + i] * w[wbase + i];
+    }
+  }
+  y[idx] = x[idx] + acc / (1.0 + exp(-acc));
+}

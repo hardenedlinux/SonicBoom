@@ -227,6 +227,17 @@ class TtsOps {
                        uint32_t window_off = 0, uint32_t ifft_off = 0,
                        uint32_t out_off = 0);
 
+  // 48 kHz music decoder primitives.
+  bool music_conv1d(VkDeviceBuffer* x, VkDeviceBuffer* w,
+                    VkDeviceBuffer* bias, VkDeviceBuffer* y,
+                    uint32_t frames, uint32_t channels, uint32_t kernel,
+                    uint32_t pad);
+  bool music_ifft2048(VkDeviceBuffer* spec, VkDeviceBuffer* out,
+                      uint32_t frames);
+  bool music_istft_fold(VkDeviceBuffer* ifft, VkDeviceBuffer* window,
+                        VkDeviceBuffer* out, uint32_t frames,
+                        uint32_t total_samples);
+
   bool leaky_relu(VkDeviceBuffer* x, VkDeviceBuffer* o, uint32_t n,
                   uint32_t x_off, uint32_t out_off, float slope);
   bool clamp_f32(VkDeviceBuffer* x, uint32_t n, uint32_t x_off, float lo,

@@ -1,0 +1,77 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan compute shader. One workgroup per frame performs an
+// unnormalized inverse real FFT of size 2048 from an interleaved complex
+// half-spectrum [2050] (DC and Nyquist imaginary parts are ignored).
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Spec { float spec[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { float outv[]; };
+layout(push_constant) uniform PC {
+  uint frames;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+} pc;
+shared float sh_re[2048];
+shared float sh_im[2048];
+const float PI = 3.14159265358979323846;
+uint bitrev11(uint v) {
+  uint r = 0u;
+  for (uint i = 0u; i < 11u; ++i) {
+    r = (r << 1u) | (v & 1u);
+    v >>= 1u;
+  }
+  return r;
+}
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lsize = gl_WorkGroupSize.x;
+  uint frame = gl_WorkGroupID.x;
+  if (frame >= pc.frames) return;
+  uint base = frame * 2050u;
+  for (uint k = tid; k < 2048u; k += lsize) {
+    uint bin = k <= 1024u ? k : 2048u - k;
+    float re = spec[base + 2u * bin];
+    float im = (bin == 0u || bin == 1024u) ? 0.0 : spec[base + 2u * bin + 1u];
+    if (k > 1024u) im = -im;
+    sh_re[k] = re;
+    sh_im[k] = im;
+  }
+  barrier();
+  for (uint k = tid; k < 2048u; k += lsize) {
+    uint j = bitrev11(k);
+    if (j > k) {
+      float tr = sh_re[k];
+      float ti = sh_im[k];
+      sh_re[k] = sh_re[j];
+      sh_im[k] = sh_im[j];
+      sh_re[j] = tr;
+      sh_im[j] = ti;
+    }
+  }
+  barrier();
+  for (uint len = 2u; len <= 2048u; len <<= 1u) {
+    uint half_len = len >> 1u;
+    for (uint p = tid; p < 1024u; p += lsize) {
+      uint block = p / half_len;
+      uint pos = p % half_len;
+      uint a = block * len + pos;
+      uint b = a + half_len;
+      float ang = 2.0 * PI * float(pos) / float(len);
+      float wr = cos(ang);
+      float wi = sin(ang);
+      float br = sh_re[b] * wr - sh_im[b] * wi;
+      float bi = sh_re[b] * wi + sh_im[b] * wr;
+      float ar = sh_re[a];
+      float ai = sh_im[a];
+      sh_re[a] = ar + br;
+      sh_im[a] = ai + bi;
+      sh_re[b] = ar - br;
+      sh_im[b] = ai - bi;
+    }
+    barrier();
+  }
+  uint obase = frame * 2048u;
+  for (uint k = tid; k < 2048u; k += lsize) outv[obase + k] = sh_re[k];
+}

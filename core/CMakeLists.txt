@@ -128,7 +128,8 @@ list(REMOVE_ITEM SONICBOOM_MODEL_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_vae_cuda.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/qwen3_tts_cuda.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/ming_tts_cuda.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/looped_transformer_cuda.cpp)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/looped_transformer_cuda.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_audio_cuda.cpp)
 
 # CPU thread pool (core/src/thread_pool.cpp): a process-wide, SonicBoom-owned
 # data-parallel executor used by the quantized matmul (and later the elementwise
@@ -170,7 +171,9 @@ if(SONICBOOM_EMBEDDED_RUNTIME)
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/moss_dit_plan.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_plan.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/looped_transformer_cuda.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/looped_transformer_kernels.cu)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/looped_transformer_kernels.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_audio_cuda.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_audio_kernels.cu)
 endif()
 
 # libsonicboom.so is SonicBoom's final published core library (SHARED).
@@ -368,6 +371,10 @@ if(SONICBOOM_USE_CUDA)
     # glob) + persistent-KV attention kernels .cu.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/looped_transformer_cuda.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/looped_transformer_kernels.cu
+    # 48 kHz music decoder CUDA host orchestration (.cpp excluded from the
+    # model glob) and device kernels (.cu).
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_audio_cuda.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_audio_kernels.cu
     # BiRefNet_lite native matting: host loader/CPU reference in matte.cpp
     # (unconditional) + CUDA kernels for the GPU forward.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/matte_kernels.cu
