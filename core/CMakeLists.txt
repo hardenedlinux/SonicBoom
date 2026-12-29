@@ -164,6 +164,8 @@ if(SONICBOOM_EMBEDDED_RUNTIME)
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_emit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_moe.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_spec.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_spec_draft.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_spec_verify.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/moss_dit_plan.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_plan.cpp)
 endif()

@@ -755,6 +755,265 @@ std::unique_ptr<DecodeRuntime> build_eval_runtime(
     const Gemma4Model& m, uint64_t n_ctx, bool raw_logits,
     const planner::KvCacheSession* session = nullptr);
 
+// ---------------------------------------------------------------------------
+// Speculation policy, draft-length and verify-set interfaces shared across
+// cuda_plan_spec.cpp (coordinator), cuda_plan_spec_draft.cpp (draft/shadow/
+// MTP) and cuda_plan_spec_verify.cpp (verify).
+// ---------------------------------------------------------------------------
+inline constexpr uint64_t kSpecBootstrapObs = 3;
+inline constexpr uint64_t kSpecExploreRateMilli = 20;
+inline constexpr uint64_t kSpecExploreCreditMilli = 1000;
+inline constexpr uint64_t kSpecExploreSpacing = 8;
+inline constexpr int64_t kSpecExploreDepth = 2;
+inline constexpr uint64_t kSpecProbeRun = 8;
+inline constexpr uint64_t kSpecProbeEvery = 32;
+inline constexpr uint64_t kShadowSteps = 256;
+inline constexpr uint64_t kShadowSparseEvery = 8;
+inline constexpr double kShadowSparseBelow = 0.5;
+inline constexpr double kShadowDenseAbove = 0.75;
+inline constexpr uint32_t kShadowEvalCap = 8;
+inline constexpr int64_t kSpecFirstDepth = 5;
+inline constexpr double kSpecVerifySetBudgetMs = 4000.0;
+inline constexpr uint64_t kVerifyWarmHeadroomBytes = 512ull << 20;
+inline constexpr size_t kSpecBucketMin = 3;
+
+// B7 v2: state of the adaptive draft-length policy for one generation call.
+// `cost_us[k]` is the measured cost of an iteration that verifies k drafts
+// (0 = unmeasured), `draft_us[k]` the measured CPU cost of proposing k drafts,
+// and `warm_next` the next draft length the warm-up still has to measure
+// (negative when it is done). Without a cost cache (autotune disabled) every
+// cost stays unmeasured and the policy reduces to the fixed cap, i.e. `on`'s
+// behavior.
+//
+// Acceptance is recorded as bounded (proposed, accepted) pairs rather than a
+// scalar rate: `spec_expected_run` reads per-position hazards from the window,
+// which is what keeps a copy block (accept 3 of 3, then reject) from pricing
+// like independent coin flips. The window is a ring of 64, so the estimate
+// follows a workload whose behaviour changes.
+struct SpecLengthPolicy {
+  static constexpr int kMax = int(kSpecMaxDrafts);
+  static constexpr size_t kWindow = 64;
+  std::string key;
+  std::array<double, kMax + 1> cost_us{};
+  // MTP's cost curve is whole-iteration (trunk + draft tower + catch-up), so
+  // it already carries the tower overhead that the base spec curve lacks.
+  bool mtp_curve_whole = false;
+  // No tuned record and no base n-gram curve: the prior is a dimensionless
+  // shape, priced from the measured plain step plus the expert-union misses
+  // of the k additional rows rather than from absolute anchor microseconds.
+  bool mtp_prior_generic = false;
+  std::array<double, kMax + 1> draft_us{};
+  std::array<uint32_t, kWindow> proposed{};
+  std::array<uint32_t, kWindow> accepted{};
+  size_t obs_count = 0;
+  size_t obs_next = 0;
+  double alpha = 0.5;          // diagnostics only: accepted/drafted EMA
+  // Censoring-aware continuation estimate (plan.h: SpecCensorEst). A full run
+  // (accepted == k) is right-censored, not a sample of length k, so the gate
+  // must not price deep lengths from the window mean. This session-wide
+  // estimate replaces the reach curve's window-mean cap. The per-bucket array
+  // below answers proposals of one match length from their own rounds.
+  SpecCensorEst censor;
+  int64_t warm_next = -1;      // next k to warm up, < 0 when done
+  bool warm_primed = false;    // the first pass at warm_next has run
+  // B7 v2 bootstrap: real drafter proposals (at the affordable depth) until
+  // enough evidence exists to choose a budget, or until the workload shows it
+  // has nothing to match. The old synthetic last-token probe is gone: it
+  // measured the drafter's rejection, not its availability, and steered the
+  // policy to k = 0 for whole calls on copy-heavy workloads.
+  uint64_t bootstrap_left = 0;   // verifications the bootstrap may still spend
+  uint64_t bootstrap_obs = 0;    // real-proposal verifications observed
+  uint64_t bootstrap_looks = 0;  // iterations the drafter had nothing for
+  uint64_t bootstrap_streak = 0; // consecutive verifications that accepted nothing
+  // k = 0 recovery: a workload can start repetitive later (code edit: prose
+  // then a patch). Credit accrues every k = 0 iteration (in thousandths, so
+  // the decision is integer-exact); spending one unit proposes for real and,
+  // if the drafter has a match, verifies at a shallow depth. Bounded and
+  // deterministic, so it cannot oscillate.
+  uint64_t explore_credit = 0;
+  uint64_t since_explore = 0;
+  int64_t current_k = -1;  // the last verified length (hysteresis reference)
+  // Deep-probe evidence: a run of fully accepted rounds at current_k means the
+  // policy has not seen a rejection there, but it has also not sampled deeper
+  // positions (a round proposing k only supplies evidence at positions <= k).
+  // After kSpecProbeRun such rounds, one round every kSpecProbeEvery verifies
+  // at the full allowed depth so reach at deep positions is refreshed rather
+  // than carried forward forever.
+  uint64_t full_run = 0;    // consecutive rounds with accepted == k (k > 0)
+  uint64_t since_probe = 0; // policy iterations since the last deep probe
+  // Part 1b: the live gate's state. Timings are EWMAs (alpha 0.25) of the
+  // device time each step's own event pair reports, per 1024-token depth band;
+  // `ratio[k]` is measured/predicted for a verify of length k (0 unmeasured);
+  // `bw_live`/`expert_bytes` come from the expert pool (0 for a dense recipe);
+  // `live_cost[k]` is the price the gate used for its last decision.
+  static constexpr size_t kBands = 8;
+  static constexpr uint64_t kBandTokens = 1024;
+  std::array<double, kBands> t_plain_us{};
+  std::array<std::array<double, kBands>, size_t(kMax) + 1> t_verify_us{};
+  std::array<double, size_t(kMax) + 1> ratio{};
+  // The session-wide measured-over-predicted ratio: every verify's sample,
+  // whatever its length, against the movement model. The load anchors are
+  // measured with synthetic drafts (one token repeated), whose rows route to a
+  // handful of experts; a real draft's rows route to more, so the anchor curve
+  // under-prices a real verify — by about 2x on the mixture-of-experts chat
+  // trace — and the error is a slope error, not an offset. r[k] alone corrects
+  // only the lengths the gate actually revisits, and a gate that wanders never
+  // revisits any length often enough. r_all carries the same correction to
+  // every length until that length has a sample of its own.
+  double ratio_all = 0.0;
+  std::array<double, size_t(kMax) + 1> live_cost{};
+  double bw_live = 0.0;
+  double expert_bytes = 0.0;
+  double hit_rate = 0.0;
+  // u(w): the EWMAs of distinct experts selected by the newest w plain-decode
+  // rows, for w = 1, 2, 4, 8, 16 (the pool's routing summary), and how many
+  // routed blocks the per-layer movement is summed over.
+  std::array<double, 5> distinct{};
+  uint32_t moe_blocks = 0;
+  // Drafter-confidence buckets by match length (0, 1-2, 3-4, 5-8, 9-16, 17+):
+  // each real verify is recorded in the bucket of its match, and a bucket with
+  // enough rounds answers for proposals like it from its own hazards. A short
+  // n-gram match that extrapolates a long continuation and a long copied block
+  // are different drafts; one hazard window over both mixes them, and a scalar
+  // rescale of that window cannot separate them (the rounds that always fail
+  // give a zero rate, and a rate of zero is exactly the evidence a rescale
+  // cannot express: the whole reach must collapse, not halve).
+  static constexpr size_t kBuckets = 6;
+  static constexpr size_t kBucketWindow = 16;
+  std::array<double, kBuckets> bucket_rate{};  // diagnostics only
+  std::array<uint64_t, kBuckets> bucket_n{};
+  std::array<std::array<uint32_t, kBucketWindow>, kBuckets> b_proposed{};
+  std::array<std::array<uint32_t, kBucketWindow>, kBuckets> b_accepted{};
+  std::array<size_t, kBuckets> b_count{};
+  // Per-bucket censoring-aware estimates: a bucket with enough observations
+  // answers proposals like it from its own accepted/rejected rounds, the same
+  // way b_proposed/b_accepted do for the reach curve.
+  std::array<SpecCensorEst, kBuckets> b_censor{};
+  // Each bucket's realized gain: the tokens its verifies emitted times this
+  // band's plain step, over the verify's own time, EWMA'd. The hazards say
+  // whether a proposal's positions are accepted; the gain says whether
+  // ordering the verify was worth the plain steps it cost — on a mixture of
+  // experts a short match can be accepted and still not pay for the movement.
+  std::array<double, kBuckets> bucket_gain{};
+  std::array<uint64_t, kBuckets> bucket_gain_n{};
+  // The realized-gain stop loss and its shadowed decisions while closed.
+  SpecStopLoss loss;
+  uint64_t shadow_decisions = 0;
+  uint64_t shadow_verify = 0;
+  // Part 2: the gate's host-wall ledger and the closed-gate shadow. A verify's
+  // realized gain is host wall — the tokens it emitted times the plain step's
+  // host wall over the verify iteration's own host wall — so the stop loss sees
+  // the CPU the device counters leave out (the round-20 gate compared device
+  // time and kept a verify whose host side did not pay).
+  double w_plain_us = 0.0;
+  std::array<double, size_t(kMax) + 1> w_verify_us{};
+  // The gate starts closed every call: it opens only when a shadow proposal's
+  // expected accepted tokens clear the live break-even with the margin. Once
+  // open it chooses with spec_gate_choose; the stop loss closes it again.
+  bool gate_open = false;
+  // Closed-gate shadow: iterations since this closed period began, whether the
+  // drafting is sparse (every kShadowSparseEvery-th step), the best near-ratio
+  // this period has seen, and the drafter CPU spent per token measured during
+  // it.
+  uint64_t shadow_steps = 0;
+  bool shadow_sparse = false;
+  double shadow_near_max = 0.0;
+  double shadow_draft_us = 0.0;
+  uint64_t shadow_emitted = 0;
+  // Call-level totals for the host-CPU-per-token report. The period counters
+  // above reset when the gate opens (their cadence is per closed period);
+  // these never reset, so the end-of-call line covers the whole call.
+  double shadow_draft_us_total = 0.0;
+  uint64_t shadow_emitted_total = 0;
+  // Part 2b shadow scoring: the proposal the closed gate holds against the
+  // tokens the plain path emits. A round ends at its first miss (or when all
+  // its drafts matched), and its accepted prefix is a real observation —
+  // exactly what a verify of the same proposal would have recorded — so the
+  // gate opens on measured availability without spending a pre-gate verify.
+  // One round in flight at a time; its drafts are the proposal's own.
+  bool sh_pending = false;
+  uint64_t sh_base = 0;   // proposal-time position: drafts predict L+1..
+  size_t sh_bucket = 0;   // the proposal's drafter-confidence bucket
+  uint32_t sh_len = 0;
+  uint32_t sh_pos = 0;
+  std::array<uint64_t, size_t(kMax)> sh_drafts{};
+  // Diagnostics: looks made while the gate was closed, proposals found, and
+  // rounds scored (an observation's worth of evidence each).
+  uint64_t shadow_looks = 0;
+  uint64_t shadow_hits = 0;
+  uint64_t shadow_rounds = 0;
+  double dec_us = 0.0;  // diagnostics: decision-section wall, whole call
+};
+
+SpecMode spec_mode_for(const Gemma4Model& m);
+int64_t spec_max_drafts(bool adaptive);
+bool spec_adaptive();
+bool spec_diag_enabled();
+extern SpecCounters g_spec_counters;
+extern SpecMode g_spec_mode;
+extern thread_local bool g_spec_pricing;
+
+size_t spec_band_of(uint64_t L);
+size_t spec_bucket_of(size_t match_n);
+double spec_plain_us(const SpecLengthPolicy& p, uint64_t L);
+void spec_policy_refresh_live(const Gemma4Model& m, SpecLengthPolicy& p);
+void spec_policy_prices(const Gemma4Model& m, const SpecLengthPolicy& p,
+                        size_t band, int64_t max_k,
+                        std::array<double, size_t(SpecLengthPolicy::kMax) + 1>* cost,
+                        bool apply_ratio = true);
+uint64_t spec_bootstrap_steps();
+uint64_t spec_bootstrap_abort();
+double spec_gate_margin();
+size_t spec_stoploss_window();
+bool spec_force_closed();
+void spec_note_step_ms(const Gemma4Model& m, uint64_t n_ctx, int k,
+                       double ms, bool mtp = false);
+void spec_refine_cost(const Gemma4Model& m, uint64_t n_ctx,
+                      SpecLengthPolicy& p, int k, bool mtp = false);
+void spec_log_breakeven(const SpecLengthPolicy& p);
+void spec_policy_init(const Gemma4Model& m, uint64_t n_ctx,
+                      SpecLengthPolicy& p);
+void spec_policy_store(const SpecLengthPolicy& p);
+int64_t spec_warm_step(int64_t k);
+bool spec_evidence_load(planner::KvCacheSession& session,
+                        SpecLengthPolicy& p);
+void spec_evidence_store(planner::KvCacheSession& session,
+                         const SpecLengthPolicy& p);
+void spec_policy_observe(SpecLengthPolicy& p, size_t k, size_t accepted);
+double spec_policy_expected(const SpecLengthPolicy& p, int64_t k);
+double spec_bucket_expected(const SpecLengthPolicy& p, int64_t k,
+                             size_t bucket);
+void spec_bucket_observe(SpecLengthPolicy& p, size_t bucket, size_t k,
+                         size_t accepted);
+void spec_shadow_observe(SpecLengthPolicy& p, size_t bucket, size_t k,
+                         size_t accepted);
+void spec_diag_live_choice(int64_t max_k, int64_t chosen,
+                           int64_t current, double plain_us,
+                           const SpecLengthPolicy& p,
+                           std::span<const double> prices,
+                           std::span<const double> expected);
+bool spec_force_plain();
+bool spec_time_steps();
+void clear_cuda_oom();
+
+int verify_bucket_of(int rows);
+int verify_bucket_at_most(int rows);
+int verify_width_limit(const Gemma4Model& m, uint64_t n_ctx,
+                       const planner::KvCacheSession& session);
+bool verify_resident(const Gemma4Model& m, uint64_t n_ctx, int rows,
+                     const planner::KvCacheSession& session);
+bool verify_trimmed(const Gemma4Model& m, uint64_t n_ctx, int rows,
+                    const planner::KvCacheSession& session);
+bool verify_priceable(const Gemma4Model& m, uint64_t n_ctx, int rows,
+                      const planner::KvCacheSession& session);
+bool verify_capturable(const Gemma4Model& m);
+bool run_verify_step(const Gemma4Model& m,
+                     planner::KvCacheSession& session,
+                     std::span<const uint64_t> tokens,
+                     uint64_t start_pos, VerifyRuntime* rt,
+                     std::span<int64_t> out, const char* tag,
+                     bool tentative_states = false);
+
 #endif  // SONICBOOM_USE_CUDA
 
 }  // namespace sonicboom::model
