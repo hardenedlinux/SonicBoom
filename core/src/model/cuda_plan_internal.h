@@ -414,6 +414,19 @@ static int64_t greedy_step(DecodeRuntime& rt, uint64_t token, uint64_t pos,
 }
 
 
+// Decode-loop helpers shared by the decode and prefill translation units (the
+// physical split of gemma4_plan.cpp). Defined in cuda_plan_decode.cpp.
+bool nvtx_enabled();
+bool ir_program_enabled();
+void log_plain_loop(const Gemma4Model& m);
+uint64_t run_program_steps(
+    const Gemma4Model& m, uint64_t n_ctx, DecodeRuntime& rt,
+    const GreedyProgramDesc& p, uint64_t token, uint64_t pos,
+    std::span<int64_t> tokens, uint64_t step,
+    std::chrono::steady_clock::time_point* first_out = nullptr,
+    const EmitHook* on_emit = nullptr);
+
+
 // ---------------------------------------------------------------------------
 // r7: sampled decode on the session path.
 //

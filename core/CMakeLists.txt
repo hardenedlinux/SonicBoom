@@ -159,6 +159,8 @@ if(SONICBOOM_EMBEDDED_RUNTIME)
     ${CMAKE_CURRENT_SOURCE_DIR}/src/device/graph.cpp)
   list(REMOVE_ITEM SONICBOOM_MODEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/gemma4_plan.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_prefill.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_decode.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_emit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_moe.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_spec.cpp
