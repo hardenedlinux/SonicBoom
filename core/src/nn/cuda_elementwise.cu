@@ -1361,18 +1361,23 @@ __global__ void decode_attention_merge_mq_kernel(
   out[((size_t)r * n_heads_q + h) * head_dim + t] = acc / l;
 }
 
-// Append one token's K/V row (row_elems floats) into the flat KV cache at slot
-// (pos % n_slots). Fixed grid == ceil(row_elems / 256); the slot offset is
-// computed in-kernel from a device-resident pos, so it is CUDA-Graph-capturable.
+// Append one token's K and V rows (row_elems floats each) into the flat KV
+// caches at slot (pos % n_slots). Fixed grid == ceil(row_elems / 256); the slot
+// offset is computed in-kernel from a device-resident pos, so it is
+// CUDA-Graph-capturable. One launch writes both rows, halving the tiny-kernel
+// launch count on the decode path.
 template <typename KV>
-__global__ void kv_append_kernel(KV* __restrict__ dst,
-                                 const float* __restrict__ src,
+__global__ void kv_append_kernel(KV* __restrict__ dst_k,
+                                 KV* __restrict__ dst_v,
+                                 const float* __restrict__ src_k,
+                                 const float* __restrict__ src_v,
                                  const uint64_t* __restrict__ pos,
                                  uint64_t n_slots, int row_elems) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= row_elems) return;
   const uint64_t off = (*pos % n_slots) * (uint64_t)row_elems;
-  kv_store(dst + off + i, src[i]);
+  kv_store(dst_k + off + i, src_k[i]);
+  kv_store(dst_v + off + i, src_v[i]);
 }
 
 // --- flash attention (prefill) ----------------------------------------------
@@ -4382,16 +4387,11 @@ bool kv_append_dev(float* dst_k, float* dst_v, const float* src_k,
   BOOM_NOTE_LAUNCH(kv_append_kernel, grid, 256, 0, cur_stream());
   if (dst_f16) {
     kv_append_kernel<<<grid, 256, 0, cur_stream()>>>(
-        reinterpret_cast<__half*>(dst_k), src_k, pos, n_slots, row_elems);
-    BOOM_NOTE_LAUNCH(kv_append_kernel, grid, 256, 0, cur_stream());
-    kv_append_kernel<<<grid, 256, 0, cur_stream()>>>(
-        reinterpret_cast<__half*>(dst_v), src_v, pos, n_slots, row_elems);
+        reinterpret_cast<__half*>(dst_k), reinterpret_cast<__half*>(dst_v),
+        src_k, src_v, pos, n_slots, row_elems);
   } else {
-    kv_append_kernel<<<grid, 256, 0, cur_stream()>>>(dst_k, src_k, pos,
-                                                     n_slots, row_elems);
-    BOOM_NOTE_LAUNCH(kv_append_kernel, grid, 256, 0, cur_stream());
-    kv_append_kernel<<<grid, 256, 0, cur_stream()>>>(dst_v, src_v, pos,
-                                                     n_slots, row_elems);
+    kv_append_kernel<<<grid, 256, 0, cur_stream()>>>(
+        dst_k, dst_v, src_k, src_v, pos, n_slots, row_elems);
   }
   return cudaGetLastError() == cudaSuccess;
 }
@@ -4851,9 +4851,9 @@ bool fdec_launch_mt(const float* q, const __half* k_cache,
       std::min(std::min(16, (fdec_mt_max(D) * 16) / gqa), n_q);
   if (rows_per_block <= 0) return false;
   // Absolute chunks anchored at row 0's first chunk. The rows sit at
-  // consecutive positions, so the highest key read is window - 1 + n_q - 1;
-  // two spare chunks cover the partial first and last.
-  const uint64_t n_chunks = part.chunk_of(window - 1 + uint64_t(n_q - 1)) + 2;
+  // consecutive positions, so the highest key read is window - 1 + n_q - 1,
+  // and at most chunk_of(that) + 1 chunks from chunk 0 can be active.
+  const uint64_t n_chunks = part.chunk_of(window - 1 + uint64_t(n_q - 1)) + 1;
   const size_t partial_floats =
       size_t(n_q) * size_t(n_chunks) * size_t(n_heads_q) * size_t(D + 2);
   const size_t partial_bytes = partial_floats * sizeof(float);
@@ -4863,7 +4863,7 @@ bool fdec_launch_mt(const float* q, const __half* k_cache,
   float* partial = static_cast<float*>(
       grow_scratch(g_attn_partial_mq, g_attn_partial_mq_bytes, partial_bytes));
   if (partial == nullptr) return false;
-  const dim3 grid(unsigned(n_chunks), unsigned(n_heads_kv),
+  const dim3 grid(unsigned(n_heads_kv), unsigned(n_chunks),
                   unsigned((n_q + rows_per_block - 1) / rows_per_block));
   const dim3 block(W * 32);
   // Cooperative single launch for the decode (n_q == 1) call: the last
@@ -4875,16 +4875,23 @@ bool fdec_launch_mt(const float* q, const __half* k_cache,
   int* coop_counter = nullptr;
   if (n_q == 1) {
     const char* coop_env = std::getenv("SONICBOOM_ATTN_COOP");
+    static const int coop_max = []() {
+      const char* e = std::getenv("SONICBOOM_ATTN_COOP_MAX");
+      return e != nullptr ? std::atoi(e) : 8;
+    }();
+    // The in-kernel merge costs one block's latency per head; beyond a
+    // few chunks the separate merge kernel (one block per head) wins.
     if ((coop_env == nullptr || std::string_view(coop_env) != "0") &&
-        n_chunks <= uint64_t(sm_count()) && partial != nullptr) {
-      const bool fresh = g_attn_counter_bytes < sizeof(int);
+        n_chunks <= coop_max && partial != nullptr) {
+      const size_t counter_bytes = size_t(n_heads_kv) * sizeof(int);
+      const bool fresh = g_attn_counter_bytes < counter_bytes;
       if (!(fresh && attn_capturing())) {
-        int* c = static_cast<int*>(
-            grow_scratch(g_attn_counter, g_attn_counter_bytes, sizeof(int)));
+        int* c = static_cast<int*>(grow_scratch(
+            g_attn_counter, g_attn_counter_bytes, counter_bytes));
         if (c != nullptr) {
           if (!fresh ||
               (!attn_capturing() &&
-               cudaMemset(c, 0, sizeof(int)) == cudaSuccess))
+               cudaMemset(c, 0, counter_bytes) == cudaSuccess))
             coop_counter = c;
         }
       }
@@ -4956,7 +4963,39 @@ bool fdec_launch_k(const float* q, const __half* k_cache,
       sliding_window, scale, out, n_q, pos_offset0, part);
 }
 
+// Shared-memory footprint of one MT at a given pipeline depth (host side).
+template <int D, int KT, int W, int STAGES>
+size_t fdec_smem_bytes_mt_host(int mt) {
+  switch (mt) {
+    case 1: return fdec_smem_bytes_s<D, KT, W, STAGES, 1>();
+    case 2: return fdec_smem_bytes_s<D, KT, W, STAGES, 2>();
+    case 3: return fdec_smem_bytes_s<D, KT, W, STAGES, 3>();
+    case 4: return fdec_smem_bytes_s<D, KT, W, STAGES, 4>();
+    case 5: return fdec_smem_bytes_s<D, KT, W, STAGES, 5>();
+    case 6: return fdec_smem_bytes_s<D, KT, W, STAGES, 6>();
+    default: return fdec_smem_bytes_s<D, KT, W, STAGES, 7>();
+  }
+}
+
+size_t sm_smem_bytes() noexcept {
+  static size_t n = [] {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return size_t(100 * 1024);
+    int v = 0;
+    if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerMultiprocessor,
+                               dev) != cudaSuccess ||
+        v <= 0)
+      return size_t(100 * 1024);
+    return size_t(v);
+  }();
+  return n;
+}
+
 // The deployed pipeline depth, unless the testing pin asks for shallower.
+// A three-tile pipeline whose footprint halves per-SM residency (two blocks
+// no longer fit) is only worth it when one block already fills the grid; for
+// the single-m-tile decode launch, prefer the depth that keeps two blocks
+// resident whenever the SM can hold both footprints.
 template <int D, int KT, int W>
 bool fdec_launch_t(const float* q, const __half* k_cache,
                    const __half* v_cache, const uint64_t* pos, uint64_t window,
@@ -4964,14 +5003,31 @@ bool fdec_launch_t(const float* q, const __half* k_cache,
                    uint64_t sliding_window, float scale, float* out, int n_q,
                    int pos_offset0, FdecPartition part) {
   const int pin = fdec_stage_pin();
+  int mt = 1;
+  if (n_heads_q > 0 && n_heads_kv > 0) {
+    const int gqa = n_heads_q / n_heads_kv;
+    const int rows_per_block =
+        std::min(std::min(16, (fdec_mt_max(D) * 16) / gqa), n_q);
+    if (rows_per_block > 0) mt = (rows_per_block * gqa + 15) / 16;
+    const int mpin = fdec_mt_pin();
+    if (mpin > mt) mt = mpin;
+    if (mt > fdec_mt_max(D)) mt = fdec_mt_max(D);
+    if (mt < 1) mt = 1;
+  }
   // Only instantiate the depth the class can actually size: a deeper pipeline
   // is a launch that could not be prepared.
-  if constexpr (fdec_max_stages<D, KT, W>() >= 3)
-    if (pin != 2)
+  if constexpr (fdec_max_stages<D, KT, W>() >= 3) {
+    bool use3 = pin != 2;
+    if (pin == 0 && mt == 1) {
+      use3 = size_t(2) * fdec_smem_bytes_mt_host<D, KT, W, 3>(mt) <=
+             sm_smem_bytes();
+    }
+    if (use3)
       return fdec_launch_k<D, KT, W, 3>(q, k_cache, v_cache, pos, window,
                                         n_slots, n_heads_q, n_heads_kv,
                                         sliding_window, scale, out, n_q,
                                         pos_offset0, part);
+  }
   return fdec_launch_k<D, KT, W, 2>(q, k_cache, v_cache, pos, window, n_slots,
                                     n_heads_q, n_heads_kv, sliding_window,
                                     scale, out, n_q, pos_offset0, part);

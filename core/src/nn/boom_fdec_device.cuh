@@ -164,7 +164,8 @@ template <int D>
 __device__ __noinline__ void fdec_merge_mq_nq1(
     const float* __restrict__ partial, const uint64_t* __restrict__ pos,
     FdecPartition part, uint64_t sliding_window, int n_chunks,
-    int n_heads_q, int pos_offset0, float* __restrict__ out) {
+    int n_heads_q, int head_base, int head_count, int pos_offset0,
+    float* __restrict__ out) {
   const uint64_t p0 = *pos + uint64_t(pos_offset0);
   const uint64_t start0 = (sliding_window > 0 && p0 >= sliding_window)
                               ? p0 - sliding_window + 1
@@ -173,7 +174,7 @@ __device__ __noinline__ void fdec_merge_mq_nq1(
   uint64_t nc = n_active < uint64_t(n_chunks) ? n_active : uint64_t(n_chunks);
   if (nc > uint64_t(n_chunks)) nc = uint64_t(n_chunks);
   const size_t stride = size_t(n_heads_q) * size_t(D + 2);
-  const int total = n_heads_q * D;
+  const int total = head_count * D;
   const int B = int(blockDim.x);
   for (int base = int(threadIdx.x); base < total; base += 4 * B) {
     const float* ptr[4];
@@ -186,9 +187,9 @@ __device__ __noinline__ void fdec_merge_mq_nq1(
       tt[k] = 0;
       ptr[k] = nullptr;
       if (ok[k]) {
-        const int h = idx / D;
-        tt[k] = idx - h * D;
-        ptr[k] = partial + size_t(h) * size_t(D + 2);
+        const int hl = idx / D;
+        tt[k] = idx - hl * D;
+        ptr[k] = partial + size_t(head_base + hl) * size_t(D + 2);
       }
     }
     float m[4];
@@ -215,7 +216,8 @@ __device__ __noinline__ void fdec_merge_mq_nq1(
     }
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      if (ok[k]) out[size_t(base + k * B)] = acc[k] / l[k];
+      if (ok[k]) out[size_t(head_base) * size_t(D) + size_t(base + k * B)] =
+          acc[k] / l[k];
     }
   }
 }
@@ -229,8 +231,8 @@ template <int D>
 __device__ __forceinline__ bool fdec_coop_try_merge(
     int* counter, int* is_last_s, int tid, int grid_blocks,
     const float* partial, const uint64_t* pos, FdecPartition part,
-    uint64_t sliding_window, int n_chunks, int n_heads_q, int pos_offset0,
-    float* out) {
+    uint64_t sliding_window, int n_chunks, int n_heads_q, int head_base,
+    int head_count, int pos_offset0, float* out) {
   if (counter == nullptr) return false;
   __threadfence();
   __syncthreads();
@@ -242,13 +244,14 @@ __device__ __forceinline__ bool fdec_coop_try_merge(
   __syncthreads();
   if (*is_last_s)
     fdec_merge_mq_nq1<D>(partial, pos, part, sliding_window, n_chunks,
-                         n_heads_q, pos_offset0, out);
+                         n_heads_q, head_base, head_count, pos_offset0, out);
   return true;
 }
 
-// Grid (n_chunks, n_heads_kv, row_groups); one block = one absolute chunk
-// `chunk_of(first0) + blockIdx.x` of the key-axis partition, one KV head, one
-// group of query rows.
+// Grid (n_heads_kv, n_chunks, row_groups); one block = one KV head, one
+// absolute chunk `chunk_of(first0) + (n_chunks - 1 - blockIdx.y)` of the
+// key-axis partition (the last blocks issued are the partial ones, so the empty
+// spare chunks exit first), one group of query rows.
 // M rows are (query row r_local, query head h of the group) at index
 // `r_local*gqa + h`, the group's rows are zero past `rows*gqa`, and the
 // padded rows are never written to `partial`.
@@ -283,7 +286,6 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
   __half* pbuf = qbuf + MAXM * NPAD;                   // MAXM*PPAD
   float* wmax = reinterpret_cast<float*>(pbuf + MAXM * PPAD);
   float* tsum = wmax + W * MAXM;                       // [row][n-tile]
-  float* rsum = tsum + MAXM * NTS;                     // [row]
 
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -292,15 +294,18 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
   const int t4 = lane & 3;
 
   __shared__ int coop_last;
-  const int grid_blocks = int(gridDim.x) * int(gridDim.y) * int(gridDim.z);
-  const int kv_head = blockIdx.y;
+  const int grid_blocks = int(gridDim.y) * int(gridDim.z);
+  const int kv_head = blockIdx.x;
+  const int ri = n_chunks - 1 - int(blockIdx.y);
+  int* const head_counter = counter != nullptr ? counter + kv_head : nullptr;
   const int row_base = int(blockIdx.z) * rows_per_block;
   const int rows =
       (n_q - row_base < rows_per_block) ? n_q - row_base : rows_per_block;
   if (rows <= 0) {
-    (void)fdec_coop_try_merge<D>(counter, &coop_last, tid, grid_blocks,
+    (void)fdec_coop_try_merge<D>(head_counter, &coop_last, tid, grid_blocks,
                                  partial, pos, part, sliding_window, n_chunks,
-                                 n_heads_q, pos_offset0, out);
+                                 n_heads_q, kv_head * gqa, gqa, pos_offset0,
+                                 out);
     return;
   }
   const int mrows = rows * gqa;
@@ -316,7 +321,7 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
   const uint64_t start0 = (sliding_window > 0 && p_first >= sliding_window)
                               ? p_first - sliding_window + 1
                               : 0;
-  const uint64_t c = part.chunk_of(start0) + uint64_t(blockIdx.x);
+  const uint64_t c = part.chunk_of(start0) + uint64_t(ri);
   const uint64_t cb = part.chunk_start(c);
   const uint64_t clen = part.chunk_len(c);
   const uint64_t sfirst = (sliding_window > 0 && row0 >= sliding_window)
@@ -326,9 +331,10 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
   const uint64_t jlo = cb > sfirst ? cb : sfirst;
   const uint64_t jhi = (cb + clen < plast + 1) ? cb + clen : plast + 1;
   if (jlo >= jhi) {
-    (void)fdec_coop_try_merge<D>(counter, &coop_last, tid, grid_blocks,
+    (void)fdec_coop_try_merge<D>(head_counter, &coop_last, tid, grid_blocks,
                                  partial, pos, part, sliding_window, n_chunks,
-                                 n_heads_q, pos_offset0, out);
+                                 n_heads_q, kv_head * gqa, gqa, pos_offset0,
+                                 out);
     return;
   }
   const int t_lo = int((jlo - cb) / uint64_t(KT));
@@ -573,24 +579,25 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
       }
     }
     __syncthreads();
-    // One thread per row folds the n-tile sums in ascending order.
-    for (int rm = tid; rm < mtiles * 16; rm += W * 32) {
-      float acc = 0.0f;
-#pragma unroll
-      for (int nt = 0; nt < NTS; ++nt) acc += tsum[size_t(rm) * NTS + nt];
-      rsum[rm] = acc;
-    }
-    __syncthreads();
 
     // (7) l = l*alpha + row sum, then O *= alpha and the P·V mma over the
-    // tile's keys ascending. Every warp reads the same totals.
+    // tile's keys ascending. Each warp folds the n-tile sums for its rows in
+    // ascending order; the fold is order-fixed, so the total matches the
+    // former single-thread fold bit for bit and needs no extra barrier.
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
       if (mt >= mtiles) continue;
       const int rm0 = mt * 16 + g;
       const int rm1 = rm0 + 8;
-      lreg[mt][0] = lreg[mt][0] * alpha[mt][0] + rsum[rm0];
-      lreg[mt][1] = lreg[mt][1] * alpha[mt][1] + rsum[rm1];
+      float rs0 = 0.0f;
+      float rs1 = 0.0f;
+#pragma unroll
+      for (int nt = 0; nt < NTS; ++nt) {
+        rs0 += tsum[size_t(rm0) * NTS + nt];
+        rs1 += tsum[size_t(rm1) * NTS + nt];
+      }
+      lreg[mt][0] = lreg[mt][0] * alpha[mt][0] + rs0;
+      lreg[mt][1] = lreg[mt][1] * alpha[mt][1] + rs1;
 #pragma unroll
       for (int on = 0; on < ON; ++on) {
         const int ot = warp + on * W;
@@ -640,7 +647,7 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
       const int rl = rms[k] / gqa;
       const int hh = rms[k] - rl * gqa;
       pp[k] = partial +
-              (size_t(row_base + rl) * size_t(n_chunks) + size_t(blockIdx.x)) *
+              (size_t(row_base + rl) * size_t(n_chunks) + size_t(ri)) *
                   pstride +
               size_t(kv_head * gqa + hh) * size_t(D + 2);
     }
@@ -669,9 +676,10 @@ __global__ void __launch_bounds__(W * 32) boom_fdec_kernel(
       }
     }
   }
-  (void)fdec_coop_try_merge<D>(counter, &coop_last, tid, grid_blocks, partial,
-                               pos, part, sliding_window, n_chunks, n_heads_q,
-                               pos_offset0, out);
+  (void)fdec_coop_try_merge<D>(head_counter, &coop_last, tid, grid_blocks,
+                               partial, pos, part, sliding_window, n_chunks,
+                               n_heads_q, kv_head * gqa, gqa, pos_offset0,
+                               out);
 }
 
 }  // namespace
