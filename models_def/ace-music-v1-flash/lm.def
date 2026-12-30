@@ -1,0 +1,528 @@
+(model-def
+  :version 1
+  :name "ace-music-v1-flash-lm"
+  :params ((W 24576) (R 2))
+  :inputs
+    ( (tokens int32 (1)) (pos int32 (1)) (cos float32 (32))
+      (sin float32 (32)) (mask float32 (W)) (g_pre float32 (6 16 128 128))
+      (c_pre float32 (6 1 6144 3)) (kv_pre float32 (2 W 1024))
+      (g_core float32 (R 6 16 128 128)) (c_core float32 (R 6 1 6144 3))
+      (kv_core float32 (R 2 W 1024)) (g_suf float32 (6 16 128 128))
+      (c_suf float32 (6 1 6144 3)) (kv_suf float32 (2 W 1024))
+    )
+  :outputs
+    ( (logits float32 (1 280845)) (g_pre_out float32 (6 16 128 128))
+      (c_pre_out float32 (6 1 6144 3)) (kv_pre_out float32 (2 W 1024))
+      (g_core_out float32 (R 6 16 128 128))
+      (c_core_out float32 (R 6 1 6144 3)) (kv_core_out float32 (R 2 W 1024))
+      (g_suf_out float32 (6 16 128 128)) (c_suf_out float32 (6 1 6144 3))
+      (kv_suf_out float32 (2 W 1024))
+    )
+  :ops
+    (
+      (define-op softplus (z)
+        (let
+          (
+            (az
+              (add (relu z)
+                (relu (mul z (weight "sb.lm.neg_one" float32 (1))))
+              )
+            ) (y (exp (mul az (weight "sb.lm.neg_one" float32 (1)))))
+            (t (div y (add y (weight "sb.lm.two" float32 (1)))))
+            (s (mul t t))
+            (h
+              (add (weight "sb.lm.sp0" float32 (1))
+                (mul s
+                  (add (weight "sb.lm.sp1" float32 (1))
+                    (mul s
+                      (add (weight "sb.lm.sp2" float32 (1))
+                        (mul s
+                          (add (weight "sb.lm.sp3" float32 (1))
+                            (mul s
+                              (add (weight "sb.lm.sp4" float32 (1))
+                                (mul s
+                                  (add (weight "sb.lm.sp5" float32 (1))
+                                    (mul s
+                                      (add (weight "sb.lm.sp6" float32 (1))
+                                        (mul s
+                                          (weight "sb.lm.sp7" float32 (1))
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          ) (add (relu z) (mul (mul (weight "sb.lm.two" float32 (1)) t) h))
+        )
+      )
+      (define-op inject (state write)
+        (let
+          ( (retained (mul state (weight "sb.lm.decay" float32 (2048))))
+            (dot
+              (gemm (mul retained write)
+                (weight "sb.lm.onescol" float32 (2048 1))
+              )
+            )
+            (den
+              (gemm (mul write write)
+                (weight "sb.lm.onescol" float32 (2048 1))
+              )
+            )
+            (coef (div dot (add den (weight "sb.lm.ortho_eps" float32 (1))))
+            )
+          ) (add (sub retained (mul coef write)) write)
+        )
+      )
+      (define-op rope_lm (x c s)
+        (let
+          ( (lo (slice x :starts (0) :ends (32) :axes (2)))
+            (hi (slice x :starts (32) :ends (64) :axes (2)))
+            (tail (slice x :starts (64) :ends (256) :axes (2)))
+            (o1 (sub (mul lo c) (mul hi s)))
+            (o2 (add (mul hi c) (mul lo s))) (rot (concat o1 o2 :axis 2))
+          ) (concat rot tail :axis 2)
+        )
+      )
+      (define-op gdn_l (x g c b n)
+        (let
+          (
+            (xn
+              (rms_norm x
+                (weight (cat b n ".input_layernorm.weight") float32 (2048))
+                :eps 1e-06
+              )
+            )
+            (qkv
+              (gemm xn
+                (weight (cat b n ".linear_attn.in_proj_qkv.weight") float32
+                  (6144 2048)
+                ) :transB 1
+              )
+            )
+            (z
+              (gemm xn
+                (weight (cat b n ".linear_attn.in_proj_z.weight") float32
+                  (2048 2048)
+                ) :transB 1
+              )
+            )
+            (braw
+              (gemm xn
+                (weight (cat b n ".linear_attn.in_proj_b.weight") float32
+                  (16 2048)
+                ) :transB 1
+              )
+            )
+            (araw
+              (gemm xn
+                (weight (cat b n ".linear_attn.in_proj_a.weight") float32
+                  (16 2048)
+                ) :transB 1
+              )
+            ) (joined (concat c (reshape qkv :dims (1 6144 1)) :axis 2))
+            (conv
+              (conv1d joined
+                (weight (cat b n ".linear_attn.conv1d.weight") float32
+                  (6144 1 4)
+                ) :stride 1 :padding 0 :dilation 1 :groups 6144
+              )
+            ) (mixed (silu (reshape conv :dims (1 6144))))
+            (cnew (slice joined :starts (1) :ends (4) :axes (2)))
+            (q3
+              (l2_normalize
+                (reshape (slice mixed :starts (0) :ends (2048) :axes (1))
+                  :dims (16 128)
+                ) :epsilon 1e-06
+              )
+            )
+            (k3
+              (l2_normalize
+                (reshape (slice mixed :starts (2048) :ends (4096) :axes (1))
+                  :dims (16 128)
+                ) :epsilon 1e-06
+              )
+            )
+            (v3
+              (reshape (slice mixed :starts (4096) :ends (6144) :axes (1))
+                :dims (16 1 128)
+              )
+            ) (beta (reshape (sigmoid braw) :dims (16 1 1)))
+            (sp
+              (softplus
+                (add araw
+                  (weight (cat b n ".linear_attn.dt_bias") float32 (16))
+                )
+              )
+            )
+            (aexp (exp (weight (cat b n ".linear_attn.A_log") float32 (16)))
+            )
+            (decay
+              (exp (mul sp (mul aexp (weight "sb.lm.neg_one" float32 (1)))))
+            ) (d3 (reshape decay :dims (16 1 1))) (sdec (mul g d3))
+            (kv (bmm (reshape k3 :dims (16 1 128)) sdec))
+            (delta (mul (sub v3 kv) beta))
+            (snew (add sdec (bmm (reshape k3 :dims (16 128 1)) delta)))
+            (o
+              (mul
+                (reshape (bmm (reshape q3 :dims (16 1 128)) snew) :dims
+                  (1 2048)
+                ) (weight "sb.lm.gscale" float32 (1))
+              )
+            )
+            (onorm
+              (rms_norm (reshape o :dims (1 16 128))
+                (weight (cat b n ".linear_attn.norm.weight") float32 (128))
+                :eps 1e-06
+              )
+            ) (og (mul onorm (silu (reshape z :dims (1 16 128)))))
+            (out
+              (gemm (reshape og :dims (1 2048))
+                (weight (cat b n ".linear_attn.out_proj.weight") float32
+                  (2048 2048)
+                ) :transB 1
+              )
+            ) (x2 (add x out))
+            (n2
+              (rms_norm x2
+                (weight (cat b n ".post_attention_layernorm.weight") float32
+                  (2048)
+                ) :eps 1e-06
+              )
+            )
+            (gate
+              (gemm n2
+                (weight (cat b n ".mlp.gate_proj.weight") float32
+                  (6144 2048)
+                ) :transB 1
+              )
+            )
+            (up
+              (gemm n2
+                (weight (cat b n ".mlp.up_proj.weight") float32 (6144 2048))
+                :transB 1
+              )
+            )
+            (down
+              (gemm (mul (silu gate) up)
+                (weight (cat b n ".mlp.down_proj.weight") float32
+                  (2048 6144)
+                ) :transB 1
+              )
+            )
+          ) (values (add x2 down) snew cnew)
+        )
+      )
+      (define-op attn_l (x kv b n cos sin mask)
+        (let
+          (
+            (xn
+              (rms_norm x
+                (weight (cat b n ".input_layernorm.weight") float32 (2048))
+                :eps 1e-06
+              )
+            )
+            (both
+              (reshape
+                (gemm xn
+                  (weight (cat b n ".self_attn.q_proj.weight") float32
+                    (4096 2048)
+                  ) :transB 1
+                ) :dims (1 8 512)
+              )
+            )
+            (gate
+              (reshape (slice both :starts (256) :ends (512) :axes (2))
+                :dims (1 2048)
+              )
+            )
+            (qn0
+              (rms_norm (slice both :starts (0) :ends (256) :axes (2))
+                (weight (cat b n ".self_attn.q_norm.weight") float32 (256))
+                :eps 1e-06
+              )
+            )
+            (kn0
+              (rms_norm
+                (reshape
+                  (gemm xn
+                    (weight (cat b n ".self_attn.k_proj.weight") float32
+                      (512 2048)
+                    ) :transB 1
+                  ) :dims (1 2 256)
+                )
+                (weight (cat b n ".self_attn.k_norm.weight") float32 (256))
+                :eps 1e-06
+              )
+            )
+            (v3
+              (reshape
+                (gemm xn
+                  (weight (cat b n ".self_attn.v_proj.weight") float32
+                    (512 2048)
+                  ) :transB 1
+                ) :dims (1 2 256)
+              )
+            ) (c3 (reshape cos :dims (1 1 32)))
+            (s3 (reshape sin :dims (1 1 32))) (q (rope_lm qn0 c3 s3))
+            (k (rope_lm kn0 c3 s3))
+            (kvnew
+              (concat (reshape k :dims (1 512)) (reshape v3 :dims (1 512))
+                :axis 1
+              )
+            )
+            (newc
+              (concat (slice kv :starts (1) :ends (W) :axes (0)) kvnew :axis
+                0
+              )
+            )
+            (kall
+              (repeat_interleave
+                (permute
+                  (reshape (slice newc :starts (0) :ends (512) :axes (1))
+                    :dims (W 2 256)
+                  ) :dims (1 2 0)
+                ) :repeats 4 :axis 0
+              )
+            )
+            (vall
+              (repeat_interleave
+                (permute
+                  (reshape (slice newc :starts (512) :ends (1024) :axes (1))
+                    :dims (W 2 256)
+                  ) :dims (1 0 2)
+                ) :repeats 4 :axis 0
+              )
+            )
+            (scores
+              (add
+                (mul (bmm (permute q :dims (1 0 2)) kall)
+                  (weight "sb.lm.attn_scale" float32 (1))
+                ) (reshape mask :dims (1 1 W))
+              )
+            ) (probs (softmax scores :axis 2))
+            (ctx
+              (reshape (permute (bmm probs vall) :dims (1 0 2)) :dims
+                (1 2048)
+              )
+            )
+            (out
+              (gemm (mul ctx (sigmoid gate))
+                (weight (cat b n ".self_attn.o_proj.weight") float32
+                  (2048 2048)
+                ) :transB 1
+              )
+            ) (x2 (add x out))
+            (n2
+              (rms_norm x2
+                (weight (cat b n ".post_attention_layernorm.weight") float32
+                  (2048)
+                ) :eps 1e-06
+              )
+            )
+            (gate2
+              (gemm n2
+                (weight (cat b n ".mlp.gate_proj.weight") float32
+                  (6144 2048)
+                ) :transB 1
+              )
+            )
+            (up
+              (gemm n2
+                (weight (cat b n ".mlp.up_proj.weight") float32 (6144 2048))
+                :transB 1
+              )
+            )
+            (down
+              (gemm (mul (silu gate2) up)
+                (weight (cat b n ".mlp.down_proj.weight") float32
+                  (2048 6144)
+                ) :transB 1
+              )
+            )
+          ) (values (add x2 down) newc)
+        )
+      )
+      (define-op section
+        (x gs cs kvs b n0 n1 n2 n3 n4 n5 n6 n7 cos sin mask)
+        (let
+          ( (gC (chunk gs :chunks 6 :axis 0))
+            (cC (chunk cs :chunks 6 :axis 0))
+            (g0 (reshape (ref gC 0) :dims (16 128 128)))
+            (g1 (reshape (ref gC 1) :dims (16 128 128)))
+            (g2 (reshape (ref gC 2) :dims (16 128 128)))
+            (g3 (reshape (ref gC 3) :dims (16 128 128)))
+            (g4 (reshape (ref gC 4) :dims (16 128 128)))
+            (g5 (reshape (ref gC 5) :dims (16 128 128)))
+            (c0 (reshape (ref cC 0) :dims (1 6144 3)))
+            (c1 (reshape (ref cC 1) :dims (1 6144 3)))
+            (c2 (reshape (ref cC 2) :dims (1 6144 3)))
+            (c3 (reshape (ref cC 3) :dims (1 6144 3)))
+            (c4 (reshape (ref cC 4) :dims (1 6144 3)))
+            (c5 (reshape (ref cC 5) :dims (1 6144 3)))
+            (kv0
+              (reshape (slice kvs :starts (0) :ends (1) :axes (0)) :dims
+                (W 1024)
+              )
+            )
+            (kv1
+              (reshape (slice kvs :starts (1) :ends (2) :axes (0)) :dims
+                (W 1024)
+              )
+            ) (l0 (gdn_l x g0 c0 b n0)) (x1 (ref l0 0)) (g0n (ref l0 1))
+            (c0n (ref l0 2)) (l1 (gdn_l x1 g1 c1 b n1)) (x2 (ref l1 0))
+            (g1n (ref l1 1)) (c1n (ref l1 2)) (l2 (gdn_l x2 g2 c2 b n2))
+            (x3 (ref l2 0)) (g2n (ref l2 1)) (c2n (ref l2 2))
+            (a3 (attn_l x3 kv0 b n3 cos sin mask)) (x4 (ref a3 0))
+            (kv0n (ref a3 1)) (l4 (gdn_l x4 g3 c3 b n4)) (x5 (ref l4 0))
+            (g3n (ref l4 1)) (c3n (ref l4 2)) (l5 (gdn_l x5 g4 c4 b n5))
+            (x6 (ref l5 0)) (g4n (ref l5 1)) (c4n (ref l5 2))
+            (l6 (gdn_l x6 g5 c5 b n6)) (x7 (ref l6 0)) (g5n (ref l6 1))
+            (c5n (ref l6 2)) (a7 (attn_l x7 kv1 b n7 cos sin mask))
+            (x8 (ref a7 0)) (kv1n (ref a7 1))
+          )
+          (values x8
+            (concat (reshape g0n :dims (1 16 128 128))
+              (concat (reshape g1n :dims (1 16 128 128))
+                (concat (reshape g2n :dims (1 16 128 128))
+                  (concat (reshape g3n :dims (1 16 128 128))
+                    (concat (reshape g4n :dims (1 16 128 128))
+                      (reshape g5n :dims (1 16 128 128)) :axis 0
+                    )
+                  ) :axis 0
+                ) :axis 0
+              ) :axis 0
+            )
+            (concat (reshape c0n :dims (1 1 6144 3))
+              (concat (reshape c1n :dims (1 1 6144 3))
+                (concat (reshape c2n :dims (1 1 6144 3))
+                  (concat (reshape c3n :dims (1 1 6144 3))
+                    (concat (reshape c4n :dims (1 1 6144 3))
+                      (reshape c5n :dims (1 1 6144 3)) :axis 0
+                    )
+                  ) :axis 0
+                ) :axis 0
+              ) :axis 0
+            )
+            (concat (reshape kv0n :dims (1 W 1024))
+              (reshape kv1n :dims (1 W 1024)) :axis 0
+            )
+          )
+        )
+      )
+      (define-op core_visit (x gs cs kvs write cos sin mask)
+        (section (inject x write) gs cs kvs "model.language_model.layers." 8
+          9 10 11 12 13 14 15 cos sin mask
+        )
+      )
+    )
+  :body
+    (
+      (let
+        ( (gC (chunk g_core :chunks R :axis 0))
+          (cC (chunk c_core :chunks R :axis 0))
+          (kvC (chunk kv_core :chunks R :axis 0))
+        )
+        (let
+          (
+            (emb
+              (embedding tokens
+                (weight "model.language_model.embed_tokens.weight" float32
+                  (280845 2048)
+                )
+              )
+            )
+            (pre
+              (section emb g_pre c_pre kv_pre "model.language_model.layers."
+                0 1 2 3 4 5 6 7 cos sin mask
+              )
+            ) (xp (ref pre 0))
+            (write
+              (mul
+                (gemm xp (weight "sb.lm.proj" float32 (2048 2048)) :transB 1
+                ) (weight "sb.lm.scale" float32 (2048))
+              )
+            )
+            (st0 (embedding pos (weight "sb.lm.init" float32 (24576 2048))))
+            (r0
+              (core_visit (inject st0 write)
+                (reshape (ref gC 0) :dims (6 16 128 128))
+                (reshape (ref cC 0) :dims (6 1 6144 3))
+                (reshape (ref kvC 0) :dims (2 W 1024)) write cos sin mask
+              )
+            )
+            (acc0
+              (values (ref r0 0) (reshape (ref r0 1) :dims (1 6 16 128 128))
+                (reshape (ref r0 2) :dims (1 6 1 6144 3))
+                (reshape (ref r0 3) :dims (1 2 W 1024))
+              )
+            )
+            (acc
+              (repeat (v 1 R) (acc acc0)
+                (let
+                  ( (xcur (ref acc 0))
+                    (rr
+                      (core_visit xcur
+                        (reshape (ref gC v) :dims (6 16 128 128))
+                        (reshape (ref cC v) :dims (6 1 6144 3))
+                        (reshape (ref kvC v) :dims (2 W 1024)) write cos sin
+                        mask
+                      )
+                    )
+                  )
+                  (values (ref rr 0)
+                    (concat (ref acc 1)
+                      (reshape (ref rr 1) :dims (1 6 16 128 128)) :axis 0
+                    )
+                    (concat (ref acc 2)
+                      (reshape (ref rr 2) :dims (1 6 1 6144 3)) :axis 0
+                    )
+                    (concat (ref acc 3)
+                      (reshape (ref rr 3) :dims (1 2 W 1024)) :axis 0
+                    )
+                  )
+                )
+              )
+            )
+          )
+          (let
+            (
+              (suf
+                (section (ref acc 0) g_suf c_suf kv_suf
+                  "model.language_model.layers." 16 17 18 19 20 21 22 23 cos
+                  sin mask
+                )
+              )
+              (xnorm
+                (rms_norm (ref suf 0)
+                  (weight "model.language_model.norm.weight" float32 (2048))
+                  :eps 1e-06
+                )
+              )
+              (logits
+                (gemm xnorm
+                  (weight "model.language_model.embed_tokens.weight" float32
+                    (280845 2048)
+                  ) :transB 1
+                )
+              )
+            )
+            (values logits (ref pre 1) (ref pre 2) (ref pre 3)
+              (reshape (ref acc 1) :dims (R 6 16 128 128))
+              (reshape (ref acc 2) :dims (R 6 1 6144 3))
+              (reshape (ref acc 3) :dims (R 2 W 1024)) (ref suf 1)
+              (ref suf 2) (ref suf 3)
+            )
+          )
+        )
+      )
+    )
+)

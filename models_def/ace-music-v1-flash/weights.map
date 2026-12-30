@@ -75,3 +75,11 @@ decoder_stream.6.projection.weight	d6.projw
 decoder_stream.6.projection.bias	d6.projb
 output_conv.weight	out.w
 output_conv.bias	out.b
+# lm.def: looped-LM injection tensors from lm/loop/weights.safetensors (convert_lm.py)
+loop.projection.weight	sb.lm.proj
+loop.scale	sb.lm.scale
+loop.decay	sb.lm.decay
+loop.initial_state	sb.lm.init
+# dit.def: proj_in split into target/static by convert_dit.py
+model.proj_in.weight.target	model.proj_in.target
+model.proj_in.weight.static	model.proj_in.static
