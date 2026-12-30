@@ -1975,14 +1975,15 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       const auto x = shape(n.inputs[0]);
       const auto w = shape(n.inputs[1]);
       const auto out = shape(n.outputs[0]);
-      const auto s = int_pair_attr(n, "stride", 1, 1);
+      const auto st = int_pair_attr(n, "stride", 1, 1);
       const auto p = int_pair_attr(n, "padding", 0, 0);
       const auto d = int_pair_attr(n, "dilation", 1, 1);
       if (!detail::graph_conv2d(
               buf(n.outputs[0]), buf(n.inputs[0]), buf(n.inputs[1]),
               n.inputs.size() == 3 ? buf(n.inputs[2]) : 0, x[0], x[1], x[2],
-              x[3], out[1], w[2], w[3], out[2], out[3], s.first, s.second,
-              p.first, p.second, d.first, d.second, int_attr(n, "groups", 1)))
+              x[3], out[1], w[2], w[3], out[2], out[3], st.first, st.second,
+              p.first, p.second, d.first, d.second, int_attr(n, "groups", 1),
+              s.tf32))
         return fail("kernel launch failed");
       return true;
     }
@@ -1994,13 +1995,13 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
       const auto x = shape(n.inputs[0]);
       const auto w = shape(n.inputs[1]);
       const auto out = shape(n.outputs[0]);
-      const auto s = int_pair_attr(n, "stride", 1, 1);
+      const auto st = int_pair_attr(n, "stride", 1, 1);
       const auto p = int_pair_attr(n, "padding", 0, 0);
       if (!detail::graph_conv_transpose2d(
               buf(n.outputs[0]), buf(n.inputs[0]), buf(n.inputs[1]),
               n.inputs.size() == 3 ? buf(n.inputs[2]) : 0, x[0], x[1], x[2],
-              x[3], out[1], w[2], w[3], out[2], out[3], s.first, s.second,
-              p.first, p.second, int_attr(n, "groups", 1)))
+              x[3], out[1], w[2], w[3], out[2], out[3], st.first, st.second,
+              p.first, p.second, int_attr(n, "groups", 1), s.tf32))
         return fail("kernel launch failed");
       return true;
     }

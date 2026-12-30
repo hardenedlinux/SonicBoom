@@ -68,6 +68,8 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1625,6 +1627,206 @@ __global__ void overlap_add_kernel(float* __restrict__ out,
   }
 }
 
+// --- tiled 2-D convolution and M=1 bf16 GEMV helpers ------------------------
+
+// M=1 NT GEMV with frozen bf16 B: c[0, n] = alpha * a[0, k] @ b[n, k]^T
+// + beta * bias[n]. One warp per output row; each lane reads 8 bf16 weights
+// (one 16-byte uint4) and the matching 8 f32 activations per step, widens
+// the bf16 halves exactly and accumulates with fmaf; the warp reduces with a
+// fixed shuffle tree (deterministic, no atomics). The decode path's M=1
+// projections would otherwise launch a mostly idle tiled-GEMM grid.
+__global__ void gemv_m1_bf16_kernel(float* __restrict__ c,
+                                    const float* __restrict__ a,
+                                    const __nv_bfloat16* __restrict__ b,
+                                    const float* __restrict__ bias,
+                                    std::int64_t k, std::int64_t n,
+                                    float alpha, float beta) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const std::int64_t row = static_cast<std::int64_t>(blockIdx.x) * 8 + warp;
+  if (row >= n) return;
+  const __nv_bfloat16* brow = b + row * k;
+  float acc = 0.0f;
+  if (((reinterpret_cast<std::uintptr_t>(a) & 15) == 0) &&
+      ((reinterpret_cast<std::uintptr_t>(brow) & 15) == 0) &&
+      ((k & 7) == 0)) {
+    const uint4* br = reinterpret_cast<const uint4*>(brow);
+    const float4* av = reinterpret_cast<const float4*>(a);
+    const std::int64_t k8 = k >> 3;
+    for (std::int64_t i = lane; i < k8; i += 32) {
+      const uint4 w4 = br[i];
+      const float4 a0 = av[2 * i];
+      const float4 a1 = av[2 * i + 1];
+      const unsigned words[4] = {w4.x, w4.y, w4.z, w4.w};
+      float wf[8];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        wf[2 * j] = __uint_as_float(words[j] << 16);
+        wf[2 * j + 1] = __uint_as_float(words[j] & 0xffff0000u);
+      }
+      acc = fmaf(a0.x, wf[0], acc);
+      acc = fmaf(a0.y, wf[1], acc);
+      acc = fmaf(a0.z, wf[2], acc);
+      acc = fmaf(a0.w, wf[3], acc);
+      acc = fmaf(a1.x, wf[4], acc);
+      acc = fmaf(a1.y, wf[5], acc);
+      acc = fmaf(a1.z, wf[6], acc);
+      acc = fmaf(a1.w, wf[7], acc);
+    }
+  } else {
+    for (std::int64_t i = lane; i < k; i += 32)
+      acc = fmaf(a[i], __bfloat162float(brow[i]), acc);
+  }
+  for (int off = 16; off > 0; off >>= 1)
+    acc += __shfl_down_sync(0xffffffffu, acc, off);
+  if (lane == 0) {
+    float v = alpha * acc;
+    if (bias != nullptr) v += beta * bias[row];
+    c[row] = v;
+  }
+}
+
+// One im2col tile: col[K, n_tile] with K = C*kH*kW and n_tile = th*tw covering
+// output box [h0, h0+th) x [w0, w0+tw); out-of-range taps are zero-filled.
+__global__ void im2col_2d_kernel(float* __restrict__ col,
+                                 const float* __restrict__ x,
+                                 std::int64_t C, std::int64_t H,
+                                 std::int64_t W, std::int64_t kH,
+                                 std::int64_t kW, std::int64_t h0,
+                                 std::int64_t th, std::int64_t w0,
+                                 std::int64_t tw, std::int64_t sH,
+                                 std::int64_t sW, std::int64_t pH,
+                                 std::int64_t pW, std::int64_t dH,
+                                 std::int64_t dW, std::int64_t n_tile) {
+  const std::int64_t K = C * kH * kW;
+  const std::int64_t total = K * n_tile;
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < total; i += step) {
+    const std::int64_t nidx = i % n_tile;
+    const std::int64_t kidx = i / n_tile;
+    const std::int64_t kw = kidx % kW;
+    const std::int64_t kh = (kidx / kW) % kH;
+    const std::int64_t c = kidx / (kH * kW);
+    const std::int64_t ow = w0 + (nidx % tw);
+    const std::int64_t oh = h0 + (nidx / tw);
+    const std::int64_t ih = oh * sH - pH + kh * dH;
+    const std::int64_t iw = ow * sW - pW + kw * dW;
+    float v = 0.0f;
+    if (ih >= 0 && ih < H && iw >= 0 && iw < W)
+      v = x[(c * H + ih) * W + iw];
+    col[i] = v;
+  }
+}
+
+// Copy the GEMM output tile [O, th*tw] back into the NCHW output box and add
+// the per-channel bias.
+__global__ void scatter_conv2d_tile_kernel(
+    float* __restrict__ out, const float* __restrict__ tile,
+    const float* __restrict__ bias, std::int64_t O, std::int64_t Hout,
+    std::int64_t Wout, std::int64_t h0, std::int64_t th, std::int64_t w0,
+    std::int64_t tw) {
+  const std::int64_t n_tile = th * tw;
+  const std::int64_t total = O * n_tile;
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < total; i += step) {
+    const std::int64_t nidx = i % n_tile;
+    const std::int64_t o = i / n_tile;
+    const std::int64_t oh = h0 + nidx / tw;
+    const std::int64_t ow = w0 + nidx % tw;
+    float v = tile[i];
+    if (bias != nullptr) v += bias[o];
+    out[(o * Hout + oh) * Wout + ow] = v;
+  }
+}
+
+__global__ void add_channel_bias_nchw_kernel(float* __restrict__ out,
+                                             const float* __restrict__ bias,
+                                             std::int64_t B, std::int64_t O,
+                                             std::int64_t HW) {
+  const std::int64_t total = B * O * HW;
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < total; i += step) {
+    const std::int64_t o = (i / HW) % O;
+    out[i] += bias[o];
+  }
+}
+
+// Gather an input patch [C, n_ih * n_iw] (NCHW rows ih0.., cols iw0..) into a
+// contiguous matrix for the transposed-convolution GEMM.
+__global__ void gather_patch_2d_kernel(float* __restrict__ dst,
+                                       const float* __restrict__ src,
+                                       std::int64_t C, std::int64_t H,
+                                       std::int64_t W, std::int64_t ih0,
+                                       std::int64_t iw0, std::int64_t n_ih,
+                                       std::int64_t n_iw) {
+  const std::int64_t n_in = n_ih * n_iw;
+  const std::int64_t total = C * n_in;
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < total; i += step) {
+    const std::int64_t p = i % n_in;
+    const std::int64_t c = i / n_in;
+    const std::int64_t rh = p / n_iw;
+    const std::int64_t rw = p % n_iw;
+    dst[i] = src[(c * H + ih0 + rh) * W + iw0 + rw];
+  }
+}
+
+// Gather-based col2im over one disjoint output band [oh0, oh1) x [ow0, ow1):
+// each thread owns one output element and sums the valid (kh, kw) taps in
+// ascending order (zero atomics, deterministic). The expanded columns cover
+// exactly the input rectangle [ih_lo, ih_hi] x [iw_lo, iw_hi]; an empty
+// rectangle (ih_hi < ih_lo) contributes only the bias.
+__global__ void col2im_tile_kernel(float* __restrict__ out,
+                                   const float* __restrict__ col,
+                                   const float* __restrict__ bias,
+                                   std::int64_t O, std::int64_t Hout,
+                                   std::int64_t Wout, std::int64_t oh0,
+                                   std::int64_t oh1, std::int64_t ow0,
+                                   std::int64_t ow1, std::int64_t ih_lo,
+                                   std::int64_t ih_hi, std::int64_t iw_lo,
+                                   std::int64_t iw_hi, std::int64_t n_iw,
+                                   std::int64_t n_in, std::int64_t kH,
+                                   std::int64_t kW, std::int64_t sH,
+                                   std::int64_t sW, std::int64_t pH,
+                                   std::int64_t pW) {
+  const std::int64_t bh = oh1 - oh0;
+  const std::int64_t bw = ow1 - ow0;
+  const std::int64_t total = O * bh * bw;
+  const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+       i < total; i += step) {
+    const std::int64_t ow = ow0 + (i % bw);
+    const std::int64_t oh = oh0 + ((i / bw) % bh);
+    const std::int64_t oc = i / (bh * bw);
+    float acc = 0.0f;
+    for (std::int64_t kh = 0; kh < kH; ++kh) {
+      const std::int64_t t = oh + pH - kh;
+      if (t < 0 || t % sH != 0) continue;
+      const std::int64_t ih = t / sH;
+      if (ih < ih_lo || ih > ih_hi) continue;
+      for (std::int64_t kw = 0; kw < kW; ++kw) {
+        const std::int64_t u = ow + pW - kw;
+        if (u < 0 || u % sW != 0) continue;
+        const std::int64_t iw = u / sW;
+        if (iw < iw_lo || iw > iw_hi) continue;
+        acc += col[(oc * kH * kW + kh * kW + kw) * n_in +
+                   (ih - ih_lo) * n_iw + (iw - iw_lo)];
+      }
+    }
+    if (bias != nullptr) acc += bias[oc];
+    out[(oc * Hout + oh) * Wout + ow] = acc;
+  }
+}
+
 bool ok() { return cudaGetLastError() == cudaSuccess; }
 
 } // namespace
@@ -2227,17 +2429,58 @@ __global__ void l2norm_bwd_kernel(const float* __restrict__ x,
   }
 }
 
+namespace {
+// The tiled convolution paths stage an im2col / input patch and the GEMM
+// output through one cached device buffer (64 MiB cap). It is allocated once
+// (graph_forward_init, or lazily outside a stream capture) and reused across
+// launches; the address stays stable, so a captured graph replays onto the
+// same buffer. The device graphs execute one node at a time on one stream, so
+// a single scratch buffer per process suffices.
+constexpr std::int64_t kConvScratchElems = (64 * 1024 * 1024) / 4;
+
+DevBuf conv_scratch_buf() {
+  static std::atomic<DevBuf> buf{0};
+  DevBuf b = buf.load(std::memory_order_acquire);
+  if (b != 0) return b;
+  if (::sonicboom::cuda::boom_capturing()) return 0;
+  const DevBuf nb =
+      dev_alloc(static_cast<std::uint64_t>(kConvScratchElems) * sizeof(float));
+  if (nb != 0) buf.store(nb, std::memory_order_release);
+  return nb;
+}
+
+// Floor and ceiling division for a possibly negative numerator and a
+// positive denominator (band geometry in the transposed convolution).
+std::int64_t floor_div(std::int64_t a, std::int64_t b) {
+  return a >= 0 ? a / b : -((-a + b - 1) / b);
+}
+std::int64_t ceil_div(std::int64_t a, std::int64_t b) {
+  return a >= 0 ? (a + b - 1) / b : -((-a) / b);
+}
+}  // namespace
+
 void graph_forward_init() {
   tf32::init_gemm_tiles();
   tf32::init_conv_tiles();
   tf32::init_attn_tiles();
   gdn_shared_init();
+  (void)conv_scratch_buf();
 }
 
 bool graph_gemm(DevBuf c, DevBuf a, DevBuf b, DevBuf bias, std::int64_t m,
                 std::int64_t k, std::int64_t n, bool trans_a, bool trans_b,
                 float alpha, float beta, bool bias_full, bool use_tf32,
                 bool b_bf16) {
+  // M=1 NT GEMV against a frozen bf16 B: one warp per output row avoids the
+  // mostly idle tiled-GEMM grid on the decode path.
+  if (m == 1 && !trans_a && trans_b && b_bf16 && k > 0 && n > 0 &&
+      n <= std::numeric_limits<int>::max()) {
+    const unsigned grid = static_cast<unsigned>((n + 7) / 8);
+    gemv_m1_bf16_kernel<<<grid, 256, 0, cur_stream()>>>(
+        ptr<float>(c), ptr<const float>(a), ptr<const __nv_bfloat16>(b),
+        bias == 0 ? nullptr : ptr<const float>(bias), k, n, alpha, beta);
+    return ok();
+  }
   const int bf = bias_full ? 1 : 0;
   // The TF32 tile stages each operand in its canonical orientation: A as
   // M x K, B as N x K, reading a transposed operand K-major. A row-major
@@ -2771,7 +3014,8 @@ bool graph_conv2d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
                   std::int64_t O, std::int64_t kH, std::int64_t kW,
                   std::int64_t Hout, std::int64_t Wout, std::int64_t sH,
                   std::int64_t sW, std::int64_t pH, std::int64_t pW,
-                  std::int64_t dH, std::int64_t dW, std::int64_t groups) {
+                  std::int64_t dH, std::int64_t dW, std::int64_t groups,
+                  bool use_tf32) {
   if (B <= 0 || C <= 0 || H <= 0 || W <= 0 || O <= 0 || kH <= 0 || kW <= 0 ||
       Hout <= 0 || Wout <= 0)
     return false;
@@ -2779,6 +3023,76 @@ bool graph_conv2d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
       groups <= 0)
     return false;
   if (C % groups != 0 || O % groups != 0) return false;
+  if (use_tf32 && groups == 1) {
+    const float* bb = bias != 0 ? ptr<const float>(bias) : nullptr;
+    const float* xb = ptr<const float>(x);
+    float* ob = ptr<float>(out);
+    // 1x1, stride 1, no padding: a per-batch GEMM on the NCHW planes, with
+    // no im2col staging at all.
+    if (kH == 1 && kW == 1 && sH == 1 && sW == 1 && pH == 0 && pW == 0) {
+      const std::int64_t HW = H * W;
+      for (std::int64_t b = 0; b < B; ++b) {
+        const DevBuf ob_b =
+            out + static_cast<DevBuf>(b * O * HW) * sizeof(float);
+        const DevBuf xb_b =
+            x + static_cast<DevBuf>(b * C * HW) * sizeof(float);
+        if (!graph_gemm(ob_b, w, xb_b, 0, O, C, HW, /*trans_a=*/false,
+                        /*trans_b=*/false, 1.0f, 0.0f, false, use_tf32,
+                        false))
+          return false;
+      }
+      if (bb != nullptr) {
+        add_channel_bias_nchw_kernel<<<grid_for(B * O * HW), kThreads, 0,
+                                       cur_stream()>>>(ob, bb, B, O, HW);
+        return ok();
+      }
+      return true;
+    }
+    // General ungrouped 2-D convolution through tiled im2col + graph_gemm.
+    // The tile (rows x cols) keeps the col buffer plus the GEMM output within
+    // the 64 MiB scratch cap; a single wide output row is split across
+    // columns. Ordering of the tile loops is fixed, so the result is
+    // deterministic.
+    const std::int64_t K = C * kH * kW;
+    if (K <= 65536 && K + O <= kConvScratchElems) {
+      DevBuf scratch = conv_scratch_buf();
+      if (scratch != 0) {
+        const std::int64_t n_max = kConvScratchElems / (K + O);
+        const std::int64_t tw =
+            std::max<std::int64_t>(1, std::min(Wout, n_max));
+        const std::int64_t th =
+            std::max<std::int64_t>(1, std::min(Hout, n_max / tw));
+        float* col = ptr<float>(scratch);
+        float* tile = col + K * th * tw;
+        for (std::int64_t b = 0; b < B; ++b) {
+          const float* x_b = xb + b * C * H * W;
+          float* out_b = ob + b * O * Hout * Wout;
+          for (std::int64_t h0 = 0; h0 < Hout; h0 += th) {
+            const std::int64_t hh = std::min(th, Hout - h0);
+            for (std::int64_t w0 = 0; w0 < Wout; w0 += tw) {
+              const std::int64_t ww = std::min(tw, Wout - w0);
+              const std::int64_t n_tile = hh * ww;
+              im2col_2d_kernel<<<grid_for(K * n_tile), kThreads, 0,
+                                  cur_stream()>>>(
+                  col, x_b, C, H, W, kH, kW, h0, hh, w0, ww, sH, sW, pH, pW,
+                  dH, dW, n_tile);
+              if (!ok() ||
+                  !graph_gemm(reinterpret_cast<DevBuf>(tile), w,
+                              reinterpret_cast<DevBuf>(col), 0, O, K, n_tile,
+                              /*trans_a=*/false, /*trans_b=*/false, 1.0f,
+                              0.0f, false, use_tf32, false))
+                return false;
+              scatter_conv2d_tile_kernel<<<grid_for(O * n_tile), kThreads, 0,
+                                           cur_stream()>>>(
+                  out_b, tile, bb, O, Hout, Wout, h0, hh, w0, ww);
+              if (!ok()) return false;
+            }
+          }
+        }
+        return true;
+      }
+    }
+  }
   conv2d_kernel<<<grid_for(B * O * Hout * Wout), kThreads, 0, cur_stream()>>>(
       ptr<float>(out), ptr<const float>(x), ptr<const float>(w),
       bias != 0 ? ptr<const float>(bias) : nullptr, B, C, H, W, O, kH, kW,
@@ -2792,12 +3106,93 @@ bool graph_conv_transpose2d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias,
                             std::int64_t kW, std::int64_t Hout,
                             std::int64_t Wout, std::int64_t sH,
                             std::int64_t sW, std::int64_t pH,
-                            std::int64_t pW, std::int64_t groups) {
+                            std::int64_t pW, std::int64_t groups,
+                            bool use_tf32) {
   if (B <= 0 || C <= 0 || H <= 0 || W <= 0 || O <= 0 || kH <= 0 || kW <= 0 ||
       Hout <= 0 || Wout <= 0)
     return false;
   if (sH <= 0 || sW <= 0 || pH < 0 || pW < 0 || groups <= 0) return false;
   if (C % groups != 0 || O % groups != 0) return false;
+  if (use_tf32 && groups == 1) {
+    // The weight is [C, O, kH, kW] row-major, i.e. [C, K] with
+    // K = O*kH*kW, so a trans_a GEMM computes col = W^T * x_tile with no
+    // repacking. Output bands are disjoint and gathered tap-by-tap in
+    // ascending (kh, kw) order: zero atomics, deterministic.
+    const std::int64_t K = O * kH * kW;
+    const std::int64_t min_ih =
+        std::min(H, (kH + sH - 1) / sH);
+    const std::int64_t min_iw =
+        std::min(W, (kW + sW - 1) / sW);
+    if (K <= 65536 && K + C <= kConvScratchElems) {
+      const std::int64_t n_in_max = kConvScratchElems / (K + C);
+      if (min_ih * min_iw <= n_in_max) {
+        DevBuf scratch = conv_scratch_buf();
+        if (scratch != 0) {
+          std::int64_t ih_budget = std::min(
+              H, std::max(min_ih, n_in_max / std::max<std::int64_t>(1, min_iw)));
+          const std::int64_t iw_budget =
+              std::min(W, n_in_max / ih_budget);
+          float* x_tile = ptr<float>(scratch);
+          float* col = x_tile + C * n_in_max;
+          const float* bb = bias != 0 ? ptr<const float>(bias) : nullptr;
+          const float* xb = ptr<const float>(x);
+          float* ob = ptr<float>(out);
+          for (std::int64_t b = 0; b < B; ++b) {
+            const float* x_b = xb + b * C * H * W;
+            float* out_b = ob + b * O * Hout * Wout;
+            for (std::int64_t oh0 = 0; oh0 < Hout;) {
+              const std::int64_t ih_lo_raw =
+                  ceil_div(oh0 + pH - (kH - 1), sH);
+              std::int64_t oh1 = (ih_lo_raw + ih_budget) * sH - pH;
+              if (oh1 <= oh0) oh1 = oh0 + 1;
+              if (oh1 > Hout) oh1 = Hout;
+              const std::int64_t ih_lo = std::max<std::int64_t>(0, ih_lo_raw);
+              const std::int64_t ih_hi_raw =
+                  floor_div((oh1 - 1) + pH, sH);
+              const std::int64_t ih_hi = std::min(H - 1, ih_hi_raw);
+              const std::int64_t n_ih =
+                  ih_hi >= ih_lo ? ih_hi - ih_lo + 1 : 0;
+              for (std::int64_t ow0 = 0; ow0 < Wout;) {
+                const std::int64_t iw_lo_raw =
+                    ceil_div(ow0 + pW - (kW - 1), sW);
+                std::int64_t ow1 = (iw_lo_raw + iw_budget) * sW - pW;
+                if (ow1 <= ow0) ow1 = ow0 + 1;
+                if (ow1 > Wout) ow1 = Wout;
+                const std::int64_t iw_lo =
+                    std::max<std::int64_t>(0, iw_lo_raw);
+                const std::int64_t iw_hi_raw =
+                    floor_div((ow1 - 1) + pW, sW);
+                const std::int64_t iw_hi = std::min(W - 1, iw_hi_raw);
+                const std::int64_t n_iw =
+                    iw_hi >= iw_lo ? iw_hi - iw_lo + 1 : 0;
+                const std::int64_t n_in = n_ih * n_iw;
+                if (n_in > 0) {
+                  gather_patch_2d_kernel<<<grid_for(C * n_in), kThreads, 0,
+                                           cur_stream()>>>(
+                      x_tile, x_b, C, H, W, ih_lo, iw_lo, n_ih, n_iw);
+                  if (!ok() ||
+                      !graph_gemm(reinterpret_cast<DevBuf>(col), w,
+                                  reinterpret_cast<DevBuf>(x_tile), 0, K, C,
+                                  n_in, /*trans_a=*/true, /*trans_b=*/false,
+                                  1.0f, 0.0f, false, use_tf32, false))
+                    return false;
+                }
+                col2im_tile_kernel<<<grid_for(O * (oh1 - oh0) * (ow1 - ow0)),
+                                     kThreads, 0, cur_stream()>>>(
+                    out_b, col, bb, O, Hout, Wout, oh0, oh1, ow0, ow1, ih_lo,
+                    n_ih > 0 ? ih_hi : -1, iw_lo, n_iw > 0 ? iw_hi : -1, n_iw,
+                    n_in, kH, kW, sH, sW, pH, pW);
+                if (!ok()) return false;
+                ow0 = ow1;
+              }
+              oh0 = oh1;
+            }
+          }
+          return true;
+        }
+      }
+    }
+  }
   conv_transpose2d_kernel<<<grid_for(B * O * Hout * Wout), kThreads, 0,
                             cur_stream()>>>(
       ptr<float>(out), ptr<const float>(x), ptr<const float>(w),

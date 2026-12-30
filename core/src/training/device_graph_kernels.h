@@ -240,22 +240,29 @@ bool graph_conv1d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
                   std::int64_t groups, bool use_tf32, bool compensated);
 // Grouped 2-D convolution, NCHW layout, weight [O, C/groups, kH, kW], optional
 // bias [O]. Fixed ascending (channel, kh, kw) accumulation order in float.
+// `use_tf32` runs an ungrouped convolution as a tiled im2col plus graph_gemm
+// (a 1x1 zero-im2col GEMM when the kernel, stride and padding are trivial);
+// the strict profile keeps the direct FP32 kernel.
 bool graph_conv2d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias, std::int64_t B,
                   std::int64_t C, std::int64_t H, std::int64_t W,
                   std::int64_t O, std::int64_t kH, std::int64_t kW,
                   std::int64_t Hout, std::int64_t Wout, std::int64_t sH,
                   std::int64_t sW, std::int64_t pH, std::int64_t pW,
-                  std::int64_t dH, std::int64_t dW, std::int64_t groups);
+                  std::int64_t dH, std::int64_t dW, std::int64_t groups,
+                  bool use_tf32);
 // Grouped transposed 2-D convolution, NCHW layout, weight [C, O/groups, kH,
 // kW], optional bias [O], dilation 1. Output-gather with fixed ascending
-// (channel, kh, kw) accumulation order.
+// (channel, kh, kw) accumulation order. `use_tf32` runs an ungrouped
+// transposed convolution as tiled gather-based col2im plus graph_gemm; the
+// strict profile keeps the direct FP32 kernel.
 bool graph_conv_transpose2d(DevBuf out, DevBuf x, DevBuf w, DevBuf bias,
                             std::int64_t B, std::int64_t C, std::int64_t H,
                             std::int64_t W, std::int64_t O, std::int64_t kH,
                             std::int64_t kW, std::int64_t Hout,
                             std::int64_t Wout, std::int64_t sH,
                             std::int64_t sW, std::int64_t pH,
-                            std::int64_t pW, std::int64_t groups);
+                            std::int64_t pW, std::int64_t groups,
+                            bool use_tf32);
 // Fused masked self-attention, one node for
 // softmax(scale * q k^T + mask) v over the trailing axis. q, k and v are
 // [batch*heads, seq, head_dim] (float32, head_dim == 64), mask [seq], scale
