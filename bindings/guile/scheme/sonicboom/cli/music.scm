@@ -5,10 +5,11 @@
 ;;;
 ;;; Generate stereo 48 kHz music from a text prompt through the
 ;;; (sonicboom music) binding, which reaches the C ABI (boom_music_*):
-;;; a Looped Transformer music-token planner (8 + 8xR + 8), a 16-step
-;;; Flow-Matching DiT over the 128-channel 25 Hz latent and a convolutional
-;;; iSTFT decoder. Weights come from an external model directory (config.json
-;;; plus safetensors or GGUF) or from deterministic synthetic weights
+;;; a Looped Transformer music-token planner (8 + 8xR + 8), a Flow-Matching
+;;; DiT over the 128-channel 25 Hz latent and a 48 kHz stereo decoder, all
+;;; executed from the declarative models_def/ace-music-v1-flash .def graphs.
+;;; Weights come from a runtime model directory (lm/dit/decoder safetensors
+;;; plus tokenizers) or from deterministic synthetic smoke graphs
 ;;; (--synthetic-smoke) for tests and timing.
 
 (define-module (sonicboom cli music)
@@ -29,12 +30,15 @@ Usage: boom music --model DIR --prompt TEXT --out FILE.wav [options]
 
 Generate 48 kHz stereo music from a prompt with the Looped Transformer
 music-token planner (8 + 8xR + 8 layers), a Flow-Matching DiT over the
-128-channel 25 Hz latent and a convolutional iSTFT decoder. The output is
-deterministic for a fixed seed and device.
+128-channel 25 Hz latent and a 48 kHz stereo decoder, executed from the
+declarative model_def graphs. The output is deterministic for a fixed seed
+and device.
 
 Options:
-  --model DIR           external model directory (required unless
-                        --synthetic-smoke)
+  --model DIR           runtime model directory: lm.safetensors,
+                        dit.safetensors, decoder.safetensors,
+                        lm/tokenizer.json, dit/tokenizer.json (required
+                        unless --synthetic-smoke)
   --prompt TEXT         text prompt (required)
   --lyrics TEXT         optional lyrics conditioning
   --abc TEXT            optional ABC notation conditioning
@@ -46,10 +50,10 @@ Options:
   --solver NAME         ODE solver: midpoint or euler (default midpoint)
   --seed N              latent noise seed (default 42)
   --device NAME         cpu, cuda or vulkan (default cpu)
-  --synthetic-smoke     use deterministic synthetic weights
-  --synthetic-seed N    seed for synthetic weights (default 0: built-in)
-  --real-shape          with --synthetic-smoke, use Qwen3.5-2B loop shapes
-                        and the 8-layer hidden-512 DiT for timing
+  --synthetic-smoke     use deterministic CPU smoke model_def graphs
+  --synthetic-seed N    seed for synthetic smoke weights (default 0: built-in)
+  --real-shape          accepted for compatibility (model_def graphs carry
+                        their own shapes)
   --out PATH            output 16-bit PCM WAV (required)
   -h, --help            show this help
 ")

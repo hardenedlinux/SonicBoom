@@ -453,8 +453,7 @@
             )
             (st0 (embedding pos (weight "sb.lm.init" float32 (24576 2048))))
             (r0
-              (core_visit (inject st0 write)
-                (reshape (ref gC 0) :dims (6 16 128 128))
+              (core_visit st0 (reshape (ref gC 0) :dims (6 16 128 128))
                 (reshape (ref cC 0) :dims (6 1 6144 3))
                 (reshape (ref kvC 0) :dims (2 W 1024)) write cos sin mask
               )

@@ -1007,13 +1007,24 @@ boom_status boom_executable_bind_weights(boom_executable *exe,
         }
 
         const auto &info = exe->device->weights();
+        const char *f32_env = std::getenv("SONICBOOM_INFERENCE_WEIGHT_F32");
+        const bool keep_f32 =
+            f32_env && *f32_env && !(f32_env[0] == '0' && f32_env[1] == '\0');
         for (std::size_t i = 0; i < info.size(); ++i) {
           std::string msg;
           // The document's `(data :bound ...)` name is the store key; the
           // graph's own value name is only for diagnostics.
+          sx::DType storage_dtype = info[i].dtype;
+          if (!keep_f32 && storage_dtype == sx::DType::Float32 &&
+              exe->device->weight_supports_storage_bf16(i)) {
+            const auto stored = weights->store->dtype_of(info[i].bound_name);
+            if (stored && *stored == sx::DType::BFloat16)
+              storage_dtype = sx::DType::BFloat16;
+          }
           const std::uint64_t buffer = weights->store->device_buffer(
-              info[i].bound_name, info[i].dtype, info[i].shape, &msg);
-          if (buffer == 0 || !exe->device->bind_weight(i, buffer, &msg)) {
+              info[i].bound_name, storage_dtype, info[i].shape, &msg);
+          if (buffer == 0 ||
+              !exe->device->bind_weight(i, buffer, storage_dtype, &msg)) {
             set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
             return BOOM_ERR_BINDING;
           }
@@ -1298,6 +1309,43 @@ boom_status boom_executable_bind_input_state(boom_executable *exe, size_t index,
         const std::uint64_t buffer = store->store->device_buffer(
             name, ins[index].dtype, ins[index].shape, &msg);
         if (buffer == 0 || !exe->device->bind_input(index, buffer, &msg)) {
+          set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
+          return BOOM_ERR_BINDING;
+        }
+        // Hold the store: the bound buffer is its memory.
+        exe->state_store = store->store;
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_executable_bind_output_state(boom_executable *exe,
+                                              size_t index,
+                                              boom_state_store *store,
+                                              const char *name,
+                                              boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!exe || !store || !store->store || !name) return fail_arg(err_out);
+        if (!exe->is_device()) {
+          set_error(err_out, BOOM_ERRKIND_RUNTIME,
+                    "a CPU executable (boom_compile) has no device outputs to "
+                    "bind");
+          return BOOM_ERR_UNSUPPORTED;
+        }
+        const auto &outs = exe->device->outputs();
+        if (index >= outs.size()) {
+          const std::string msg =
+              "output index " + std::to_string(index) + " is out of range (" +
+              std::to_string(outs.size()) + " output(s))";
+          set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
+          return BOOM_ERR_BINDING;
+        }
+        std::string msg;
+        const std::uint64_t buffer = store->store->device_buffer(
+            name, outs[index].dtype, outs[index].shape, &msg);
+        if (buffer == 0 ||
+            !exe->device->bind_output_state(index, buffer, &msg)) {
           set_error(err_out, BOOM_ERRKIND_BINDING, msg.c_str());
           return BOOM_ERR_BINDING;
         }

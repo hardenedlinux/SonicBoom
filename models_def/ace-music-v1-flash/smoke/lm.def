@@ -1,0 +1,8 @@
+(model-def
+  :version 1
+  :name "ace-music-v1-flash-smoke-lm"
+  :params ((H 8) (V 16))
+  :inputs ((state float32 (1 H)))
+  :outputs ((logits float32 (1 V)))
+  :body ((add (matmul state (weight "smoke.lm.w" float32 (H V)))
+              (weight "smoke.lm.b" float32 (1 V)))))

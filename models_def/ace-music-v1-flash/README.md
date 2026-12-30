@@ -18,6 +18,7 @@ topology lives entirely in these `.def` text files plus `weights.map`.
 | --- | --- |
 | `decoder.def` | the 48 kHz stereo iSTFT EAR_VAE2 decoder document |
 | `lm.def` | the looped-transformer music-token planner (8 + 8×R + 8 layers) |
+| `lm_prefill.def` | same body/outputs as `lm.def` without the LM head (9 state outputs only; prompt tokens use it) |
 | `dit.def` | the flow-matching DiT: prompt/lyric towers + 24-layer backbone + flow head |
 | `weights.map` | store tensor name → logical weight name, one per line (85 rows) |
 | `convert_decoder.py` | offline `decoder/weights.safetensors` → store conversion |
@@ -33,9 +34,10 @@ so its SHA-256 identifies the model definition. Do not hand-edit them; edit
 a draft, pass it through the canonicalizer and replace the file.
 
 ```text
-decoder.def  bb920cc8ef5566cb1cc71102b520baa13f87613db59b47c73361762bc101a8f5
-lm.def       0101bc58932ee3469d89189ed0243a56cf9ddfd76cbe9b38b4755db2bc378aa5
-dit.def      f0baca44a06f478ce9c6714b80387d98ae1b1d027e4cf76df2d79237d6949c41
+decoder.def    bb920cc8ef5566cb1cc71102b520baa13f87613db59b47c73361762bc101a8f5
+lm.def         b0f96ca8535faf29406b5f8e156ce0c9ca2772a13582f45ea41694a53b9a7551
+lm_prefill.def 4e4e0434a96ea5b061ac565e3ba73f68b5c56ceb6ec581c6fcf8ebb6d0f084b9
+dit.def        f0baca44a06f478ce9c6714b80387d98ae1b1d027e4cf76df2d79237d6949c41
 ```
 
 Validation (offline, no weights needed):
@@ -43,9 +45,10 @@ Validation (offline, no weights needed):
 ```sh
 python3 tools/def_parser.py --canonical models_def/ace-music-v1-flash/decoder.def
 python3 tools/def_parser.py --canonical models_def/ace-music-v1-flash/lm.def
+python3 tools/def_parser.py --canonical models_def/ace-music-v1-flash/lm_prefill.def
 python3 tools/def_parser.py --canonical models_def/ace-music-v1-flash/dit.def
 # and expansion through the C ABI: boom_model_def_expand(def, len,
-# weights.map, overrides, &doc) must return 0 errors for all three.
+# weights.map, overrides, &doc) must return 0 errors for all of them.
 ```
 
 ## Weight stores
@@ -126,6 +129,14 @@ name is used unchanged; decoder store names were mapped in an earlier round).
   (hidden→hidden), `scale`, `decay` and `initial_state` applied via
   softplus/exp decay (see `convert_lm.py`).
 
+### `lm_prefill.def`
+
+- Same params/inputs/transformer body as `lm.def`, dropping the final
+  `rms_norm` + `embed_tokens` LM-head `gemm` and the `logits` output:
+  14 inputs / 9 outputs (`g_pre_out` … `kv_suf_out`). Prompt tokens whose
+  logits are discarded run this graph, skipping the `2.30 GB` FP32 LM head
+  (embedding table stays BF16) and the `280,845`-logit copy.
+
 ### `dit.def`
 
 - Params `(P 16) (L 16) (A 32) (TOT 66) (PFX 34)` with `TOT = P+L+2+A`
@@ -148,11 +159,32 @@ name is used unchanged; decoder store names were mapped in an earlier round).
 ## Running the music CLI
 
 The three stages are executed through `boom music`, which loads each
-`.def` graph in turn (LM → DiT → decoder) and frees weights between stages:
+`.def` graph in turn (LM → DiT → decoder) and frees weights between stages.
+`--model DIR` is a runtime model directory with the converted stores and
+tokenizers at fixed relative paths:
+
+```text
+DIR/lm.safetensors        converted LM store (convert_lm.py output)
+DIR/dit.safetensors       converted DiT store (convert_dit.py output)
+DIR/decoder.safetensors   converted decoder store (convert_decoder.py output)
+DIR/lm/tokenizer.json     LM tokenizer (from lm/tokenizer.json)
+DIR/dit/tokenizer.json    DiT tokenizer (from dit/tokenizer/tokenizer.json)
+```
+
+For the local bundle, assemble it with symlinks:
+
+```sh
+mkdir -p /tmp/r67/music_model/lm /tmp/r67/music_model/dit
+ln -sf /tmp/r67/{lm,dit,decoder}.safetensors /tmp/r67/music_model/
+ln -sf $MODEL/lm/tokenizer.json /tmp/r67/music_model/lm/tokenizer.json
+ln -sf $MODEL/dit/tokenizer/tokenizer.json /tmp/r67/music_model/dit/tokenizer.json
+```
+
+Then run:
 
 ```sh
 boom music \
-  --model /home/alexon/Project/SonicBoom-models/ACE-Music-V1-Flash \
+  --model /tmp/r67/music_model \
   --prompt "heavy industrial metal riffs with orchestral strings and an
             uplifting anthemic chorus, 128-138 BPM, studio mastered" \
   --lyrics "..." \

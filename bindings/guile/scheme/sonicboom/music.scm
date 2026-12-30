@@ -10,9 +10,10 @@
 ;;;
 ;;; A session runs the Looped Transformer music-token planner (8 + 8xR + 8),
 ;;; a Flow-Matching DiT over the 128-channel 25 Hz latent and the 48 kHz
-;;; stereo iSTFT decoder. Output is deterministic for a fixed seed and same
-;;; device. A session may run with an external model directory or with
-;;; deterministic synthetic weights (synthetic-smoke) for tests and timing.
+;;; stereo decoder from the declarative models_def/ace-music-v1-flash .def
+;;; graphs. Output is deterministic for a fixed seed and same device. A
+;;; session may run with a runtime model directory (safetensors + tokenizers)
+;;; or with deterministic synthetic smoke graphs (synthetic-smoke) for tests.
 
 (define-module (sonicboom music)
   #:use-module (sonicboom ffi)

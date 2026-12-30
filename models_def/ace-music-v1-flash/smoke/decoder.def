@@ -1,0 +1,9 @@
+(model-def
+  :version 1
+  :name "ace-music-v1-flash-smoke-decoder"
+  :params ((T 128) (L 245760))
+  :inputs ((latent float32 (T 128)))
+  :outputs ((wav float32 (2 1 L)))
+  :body ((let ((proj (matmul latent (weight "smoke.dec.w" float32 (128 3840))))
+               (w (reshape proj :dims (2 1 L))))
+           w)))

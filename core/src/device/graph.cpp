@@ -908,6 +908,9 @@ struct DeviceGraph::Impl {
   // the store, so it is not in slot_buffers.
   std::vector<DeviceWeightInfo> weight_info;
   std::vector<TensorId> weight_ids;
+  // By weight index: the graph reads this weight only where a bf16 storage
+  // buffer can be widened in the kernel (same reader rule as input_bf16_ok).
+  std::vector<bool> weight_bf16_ok;
   std::uint64_t activation_bytes = 0;
 
   MemoryStats stats() const {
@@ -915,8 +918,14 @@ struct DeviceGraph::Impl {
     m.activation_bytes = activation_bytes;
     m.scratch_bytes = ce_bytes + lm_bytes + gdn_bytes;
     m.weight_bytes = bound_input_bytes;
-    for (const DeviceWeightInfo& w : weight_info)
-      if (w.bound) m.weight_bytes += w.num_bytes;
+    for (std::size_t i = 0; i < weight_info.size(); ++i) {
+      const DeviceWeightInfo& w = weight_info[i];
+      if (!w.bound) continue;
+      const bool bf16 = i < weight_ids.size() &&
+                        weight_ids[i].value < storage.size() &&
+                        storage[weight_ids[i].value] == sx::DType::BFloat16;
+      m.weight_bytes += bf16 ? w.num_bytes / 2 : w.num_bytes;
+    }
     m.total_bytes = m.activation_bytes + m.weight_bytes + m.scratch_bytes;
     return m;
   }
@@ -937,6 +946,9 @@ struct DeviceGraph::Impl {
   // unless the caller kept a frozen operand in its stored bfloat16 form.
   std::vector<sx::DType> bound_storage;
   std::uint64_t bound_input_bytes = 0;
+  // State outputs: output index -> device buffer owned by a state store. After
+  // each run the output bytes are copied there on the device.
+  std::vector<std::pair<std::size_t, std::uint64_t>> bound_outputs;
   bool state_uploaded = false;
 
   // The training arithmetic profile; inference reads SONICBOOM_FIDELITY
@@ -1021,6 +1033,15 @@ bool DeviceGraph::weights_bound() const noexcept {
 
 bool DeviceGraph::bind_weight(std::size_t index, std::uint64_t device_buffer,
                               std::string* error) {
+  return bind_weight(index, device_buffer, sx::DType::Float32, error);
+}
+
+bool DeviceGraph::weight_supports_storage_bf16(std::size_t index) const noexcept {
+  return index < impl_->weight_bf16_ok.size() && impl_->weight_bf16_ok[index];
+}
+
+bool DeviceGraph::bind_weight(std::size_t index, std::uint64_t device_buffer,
+                              sx::DType storage_dtype, std::string* error) {
   Impl& s = *impl_;
   if (index >= s.weight_info.size()) {
     if (error)
@@ -1028,10 +1049,26 @@ bool DeviceGraph::bind_weight(std::size_t index, std::uint64_t device_buffer,
                std::to_string(s.weight_info.size()) + " external weight(s))";
     return false;
   }
+  const std::string& name = s.weight_info[index].name;
+  if (storage_dtype != sx::DType::Float32 &&
+      storage_dtype != sx::DType::BFloat16) {
+    if (error)
+      *error = "bind_weight: weight " + std::to_string(index) + " ('" + name +
+               "') cannot be supplied as " + sx::dtype_name(storage_dtype) +
+               " (float32 or bfloat16 storage)";
+    return false;
+  }
+  if (storage_dtype == sx::DType::BFloat16 &&
+      (index >= s.weight_bf16_ok.size() || !s.weight_bf16_ok[index])) {
+    if (error)
+      *error = "bind_weight: weight " + std::to_string(index) + " ('" + name +
+               "') is read where a bfloat16 buffer cannot be widened in the "
+               "kernel (only a matmul/gemm B operand or an embedding table)";
+    return false;
+  }
   if (device_buffer == 0) {
     if (error)
-      *error = "the buffer for weight '" + s.weight_info[index].name +
-               "' is null";
+      *error = "the buffer for weight '" + name + "' is null";
     return false;
   }
   // The launches recorded so far baked in the previous buffer address.
@@ -1042,8 +1079,139 @@ bool DeviceGraph::bind_weight(std::size_t index, std::uint64_t device_buffer,
     s.captured_key.clear();
   }
 #endif
-  s.buffers[s.weight_ids[index].value] = device_buffer;
+  const TensorId id = s.weight_ids[index];
+  s.buffers[id.value] = device_buffer;
+  s.storage[id.value] = storage_dtype;
   s.weight_info[index].bound = true;
+  return true;
+}
+
+bool DeviceGraph::bind_output_state(std::size_t index,
+                                    std::uint64_t device_buffer,
+                                    std::string* error) {
+  Impl& s = *impl_;
+  if (index >= s.output_info.size()) {
+    if (error)
+      *error = "bind_output_state: output index " + std::to_string(index) +
+               " is out of range (" + std::to_string(s.output_info.size()) +
+               " output(s))";
+    return false;
+  }
+  const std::string& name = s.output_info[index].name;
+  if (s.output_info[index].dtype != sx::DType::Float32) {
+    if (error)
+      *error = "bind_output_state: output " + std::to_string(index) + " ('" +
+               name + "') is not float32";
+    return false;
+  }
+  if (device_buffer == 0) {
+    if (error)
+      *error = "bind_output_state: the buffer for output " +
+               std::to_string(index) + " ('" + name + "') is null";
+    return false;
+  }
+  // When the output owns a private non-arena slot, make the state store's
+  // buffer the output buffer directly: the graph writes the new state there,
+  // so no private copy of the output or per-run device copy is needed. The
+  // copy fallback stays for outputs that share a slot or live in an arena.
+  if (index < s.output_ids.size() &&
+      s.output_ids[index].value < s.buffers.size() &&
+      s.output_ids[index].value < s.tensor_slot.size()) {
+    const TensorId oid = s.output_ids[index];
+    const std::int64_t six = s.tensor_slot[oid.value];
+    if (six >= 0 && static_cast<std::size_t>(six) < s.slot_deferred.size()) {
+      const std::size_t cs = static_cast<std::size_t>(six);
+      // The output may be a reshape of a same-slot operand (flat
+      // reinterpretation, no copy). Those reshape aliases must share the
+      // output buffer; every other tensor in the slot is an unrelated
+      // temporary whose live range ended earlier (class reuse). If only the
+      // reshape alias chain occupies the slot, the state store buffer can be
+      // the chain's buffer directly. A slot with unrelated temporaries keeps
+      // the copy fallback: redirecting them to the state store buffer would
+      // clobber the bound input state before the graph finishes reading it.
+      std::vector<bool> alias(s.tensor_slot.size(), false);
+      alias[oid.value] = true;
+      bool alias_changed = true;
+      while (alias_changed) {
+        alias_changed = false;
+        for (const GraphNodeDesc& n : s.graph.nodes) {
+          if (n.op != OpKind::Reshape || n.inputs.size() != 1 ||
+              n.outputs.size() != 1)
+            continue;
+          const TensorId rin = n.inputs[0];
+          const TensorId rout = n.outputs[0];
+          if (rout.value < alias.size() && rin.value < alias.size() &&
+              alias[rout.value] && !alias[rin.value] &&
+              s.tensor_slot[rin.value] == six) {
+            alias[rin.value] = true;
+            alias_changed = true;
+          }
+        }
+      }
+      bool blocked = false;
+      for (std::size_t t = 0; t < s.tensor_slot.size(); ++t)
+        if (t != oid.value && s.tensor_slot[t] == six && !alias[t]) {
+          blocked = true;
+          break;
+        }
+      // A deferred output slot has no buffer yet; claim it directly for the
+      // state store. Otherwise find its private allocated slot buffer.
+      bool direct = false;
+      if (!blocked && s.slot_deferred[cs]) {
+        s.slot_deferred[cs] = false;
+        const std::uint64_t planned = s.slot_plan_bytes[cs];
+        s.activation_bytes =
+            s.activation_bytes > planned ? s.activation_bytes - planned : 0;
+        direct = true;
+      } else if (!blocked && !s.slot_in_arena.empty()) {
+        const std::uint64_t current = s.buffers[oid.value];
+        for (std::size_t k = 0; k < s.slot_buffers.size(); ++k) {
+          if (s.slot_buffers[k] == 0 || s.slot_in_arena[k] ||
+              s.slot_buffers[k] != current)
+            continue;
+          const std::uint64_t old = s.slot_buffers[k];
+#ifdef SONICBOOM_USE_CUDA
+          if (old != 0) detail::dev_free(old);
+#else
+          (void)old;
+#endif
+          s.slot_buffers[k] = 0;
+          const std::uint64_t planned = s.slot_sizes[k];
+          s.activation_bytes =
+              s.activation_bytes > planned ? s.activation_bytes - planned : 0;
+          direct = true;
+          break;
+        }
+      }
+      if (direct) {
+#ifdef SONICBOOM_USE_CUDA
+        if (s.graph_exec != nullptr) {
+          detail::dev_graph_free(s.graph_exec);
+          s.graph_exec = nullptr;
+          s.captured_key.clear();
+        }
+#endif
+        for (std::size_t t = 0; t < s.tensor_slot.size(); ++t)
+          if (t < alias.size() && alias[t]) {
+            s.buffers[t] = device_buffer;
+            s.storage[t] = sx::DType::Float32;
+          }
+        s.bound_outputs.erase(
+            std::remove_if(s.bound_outputs.begin(), s.bound_outputs.end(),
+                           [index](const auto& entry) {
+                             return entry.first == index;
+                           }),
+            s.bound_outputs.end());
+        return true;
+      }
+    }
+  }
+  for (auto& entry : s.bound_outputs)
+    if (entry.first == index) {
+      entry.second = device_buffer;
+      return true;
+    }
+  s.bound_outputs.emplace_back(index, device_buffer);
   return true;
 }
 
@@ -1399,7 +1567,8 @@ bool dispatch_node(const NodeContext& s, const GraphNodeDesc& n,
         for (std::int64_t k = 0; k < sibling; ++k) {
           if (!detail::graph_gemm(C[k], buf(n.inputs[0]), B[k], bias[k], M, K,
                                   N[k], false, true, alpha, beta,
-                                  bias_full[k], s.tf32, false))
+                                  bias_full[k], s.tf32,
+                                  b_bf16(n.inputs[static_cast<std::size_t>(1 + k)])))
             return fail("kernel launch failed");
         }
         return true;
@@ -3885,8 +4054,11 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
   // needs storage only when the run arrives. Deferring it keeps a frozen
   // base's float32 slot from ever coexisting with the bf16 buffer that
   // replaces it (the bind would otherwise free it a moment later).
+  // Outputs are deferred too: a bound output state aliases the store buffer
+  // (bind_output_state), and an unbound output allocates on its first run.
   for (std::size_t t = 0; t < g.tensors.size(); ++t)
-    if (!external[t] && slot_of[t] >= 0 && input_pos[t] >= 0)
+    if (!external[t] && slot_of[t] >= 0 &&
+        (input_pos[t] >= 0 || is_output[t]))
       s.slot_deferred[static_cast<std::size_t>(slot_of[t])] = true;
 
   std::vector<std::uint64_t> slot_arena_offsets(slot_bytes.size(), 0);
@@ -4169,14 +4341,19 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
             g.tensors[n.outputs[0].value].dtype == sx::DType::Float32) {
           // B of a contraction; the table of a gather (Embedding takes ids
           // first, index-select takes them second).
-          if (p == 1 && (n.op == OpKind::Matmul || n.op == OpKind::Gemm ||
-                         n.op == OpKind::Embedding ||
-                         n.op == OpKind::LmHeadLoss ||
-                         n.op == OpKind::LmHeadLossBwd))
+          if (n.op == OpKind::Gemm) {
+            const std::int64_t sib = int_attr(n, "sibling_count", 1);
+            if (p >= 1 && static_cast<std::int64_t>(p) <= (sib > 1 ? sib : 1))
+              reader_ok = true;
+          } else if (p == 1 &&
+                     (n.op == OpKind::Matmul || n.op == OpKind::Embedding ||
+                      n.op == OpKind::LmHeadLoss ||
+                      n.op == OpKind::LmHeadLossBwd)) {
             reader_ok = true;
-          else if (p == 0 && n.op == OpKind::IndexSelect &&
-                   int_attr(n, "axis", 0) == 0)
+          } else if (p == 0 && n.op == OpKind::IndexSelect &&
+                     int_attr(n, "axis", 0) == 0) {
             reader_ok = true;
+          }
         }
         if (!reader_ok) ++bad[ti];
       }
@@ -4189,6 +4366,13 @@ DeviceGraph::compile(const sx::Document& doc, Mode mode,
           g.tensors[id.value].dtype == sx::DType::Float32 &&
           uses[id.value] > 0 && bad[id.value] == 0 && written[id.value] == 0 &&
           !(i < s.resident_input.size() && s.resident_input[i]);
+    }
+    s.weight_bf16_ok.assign(s.weight_ids.size(), false);
+    for (std::size_t i = 0; i < s.weight_ids.size(); ++i) {
+      const TensorId id = s.weight_ids[i];
+      s.weight_bf16_ok[i] =
+          g.tensors[id.value].dtype == sx::DType::Float32 &&
+          uses[id.value] > 0 && bad[id.value] == 0 && written[id.value] == 0;
     }
   }
 
@@ -4287,6 +4471,17 @@ bool DeviceGraph::run(const std::byte* const* input_data,
     return false;
   }
   s.state_uploaded = true;
+  for (const auto& [out_index, dst] : s.bound_outputs) {
+    if (out_index >= s.output_ids.size()) continue;
+    const std::uint64_t bytes = s.output_info[out_index].num_bytes;
+    if (!detail::dev_copy(dst, s.buffers[s.output_ids[out_index].value],
+                          static_cast<std::int64_t>(bytes / sizeof(float)))) {
+      if (error)
+        *error = "cannot copy output " + std::to_string(out_index) + " ('" +
+                 s.output_info[out_index].name + "') into its state buffer";
+      return false;
+    }
+  }
 
   std::vector<std::vector<std::byte>> result(s.output_ids.size());
   for (std::size_t i = 0; i < s.output_ids.size(); ++i) {
@@ -4450,6 +4645,17 @@ bool DeviceGraph::run_resident(
     return false;
   }
   s.state_uploaded = true;
+  for (const auto& [out_index, dst] : s.bound_outputs) {
+    if (out_index >= s.output_ids.size()) continue;
+    const std::uint64_t bytes = s.output_info[out_index].num_bytes;
+    if (!detail::dev_copy(dst, s.buffers[s.output_ids[out_index].value],
+                          static_cast<std::int64_t>(bytes / sizeof(float)))) {
+      if (error)
+        *error = "cannot copy output " + std::to_string(out_index) + " ('" +
+                 s.output_info[out_index].name + "') into its state buffer";
+      return false;
+    }
+  }
 
   std::vector<std::vector<std::byte>> result(num_download);
   for (std::size_t j = 0; j < num_download; ++j) {

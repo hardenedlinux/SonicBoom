@@ -430,6 +430,18 @@ boom_status boom_executable_bind_input_state(boom_executable *exe, size_t index,
                                              const char *name,
                                              boom_error **err_out);
 
+/* Bind output INDEX to the device buffer of state NAME in STORE: after each
+ * successful run the output's float32 bytes are copied into that buffer on the
+ * device, so a graph can keep its updated states resident between steps
+ * without a host round-trip. The executable keeps the store alive, and binding
+ * happens before the first run. An out-of-range index, a missing entry, a
+ * non-float32 output or a shape mismatch is BOOM_ERR_BINDING. A CPU executable
+ * (boom_compile) fails with BOOM_ERR_UNSUPPORTED. */
+boom_status boom_executable_bind_output_state(boom_executable *exe, size_t index,
+                                              boom_state_store *store,
+                                              const char *name,
+                                              boom_error **err_out);
+
 /* --- Weight store (inference) ---------------------------------------------- */
 
 /* File format of a weight store. AUTO detects GGUF from its magic and reads
@@ -2124,31 +2136,38 @@ boom_status boom_qlora_train_run(const boom_qlora_train_config *config,
 
 /* --- Music generation (Looped Transformer + Flow-Matching DiT) -------------
  *
- * Native music generation pipeline: Stage A Looped Transformer music-token
- * planner (8 + 8xR + 8, R in {1,2,3}), Stage B 16-step Flow-Matching DiT over
- * the 128-channel 25 Hz latent (Euler or midpoint ODE, optional CFG, 768-frame
- * windows with 256-frame overlap conditioning), Stage C 48 kHz stereo iSTFT
- * decoder with raised-cosine OLA streaming. Weights come from an external
- * ACE-Music-V1-Flash-style directory (config.json + safetensors / sharded
- * index / GGUF) or from the deterministic built-in synthetic-weight mode
- * (synthetic_smoke nonzero), which needs no downloaded weights and is used for
- * correctness tests and real-shape timing. No model weights are embedded.
+ * Declarative music generation: the three ACE-Music-V1-Flash stages are the
+ * embedded models_def/ace-music-v1-flash graphs (lm.def, dit.def, decoder.def
+ * plus weights.map), compiled at runtime through the generic model_def
+ * compile path with no model-specific C++ forward code: Stage A Looped
+ * Transformer music-token planner (8 + 8xR + 8, R in {1,2,3}), Stage B
+ * Flow-Matching DiT over the 128-channel 25 Hz latent (Euler or midpoint ODE,
+ * 768-frame windows with 256-frame overlap conditioning) and Stage C 48 kHz
+ * stereo decoder with timeline overlap-add streaming. The stages run staged
+ * (LM, then DiT, then decoder), freeing device memory between them.
+ * Weights come from an external runtime model directory holding
+ * lm.safetensors, dit.safetensors, decoder.safetensors, lm/tokenizer.json
+ * and dit/tokenizer.json, or from deterministic synthetic smoke graphs
+ * (synthetic_smoke nonzero, CPU) used for tests. No model weights are
+ * embedded.
  */
 
 typedef struct boom_music_session boom_music_session_t;
 
 /* Session creation options. Fields beyond `struct_size` take their defaults;
  * the caller sets struct_size = sizeof(boom_music_config_t).
- *   model_dir        external weight directory when synthetic_smoke is 0;
- *                    required (non-empty) in that mode.
+ *   model_dir        runtime model directory when synthetic_smoke is 0
+ *                    (lm.safetensors, dit.safetensors, decoder.safetensors,
+ *                    lm/tokenizer.json, dit/tokenizer.json); required
+ *                    (non-empty) in that mode.
  *   synthetic_seed   deterministic synthetic-weight seed (0 selects the
  *                    built-in default seed).
  *   backend          0 = CPU, 1 = CUDA (requires a CUDA build and device),
  *                    2 = Vulkan (requires a Vulkan build and device).
  *                    A requested backend this build lacks is
  *                    BOOM_ERR_UNSUPPORTED.
- *   synthetic_smoke  nonzero selects synthetic weights (smoke-test hidden
- *                    dimensions unless real_shape is also nonzero).
+ *   synthetic_smoke  nonzero runs the deterministic CPU smoke .def graphs
+ *                    with synthetic weights (no model directory needed).
  *   passes           loop passes R in {1, 2, 3}; 0 and values > 3 are
  *                    BOOM_ERR_BINDING. When the field is outside struct_size
  *                    the default is 2.
@@ -2156,9 +2175,8 @@ typedef struct boom_music_session boom_music_session_t;
  *   cfg_strength     default classifier-free guidance scale; <= 0 selects 1.0
  *                    (guidance disabled).
  *   solver           0 = Euler, 1 = Midpoint.
- *   real_shape       nonzero with synthetic_smoke selects the Qwen3.5-2B
- *                    loop geometry and 8-layer hidden-512 DiT shapes for
- *                    real-shape timing (synthetic weights only).
+ *   real_shape       accepted for ABI compatibility; model_def graphs derive
+ *                    all shapes from the definitions and their params.
  */
 typedef struct boom_music_config_t {
   size_t struct_size;
@@ -2226,8 +2244,9 @@ typedef struct boom_music_stats_t {
 /* Create a music generation session. Invalid configuration (including
  * passes outside {1,2,3}, a missing model_dir without synthetic_smoke, or an
  * invalid backend selector) is BOOM_ERR_BINDING; a missing/corrupt model
- * directory is BOOM_ERR_WEIGHT; a backend this build cannot run is
- * BOOM_ERR_UNSUPPORTED. Release with boom_music_destroy. */
+ * directory or tokenizer is BOOM_ERR_WEIGHT; a backend this build cannot run
+ * (or a real session without the CUDA backend) is BOOM_ERR_UNSUPPORTED.
+ * Release with boom_music_destroy. */
 boom_status boom_music_create(const boom_music_config_t *config,
                               boom_music_session_t **session_out,
                               boom_error **err_out);

@@ -34,6 +34,32 @@ add_custom_command(
   VERBATIM)
 add_custom_target(tts_embedded DEPENDS ${SONICBOOM_TTS_EMBEDDED_HEADER})
 
+# The ACE-Music-V1-Flash model definitions and weights map are embedded into
+# the library from models_def/ace-music-v1-flash/ (see
+# cmake/EmbedMusicData.cmake), so boom_music_* needs only the weight stores and
+# tokenizers at runtime.
+set(SONICBOOM_MUSIC_DEF_DIR "${CMAKE_SOURCE_DIR}/models_def/ace-music-v1-flash")
+set(SONICBOOM_MUSIC_EMBEDDED_HEADER "${CMAKE_BINARY_DIR}/generated/music_embedded.h")
+add_custom_command(
+  OUTPUT ${SONICBOOM_MUSIC_EMBEDDED_HEADER}
+  COMMAND ${CMAKE_COMMAND}
+    -DINPUT_DIR=${SONICBOOM_MUSIC_DEF_DIR}
+    -DOUTPUT=${SONICBOOM_MUSIC_EMBEDDED_HEADER}
+    -P ${CMAKE_SOURCE_DIR}/cmake/EmbedMusicData.cmake
+  DEPENDS
+    ${SONICBOOM_MUSIC_DEF_DIR}/lm.def
+    ${SONICBOOM_MUSIC_DEF_DIR}/lm_prefill.def
+    ${SONICBOOM_MUSIC_DEF_DIR}/dit.def
+    ${SONICBOOM_MUSIC_DEF_DIR}/decoder.def
+    ${SONICBOOM_MUSIC_DEF_DIR}/weights.map
+    ${SONICBOOM_MUSIC_DEF_DIR}/smoke/lm.def
+    ${SONICBOOM_MUSIC_DEF_DIR}/smoke/dit.def
+    ${SONICBOOM_MUSIC_DEF_DIR}/smoke/decoder.def
+    ${CMAKE_SOURCE_DIR}/cmake/EmbedMusicData.cmake
+  COMMENT "Embedding ACE-Music-V1-Flash model definitions"
+  VERBATIM)
+add_custom_target(music_embedded DEPENDS ${SONICBOOM_MUSIC_EMBEDDED_HEADER})
+
 add_library(sonicboom_capi OBJECT src/capi.cpp src/capi_image.cpp src/capi_image_io.cpp src/capi_tts.cpp src/capi_video.cpp src/capi_matte.cpp src/capi_foley.cpp src/capi_classify_train.cpp src/capi_classify.cpp src/capi_qlora.cpp src/capi_music.cpp)
 
 # SONICBOOM_SANITIZE: this is SonicBoom-owned code (the object library is
@@ -57,7 +83,7 @@ target_include_directories(sonicboom_capi
 # are resolved in the top-level CMakeLists.txt and compiled in as string
 # literals; see capi.h. The platform comes from the compiler's own target, so it
 # follows a cross build rather than the builder's uname.
-add_dependencies(sonicboom_capi sonicboom_build_tag tts_embedded)
+add_dependencies(sonicboom_capi sonicboom_build_tag tts_embedded music_embedded)
 target_include_directories(sonicboom_capi PRIVATE
   ${CMAKE_BINARY_DIR}/generated)
 if(CMAKE_SYSTEM_PROCESSOR)

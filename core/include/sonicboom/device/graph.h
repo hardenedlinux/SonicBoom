@@ -143,6 +143,20 @@ public:
   bool bind_weight(std::size_t index, std::uint64_t device_buffer,
                    std::string* error);
 
+  // The storage-dtype form of `bind_weight`: STORAGE is the dtype the buffer
+  // actually holds. BFloat16 keeps a frozen weight in its stored bf16 form,
+  // which the matmul/gemm B and embedding-table loaders widen on read — the
+  // values are exactly the float32 form, so the arithmetic is unchanged while
+  // the buffer costs half the memory. Accepted only where
+  // `weight_supports_storage_bf16` is true.
+  bool bind_weight(std::size_t index, std::uint64_t device_buffer,
+                   sx::DType storage_dtype, std::string* error);
+
+  // True when the compiled graph reads external weight INDEX only where a
+  // bf16 storage buffer can be widened in the kernel (a matmul/gemm B operand
+  // or an embedding table).
+  bool weight_supports_storage_bf16(std::size_t index) const noexcept;
+
   // True when every external weight has a buffer (trivially true for a graph
   // with none). A run with a weight unbound fails before any device work and
   // names the weight.
@@ -202,6 +216,15 @@ public:
   // matmul/gemm B operand or an embedding table. Returns false otherwise.
   bool bind_input(std::size_t index, std::uint64_t device_buffer,
                   sx::DType storage_dtype, std::string* error);
+
+  // Bind output INDEX to a device buffer owned by someone else (a state
+  // store): after each successful run the output's bytes are copied into that
+  // buffer on the device, so a graph can keep its updated states resident
+  // without a host round-trip. Only float32 outputs are supported. The buffer
+  // must be at least the output's declared size and must outlive the
+  // executable.
+  bool bind_output_state(std::size_t index, std::uint64_t device_buffer,
+                         std::string* error);
 
   // True when the compiled graph reads input INDEX only where a bf16 storage
   // buffer can be widened in the kernel (a matmul or gemm B operand, or an

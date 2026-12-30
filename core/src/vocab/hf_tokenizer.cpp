@@ -41,6 +41,10 @@ using safetensors::detail::JsonValue;
 // unicode_regex_split_custom_qwen2). The regex text is compared literally.
 constexpr std::string_view kQwen2PretokenizeRegex =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+// The qwen35 pattern joins marks into a word (\p{L}\p{M}) and excludes them
+// from the punctuation arm; it is its own TokenizerKind::Gpt2Qwen35.
+constexpr std::string_view kQwen35PretokenizeRegex =
+    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 
 std::expected<std::string, std::string> read_file(const std::filesystem::path& path) {
   std::ifstream in(path, std::ios::binary);
@@ -125,13 +129,15 @@ std::expected<Vocab, std::string> load_tokenizer_json(
   if (regex.empty()) {
     return std::unexpected("tokenizer.json: pre_tokenizer has no Split regex");
   }
-  if (regex != kQwen2PretokenizeRegex) {
-    return std::unexpected("unsupported pre-tokenizer regex '" + regex +
-                           "' (expected the qwen2 pattern)");
-  }
-
   Vocab v;
-  v.kind = TokenizerKind::Gpt2Qwen2;
+  if (regex == kQwen2PretokenizeRegex) {
+    v.kind = TokenizerKind::Gpt2Qwen2;
+  } else if (regex == kQwen35PretokenizeRegex) {
+    v.kind = TokenizerKind::Gpt2Qwen35;
+  } else {
+    return std::unexpected("unsupported pre-tokenizer regex '" + regex +
+                           "' (expected the qwen2 or qwen35 pattern)");
+  }
 
   const JsonValue* vocab = model->find("vocab");
   if (!vocab || vocab->type != JsonValue::Type::Object) {

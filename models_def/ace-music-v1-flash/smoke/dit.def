@@ -1,0 +1,7 @@
+(model-def
+  :version 1
+  :name "ace-music-v1-flash-smoke-dit"
+  :params ((A 8))
+  :inputs ((value float32 (A 128)))
+  :outputs ((velocity float32 (A 128)))
+  :body ((matmul value (weight "smoke.dit.w" float32 (128 128)))))

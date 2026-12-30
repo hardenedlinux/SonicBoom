@@ -127,10 +127,7 @@ list(REMOVE_ITEM SONICBOOM_MODEL_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_cuda.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_vae_cuda.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/model/qwen3_tts_cuda.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/ming_tts_cuda.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/looped_transformer_cuda.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_audio_cuda.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_dit_cuda.cpp)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/model/ming_tts_cuda.cpp)
 
 # CPU thread pool (core/src/thread_pool.cpp): a process-wide, SonicBoom-owned
 # data-parallel executor used by the quantized matmul (and later the elementwise
@@ -171,11 +168,8 @@ if(SONICBOOM_EMBEDDED_RUNTIME)
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/cuda_plan_spec_verify.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/moss_dit_plan.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/wan_dit_plan.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/looped_transformer_cuda.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/looped_transformer_kernels.cu
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_audio_cuda.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_audio_kernels.cu
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_dit_cuda.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_dit_kernels.cu)
 endif()
 
@@ -370,17 +364,11 @@ if(SONICBOOM_USE_CUDA)
     # aggregator and 44.1 kHz decoder with cuFFT ISTFT (host .cpp + kernels).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/ming_tts_cuda.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/ming_tts_kernels.cu
-    # Looped Transformer: host orchestration .cpp (excluded from the model
-    # glob) + persistent-KV attention kernels .cu.
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/looped_transformer_cuda.cpp
+    # Looped Transformer persistent-KV attention kernels .cu.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/looped_transformer_kernels.cu
-    # 48 kHz music decoder CUDA host orchestration (.cpp excluded from the
-    # model glob) and device kernels (.cu).
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_audio_cuda.cpp
+    # 48 kHz music decoder device kernels (.cu).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_audio_kernels.cu
-    # Flow-Matching music DiT CUDA host orchestration (.cpp excluded from the
-    # model glob) and bidirectional attention kernel (.cu).
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_dit_cuda.cpp
+    # Flow-Matching music DiT bidirectional attention kernel (.cu).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/model/music_dit_kernels.cu
     # BiRefNet_lite native matting: host loader/CPU reference in matte.cpp
     # (unconditional) + CUDA kernels for the GPU forward.
