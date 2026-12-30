@@ -944,10 +944,16 @@ bool mmq_up_moe_matmul(const void * weights, MmqUpType type,
 namespace {
 
 // Shared-memory layout of the fused kernel: 8 identity ids + the imported tile
-// body's tile_y (PAD(8*36, 256) = 512 ints) + tile_x (128 * max_stride ints) +
-// two f32 staging tiles of 8 tokens x 128 rows.  ints, converted to bytes.
+// body's tile_y (PAD(8*36, 128) = 384 ints) + tile_x (64 * max_stride ints) +
+// two f32 staging tiles of 8 tokens x 64 rows (one CFG = 2 tile of the 128-row
+// quantization block).  ints, converted to bytes.
+constexpr int kFusedActTileI = 64;
+constexpr int kFusedActThreads = 128;
+constexpr int kFusedActTileY = ((8 * 36 + kFusedActThreads - 1) /
+                                kFusedActThreads) * kFusedActThreads;
 constexpr int fused_gate_up_act_mmq_ints(int max_stride) {
-    return 8 + 512 + 128 * max_stride + 2 * 8 * 128;
+    return 8 + kFusedActTileY + kFusedActTileI * max_stride +
+           2 * 8 * kFusedActTileI;
 }
 
 struct FusedGateUpActMmqArgs {
@@ -989,7 +995,7 @@ __device__ __forceinline__ float fused_act_gelu_fp16(float v) {
 template <int DS>
 __device__ __forceinline__ void fused_act_quantize_block(
     const float (&f)[4], int blk, int token, int n, int lane,
-    block_q8_1_mmq * __restrict__ y) {
+    bool valid, block_q8_1_mmq * __restrict__ y) {
     float amax = fabsf(f[0]);
     amax = fmaxf(amax, fabsf(f[1]));
     amax = fmaxf(amax, fabsf(f[2]));
@@ -1006,6 +1012,7 @@ __device__ __forceinline__ void fused_act_quantize_block(
             sum += __shfl_xor_sync(0xffffffffu, sum, offset, 32);
     }
 
+    if (!valid) return;
     const float d_inv = 127.0f / amax;
     const float d = 1.0f / d_inv;
     char4 q;
@@ -1023,9 +1030,9 @@ __device__ __forceinline__ void fused_act_quantize_block(
     }
 }
 
-// One projection's 128-row tile at tile width J = 8 and config CFG = 6 (the
-// imported table's per-output arithmetic; cfg 6 is proven bit-neutral for every
-// supported weight type).  The result is written to `stage` as [8][128] f32.
+// One projection's 64-row tile at tile width J = 8 and config CFG = 2 (the
+// imported table's per-output arithmetic; cfg 2 is proven bit-neutral for every
+// supported weight type).  The result is written to `stage` as [8][64] f32.
 template <ggml_type type>
 __device__ __forceinline__ void fused_act_mmq_tile(
     const char * __restrict__ w, const int * __restrict__ y,
@@ -1033,17 +1040,18 @@ __device__ __forceinline__ void fused_act_mmq_tile(
     int it) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     const int bpr = K / qk;
-    mul_mat_q_process_tile<type, 8, false, false, GGML_PREC_Q8, 6>(
-        w, it * 128 * bpr, y, ids, stage, nullptr, nullptr, bpr, n, 128, 127,
-        n - 1, 0, bpr, nullptr, nullptr, nullptr, 0);
+    mul_mat_q_process_tile<type, 8, false, false, GGML_PREC_Q8, 2>(
+        w, it * kFusedActTileI * bpr, y, ids, stage, nullptr, nullptr, bpr, n,
+        kFusedActTileI, kFusedActTileI - 1, n - 1, 0, bpr, nullptr, nullptr,
+        nullptr, 0);
 }
 
 template <int DS>
-__launch_bounds__(256) static __global__ void fused_gate_up_act_mmq_kernel(
+__launch_bounds__(kFusedActThreads) static __global__ void fused_gate_up_act_mmq_kernel(
     FusedGateUpActMmqArgs args) {
     extern __shared__ int ids_dst_shared[];
 #pragma unroll
-    for (int j0 = 0; j0 < 8; j0 += 256) {
+    for (int j0 = 0; j0 < 8; j0 += kFusedActThreads) {
         const int j = j0 + int(threadIdx.y) * 32 + int(threadIdx.x);
         if (j >= 8) break;
         ids_dst_shared[j] = j;
@@ -1051,8 +1059,9 @@ __launch_bounds__(256) static __global__ void fused_gate_up_act_mmq_kernel(
     __syncthreads();
 
     float * stage_gate = reinterpret_cast<float *>(
-        ids_dst_shared + 8 + 512 + 128 * args.max_stride);
-    float * stage_up = stage_gate + 8 * 128;
+        ids_dst_shared + 8 + kFusedActTileY +
+        kFusedActTileI * args.max_stride);
+    float * stage_up = stage_gate + 8 * kFusedActTileI;
     const int it = int(blockIdx.x);
     const int K = args.K;
     const int n = args.n;
@@ -1109,21 +1118,28 @@ __launch_bounds__(256) static __global__ void fused_gate_up_act_mmq_kernel(
     }
     __syncthreads();
 
-    const int token = int(threadIdx.y);
-    if (token >= n) return;
+    // A CFG = 2 tile covers one 64-row half of a 128-row quantization block.
+    // Each warp (32 lanes) quantizes two tokens: lanes 0..15 own one token's
+    // 64 values as two 32-value scale groups, lanes 16..31 the next token.
+    // Shuffle reductions (xor 4/2/1) stay inside each 8-lane group.
+    const int warp = int(threadIdx.y);
     const int lane = int(threadIdx.x);
-    const int base = lane * 4;
-    const float * grow = stage_gate + token * 128;
-    const float * urow = stage_up + token * 128;
+    const int token = warp * 2 + (lane >> 4);
+    const int lane16 = lane & 15;
+    const int lane_full = (it & 1) * 16 + lane16;
+    const bool valid = token < n;
+    const int trow = valid ? token : 0;
+    const float * grow = stage_gate + trow * kFusedActTileI + lane16 * 4;
+    const float * urow = stage_up + trow * kFusedActTileI + lane16 * 4;
     float f[4];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const float g = grow[base + k];
-        const float u = urow[base + k];
+        const float g = grow[k];
+        const float u = urow[k];
         f[k] = args.is_gelu ? fused_act_gelu_fp16(g) * u
                             : (g / (1.0f + expf(-g))) * u;
     }
-    fused_act_quantize_block<DS>(f, it, token, n, lane,
+    fused_act_quantize_block<DS>(f, it >> 1, token, n, lane_full, valid,
                                  reinterpret_cast<block_q8_1_mmq *>(args.out));
 }
 
@@ -1299,6 +1315,10 @@ __device__ __forceinline__ void fused_proj_apply_raw(
     }
 }
 
+static __device__ __forceinline__ void fused_prefetch_l2(const void * p) {
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+}
+
 // Last-block epilogue: the exact 256-thread reduction tree of
 // block_sum_sq<R> (one 256-thread block in the unfused phase A) followed by
 // one 128-element block per warp, matching scale_quantize_mmq_q8_1_kernel.
@@ -1320,46 +1340,95 @@ __device__ __forceinline__ void fused_proj_norm_quant_last(
     const int warp = int(threadIdx.y);
     const int tid = warp * 32 + lane;
     float * ys = (M <= smem_ints) ? reinterpret_cast<float *>(smem) : nullptr;
-    // Rebuild the exact 256-thread reduction tree of block_sum_sq<R> at
-    // either block size: a 128-thread block owns two virtual 256-thread lanes
-    // (tid and tid + 128), reduced separately and stored at their own warp
-    // partial slot (0..3 and 4..7) so the final combine is bit-identical.
+    // When the vector fits the dead tile's shared memory and is 16-byte
+    // aligned, copy it straight from global to shared with cp.async (no
+    // register pressure) and run the reduction from shared memory.  Otherwise
+    // the old register-batched global-load path is kept verbatim.
+    const bool y_async = ys != nullptr &&
+        (reinterpret_cast<uintptr_t>(y) & 15u) == 0 && (M & 3) == 0;
+    if (y_async) {
+        const int nvec = M >> 2;
+        for (int v = tid; v < nvec; v += NT) {
+            const unsigned saddr = static_cast<unsigned>(
+                __cvta_generic_to_shared(ys + (v << 2)));
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
+                         :: "r"(saddr), "l"(y + (v << 2)));
+        }
+        asm volatile("cp.async.commit_group;");
+    }
+    // The norm weight is cold after the weight stream; prefetch all lines into
+    // L2 now so the quantize pass (after the reduction) hits L2.
+    if (norm_w != nullptr) {
+        const int norm_bytes = M * int(sizeof(float));
+        for (int off = tid * 128; off < norm_bytes; off += NT * 128) {
+            fused_prefetch_l2(reinterpret_cast<const char *>(norm_w) + off);
+        }
+    }
     typename R::acc_t s = R::zero();
     if constexpr (nv == 2) {
         typename R::acc_t s0 = R::zero();
         typename R::acc_t s1 = R::zero();
-        int i0 = tid;
-        int i1 = tid + 128;
         constexpr int step = 4 * 256;
-        for (; i0 + 3 * 256 < M && i1 + 3 * 256 < M; i0 += step, i1 += step) {
-            const float a0 = y[i0], a1 = y[i0 + 256];
-            const float a2 = y[i0 + 512], a3 = y[i0 + 768];
-            const float b0 = y[i1], b1 = y[i1 + 256];
-            const float b2 = y[i1 + 512], b3 = y[i1 + 768];
-            if (ys != nullptr) {
-                ys[i0] = a0; ys[i0 + 256] = a1;
-                ys[i0 + 512] = a2; ys[i0 + 768] = a3;
-                ys[i1] = b0; ys[i1 + 256] = b1;
-                ys[i1 + 512] = b2; ys[i1 + 768] = b3;
+        if (y_async) {
+            asm volatile("cp.async.wait_group 0;");
+            __syncthreads();
+            int i0 = tid;
+            int i1 = tid + 128;
+            for (; i0 + 3 * 256 < M && i1 + 3 * 256 < M; i0 += step, i1 += step) {
+                const float a0 = ys[i0], a1 = ys[i0 + 256];
+                const float a2 = ys[i0 + 512], a3 = ys[i0 + 768];
+                const float b0 = ys[i1], b1 = ys[i1 + 256];
+                const float b2 = ys[i1 + 512], b3 = ys[i1 + 768];
+                s0 = R::add_term(s0, __fmul_rn(a0, a0));
+                s0 = R::add_term(s0, __fmul_rn(a1, a1));
+                s0 = R::add_term(s0, __fmul_rn(a2, a2));
+                s0 = R::add_term(s0, __fmul_rn(a3, a3));
+                s1 = R::add_term(s1, __fmul_rn(b0, b0));
+                s1 = R::add_term(s1, __fmul_rn(b1, b1));
+                s1 = R::add_term(s1, __fmul_rn(b2, b2));
+                s1 = R::add_term(s1, __fmul_rn(b3, b3));
             }
-            s0 = R::add_term(s0, __fmul_rn(a0, a0));
-            s0 = R::add_term(s0, __fmul_rn(a1, a1));
-            s0 = R::add_term(s0, __fmul_rn(a2, a2));
-            s0 = R::add_term(s0, __fmul_rn(a3, a3));
-            s1 = R::add_term(s1, __fmul_rn(b0, b0));
-            s1 = R::add_term(s1, __fmul_rn(b1, b1));
-            s1 = R::add_term(s1, __fmul_rn(b2, b2));
-            s1 = R::add_term(s1, __fmul_rn(b3, b3));
-        }
-        for (; i0 < M; i0 += 256) {
-            const float a = y[i0];
-            if (ys != nullptr) ys[i0] = a;
-            s0 = R::add_term(s0, __fmul_rn(a, a));
-        }
-        for (; i1 < M; i1 += 256) {
-            const float b = y[i1];
-            if (ys != nullptr) ys[i1] = b;
-            s1 = R::add_term(s1, __fmul_rn(b, b));
+            for (; i0 < M; i0 += 256) {
+                const float a = ys[i0];
+                s0 = R::add_term(s0, __fmul_rn(a, a));
+            }
+            for (; i1 < M; i1 += 256) {
+                const float b = ys[i1];
+                s1 = R::add_term(s1, __fmul_rn(b, b));
+            }
+        } else {
+            int i0 = tid;
+            int i1 = tid + 128;
+            for (; i0 + 3 * 256 < M && i1 + 3 * 256 < M; i0 += step, i1 += step) {
+                const float a0 = y[i0], a1 = y[i0 + 256];
+                const float a2 = y[i0 + 512], a3 = y[i0 + 768];
+                const float b0 = y[i1], b1 = y[i1 + 256];
+                const float b2 = y[i1 + 512], b3 = y[i1 + 768];
+                if (ys != nullptr) {
+                    ys[i0] = a0; ys[i0 + 256] = a1;
+                    ys[i0 + 512] = a2; ys[i0 + 768] = a3;
+                    ys[i1] = b0; ys[i1 + 256] = b1;
+                    ys[i1 + 512] = b2; ys[i1 + 768] = b3;
+                }
+                s0 = R::add_term(s0, __fmul_rn(a0, a0));
+                s0 = R::add_term(s0, __fmul_rn(a1, a1));
+                s0 = R::add_term(s0, __fmul_rn(a2, a2));
+                s0 = R::add_term(s0, __fmul_rn(a3, a3));
+                s1 = R::add_term(s1, __fmul_rn(b0, b0));
+                s1 = R::add_term(s1, __fmul_rn(b1, b1));
+                s1 = R::add_term(s1, __fmul_rn(b2, b2));
+                s1 = R::add_term(s1, __fmul_rn(b3, b3));
+            }
+            for (; i0 < M; i0 += 256) {
+                const float a = y[i0];
+                if (ys != nullptr) ys[i0] = a;
+                s0 = R::add_term(s0, __fmul_rn(a, a));
+            }
+            for (; i1 < M; i1 += 256) {
+                const float b = y[i1];
+                if (ys != nullptr) ys[i1] = b;
+                s1 = R::add_term(s1, __fmul_rn(b, b));
+            }
         }
         s = s0;
 #pragma unroll
@@ -1373,22 +1442,43 @@ __device__ __forceinline__ void fused_proj_norm_quant_last(
         }
     } else {
         constexpr int step = 4 * 256;
-        for (int i = tid; i < M; i += step) {
-            float v[4];
-            v[0] = y[i];
-            v[1] = (i + 256 < M) ? y[i + 256] : 0.0f;
-            v[2] = (i + 512 < M) ? y[i + 512] : 0.0f;
-            v[3] = (i + 768 < M) ? y[i + 768] : 0.0f;
-            if (ys != nullptr) {
-                ys[i] = v[0];
-                if (i + 256 < M) ys[i + 256] = v[1];
-                if (i + 512 < M) ys[i + 512] = v[2];
-                if (i + 768 < M) ys[i + 768] = v[3];
+        if (y_async) {
+            asm volatile("cp.async.wait_group 0;");
+            __syncthreads();
+            for (int i = tid; i < M; i += step) {
+                const float v0 = ys[i];
+                s = R::add_term(s, __fmul_rn(v0, v0));
+                if (i + 256 < M) {
+                    const float v1 = ys[i + 256];
+                    s = R::add_term(s, __fmul_rn(v1, v1));
+                }
+                if (i + 512 < M) {
+                    const float v2 = ys[i + 512];
+                    s = R::add_term(s, __fmul_rn(v2, v2));
+                }
+                if (i + 768 < M) {
+                    const float v3 = ys[i + 768];
+                    s = R::add_term(s, __fmul_rn(v3, v3));
+                }
             }
-            s = R::add_term(s, __fmul_rn(v[0], v[0]));
-            if (i + 256 < M) s = R::add_term(s, __fmul_rn(v[1], v[1]));
-            if (i + 512 < M) s = R::add_term(s, __fmul_rn(v[2], v[2]));
-            if (i + 768 < M) s = R::add_term(s, __fmul_rn(v[3], v[3]));
+        } else {
+            for (int i = tid; i < M; i += step) {
+                float v[4];
+                v[0] = y[i];
+                v[1] = (i + 256 < M) ? y[i + 256] : 0.0f;
+                v[2] = (i + 512 < M) ? y[i + 512] : 0.0f;
+                v[3] = (i + 768 < M) ? y[i + 768] : 0.0f;
+                if (ys != nullptr) {
+                    ys[i] = v[0];
+                    if (i + 256 < M) ys[i + 256] = v[1];
+                    if (i + 512 < M) ys[i + 512] = v[2];
+                    if (i + 768 < M) ys[i + 768] = v[3];
+                }
+                s = R::add_term(s, __fmul_rn(v[0], v[0]));
+                if (i + 256 < M) s = R::add_term(s, __fmul_rn(v[1], v[1]));
+                if (i + 512 < M) s = R::add_term(s, __fmul_rn(v[2], v[2]));
+                if (i + 768 < M) s = R::add_term(s, __fmul_rn(v[3], v[3]));
+            }
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) s = R::add(s, R::shfl(s, o));
@@ -1524,7 +1614,7 @@ static __global__ void fused_proj_residual_norm_mmq_kernel(
 // Raise the fused kernels' dynamic shared-memory limit once at warm-up so a
 // CUDA graph capture never calls cudaFuncSetAttribute mid-capture.  The larger
 // of the two shared-memory sizes over the supported weight types is the Q3_K
-// stride (84): 4 * (8 + 512 + 128*84 + 2048) = 53280 bytes.
+// stride (84): 4 * (8 + 384 + 64*84 + 1024) = 27168 bytes.
 void fused_gate_up_act_mmq_grant() {
     static constexpr int kGrantBytes =
         4 * fused_gate_up_act_mmq_ints(84);
@@ -1593,8 +1683,8 @@ bool mmq_up_fused_gate_up_act(const void * gate_weights, MmqUpType gate_type,
     if (fused_act_input_layout(gtype) != fused_act_input_layout(utype)) {
         return false;
     }
-    if (!mmq_up_cfg_neutral(gate_type, 6) ||
-        !mmq_up_cfg_neutral(up_type, 6)) {
+    if (!mmq_up_cfg_neutral(gate_type, 2) ||
+        !mmq_up_cfg_neutral(up_type, 2)) {
         return false;
     }
 
@@ -1612,10 +1702,10 @@ bool mmq_up_fused_gate_up_act(const void * gate_weights, MmqUpType gate_type,
     if (base_g.type == GGML_TYPE_COUNT || base_u.type == GGML_TYPE_COUNT) {
         return false;
     }
-    const ggml_cuda_mmq_config cg = mmq_apply_cfg(6, base_g);
-    const ggml_cuda_mmq_config cu = mmq_apply_cfg(6, base_u);
-    if (cg.I != 128 || cg.nthreads != 256 ||
-        cu.I != 128 || cu.nthreads != 256) {
+    const ggml_cuda_mmq_config cg = mmq_apply_cfg(2, base_g);
+    const ggml_cuda_mmq_config cu = mmq_apply_cfg(2, base_u);
+    if (cg.I != kFusedActTileI || cg.nthreads != kFusedActThreads ||
+        cu.I != kFusedActTileI || cu.nthreads != kFusedActThreads) {
         return false;
     }
     if (cg.fallback || cu.fallback || cg.stream_k || cu.stream_k) {
@@ -1656,8 +1746,8 @@ bool mmq_up_fused_gate_up_act(const void * gate_weights, MmqUpType gate_type,
     args.max_stride = max_stride;
     args.is_gelu = gelu ? 1 : 0;
 
-    const dim3 grid(unsigned(M / 128), 1, 1);
-    const dim3 block(32, 8, 1);
+    const dim3 grid(unsigned((M / 128) * 2), 1, 1);
+    const dim3 block(32, kFusedActThreads / 32, 1);
     if (ds == 1) {
         BOOM_NOTE_LAUNCH_TP(
             "fused_gate_up_act_mmq_q8_1_kernel",
