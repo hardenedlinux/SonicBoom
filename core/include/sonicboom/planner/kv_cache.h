@@ -24,6 +24,7 @@
 // comparison, so it works for any KV-cache model, not just Gemma 4.
 
 #include <sonicboom/hal/buffer.h>
+#include <sonicboom/planner/kv_gc.h>
 
 #include <atomic>
 #include <cstdint>
@@ -145,6 +146,16 @@ struct KvCacheSession {
   // exceeded every position lands in the same slot a full set would use, so
   // the arithmetic is bit-identical to a full-size set.
   uint64_t capacity = 0;
+  // Physical KV length under gkvgc: the number of densely packed live rows
+  // after the latest compaction (0 when gkvgc is off). Logical positions stay
+  // monotonic on the host (`logical_pos`); `kv_len` is what the attention and
+  // append kernels address. Published by the decode runtime when a call ends.
+  uint64_t kv_len = 0;
+  KvGcStats kv_gc_stats{};
+  // Opaque, backend-owned gkvgc runtime state (shared across the backends of
+  // one request so the physical kv_pos and observation rings survive the
+  // prefill -> decode handoff). Null in strict mode.
+  std::shared_ptr<void> kv_gc_state;
   // Speculative-policy evidence (the bounded proposal/accept window) measured
   // on this session. Owned opaquely so this model-agnostic header carries no
   // policy type; the speculative loop treats the session as the unit, so one

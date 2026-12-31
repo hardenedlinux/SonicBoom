@@ -77,4 +77,12 @@ std::vector<uint32_t> kv_gc_select_keep_indices(
 // direct field overrides (CLI flags) as well as by the environment parser.
 void kv_gc_sanitize(KvGcConfig& cfg) noexcept;
 
+// Largest prefill segment that still fits after a GC cycle has compacted the
+// cache to its worst-case post-GC length: the greatest power of two <= both
+// `preferred` and the free tail the policy leaves below `budget` (at least 1).
+// A segment of this length can always be appended (run_kv_gc_if_needed is able
+// to collect first), so the prefill loop never overruns the bounded cache.
+uint64_t kv_gc_prefill_chunk_limit(const KvGcConfig& cfg,
+                                   uint64_t preferred) noexcept;
+
 }  // namespace sonicboom::planner

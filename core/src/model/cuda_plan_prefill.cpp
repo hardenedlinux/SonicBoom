@@ -372,6 +372,11 @@ static uint64_t prefill_decode_cuda_impl(
     if (tune_resolution_failed("prefill eval runtime")) return 0;
     rt = dump_rt.get();
   }
+  const bool gc_on = rt->cuda->kv_gc_enabled();
+  if (gc_on) {
+    if (session) rt->cuda->publish_cache(*session);
+    if (start_pos == 0) rt->cuda->kv_gc_reset_request();
+  }
   // Either stage this call's grammar mask or make sure a previous call's mask
   // cannot leak into this one. The prefill branch samples on the host (masked
   // argmax below); the per-token reference branch goes through the backend's
@@ -471,8 +476,9 @@ static uint64_t prefill_decode_cuda_impl(
     // MTP speculative decoding: the trunk segments capture their residual rows
     // into the tower's hidden buffer and the tower catches up after every
     // segment, so the decode loop continues with the tower at `pos - 1`.
-    if (!dump_logits && !masked && !repro_prefill && !restore_state && session &&
-        session->caches && session->cache_id != 0 && rt->cuda->states() &&
+    if (!dump_logits && !masked && !repro_prefill && !restore_state && !gc_on &&
+        session && session->caches && session->cache_id != 0 &&
+        rt->cuda->states() &&
         rt->cuda->mtp_hidden() && mtp_enabled(m) && mtp_cfg_ok(m) &&
         !rt->steers &&
         !(session->style_layer >= 0 && !session->style_vector.empty()) &&
@@ -730,7 +736,7 @@ static uint64_t prefill_decode_cuda_impl(
                                                       pool_resident) &&
         n > chunk && !repro_prefill && !mtp_active &&
         recipe_for(m).hyper_streams == 0 && model_has_routed_experts(m) &&
-        !model_has_shared_kv(m) && !rt->steers;
+        !model_has_shared_kv(m) && !rt->steers && !gc_on;
     if (layer_major) {
       Phase _lm("prefill:layer_major", phase_timing);
       struct ChunkRun {
@@ -936,7 +942,7 @@ static uint64_t prefill_decode_cuda_impl(
     // The capture's warm-up executes the first chunk on the live cache, which a
   // recipe with routed experts or recurrent state must not capture (§10, as
   // for the decode step).
-  const bool use_graphs = cuda_graph_prefill_enabled() &&
+  const bool use_graphs = cuda_graph_prefill_enabled() && !gc_on &&
                           !model_has_routed_experts(m) &&
                           !model_has_recurrent_state(m) && !mtp_active;
     if (use_graphs && n > chunk && start_pos == 0) {
@@ -1072,6 +1078,10 @@ static uint64_t prefill_decode_cuda_impl(
         // non-default stream, so consecutive segments serialize on the GPU while
         // the host never blocks (a synchronous H2D on the legacy default stream
         // would wait for every prior replay — the original per-segment host stall).
+        if (gc_on) {
+          std::cerr << "[prefill-cuda] internal: captured segment under gkvgc\n";
+          return 0;
+        }
         seg->cuda->stage_prefill_tokens(*prog, prompt.subspan(off, nseg));
         seg->cuda->stage_pos(*prog, pos);
         if (!prog->replay()) {
@@ -1087,6 +1097,18 @@ static uint64_t prefill_decode_cuda_impl(
       // Uncached (final segment, or capture disabled/fell back). The KV cache
       // is already shared — at build for a fresh segment, re-adopted on a cache
       // hit — so only the per-position bindings are set here.
+      if (gc_on) {
+        if (!rt->cuda->kv_gc_begin(pos, nseg)) {
+          std::cerr << "[prefill-cuda] segment off=" << off
+                    << " kv gc failed\n";
+          return 0;
+        }
+        if (!seg->cuda->set_kv_pos(rt->cuda->kv_gc_kv_position())) {
+          std::cerr << "[prefill-cuda] segment off=" << off
+                    << " kv pos staging failed\n";
+          return 0;
+        }
+      }
       seg->cuda->set_prefill_tokens(prompt.subspan(off, nseg));
       seg->cuda->set_pos(pos);
       std::vector<sx::Bytes> in;
@@ -1100,6 +1122,7 @@ static uint64_t prefill_decode_cuda_impl(
                   << res.error().message << "\n";
         return 0;
       }
+      if (gc_on) rt->cuda->kv_gc_commit_rows(nseg, pos + nseg);
       if (is_final) {
         // Final segment: its last hidden column is the prompt's final state.
         // Only this variant has an output to read.
@@ -1163,6 +1186,11 @@ static uint64_t prefill_decode_cuda_impl(
     float last_argmax = -1.0f;
     std::vector<float> last_capped;  // softcapped logits of the final prompt token
     for (uint64_t p : prompt) {
+      if (gc_on) {
+        if (!rt->cuda->kv_gc_begin(pos, 1) ||
+            !rt->cuda->set_kv_pos(rt->cuda->kv_gc_kv_position()))
+          return 0;
+      }
       rt->cuda->seed_token(p);
       rt->cuda->set_pos(pos);
       std::vector<sx::Bytes> in;
@@ -1171,6 +1199,7 @@ static uint64_t prefill_decode_cuda_impl(
       rt->add_steer(in);
       auto res = rt->exec->execute(rt->plan, snap, in);
       if (!res || res->outputs.empty()) return 0;
+      if (gc_on) rt->cuda->kv_gc_commit_rows(1, pos + 1);
       const sx::Bytes& lo = res->outputs[0];
       if (dump_logits) {
         if (lo.size() < vocab * sizeof(float)) return 0;
@@ -1197,7 +1226,10 @@ static uint64_t prefill_decode_cuda_impl(
   step = 1;  // tokens[0] is `first`; the decode loop continues from index 1
   // Constrained decoding: the mask covers this one position (plan.h), so the
   // call ends here; the caller accepts the token and supplies the next mask.
-  if (masked) return step;
+  if (masked) {
+    if (session && gc_on) rt->cuda->publish_cache(*session);
+    return step;
+  }
   // The decode loop below reads the next token id from the device slot, which the
   // reference path already left at `first`; the prefill path never ran an
   // Embedding/Argmax step, so seed it explicitly (Phase 3.2 B4). The cached
@@ -1222,12 +1254,12 @@ static uint64_t prefill_decode_cuda_impl(
     log_capture_refusal("prefill-decode", m, n_ctx, rt->cuda->cache_id());
   // §10: a recipe with recurrent state runs the speculative program under the
   // mode spec_mode_for resolves for it (auto when undecided).
-  if (!dump_logits && mtp_active && mtp_rt && session &&
+  if (!dump_logits && !gc_on && mtp_active && mtp_rt && session &&
       mtp_session_ready(m, *session, pos, pos - 1)) {
     step = run_mtp_greedy_steps(m, *session, *mtp_rt, n_ctx, token, pos, tokens,
                                 step, nullptr, nullptr);
-  } else if (!dump_logits && ir_program_enabled() && rt->program.valid &&
-      rt->program.speculative && spec_enabled_for(m)) {
+  } else if (!dump_logits && !gc_on && ir_program_enabled() &&
+      rt->program.valid && rt->program.speculative && spec_enabled_for(m)) {
     // The speculative program drives the loop over the same cache the prefill
     // filled: the session's when the caller passed one, otherwise a session
     // published from this runtime's own cache (the one the step capture was
@@ -1247,7 +1279,7 @@ static uint64_t prefill_decode_cuda_impl(
   } else if (!dump_logits && ir_program_enabled() && rt->program.valid) {
     step = run_program_steps(m, n_ctx, *rt, rt->program, token, pos, tokens,
                              step);
-  } else if (!dump_logits && replay_ok && chunk > 1) {
+  } else if (!dump_logits && replay_ok && chunk > 1 && !gc_on) {
     float carry = float(token);
     std::vector<uint64_t> positions(chunk);
     std::vector<float> out(chunk);
@@ -1279,6 +1311,14 @@ static uint64_t prefill_decode_cuda_impl(
     }
   } else if (!dump_logits && replay_ok) {
     for (; step < tokens.size(); ++step) {
+      if (gc_on) {
+        if (!rt->cuda->kv_gc_begin(pos, 1) ||
+            !rt->cuda->set_kv_pos(rt->cuda->kv_gc_kv_position())) {
+          std::cerr << "[prefill-spine-cuda] step " << step
+                    << " kv gc failed\n";
+          break;
+        }
+      }
       rt->cuda->set_pos(pos);
       hal::StepProgram* step_prog = rt->step_at(pos);
       if (!step_prog || !rt->cuda->state_position_ok(pos) ||
@@ -1289,15 +1329,28 @@ static uint64_t prefill_decode_cuda_impl(
       }
       rt->cuda->advance_replayed_state(1);
       float next_f = -1.0f;
-      rt->cuda->read_token(&next_f);
+      if (!rt->cuda->read_token(&next_f)) {
+        std::cerr << "[prefill-spine-cuda] step " << step
+                  << " token read failed\n";
+        break;
+      }
       const int64_t next = int64_t(next_f);
       if (next < 0) break;
+      if (gc_on) rt->cuda->kv_gc_commit_rows(1, pos + 1);
       tokens[step] = next;
       token = static_cast<uint64_t>(next);
       ++pos;
     }
   } else {
     for (; step < tokens.size(); ++step) {
+      if (gc_on) {
+        if (!rt->cuda->kv_gc_begin(pos, 1) ||
+            !rt->cuda->set_kv_pos(rt->cuda->kv_gc_kv_position())) {
+          std::cerr << "[prefill-spine-cuda] step " << step
+                    << " kv gc failed\n";
+          break;
+        }
+      }
       rt->cuda->set_pos(pos);
       std::vector<sx::Bytes> in;
       in.push_back(encode_i64(token));
@@ -1324,11 +1377,13 @@ static uint64_t prefill_decode_cuda_impl(
         next = int64_t(*reinterpret_cast<const float*>(lo.data()));
         if (next < 0) break;
       }
+      if (gc_on) rt->cuda->kv_gc_commit_rows(1, pos + 1);
       tokens[step] = next;
       token = static_cast<uint64_t>(next);
       ++pos;
     }
   }
+  if (session && gc_on) rt->cuda->publish_cache(*session);
   return step;
 }
 
@@ -1881,8 +1936,9 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
   // contiguous run from 0); a non-zero start_pos disables reuse. Common is the
   // session's recorded history's match with this request; the existing rule
   // then yields the reuse length R.
+  const bool gc_enabled = planner::kv_gc_config_from_env().enabled;
   const uint64_t common =
-      (start_pos == 0) ? session.common_prefix_len(prompt) : 0;
+      (start_pos == 0 && !gc_enabled) ? session.common_prefix_len(prompt) : 0;
 
   // Spec-gate evidence is session state (plan.h). A request that reuses the
   // whole recorded prefix continues the same text, so the acceptance estimate
@@ -1913,7 +1969,7 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
   // Under MTP the session's tower state is only reconstructible at its live
   // end (there are no host checkpoints for the tower cache), so a request
   // either continues the whole recorded session or restarts from 0.
-  const bool mtp_path = mtp_enabled(m) && mtp_cfg_ok(m);
+  const bool mtp_path = !gc_enabled && mtp_enabled(m) && mtp_cfg_ok(m);
   const bool live_continue =
       !repro_continue_replay() && model_has_recurrent_state(m) &&
       start_pos == 0 && common > 0 && common == session.filled_tokens.size() &&
@@ -2036,7 +2092,7 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
     // forced-closed seam builds the set like any auto run: it forces the
     // gate, not the session setup, and skipping the set would move that
     // setup (measured at 3% of decode) into the cell it measures.
-    if (!mtp_path && spec_mode() != SpecMode::Off &&
+    if (!mtp_path && !gc_enabled && spec_mode() != SpecMode::Off &&
         spec_mode() != SpecMode::Reckless)
       warm_verify_set(m, session.n_ctx, session);
   } else if (session.capacity != 0 &&

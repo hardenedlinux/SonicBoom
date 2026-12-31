@@ -199,7 +199,7 @@ uint64_t run_program_steps(
   const bool replay_ok = rt.prog && rt.cuda->capture_resources_ok(cache_id);
   if (rt.prog && !replay_ok)
     log_capture_refusal("program", m, n_ctx, cache_id);
-  if (replay_ok && chunk > 1) {
+  if (replay_ok && chunk > 1 && !rt.cuda->kv_gc_enabled()) {
     // One replay per k loop iterations: the step node is executed k times, and
     // sample/emit/stop_check/pos_inc run on each of its k results in order.
     float carry = float(token);
@@ -1108,9 +1108,16 @@ bool decode_steps_spine_cuda(const Gemma4Model& m,
     fr = ins.first->second.get();
   }
 
+  const bool gc_on = fr->rt->cuda->kv_gc_enabled();
+  if (gc_on && start_pos == 0) fr->rt->cuda->kv_gc_reset_request();
   for (size_t i = 0; i < tokens.size(); ++i) {
     // Feed the given token rather than the previous step's argmax: reseed the
     // device token slot and stage the row's position, then dispatch the step.
+    if (gc_on) {
+      if (!fr->rt->cuda->kv_gc_begin(start_pos + i, 1) ||
+          !fr->rt->cuda->set_kv_pos(fr->rt->cuda->kv_gc_kv_position()))
+        return fail("kv gc failed");
+    }
     if (!fr->rt->cuda->seed_token(tokens[i]) ||
         !fr->rt->cuda->set_pos(start_pos + i))
       return fail("device slot staging failed");
@@ -1127,7 +1134,9 @@ bool decode_steps_spine_cuda(const Gemma4Model& m,
     const sx::Bytes& arg = res->outputs[0];
     if (arg.size() < sizeof(float)) return fail("argmax output too small");
     out[i] = int64_t(*reinterpret_cast<const float*>(arg.data()));
+    if (gc_on) fr->rt->cuda->kv_gc_commit_rows(1, start_pos + i + 1);
   }
+  if (gc_on) fr->rt->cuda->publish_cache(session);
   return true;
 }
 
@@ -1631,6 +1640,11 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
   if (!rt) return 0;
   rt = spec_resolve_probe(m, rt, n_ctx, start_pos, session);
   if (!rt) return 0;
+  const bool gc_on = rt->cuda->kv_gc_enabled();
+  if (gc_on) {
+    if (session) rt->cuda->publish_cache(*session);
+    if (start_pos == 0) rt->cuda->kv_gc_reset_request();
+  }
   // A narrow grammar mask runs the gathered decode graph: the lm head reads
   // only the allowed vocabulary rows and the Argmax reduces the compacted list.
   // The runtime is bound to the same session cache and captured per tier, so
@@ -1689,6 +1703,14 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
     if (nvtx_enabled()) nvtxRangePushA(name.c_str());
     float next_f = -1.0f;
     bool ok = true;
+    if (gc_on) {
+      if (!rt->cuda->kv_gc_begin(pos, 1) ||
+          !rt->cuda->set_kv_pos(rt->cuda->kv_gc_kv_position())) {
+        if (nvtx_enabled()) nvtxRangePop();
+        std::cerr << "[spine] constrained step: kv gc failed\n";
+        return 0;
+      }
+    }
     if (rt->prog_one && replay_ok) {
       // One captured step on the chunked backend: carry + position slot 0 in,
       // token slot 0 out. (The chunk graph cannot take a per-step host mask,
@@ -1720,6 +1742,7 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
       std::cerr << "[spine] constrained step failed\n";
       return 0;
     }
+    if (gc_on) rt->cuda->kv_gc_commit_rows(1, pos + 1);
     const int64_t next = int64_t(next_f);
     if (next < 0) return 0;  // the mask allowed nothing (the grammar is stuck)
     tokens[0] = next;
@@ -1735,7 +1758,7 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
   // set carries it runs the draft/verify loop instead of the plain step.
   MtpRuntime* mtp_rt = nullptr;
   bool use_mtp = false;
-  if (!masked && session &&
+  if (!masked && session && !gc_on &&
       !(session->style_layer >= 0 && !session->style_vector.empty()) &&
       mtp_enabled(m) && mtp_cfg_ok(m) &&
       kv_session_publish_states(m, *session)) {
@@ -1754,7 +1777,7 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
   } else if (use_mtp) {
     step = run_mtp_greedy_steps(m, *session, *mtp_rt, n_ctx, token, pos, tokens,
                                 step, on_emit, &t_first);
-  } else if (ir_program_enabled() && rt->program.valid &&
+  } else if (ir_program_enabled() && rt->program.valid && !gc_on &&
              rt->program.speculative && spec_enabled_for(m)) {
     // The speculative program drives the loop. Its proposals are verified,
     // never trusted, so the token stream is the plain loop's. The drafter is
@@ -1776,7 +1799,7 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
     // StepProgram replay (or the executor dispatch when nothing was captured).
     step = run_program_steps(m, n_ctx, *rt, rt->program, token, pos, tokens,
                              step, &t_first, on_emit);
-  } else if (replay_ok && chunk > 1) {
+  } else if (replay_ok && chunk > 1 && !gc_on) {
     // Replay one captured k-step chunk: stage the carry token and the k
     // positions on the graph's stream, launch once, then read the k tokens in
     // one D2H. The device feeds each step's token to the next, so the host
@@ -1818,6 +1841,14 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
     for (; step < tokens.size(); ++step) {
       const std::string step_name = "decode_step_" + std::to_string(step);
       if (nvtx_enabled()) nvtxRangePushA(step_name.c_str());
+      if (gc_on) {
+        if (!rt->cuda->kv_gc_begin(pos, 1) ||
+            !rt->cuda->set_kv_pos(rt->cuda->kv_gc_kv_position())) {
+          if (nvtx_enabled()) nvtxRangePop();
+          std::cerr << "[spine] step " << step << " kv gc failed\n";
+          break;
+        }
+      }
       rt->cuda->set_pos(pos);
       hal::StepProgram* step_prog = rt->step_at(pos);
       if (!step_prog || !rt->cuda->state_position_ok(pos) ||
@@ -1828,10 +1859,15 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
       }
       rt->cuda->advance_replayed_state(1);
       float next_f = -1.0f;
-      rt->cuda->read_token(&next_f);
+      if (!rt->cuda->read_token(&next_f)) {
+        if (nvtx_enabled()) nvtxRangePop();
+        std::cerr << "[spine] step " << step << " token read failed\n";
+        break;
+      }
       if (nvtx_enabled()) nvtxRangePop();
       const int64_t next = int64_t(next_f);
       if (next < 0) break;
+      if (gc_on) rt->cuda->kv_gc_commit_rows(1, pos + 1);
       if (emit_take(on_emit, &next, 1) == 0) break;
       tokens[step] = next;
       token = static_cast<uint64_t>(next);
@@ -1846,6 +1882,13 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
       in.push_back(encode_i64(pos));
       rt->add_steer(in);
 
+      if (gc_on) {
+        if (!rt->cuda->kv_gc_begin(pos, 1) ||
+            !rt->cuda->set_kv_pos(rt->cuda->kv_gc_kv_position())) {
+          std::cerr << "[spine] step " << step << " kv gc failed\n";
+          break;
+        }
+      }
       // Stage the position into the device slot read by RoPE / KV-append /
       // attention (Phase 3.2 B4 / CUDA Graphs): the kernels read it in-kernel.
       rt->cuda->set_pos(pos);
@@ -1872,6 +1915,7 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
       }
       const int64_t next = int64_t(*reinterpret_cast<const float*>(arg.data()));
       if (next < 0) break;
+      if (gc_on) rt->cuda->kv_gc_commit_rows(1, pos + 1);
       if (emit_take(on_emit, &next, 1) == 0) break;
       tokens[step] = next;
       token = static_cast<uint64_t>(next);
@@ -1879,6 +1923,8 @@ uint64_t generate_spine_cuda(const Gemma4Model& m, uint64_t start_token,
       if (step == 0) t_first = std::chrono::steady_clock::now();
     }
   }
+
+  if (session && gc_on) rt->cuda->publish_cache(*session);
 
   if (gen_timing) {
     using ms = std::chrono::duration<double, std::milli>;

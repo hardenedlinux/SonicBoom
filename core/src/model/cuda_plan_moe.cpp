@@ -50,12 +50,16 @@ static uint64_t moe_prefill_chunk_override() {
 // The prefill segment size, shared by kv_cache_spec (which sizes the device
 // prefill token buffer) and the segment loop that executes it.
 uint64_t prefill_chunk_for(const Gemma4Config& cfg) {
-  if (cfg.sliding_window > 0) return cfg.sliding_window;
-  if (cfg.n_expert > 0) {
+  uint64_t chunk = kDefaultPrefillChunk;
+  if (cfg.sliding_window > 0) {
+    chunk = cfg.sliding_window;
+  } else if (cfg.n_expert > 0) {
     const uint64_t o = moe_prefill_chunk_override();
-    if (o) return o;
+    if (o) chunk = o;
   }
-  return kDefaultPrefillChunk;
+  const planner::KvGcConfig gc = planner::kv_gc_config_from_env();
+  if (gc.enabled) chunk = planner::kv_gc_prefill_chunk_limit(gc, chunk);
+  return chunk;
 }
 
 
@@ -64,13 +68,18 @@ uint64_t prefill_chunk_for(const Gemma4Config& cfg) {
 // chose when the set was allocated, then the configuration default.
 uint64_t prefill_chunk_for_session(const Gemma4Config& cfg,
                                    const planner::KvCacheSession* session) {
-  if (cfg.sliding_window > 0) return cfg.sliding_window;
-  if (cfg.n_expert > 0) {
+  uint64_t chunk = kDefaultPrefillChunk;
+  if (cfg.sliding_window > 0) {
+    chunk = cfg.sliding_window;
+  } else if (cfg.n_expert > 0) {
     const uint64_t o = moe_prefill_chunk_override();
-    if (o) return o;
+    if (o) chunk = o;
+  } else if (session && session->prefill_chunk != 0) {
+    chunk = session->prefill_chunk;
   }
-  if (session && session->prefill_chunk != 0) return session->prefill_chunk;
-  return kDefaultPrefillChunk;
+  const planner::KvGcConfig gc = planner::kv_gc_config_from_env();
+  if (gc.enabled) chunk = planner::kv_gc_prefill_chunk_limit(gc, chunk);
+  return chunk;
 }
 
 
@@ -85,10 +94,14 @@ static uint64_t kv_set_bytes(const planner::KvCacheSpec& spec,
       storage == KvStorage::F32   ? planner::KvDtype::F32
       : storage == KvStorage::Q8  ? planner::KvDtype::Q8
                                   : planner::KvDtype::F16;
+  const planner::KvGcConfig gc = planner::kv_gc_config_from_env();
+  const uint64_t global_slots =
+      (gc.enabled && capacity > gc.budget) ? gc.budget : capacity;
   uint64_t bytes = 0;
   for (const planner::KvCacheSpec::Layer& l : spec.layers) {
     const uint64_t slots =
-        l.window > 0 ? l.window + uint64_t(planner::kMaxVerifyRows) : capacity;
+        l.window > 0 ? l.window + uint64_t(planner::kMaxVerifyRows)
+                     : global_slots;
     bytes += 2 * slots * l.kv_heads * planner::kv_row_bytes(dtype, l.head_dim);
   }
   return bytes;
@@ -501,6 +514,11 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
   if (!ensure_device_ready(m)) return false;
   if (m.weights.blocks.empty() || n_ctx == 0) return false;
   if (capacity == 0 || capacity > n_ctx) capacity = n_ctx;
+  // gkvgc bounds the global KV cache to its fixed budget (allocate_cache_set
+  // caps n_slots), so storage paging must not shrink the set below it: the
+  // session's capacity is the full logical context.
+  const planner::KvGcConfig gc_alloc = planner::kv_gc_config_from_env();
+  if (gc_alloc.enabled) capacity = n_ctx;
   // Allocate first, assign only on success: a failure must not leave the
   // session with a cleared cache (or a new id pointing at nothing).
   // The set's geometry (slots per position) does not depend on the prefill
@@ -619,6 +637,8 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
       }
     }
   }
+  if (gc_alloc.enabled)
+    chunk = planner::kv_gc_prefill_chunk_limit(gc_alloc, chunk);
   const planner::KvCacheSpec spec = kv_cache_spec(m.config, chunk);
   auto caches = planner::SonicCudaBackend::allocate_cache_set(spec, n_ctx,
                                                               capacity);
@@ -656,9 +676,13 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
   session.prefill_chunk = m.config.sliding_window == 0 ? chunk : 0;
   // What the set can actually address: the smallest global layer's slot count.
   // A model whose layers are all windowed has no positional bound of its own.
+  // Under gkvgc global slots are budget-capped while logical positions run to
+  // n_ctx, so the capacity stays n_ctx (physical bound lives in GC).
   uint64_t reach = n_ctx;
-  for (const planner::KvCacheSpec::Layer& l : spec.layers)
-    if (l.window == 0) reach = std::min(reach, capacity);
+  if (!gc_alloc.enabled) {
+    for (const planner::KvCacheSpec::Layer& l : spec.layers)
+      if (l.window == 0) reach = std::min(reach, capacity);
+  }
   session.capacity = reach;
   if (!copy_prefix) session.filled_tokens.clear();
   // Reserve the split-KV merge scratch for this session's reachable extent,

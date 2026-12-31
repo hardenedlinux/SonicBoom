@@ -111,6 +111,30 @@ KvGcConfig kv_gc_config_from_env() noexcept {
   return cfg;
 }
 
+uint64_t kv_gc_prefill_chunk_limit(const KvGcConfig& cfg_in,
+                                   uint64_t preferred) noexcept {
+  KvGcConfig cfg = cfg_in;
+  kv_gc_sanitize(cfg);
+  const uint64_t used = cfg.n_sink + cfg.n_young;
+  if (cfg.budget <= used) return 1;
+  const uint64_t old_max = cfg.budget - used;
+  if (old_max <= 1) return 1;
+  const double ratio =
+      std::clamp(std::isfinite(cfg.keep_old_ratio) ? cfg.keep_old_ratio : 0.5f,
+                 0.1f, 0.9f);
+  uint64_t k =
+      static_cast<uint64_t>(std::floor(ratio * static_cast<double>(old_max)));
+  if (k < 1) k = 1;
+  if (k > old_max - 1) k = old_max - 1;
+  const uint64_t new_max = used + k;
+  const uint64_t free = cfg.budget > new_max ? cfg.budget - new_max : 1;
+  uint64_t lim = std::min(preferred, free);
+  if (lim == 0) lim = 1;
+  uint64_t p = 1;
+  while (p <= lim / 2) p <<= 1;
+  return p;
+}
+
 std::vector<uint32_t> kv_gc_select_keep_indices(
     uint64_t kv_len, std::span<const float> old_scores, const KvGcConfig& cfg) {
   std::vector<uint32_t> keep;

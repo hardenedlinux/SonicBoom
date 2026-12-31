@@ -56,6 +56,7 @@ namespace sonicboom::planner {
 inline constexpr int kMaxVerifyRows = 64;
 
 class NodeDump; // node_dump.h: optional per-node output dump (debug only)
+struct KvGcState; // generational KV GC runtime state (defined in the backend)
 
 class SonicCudaBackend : public Backend {
 public:
@@ -136,6 +137,31 @@ public:
   // position-agnostic. Decode reads element 0 only (set_pos).
   bool set_verify_pos(uint64_t start_pos, int rows);
   bool stage_verify_pos(hal::StepProgram& prog, uint64_t start_pos, int rows);
+
+  // --- generational KV GC (gkvgc) ------------------------------------------
+  //
+  // Opt-in via SONICBOOM_KV_GC=1. Strict mode (the default) leaves kv_gc_
+  // null, so every method below is a no-op and no buffer is allocated: zero
+  // extra VRAM, zero extra launches, zero hot-path work. When enabled, global
+  // (non-windowed) layers share one bounded physical length `kv_pos` while
+  // RoPE keeps reading the logical position slot. SWA layers are skipped.
+  bool kv_gc_enabled() const noexcept { return static_cast<bool>(kv_gc_); }
+  KvGcConfig kv_gc_config() const;
+  KvGcStats kv_gc_stats() const;
+  uint64_t kv_gc_kv_position() const noexcept;
+  // Reset the physical length/counters for a new request starting at position 0.
+  void kv_gc_reset_request() noexcept;
+  // Before appending `incoming_rows` at logical `logical_pos`: if the bounded
+  // cache would overflow, score the old generation against the recent-query
+  // ring, select survivors per layer, and compact K and V rows in place.
+  // Returns false only on a device failure. No-op when gkvgc is off.
+  bool kv_gc_begin(uint64_t logical_pos, uint64_t incoming_rows);
+  // Record that `rows` were appended at `logical_pos` (advances kv_pos).
+  void kv_gc_commit_rows(uint64_t rows, uint64_t logical_pos) noexcept;
+  // Stage the physical shorter KV position slot (kernels read it for append,
+  // attention and the flash-attn prior range; logical pos stays for RoPE).
+  bool set_kv_pos(uint64_t kv_pos);
+  bool stage_kv_pos(hal::StepProgram& prog, uint64_t kv_pos);
 
   // Style steering: stage the session's [width] steering vector into a
   // persistent device slot. A steering graph's Steer node adds that slot to the
@@ -366,6 +392,7 @@ public:
     uint64_t cache_id = 0;
     uint64_t token = 0;
     uint64_t pos = 0;
+    uint64_t kv_pos = 0;
     uint64_t tokens = 0;
     uint64_t pos_ring = 0;
     uint64_t token_ring = 0;
@@ -459,6 +486,8 @@ private:
   CaptureResources capture_res_;    // set by record_step() on a successful capture
   hal::Buffer token_buf_;           // persistent device buffer: current token id (float)
   hal::Buffer pos_buf_;             // persistent device buffer: current position (uint64_t)
+  hal::Buffer kv_pos_buf_;          // gkvgc: physical KV position (uint64_t); null when off
+  std::shared_ptr<KvGcState> kv_gc_;  // gkvgc runtime state; null in strict mode
   hal::Buffer tokens_buf_;          // persistent device buffer: prefill chunk token ids ([chunk] uint64)
   hal::Buffer steer_buf_;           // style steering: the session's [width] vector
   uint64_t steer_n_ = 0;            // its width (0: no vector staged)
@@ -599,6 +628,10 @@ private:
   // current step: the single-step slots outside chunk mode, the step's own ring
   // slot inside it.
   uint64_t pos_slot() const;
+  uint64_t kv_pos_slot() const;
+  bool ensure_kv_gc_workspaces();
+  void kv_gc_record_q(uint32_t cache_layer, const float* q_dev, uint64_t rows,
+                      uint32_t n_heads_q, uint32_t head_dim) noexcept;
   uint64_t token_in_slot() const;
   uint64_t token_out_slot() const;
 

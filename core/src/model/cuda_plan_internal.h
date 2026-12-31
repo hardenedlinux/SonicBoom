@@ -371,6 +371,11 @@ static int64_t greedy_step(DecodeRuntime& rt, uint64_t token, uint64_t pos,
                            std::string* err = nullptr,
                            bool time_step = false,
                            hal::StepProgram** timed_prog = nullptr) {
+  const bool gc_on = rt.cuda->kv_gc_enabled();
+  if (gc_on) {
+    if (!rt.cuda->kv_gc_begin(pos, 1)) return -1;
+    if (!rt.cuda->set_kv_pos(rt.cuda->kv_gc_kv_position())) return -1;
+  }
   if (!rt.cuda->set_pos(pos)) return -1;
   if (replay_ok) {
     if (!rt.cuda->state_position_ok(pos)) return -1;
@@ -390,6 +395,7 @@ static int64_t greedy_step(DecodeRuntime& rt, uint64_t token, uint64_t pos,
     after_launch();
     float next_f = -1.0f;
     if (!rt.cuda->read_token(&next_f)) return -1;
+    if (gc_on) rt.cuda->kv_gc_commit_rows(1, pos + 1);
     return int64_t(next_f);
   }
   std::vector<sx::Bytes> in;
@@ -410,6 +416,7 @@ static int64_t greedy_step(DecodeRuntime& rt, uint64_t token, uint64_t pos,
     if (err) *err = "argmax too small";
     return -1;
   }
+  if (gc_on) rt.cuda->kv_gc_commit_rows(1, pos + 1);
   return int64_t(*reinterpret_cast<const float*>(res->outputs[0].data()));
 }
 

@@ -59,6 +59,10 @@ int main(int argc, char** argv) {
   uint64_t n_ctx = 0;  // 0 = default (depth + steps + kMaxLookahead)
   bool prefill_mode = false;
   bool legacy = true;
+  bool kv_gc = false;
+  uint64_t kv_gc_budget = 1024;
+  uint64_t kv_gc_sink = 4;
+  uint64_t kv_gc_young = 256;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--depth")) depth = atoll(argv[++i]);
     else if (!strcmp(argv[i], "--steps")) steps = atoll(argv[++i]);
@@ -66,6 +70,16 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--n-ctx")) n_ctx = atoll(argv[++i]);
     else if (!strcmp(argv[i], "--prefill")) prefill_mode = true;
     else if (!strcmp(argv[i], "--no-legacy")) legacy = false;
+    else if (!strcmp(argv[i], "--kv-gc")) kv_gc = true;
+    else if (!strcmp(argv[i], "--kv-gc-budget")) kv_gc_budget = atoll(argv[++i]);
+    else if (!strcmp(argv[i], "--kv-gc-sink")) kv_gc_sink = atoll(argv[++i]);
+    else if (!strcmp(argv[i], "--kv-gc-young")) kv_gc_young = atoll(argv[++i]);
+  }
+  if (kv_gc) {
+    setenv("SONICBOOM_KV_GC", "1", 1);
+    setenv("SONICBOOM_KV_GC_BUDGET", std::to_string(kv_gc_budget).c_str(), 1);
+    setenv("SONICBOOM_KV_GC_SINK", std::to_string(kv_gc_sink).c_str(), 1);
+    setenv("SONICBOOM_KV_GC_YOUNG", std::to_string(kv_gc_young).c_str(), 1);
   }
 
   std::string path;
@@ -188,6 +202,19 @@ int main(int argc, char** argv) {
     printf("RESULT longctx depth=%llu steps=%llu tok_s=%.3f%s\n",
            (unsigned long long)depth, (unsigned long long)done, rate,
            prefill_mode ? " mode=prefill" : "");
+    if (kv_gc) {
+      double kv_bytes = 0.0;
+      if (session.caches)
+        for (const auto& c : *session.caches)
+          kv_bytes += double(2 * c.bytes);
+      printf("[gkvgc] cycles=%llu evicted=%llu kv_len=%llu logical_pos=%llu "
+             "kv_vram_mib=%.3f\n",
+             (unsigned long long)session.kv_gc_stats.gc_cycles,
+             (unsigned long long)session.kv_gc_stats.evicted_tokens,
+             (unsigned long long)session.kv_len,
+             (unsigned long long)session.kv_gc_stats.logical_pos,
+             kv_bytes / (1024.0 * 1024.0));
+    }
   }
 
   if (!legacy) return 0;

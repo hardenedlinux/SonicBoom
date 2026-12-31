@@ -67,6 +67,11 @@ planner::KvCacheSpec kv_cache_spec(const Gemma4Config& cfg, uint64_t chunk) {
   // or the fixed default — the backend sizes its prefill token buffer from
   // this and rejects a segment larger than it.
   spec.chunk = chunk != 0 && cfg.sliding_window == 0 ? chunk : prefill_chunk_for(cfg);
+  {
+    const planner::KvGcConfig gc = planner::kv_gc_config_from_env();
+    if (gc.enabled)
+      spec.chunk = planner::kv_gc_prefill_chunk_limit(gc, spec.chunk);
+  }
   spec.layers.reserve(spec.n_layers);
   for (uint32_t l = 0; l < spec.n_layers; ++l) {
     const LayerConfig& lc = cfg.layer_config(l);

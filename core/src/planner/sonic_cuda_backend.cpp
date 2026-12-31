@@ -26,6 +26,7 @@
 #include <sonicboom/nn/norm.h>
 #include <sonicboom/nn/rope.h>
 #include <sonicboom/nn/cuda_elementwise.h>
+#include <sonicboom/nn/cuda_kv_gc.h>
 #include <sonicboom/nn/cuda_moe.h>
 #include <sonicboom/nn/cuda_qwen4.h>
 #include <sonicboom/numerics.h>
@@ -243,6 +244,39 @@ float* dev_mut(uint64_t handle) {
 // all backends (mirrors the pool's global free-list).
 hal::DeviceAllocator g_alloc;
 
+} // namespace
+
+// Generational KV GC runtime state (gkvgc). Shared by every backend bound to
+// the same cache set (decode runtime + prefill segment backends) through
+// share_caches, so the physical kv_pos and the observation rings survive the
+// prefill/decode handoff. Only created when SONICBOOM_KV_GC is enabled.
+struct KvGcState {
+  KvGcConfig cfg;
+  KvGcStats stats;
+  uint64_t kv_pos = 0;          // physical KV length of the global layers
+  bool ready = false;           // per-layer observation rings + workspaces
+  std::vector<hal::Buffer> obs_q;        // [layer] observation ring, global layers
+  std::vector<uint32_t> obs_n_heads_q;   // [layer] query heads recorded
+  hal::Buffer scratch;          // compaction gather buffer
+  hal::Buffer scores;           // old-generation score vector
+  hal::Buffer partial;          // scoring logits/probability workspace
+  hal::Buffer keep_dev;         // keep-map (uint32[new_len])
+  uint64_t scratch_bytes = 0;
+  uint64_t scores_bytes = 0;
+  uint64_t partial_bytes = 0;
+  uint64_t keep_bytes = 0;
+  ~KvGcState() {
+    for (hal::Buffer& b : obs_q)
+      if (b) g_alloc.deallocate(b);
+    if (scratch) g_alloc.deallocate(scratch);
+    if (scores) g_alloc.deallocate(scores);
+    if (partial) g_alloc.deallocate(partial);
+    if (keep_dev) g_alloc.deallocate(keep_dev);
+  }
+};
+
+namespace {
+
 // HAL StepProgram backed by an instantiated CUDA graph. Owns the GraphStep (and
 // therefore the cudaGraphExec_t / stream) and maps replay()/sync()/valid() onto
 // it. This is the only place the CUDA graph type appears behind the seam; it is
@@ -414,6 +448,18 @@ void SonicCudaBackend::init_staging() {
     tokens_buf_ = g_alloc.allocate(chunk * sizeof(uint64_t));
   if (pos_buf_)
     g_alloc.fill(pos_buf_, 0, kMaxVerifyRows * sizeof(uint64_t));  // defensive: pos starts at 0
+  // Opt-in generational KV GC: strict mode allocates nothing and leaves
+  // kv_gc_ null so every GC path is a no-op.
+  const KvGcConfig gc_cfg = kv_gc_config_from_env();
+  if (gc_cfg.enabled) {
+    auto st = std::make_shared<KvGcState>();
+    st->cfg = gc_cfg;
+    kv_pos_buf_ = g_alloc.allocate(kMaxVerifyRows * sizeof(uint64_t));
+    if (kv_pos_buf_) {
+      g_alloc.fill(kv_pos_buf_, 0, kMaxVerifyRows * sizeof(uint64_t));
+      kv_gc_ = std::move(st);
+    }
+  }
 }
 
 void SonicCudaBackend::prefetch_after_residual(std::string_view name,
@@ -595,6 +641,7 @@ SonicCudaBackend::~SonicCudaBackend() {
   caches_.reset();
   if (token_buf_) g_alloc.deallocate(token_buf_);
   if (pos_buf_) g_alloc.deallocate(pos_buf_);
+  if (kv_pos_buf_) g_alloc.deallocate(kv_pos_buf_);
   if (tokens_buf_) g_alloc.deallocate(tokens_buf_);
   if (steer_buf_) g_alloc.deallocate(steer_buf_);
   if (pos_ring_) g_alloc.deallocate(pos_ring_);
@@ -616,6 +663,11 @@ uint64_t SonicCudaBackend::pos_slot() const {
   if (chunk_ > 1 && pos_ring_)
     return pos_ring_.id + uint64_t(step_index_) * sizeof(uint64_t);
   return pos_buf_.id;
+}
+
+uint64_t SonicCudaBackend::kv_pos_slot() const {
+  if (kv_gc_ && kv_pos_buf_) return kv_pos_buf_.id;
+  return pos_slot();
 }
 
 uint64_t SonicCudaBackend::token_in_slot() const {
@@ -667,6 +719,12 @@ bool SonicCudaBackend::set_pos(uint64_t pos) {
   return g_alloc.copy_to_device(pos_buf_, &pos, sizeof(uint64_t));
 }
 
+bool SonicCudaBackend::set_kv_pos(uint64_t kv_pos) {
+  if (!kv_gc_) return true;  // strict mode: no physical position slot
+  if (!kv_pos_buf_) return false;
+  return g_alloc.copy_to_device(kv_pos_buf_, &kv_pos, sizeof(uint64_t));
+}
+
 bool SonicCudaBackend::set_prefill_tokens(std::span<const uint64_t> tokens) {
   if (!tokens_buf_ || tokens.empty()) return false;
   const uint64_t chunk = spec_.chunk;
@@ -687,6 +745,209 @@ bool SonicCudaBackend::stage_prefill_tokens(hal::StepProgram& prog,
 bool SonicCudaBackend::stage_pos(hal::StepProgram& prog, uint64_t pos) {
   if (!pos_buf_) return false;
   return prog.stage_upload(pos_buf_, &pos, sizeof(uint64_t));
+}
+
+bool SonicCudaBackend::stage_kv_pos(hal::StepProgram& prog, uint64_t kv_pos) {
+  if (!kv_gc_) return true;
+  if (!kv_pos_buf_) return false;
+  return prog.stage_upload(kv_pos_buf_, &kv_pos, sizeof(uint64_t));
+}
+
+KvGcConfig SonicCudaBackend::kv_gc_config() const {
+  if (!kv_gc_) return KvGcConfig{};
+  return kv_gc_->cfg;
+}
+
+KvGcStats SonicCudaBackend::kv_gc_stats() const {
+  if (!kv_gc_) return KvGcStats{};
+  return kv_gc_->stats;
+}
+
+uint64_t SonicCudaBackend::kv_gc_kv_position() const noexcept {
+  return kv_gc_ ? kv_gc_->kv_pos : 0;
+}
+
+void SonicCudaBackend::kv_gc_reset_request() noexcept {
+  if (!kv_gc_) return;
+  kv_gc_->kv_pos = 0;
+  kv_gc_->stats = KvGcStats{};
+}
+
+void SonicCudaBackend::kv_gc_commit_rows(uint64_t rows,
+                                         uint64_t logical_pos) noexcept {
+  if (!kv_gc_) return;
+  kv_gc_->kv_pos += rows;
+  kv_gc_->stats.current_kv_len = kv_gc_->kv_pos;
+  kv_gc_->stats.logical_pos = logical_pos;
+}
+
+bool SonicCudaBackend::ensure_kv_gc_workspaces() {
+  if (!kv_gc_) return true;
+  KvGcState& g = *kv_gc_;
+  if (g.ready) return true;
+  if (!model_ || !caches_) return false;
+  const size_t nl = caches_->size();
+  g.obs_q.assign(nl, hal::Buffer{});
+  g.obs_n_heads_q.assign(nl, 0);
+  uint64_t max_nq = 1;
+  uint64_t max_row_bytes = 16;
+  for (uint32_t l = 0; l < spec_.n_layers && l < nl; ++l) {
+    if (spec_.layers[l].window != 0) continue;
+    const KvCacheDev& c = (*caches_)[l];
+    if (!c.k_buf) continue;
+    const uint32_t ci =
+        l < model_->config.block_count
+            ? l
+            : (model_->config.block_count > 0 ? model_->config.block_count - 1
+                                              : 0);
+    const model::LayerConfig& lc = model_->config.layer_config(ci);
+    const uint32_t nq = lc.n_heads_q;
+    const uint32_t hd = static_cast<uint32_t>(c.head_dim);
+    if (nq == 0 || hd == 0) return false;
+    const uint64_t row_elems = uint64_t(nq) * hd;
+    const uint64_t bytes =
+        uint64_t(g.cfg.obs_window) * row_elems * sizeof(float);
+    g.obs_q[l] = g_alloc.allocate(bytes);
+    if (!g.obs_q[l]) return false;
+    g_alloc.fill(g.obs_q[l], 0, bytes);
+    g.obs_n_heads_q[l] = nq;
+    max_nq = std::max<uint64_t>(max_nq, nq);
+    const uint64_t rb =
+        uint64_t(c.n_heads_kv) * kv_row_bytes(c.dtype, c.head_dim);
+    max_row_bytes = std::max<uint64_t>(max_row_bytes, rb);
+  }
+  const uint64_t budget = g.cfg.budget;
+  g.scores_bytes = (budget + 1) * sizeof(float);
+  g.keep_bytes = (budget + 1) * sizeof(uint32_t);
+  g.partial_bytes = uint64_t(g.cfg.obs_window) * max_nq * 2 * budget *
+                    sizeof(float);
+  g.scratch_bytes = max_row_bytes * budget;
+  g.scores = g_alloc.allocate(g.scores_bytes);
+  g.keep_dev = g_alloc.allocate(g.keep_bytes);
+  g.partial = g_alloc.allocate(g.partial_bytes);
+  g.scratch = g_alloc.allocate(g.scratch_bytes);
+  if (!g.scores || !g.keep_dev || !g.partial || !g.scratch) return false;
+  g_alloc.synchronize();
+  g.ready = true;
+  return true;
+}
+
+void SonicCudaBackend::kv_gc_record_q(uint32_t cache_layer,
+                                      const float* q_dev, uint64_t rows,
+                                      uint32_t n_heads_q,
+                                      uint32_t head_dim) noexcept {
+  if (!kv_gc_ || kv_write_suppressed_ || !q_dev || rows == 0 ||
+      n_heads_q == 0 || head_dim == 0)
+    return;
+  KvGcState& g = *kv_gc_;
+  if (!g.ready || cache_layer >= g.obs_q.size() ||
+      cache_layer >= g.obs_n_heads_q.size())
+    return;
+  if (!g.obs_q[cache_layer] || g.obs_n_heads_q[cache_layer] != n_heads_q)
+    return;
+  const uint64_t row_elems = uint64_t(n_heads_q) * head_dim;
+  void* stream = static_cast<void*>(sonicboom::cuda::boom_current_stream());
+  nn::cuda::kv_gc_record_q_rows_dev(
+      reinterpret_cast<float*>(static_cast<uintptr_t>(g.obs_q[cache_layer].id)),
+      q_dev, reinterpret_cast<const uint64_t*>(
+                 static_cast<uintptr_t>(pos_slot())),
+      static_cast<uint32_t>(rows), g.cfg.obs_window,
+      static_cast<uint32_t>(row_elems), stream);
+}
+
+bool SonicCudaBackend::kv_gc_begin(uint64_t logical_pos,
+                                   uint64_t incoming_rows) {
+  (void)logical_pos;
+  if (!kv_gc_) return true;  // strict mode: zero overhead
+  KvGcState& g = *kv_gc_;
+  if (!caches_ || !ensure_kv_gc_workspaces()) return false;
+  // Physical cap: the shared global-layer slot count (all global layers are
+  // allocated with the same budget-capped n_slots).
+  uint64_t cap = g.cfg.budget;
+  for (uint32_t l = 0; l < spec_.n_layers && l < caches_->size(); ++l) {
+    if (spec_.layers[l].window != 0) continue;
+    const KvCacheDev& c = (*caches_)[l];
+    if (!c.k_buf || c.n_slots == 0) continue;
+    if (c.n_slots < cap) cap = c.n_slots;
+  }
+  if (incoming_rows > cap) return false;
+  if (g.kv_pos + incoming_rows <= cap && g.kv_pos < cap) return true;
+  const uint64_t used = g.cfg.n_sink + g.cfg.n_young;
+  if (g.kv_pos <= used + 1) return g.kv_pos + incoming_rows <= cap;
+
+  cudaStream_t stream = sonicboom::cuda::boom_current_stream();
+  const uint64_t old_len = g.kv_pos - used;
+  if (old_len > g.cfg.budget) return false;
+  std::vector<float> host_scores(old_len);
+  std::vector<uint32_t> host_keep;
+  uint64_t new_len = 0;
+  bool any = false;
+  for (uint32_t l = 0; l < spec_.n_layers && l < caches_->size(); ++l) {
+    if (spec_.layers[l].window != 0) continue;  // SWA ring: untouched
+    const uint32_t ci =
+        l < model_->config.block_count
+            ? l
+            : (model_->config.block_count > 0 ? model_->config.block_count - 1
+                                              : 0);
+    const model::LayerConfig& lc = model_->config.layer_config(ci);
+    KvCacheDev& c = (*caches_)[l];
+    if (!c.k_buf || !c.v_buf) continue;
+    const uint32_t nq = g.obs_n_heads_q[l];
+    if (nq == 0) return false;
+    const float scale = 1.0f / std::sqrt(float(c.head_dim));
+    if (!nn::cuda::kv_gc_score_old_dev(
+            reinterpret_cast<const float*>(
+                static_cast<uintptr_t>(g.obs_q[l].id)),
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(c.k_buf.id)),
+            c.dtype, g.kv_pos, c.n_slots, g.cfg.n_sink, g.cfg.n_young,
+            g.cfg.obs_window, nq, c.n_heads_kv,
+            static_cast<uint32_t>(c.head_dim), scale,
+            reinterpret_cast<float*>(static_cast<uintptr_t>(g.scores.id)),
+            reinterpret_cast<float*>(static_cast<uintptr_t>(g.partial.id)),
+            static_cast<void*>(stream)))
+      return false;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    if (!g_alloc.copy_from_device(host_scores.data(), g.scores,
+                                  old_len * sizeof(float)))
+      return false;
+    host_keep = planner::kv_gc_select_keep_indices(
+        g.kv_pos, std::span<const float>(host_scores.data(), host_scores.size()),
+        g.cfg);
+    if (host_keep.size() < 2) return g.kv_pos + incoming_rows <= cap;
+    if (!any) {
+      new_len = host_keep.size();
+      any = true;
+    } else if (host_keep.size() != new_len) {
+      return false;
+    }
+    if (!g_alloc.copy_to_device(g.keep_dev, host_keep.data(),
+                                host_keep.size() * sizeof(uint32_t)))
+      return false;
+    const uint64_t row_bytes =
+        uint64_t(c.n_heads_kv) * kv_row_bytes(c.dtype, c.head_dim);
+    void* scratch = reinterpret_cast<void*>(
+        static_cast<uintptr_t>(g.scratch.id));
+    void* kg = reinterpret_cast<void*>(static_cast<uintptr_t>(g.keep_dev.id));
+    if (!nn::cuda::kv_gc_compact_rows_dev(
+            reinterpret_cast<void*>(static_cast<uintptr_t>(c.k_buf.id)),
+            scratch, reinterpret_cast<const uint32_t*>(kg), new_len, row_bytes,
+            static_cast<void*>(stream)))
+      return false;
+    if (!nn::cuda::kv_gc_compact_rows_dev(
+            reinterpret_cast<void*>(static_cast<uintptr_t>(c.v_buf.id)),
+            scratch, reinterpret_cast<const uint32_t*>(kg), new_len, row_bytes,
+            static_cast<void*>(stream)))
+      return false;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+  }
+  if (!any) return g.kv_pos + incoming_rows <= cap;
+  g.stats.gc_cycles += 1;
+  g.stats.evicted_tokens += g.kv_pos - new_len;
+  g.kv_pos = new_len;
+  g.stats.current_kv_len = new_len;
+  g.stats.logical_pos = logical_pos;
+  if (new_len + incoming_rows > cap) return false;
+  return true;
 }
 
 bool SonicCudaBackend::set_verify_pos(uint64_t start_pos, int rows) {
@@ -993,6 +1254,7 @@ std::unique_ptr<hal::StepProgram> SonicCudaBackend::record_step(
   capture_res_.cache_id = cache_id_;
   capture_res_.token = token_buf_.id;
   capture_res_.pos = pos_buf_.id;
+  capture_res_.kv_pos = kv_pos_buf_.id;
   capture_res_.tokens = tokens_buf_.id;
   capture_res_.pos_ring = pos_ring_.id;
   capture_res_.token_ring = token_ring_.id;
@@ -1036,6 +1298,7 @@ bool SonicCudaBackend::capture_resources_ok(
   // Every persistent buffer the capture recorded still owns its documented
   // handle. A changed handle means a reallocation the graph did not record.
   if (c.token != token_buf_.id || c.pos != pos_buf_.id ||
+      c.kv_pos != kv_pos_buf_.id ||
       c.tokens != tokens_buf_.id || c.pos_ring != pos_ring_.id ||
       c.token_ring != token_ring_.id || c.carry != carry_buf_.id ||
       c.mask != argmax_mask_.id || c.sample_params != sample_params_.id ||
@@ -1098,7 +1361,13 @@ SonicCudaBackend::allocate_cache_set(const KvCacheSpec& spec, uint64_t n_ctx,
     // position an earlier row still reads, so the ring is transparent: the
     // kernels address it as pos % n_slots and every window read spans at most
     // `window` resident slots.
-    c.n_slots = (sl.window > 0) ? sl.window + kMaxVerifyRows : capacity;
+    uint64_t global_slots = capacity;
+    if (sl.window == 0) {
+      const KvGcConfig gc_cfg = kv_gc_config_from_env();
+      if (gc_cfg.enabled && global_slots > gc_cfg.budget)
+        global_slots = gc_cfg.budget;
+    }
+    c.n_slots = (sl.window > 0) ? sl.window + kMaxVerifyRows : global_slots;
     // Both numerics profiles store the cache as f16: it halves the bytes and
     // is exact for the fp16-rounded values. q8 halves it again (int8 per
     // head_dim value plus an f32 row scale) at the cost of a per-row
@@ -1176,6 +1445,7 @@ void SonicCudaBackend::ensure_caches(uint64_t n_ctx) {
 void SonicCudaBackend::bind_model(const model::Gemma4Model& model) {
   model_ = &model;
   ensure_states();
+  if (kv_gc_ && caches_) (void)ensure_kv_gc_workspaces();
 }
 
 void SonicCudaBackend::ensure_states() {
@@ -1206,6 +1476,7 @@ void SonicCudaBackend::share_caches(const SonicCudaBackend& other) {
   states_ = other.states_;
   mtp_hidden_ = other.mtp_hidden_;
   cache_id_ = other.cache_id_;
+  if (kv_gc_ && other.kv_gc_) kv_gc_ = other.kv_gc_;
 }
 
 void SonicCudaBackend::share_caches(const KvCacheSession& session) {
@@ -1220,6 +1491,8 @@ void SonicCudaBackend::share_caches(const KvCacheSession& session) {
     states_ = std::static_pointer_cast<StateSetDev>(session.states);
   if (session.mtp_hidden)
     mtp_hidden_ = std::static_pointer_cast<MtpHiddenDev>(session.mtp_hidden);
+  if (kv_gc_ && session.kv_gc_state)
+    kv_gc_ = std::static_pointer_cast<KvGcState>(session.kv_gc_state);
 }
 
 void SonicCudaBackend::publish_cache(KvCacheSession& session) const {
@@ -1229,6 +1502,11 @@ void SonicCudaBackend::publish_cache(KvCacheSession& session) const {
   session.n_ctx = n_ctx_;
   if (states_) session.states = states_;
   if (mtp_hidden_) session.mtp_hidden = mtp_hidden_;
+  if (kv_gc_) {
+    session.kv_gc_state = kv_gc_;
+    session.kv_len = kv_gc_->stats.current_kv_len;
+    session.kv_gc_stats = kv_gc_->stats;
+  }
 }
 
 bool SonicCudaBackend::read_cache_row(const KvCacheDev& cache, bool is_k,
@@ -1349,6 +1627,11 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
 
   if (!model_)
     return std::unexpected(fail("Sonic CUDA backend has no bound model"));
+  if (kv_gc_ && caches_ && !kv_gc_->ready &&
+      !sonicboom::cuda::boom_capturing()) {
+    if (!ensure_kv_gc_workspaces())
+      return std::unexpected(fail("gkvgc workspace allocation failed"));
+  }
 
   const auto& cfg = model_->config;
   const uint32_t d = cfg.embedding_length;
@@ -1634,6 +1917,11 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       KvCacheDev& cache = (*caches_)[cache_layer];
       const int row_elems = int(cache.n_heads_kv * cache.head_dim);
       const uint64_t window = (lc.sliding_window > 0) ? lc.sliding_window : n_ctx_;
+      // gkvgc: global-KV layers address physical kv_pos (a densely packed
+      // bounded cache); SWA layers keep the logical position ring. The query
+      // observation ring always indexes by logical pos.
+      const bool gc_layer = kv_gc_ && lc.sliding_window == 0;
+      const uint64_t pos_dev = gc_layer ? kv_pos_slot() : pos_slot();
       int64_t vr = 0;
       if (verify_attr(vr)) {
         // Verify: every row appends its K/V at pos+i first, then one
@@ -1656,10 +1944,13 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         // set_kv_write_suppressed); the attention still runs so the split
         // scratch and every launch the capture records are exercised.
         const bool verify_appends = in.size() >= 4 && !kv_write_suppressed_;
+        if (gc_layer && cache_layer == uint32_t(layer))
+          kv_gc_record_q(cache_layer, dev(in[0]), uint64_t(vr),
+                         lc.n_heads_q, lc.head_dim);
         if (verify_appends &&
             !nn::cuda::kv_append_batched_dev_pos(
                 dev_mut(cache.k_buf.id), dev_mut(cache.v_buf.id), dev(in[1]),
-                dev(in[2]), reinterpret_cast<const uint64_t*>(pos_slot()),
+                dev(in[2]), reinterpret_cast<const uint64_t*>(pos_dev),
                 cache.n_slots, row_elems, int(vr), cache.f16(), cache.q8(),
                 int(cache.head_dim))) {
           ok = false;
@@ -1667,7 +1958,7 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         }
         if (!nn::cuda::decode_attention_mq_dev(
                 dev(in[0]), dev_mut(cache.k_buf.id), dev_mut(cache.v_buf.id),
-                reinterpret_cast<const uint64_t*>(pos_slot()), window,
+                reinterpret_cast<const uint64_t*>(pos_dev), window,
                 cache.n_slots, int(lc.n_heads_q), int(cache.n_heads_kv),
                 int(cache.head_dim), lc.sliding_window, float(attn_scale), out,
                 int(vr), 0, cache.f16(), uint64_t(decode_chunk), cache.q8())) {
@@ -1675,7 +1966,7 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
             ok = nn::cuda::decode_attention_dev(
                 dev(in[0]) + r * q_row, dev_mut(cache.k_buf.id),
                 dev_mut(cache.v_buf.id),
-                reinterpret_cast<const uint64_t*>(pos_slot()), window,
+                reinterpret_cast<const uint64_t*>(pos_dev), window,
                 cache.n_slots, int(lc.n_heads_q), int(cache.n_heads_kv),
                 int(cache.head_dim), lc.sliding_window, float(attn_scale),
                 out + r * q_row, int(r), cache.f16(), uint64_t(decode_chunk),
@@ -1683,11 +1974,14 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
         }
         break;
       }
+      if (gc_layer && cache_layer == uint32_t(layer))
+        kv_gc_record_q(cache_layer, dev(in[0]), uint64_t(1), lc.n_heads_q,
+                       lc.head_dim);
       if (in.size() >= 4 && kv_appended == 0 && !kv_write_suppressed_) {
         if (!cache.k_buf || !cache.v_buf ||
             !nn::cuda::kv_append_dev(dev_mut(cache.k_buf.id), dev_mut(cache.v_buf.id),
                                      dev(in[1]), dev(in[2]),
-                                     reinterpret_cast<const uint64_t*>(pos_slot()),
+                                     reinterpret_cast<const uint64_t*>(pos_dev),
                                      cache.n_slots, row_elems, 0, cache.f16(),
                                      cache.q8(), int(cache.head_dim))) {
           ok = false;
@@ -1701,7 +1995,7 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       // the ordinary dispatch keeps the single class schedule.
       ok = nn::cuda::decode_attention_dev(
           dev(in[0]), dev_mut(cache.k_buf.id), dev_mut(cache.v_buf.id),
-          reinterpret_cast<const uint64_t*>(pos_slot()), window, cache.n_slots,
+          reinterpret_cast<const uint64_t*>(pos_dev), window, cache.n_slots,
           int(lc.n_heads_q), int(cache.n_heads_kv), int(cache.head_dim),
           lc.sliding_window, float(attn_scale), out, 0, cache.f16(),
           uint64_t(decode_chunk), cache.q8(), capture_tier_);
@@ -3390,13 +3684,18 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       double attn_scale = 1.0;
       attr_f(*node, "scale", attn_scale);
       nn::cuda::attention_trace_set_layer(int(layer));  // no-op when tracing off
+      const bool gc_layer = kv_gc_ && lc.sliding_window == 0;
+      const uint64_t pos_dev = gc_layer ? kv_pos_slot() : pos_slot();
+      if (gc_layer && cache_layer == uint32_t(layer))
+        kv_gc_record_q(cache_layer, dev(in[0]), uint64_t(nb), lc.n_heads_q,
+                       lc.head_dim);
       // The prefill phase is the only emitter of this node kind: the verify
       // step deals one decode graph over rows and its attention stays an
       // OpKind::Attention node, so this entry is never reached with verify
       // attention.
       ok = nn::cuda::flash_attention_chunk_dev_pos(
           dev(in[0]), dev(in[1]), dev(in[2]), dev_mut(cache.k_buf.id),
-          dev_mut(cache.v_buf.id), reinterpret_cast<const uint64_t*>(pos_slot()),
+          dev_mut(cache.v_buf.id), reinterpret_cast<const uint64_t*>(pos_dev),
           cache.n_slots, int(nb), int(lc.n_heads_q), int(cache.n_heads_kv),
           int(cache.head_dim), lc.sliding_window, float(attn_scale), out,
           cache.f16(), cache.q8(), nn::cuda::AttentionPhase::Prefill);
@@ -3409,10 +3708,12 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicCudaBackend::execute(
       batch_attr(nb);
       KvCacheDev& cache = (*caches_)[uint32_t(layer)];
       const int row_elems = int(cache.n_heads_kv * cache.head_dim);
+      const bool gc_layer = kv_gc_ && lc.sliding_window == 0;
+      const uint64_t pos_dev = gc_layer ? kv_pos_slot() : pos_slot();
       if (!cache.k_buf || !cache.v_buf ||
           !nn::cuda::kv_append_batched_dev_pos(
               dev_mut(cache.k_buf.id), dev_mut(cache.v_buf.id), dev(in[0]),
-              dev(in[1]), reinterpret_cast<const uint64_t*>(pos_slot()),
+              dev(in[1]), reinterpret_cast<const uint64_t*>(pos_dev),
               cache.n_slots, row_elems, int(nb), cache.f16(), cache.q8(),
               int(cache.head_dim))) {
         ok = false;

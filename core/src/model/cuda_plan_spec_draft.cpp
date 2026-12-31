@@ -28,6 +28,9 @@ namespace sonicboom::model {
 // model, not into g_spec_mode, keeps the process-wide resolved mode of one
 // model from deciding another model's loop shape.
 SpecMode spec_mode_for(const Gemma4Model& m) {
+  // gkvgc compacts the physical KV cache between steps, which a tentative
+  // verify or speculative draft cannot address: speculation stays off.
+  if (planner::kv_gc_config_from_env().enabled) return SpecMode::Off;
   // A recipe with PLE or QSA state commits those states in place, so a
   // tentative verify could not be rewound to its accepted prefix: speculation
   // stays off for it whatever the requested mode.

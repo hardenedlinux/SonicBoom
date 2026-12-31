@@ -746,6 +746,7 @@ DecodeRuntime* spec_resolve_probe(
   // rather than into g_spec_mode keeps a dense model in the same process free
   // to probe.
   if (model_has_recurrent_state(m)) return rt;
+  if (planner::kv_gc_config_from_env().enabled) return rt;
   if (!rt || env_spec_mode() != SpecMode::Undecided ||
       g_spec_mode != SpecMode::Undecided)
     return rt;
