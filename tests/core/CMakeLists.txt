@@ -112,6 +112,18 @@ add_executable(test_expert_pool_policy test_expert_pool_policy.cpp)
 target_link_libraries(test_expert_pool_policy PRIVATE sonicboom)
 boom_add_cpp_test(test_expert_pool_policy)
 
+# Generational KV cache GC (gkvgc): policy selection, env parsing, and (when
+# the build has CUDA) device kernel checks. Labeled quick;cpu; the GPU half
+# self-skips when no CUDA device is present.
+add_executable(test_gkvgc test_gkvgc.cpp)
+target_link_libraries(test_gkvgc PRIVATE sonicboom)
+if(SONICBOOM_USE_CUDA)
+  target_compile_definitions(test_gkvgc PRIVATE BOOM_TEST_CUDA=1)
+  target_link_libraries(test_gkvgc PRIVATE CUDA::cudart)
+endif()
+boom_add_cpp_test(test_gkvgc)
+set_tests_properties(test_gkvgc PROPERTIES RESOURCE_LOCK gpu_vram)
+
 # Device-memory budget planner: 24 GB / 17.28 GiB resident experts / pp32768
 # headroom and chunk bounding (issue #8). CPU-only.
 add_executable(test_memory_budget test_memory_budget.cpp)

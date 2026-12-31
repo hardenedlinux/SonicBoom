@@ -309,6 +309,9 @@ if(SONICBOOM_USE_CUDA)
     # production dispatch; cuda_quant_matmul.cu is unchanged.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/quant/mmq_upstream.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nn/cuda_elementwise.cu
+    # Generational KV cache GC kernels (gkvgc): observation ring, old-gen
+    # scoring and in-place row compaction.
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nn/cuda_kv_gc.cu
     # Mixture-of-experts projections: the decode/verify per-(row, expert) gemv
     # and the prefill per-expert batched matmul (CUDA twins of nn/moe.cpp).
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nn/cuda_moe.cu
