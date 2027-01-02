@@ -270,6 +270,38 @@ struct AttentionPrefillPc {
 };
 static_assert(sizeof(AttentionPrefillPc) == 48);
 
+struct KvGcRecordPc {
+  uint32_t n_heads_q;
+  uint32_t head_dim;
+  uint32_t obs_window;
+  uint32_t row_idx;
+};
+static_assert(sizeof(KvGcRecordPc) == 16);
+
+struct KvGcScorePc {
+  uint32_t mode;
+  uint32_t kv_len;
+  uint32_t n_sink;
+  uint32_t n_young;
+  uint32_t n_obs;
+  uint32_t n_heads_q;
+  uint32_t n_heads_kv;
+  uint32_t head_dim;
+  float scale;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+};
+static_assert(sizeof(KvGcScorePc) == 48);
+
+struct KvGcCompactPc {
+  uint32_t new_kv_len;
+  uint32_t row_floats;
+  uint32_t mode;
+  uint32_t pad;
+};
+static_assert(sizeof(KvGcCompactPc) == 16);
+
 struct MoeRoutePc {
   uint32_t n_tokens;
   uint32_t n_experts;
@@ -507,6 +539,10 @@ struct LayerDevice {
 
   VkDeviceBuffer k_cache;
   VkDeviceBuffer v_cache;
+  // Physical slot count allocated for k_cache/v_cache. Equals n_ctx_ in strict
+  // mode and for sliding-window layers; bounded by kv_slots_ for full-
+  // attention layers when generational KV GC is enabled.
+  uint64_t kv_alloc_slots = 0;
 
   // Qwen3.5-MoE + Gated DeltaNet layer state.
   bool recurrent = false;
@@ -725,6 +761,27 @@ struct VkLlmSession::Impl {
   bool pending_inputs_ = false;
   std::vector<uint32_t> pending_ids_;
   std::vector<uint32_t> pending_positions_;
+
+  // Generational KV cache GC (gkvgc). Strict mode (kv_gc_enabled_ == false,
+  // the default) allocates none of these buffers and dispatches none of the
+  // kv_gc_* shaders.
+  struct KvGcWorkspace {
+    VkDeviceBuffer kv_pos;   // uint32[chunk_] physical slot indices
+    VkDeviceBuffer probs;    // float[obs_window * max_nq * max_old]
+    VkDeviceBuffer scores;   // float[max_old + 1]
+    VkDeviceBuffer keep_map; // uint32[kv_slots_ + 1]
+    VkDeviceBuffer scratch;  // float[max_kv_width * kv_slots_]
+    std::vector<VkDeviceBuffer> obs_q;  // per global cache-owning layer
+  };
+  planner::KvGcConfig kv_gc_cfg_{};
+  bool kv_gc_explicit_ = false;
+  bool kv_gc_enabled_ = false;
+  uint64_t kv_slots_ = 0;   // physical cap for full-attention caches
+  uint64_t kv_len_ = 0;     // physical live rows in global caches
+  uint64_t obs_filled_ = 0; // valid observation rows, capped at obs_window
+  planner::KvGcStats kv_gc_stats_{};
+  KvGcWorkspace gc_;
+  std::vector<uint32_t> kv_gc_pos_host_;
 
   float rms_eps_ = 0.0f;
   float softcap_ = 0.0f;
@@ -1360,6 +1417,26 @@ struct VkLlmSession::Impl {
     n_ctx_ = nc;
     chunk_ = static_cast<uint32_t>(std::min<uint64_t>(64, n_ctx_));
 
+    // Generational KV GC: off by default (strict mode allocates and dispatches
+    // nothing extra). An explicit config set before init wins; otherwise the
+    // SONICBOOM_KV_GC* environment opts in.
+    if (!kv_gc_explicit_) {
+      kv_gc_cfg_ = planner::kv_gc_config_from_env();
+      planner::kv_gc_sanitize(kv_gc_cfg_);
+    }
+    kv_gc_enabled_ = kv_gc_cfg_.enabled;
+    kv_slots_ = kv_gc_enabled_
+                    ? std::min<uint64_t>(n_ctx_, kv_gc_cfg_.budget)
+                    : n_ctx_;
+    if (kv_gc_enabled_) {
+      if (kv_gc_cfg_.n_sink > 0xffffffffull ||
+          kv_gc_cfg_.n_young > 0xffffffffull ||
+          kv_gc_cfg_.obs_window > 4096u)
+        return fail("KV GC config exceeds 32-bit shader range");
+      if (kv_gc_cfg_.n_sink + kv_gc_cfg_.n_young >= kv_slots_)
+        return fail("KV GC budget leaves no collectable generation");
+    }
+
     // Environment tuning knobs.
     wg_gemv_ = 128;
     if (const char* v = std::getenv("SONICBOOM_VK_WG_GEMV"); v && *v) {
@@ -1538,11 +1615,14 @@ struct VkLlmSession::Impl {
           ld.attn_scale = static_cast<float>(
                              1.0 / std::sqrt(double(lc.head_dim))) *
                           rope_attn_scale_;
-          const uint64_t cache_elems = n_ctx_ * kv_width;
+          const uint64_t cache_slots =
+              (kv_gc_enabled_ && lc.sliding_window == 0) ? kv_slots_ : n_ctx_;
+          const uint64_t cache_elems = cache_slots * kv_width;
           if (cache_elems > 0xffffffffull)
             return fail("KV cache size exceeds 32-bit shader index range");
           if (!make_f32(ld.k_cache, cache_elems, "k_cache")) return false;
           if (!make_f32(ld.v_cache, cache_elems, "v_cache")) return false;
+          ld.kv_alloc_slots = cache_slots;
         }
         if (!bw.expert_router_f32.empty()) {
           if (!upload_matrix_f32(bw.expert_router_f32,
@@ -1666,11 +1746,14 @@ struct VkLlmSession::Impl {
                           "attn_k_norm.weight", true))
             return false;
         }
-        const uint64_t cache_elems = n_ctx_ * kv_width;
+        const uint64_t cache_slots =
+            (kv_gc_enabled_ && lc.sliding_window == 0) ? kv_slots_ : n_ctx_;
+        const uint64_t cache_elems = cache_slots * kv_width;
         if (cache_elems > 0xffffffffull)
           return fail("KV cache size exceeds 32-bit shader index range");
         if (!make_f32(ld.k_cache, cache_elems, "k_cache")) return false;
         if (!make_f32(ld.v_cache, cache_elems, "v_cache")) return false;
+        ld.kv_alloc_slots = cache_slots;
       }
 
       if (gemma4_ && per_ > 0) {
@@ -1835,9 +1918,16 @@ struct VkLlmSession::Impl {
       }
     }
 
+    if (kv_gc_enabled_ &&
+        !allocate_kv_gc_workspace(kv_gc_cfg_, kv_slots_, gc_))
+      return false;
+
     logits_host_.assign(vocab_, 0.0f);
     logits_valid_ = false;
     position_ = 0;
+    kv_len_ = 0;
+    obs_filled_ = 0;
+    kv_gc_stats_ = {};
     if (!ctx_->profile_enabled())
       replay_cmd_ = ctx_->allocate_secondary_command_buffer();
     initialized_ = true;
@@ -2125,13 +2215,19 @@ struct VkLlmSession::Impl {
 
   bool op_kv_update(Dispatcher& d, VkDeviceBuffer& k, VkDeviceBuffer& v,
                     VkDeviceBuffer& kc, VkDeviceBuffer& vc, uint32_t n_new,
-                    uint32_t n_heads, uint32_t head_dim, uint32_t flags) {
+                    uint32_t n_heads, uint32_t head_dim, uint32_t flags,
+                    bool gc_layer = false) {
     const uint64_t total = uint64_t(n_new) * n_heads * head_dim;
     if (total == 0 || total > 0xffffffffull)
       return fail("kv_update size out of range");
-    KvUpdatePc pc{n_new, n_heads, head_dim, static_cast<uint32_t>(n_ctx_),
-                  static_cast<uint32_t>(position_), flags, 0, 0};
-    return d.dispatch("kv_update", {&k, &v, &kc, &vc, &pos_buf_}, &pc,
+    const bool gc = gc_layer && kv_gc_enabled_;
+    const uint32_t slots =
+        static_cast<uint32_t>(gc ? kv_slots_ : n_ctx_);
+    const uint32_t start =
+        static_cast<uint32_t>(gc ? kv_len_ : position_);
+    VkDeviceBuffer& pos = gc ? gc_.kv_pos : pos_buf_;
+    KvUpdatePc pc{n_new, n_heads, head_dim, slots, start, flags, 0, 0};
+    return d.dispatch("kv_update", {&k, &v, &kc, &vc, &pos}, &pc,
                       sizeof(pc), static_cast<uint32_t>((total + 63) / 64),
                       1u, 1u, kLocalSize, 12u);
   }
@@ -2144,20 +2240,47 @@ struct VkLlmSession::Impl {
     const uint32_t hd = ld.lc.head_dim;
     const uint32_t sw = static_cast<uint32_t>(
         std::min<uint64_t>(ld.lc.sliding_window, 0xffffffffull));
+    // Global (non sliding-window) layers address the compacting physical
+    // cache when gkvgc is enabled; sliding-window and strict-mode layers keep
+    // the logical position and full-width cache.
+    const bool gc = kv_gc_enabled_ && ld.lc.sliding_window == 0;
     if (M == 1) {
-      AttentionDecodePc pc{nq, nkv, hd, static_cast<uint32_t>(position_),
-                           static_cast<uint32_t>(n_ctx_), sw, 0, 0,
-                           ld.attn_scale, 0.0f, 0, 0};
+      AttentionDecodePc pc{nq, nkv, hd,
+                           static_cast<uint32_t>(gc ? kv_len_ : position_),
+                           static_cast<uint32_t>(gc ? kv_slots_ : n_ctx_), sw,
+                           0, 0, ld.attn_scale, 0.0f, 0, 0};
+      VkDeviceBuffer& pos = gc ? gc_.kv_pos : pos_buf_;
       return d.dispatch(
           "attention_decode",
-          {&q, &kc, &vc, &o, &q, &kc, &vc, &pos_buf_}, &pc, sizeof(pc), nq,
-          1u, 1u, 256u, 8u);
+          {&q, &kc, &vc, &o, &q, &kc, &vc, &pos}, &pc, sizeof(pc), nq, 1u,
+          1u, 256u, 8u);
     }
-    AttentionPrefillPc pc{nq, nkv, hd, static_cast<uint32_t>(position_),
-                          static_cast<uint32_t>(n_ctx_), sw, M, 0,
-                          ld.attn_scale, 0.0f, 0, 0};
+    AttentionPrefillPc pc{nq, nkv, hd,
+                          static_cast<uint32_t>(gc ? kv_len_ : position_),
+                          static_cast<uint32_t>(gc ? kv_slots_ : n_ctx_), sw,
+                          M, 0, ld.attn_scale, 0.0f, 0, 0};
     return d.dispatch("attention_prefill", {&q, &kc, &vc, &o}, &pc, sizeof(pc),
                       nq, M, 1u, kLocalSize, 8u);
+  }
+
+  bool op_kv_gc_record_q(Dispatcher& d, VkDeviceBuffer& q, uint32_t layer,
+                         uint32_t n_heads_q, uint32_t head_dim, uint32_t M) {
+    if (!kv_gc_enabled_) return true;
+    if (layer >= gc_.obs_q.size() || !gc_.obs_q[layer].valid())
+      return fail("KV GC observation ring missing for layer " +
+                  std::to_string(layer));
+    const uint64_t width64 = uint64_t(n_heads_q) * head_dim;
+    if (width64 == 0 || width64 > 0xffffffffull)
+      return fail("KV GC query row width out of range");
+    const uint32_t width = static_cast<uint32_t>(width64);
+    const uint32_t gx = std::min<uint32_t>((width + 63u) / 64u, 65535u);
+    for (uint32_t r = 0; r < M; ++r) {
+      KvGcRecordPc pc{n_heads_q, head_dim, kv_gc_cfg_.obs_window, r};
+      if (!d.dispatch("kv_gc_record_q", {&q, &gc_.obs_q[layer], &pos_buf_},
+                      &pc, sizeof(pc), gx, 1u, 1u, 64u, 2u))
+        return false;
+    }
+    return true;
   }
 
   bool op_moe_route(Dispatcher& d, uint32_t M) {
@@ -2441,6 +2564,9 @@ struct VkLlmSession::Impl {
                      ld.lc.rope_base, rope_mscale_, ld.rope_flags, pos_buf_,
                      rope_freqs_))
           return false;
+        if (kv_gc_enabled_ && ld.lc.sliding_window == 0 &&
+            !op_kv_gc_record_q(d, q_rope_, l, nq, hd, M))
+          return false;
         if (!op_gemv(d, ld.attn_k, norm_h_, k_, M, d_, kv_width))
           return false;
         if (!op_rmsnorm(d, k_, &ld.k_norm, k_tmp_, M * nkv, hd, 1, rms_eps_))
@@ -2452,7 +2578,7 @@ struct VkLlmSession::Impl {
         if (!op_gemv(d, ld.attn_v, norm_h_, v_, M, d_, kv_width))
           return false;
         if (!op_kv_update(d, k_rope_, v_, ld.k_cache, ld.v_cache, M, nkv, hd,
-                          3u))
+                          3u, kv_gc_enabled_ && ld.lc.sliding_window == 0))
           return false;
         if (!op_attention(d, q_rope_, ld.k_cache, ld.v_cache, attn_out_, ld,
                           M))
@@ -2503,6 +2629,9 @@ struct VkLlmSession::Impl {
                  ld.lc.rope_base, rope_mscale_, ld.rope_flags, pos_buf_,
                  rope_freqs_))
       return false;
+    if (kv_gc_enabled_ && ld.has_kv && ld.lc.sliding_window == 0 &&
+        !op_kv_gc_record_q(d, q_rope_, l, nq, hd, M))
+      return false;
 
     if (ld.has_kv) {
       if (qk_paired) {
@@ -2552,7 +2681,7 @@ struct VkLlmSession::Impl {
         vcur = other;
       }
       if (!op_kv_update(d, k_rope_, *vcur, ld.k_cache, ld.v_cache, M, nkv, hd,
-                        3u))
+                        3u, kv_gc_enabled_ && ld.lc.sliding_window == 0))
         return false;
     }
 
@@ -2672,6 +2801,258 @@ struct VkLlmSession::Impl {
     return true;
   }
 
+  void release_kv_gc_workspace(KvGcWorkspace& ws) {
+    ws.kv_pos.reset();
+    ws.probs.reset();
+    ws.scores.reset();
+    ws.keep_map.reset();
+    ws.scratch.reset();
+    for (auto& b : ws.obs_q) b.reset();
+    ws.obs_q.clear();
+  }
+
+  bool allocate_kv_gc_workspace(const planner::KvGcConfig& cfg,
+                                uint64_t slots, KvGcWorkspace& ws) {
+    if (cfg.obs_window == 0 || cfg.obs_window > 4096u)
+      return fail("KV GC obs_window out of range");
+    if (slots == 0) return fail("KV GC: zero physical KV slots");
+    if (!make_u32(ws.kv_pos, chunk_, "kv_gc_pos")) return false;
+    if (!zero_device_buffer(ws.kv_pos, "kv_gc_pos")) return false;
+    ws.obs_q.clear();
+    ws.obs_q.resize(layers_.size());
+    uint32_t max_nq = 1;
+    uint64_t max_kv_width = 1;
+    bool any = false;
+    for (size_t l = 0; l < layers_.size(); ++l) {
+      const LayerDevice& ld = layers_[l];
+      if (!ld.has_kv || ld.lc.sliding_window != 0) continue;
+      any = true;
+      const uint32_t nq = ld.lc.n_heads_q;
+      const uint32_t nkv = ld.lc.n_heads_kv;
+      const uint32_t hd = ld.lc.head_dim;
+      if (nq == 0 || nkv == 0 || hd == 0 || hd > 1024u || nq < nkv)
+        return fail("KV GC: unsupported global attention geometry in layer " +
+                    std::to_string(l));
+      const uint64_t width = uint64_t(nq) * hd;
+      const uint64_t elems = uint64_t(cfg.obs_window) * width;
+      if (width > 0xffffffffull || elems > 0xffffffffull)
+        return fail("KV GC: observation ring exceeds 32-bit shader range");
+      if (!make_f32(ws.obs_q[l], elems, "kv_gc_obs_q")) return false;
+      if (!zero_device_buffer(ws.obs_q[l], "kv_gc_obs_q")) return false;
+      max_nq = std::max(max_nq, nq);
+      max_kv_width = std::max(max_kv_width, uint64_t(nkv) * hd);
+    }
+    if (!any) return fail("KV GC: model has no global KV layers");
+    const uint64_t used = cfg.n_sink + cfg.n_young;
+    const uint64_t max_old = (slots > used) ? slots - used : 1;
+    const uint64_t rows = uint64_t(cfg.obs_window) * max_nq;
+    const uint64_t probs = rows * max_old;
+    const uint64_t keep = slots + 1;
+    const uint64_t scratch = max_kv_width * slots;
+    if (probs > 0xffffffffull || keep > 0xffffffffull ||
+        scratch > 0xffffffffull || max_old > 0xffffffffull)
+      return fail("KV GC workspace exceeds 32-bit shader range");
+    if (!make_f32(ws.probs, probs, "kv_gc_probs")) return false;
+    if (!make_f32(ws.scores, max_old + 1, "kv_gc_scores")) return false;
+    if (!make_u32(ws.keep_map, keep, "kv_gc_keep_map")) return false;
+    if (!make_f32(ws.scratch, scratch, "kv_gc_scratch")) return false;
+    return true;
+  }
+
+  bool compact_kv_buffer(Dispatcher& d, VkDeviceBuffer& cache,
+                         uint32_t new_len, uint32_t row_floats) {
+    const uint64_t total = uint64_t(new_len) * row_floats;
+    if (total == 0) return true;
+    if (total > 0xffffffffull || gc_.scratch.size() < total * sizeof(float))
+      return fail("KV GC compact workspace too small");
+    const uint32_t gx = static_cast<uint32_t>(
+        std::min<uint64_t>((total + 63u) / 64u, 65535u));
+    KvGcCompactPc pc0{new_len, row_floats, 0u, 0u};
+    if (!d.dispatch("kv_gc_compact", {&cache, &gc_.scratch, &gc_.keep_map},
+                    &pc0, sizeof(pc0), gx, 1u, 1u, 64u, 2u))
+      return false;
+    KvGcCompactPc pc1{new_len, row_floats, 1u, 0u};
+    if (!d.dispatch("kv_gc_compact", {&gc_.scratch, &cache, &gc_.keep_map},
+                    &pc1, sizeof(pc1), gx, 1u, 1u, 64u, 2u))
+      return false;
+    return true;
+  }
+
+  bool run_kv_gc_cycle() {
+    if (!kv_gc_enabled_) return true;
+    const uint64_t used = kv_gc_cfg_.n_sink + kv_gc_cfg_.n_young;
+    if (kv_len_ <= used + 1)
+      return fail("KV GC cache is full and no old generation is collectable");
+    const uint64_t old_len64 = kv_len_ - used;
+    if (old_len64 > 0xffffffffull)
+      return fail("KV GC old generation exceeds 32-bit shader range");
+    const uint32_t old_len = static_cast<uint32_t>(old_len64);
+    if (kv_len_ > 0xffffffffull)
+      return fail("KV GC physical length exceeds 32-bit shader range");
+    const uint32_t n_obs = static_cast<uint32_t>(
+        std::min<uint64_t>(kv_gc_cfg_.obs_window, obs_filled_));
+    Dispatcher d(ctx_, false, &last_error_);
+    std::vector<float> host_scores;
+    uint64_t new_len = 0;
+    bool any = false;
+    for (uint32_t l = 0; l < layers_.size(); ++l) {
+      LayerDevice& ld = layers_[l];
+      if (!ld.has_kv || ld.lc.sliding_window != 0) continue;
+      if (l >= gc_.obs_q.size() || !gc_.obs_q[l].valid())
+        return fail("KV GC observation ring missing for layer " +
+                    std::to_string(l));
+      if (!ld.k_cache.valid() || !ld.v_cache.valid())
+        return fail("KV GC cache missing for layer " + std::to_string(l));
+      const uint32_t nq = ld.lc.n_heads_q;
+      const uint32_t nkv = ld.lc.n_heads_kv;
+      const uint32_t hd = ld.lc.head_dim;
+      const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+      KvGcScorePc pc0{0u,
+                      static_cast<uint32_t>(kv_len_),
+                      static_cast<uint32_t>(kv_gc_cfg_.n_sink),
+                      static_cast<uint32_t>(kv_gc_cfg_.n_young),
+                      n_obs,
+                      nq,
+                      nkv,
+                      hd,
+                      scale,
+                      0u,
+                      0u,
+                      0u};
+      const uint32_t total_rows = n_obs * nq;
+      if (total_rows > 0) {
+        if (!d.dispatch("kv_gc_score_old",
+                        {&gc_.obs_q[l], &ld.k_cache, &gc_.probs,
+                         &gc_.scores},
+                        &pc0, sizeof(pc0), total_rows, 1u, 1u, 256u, 4u))
+          return false;
+      }
+      KvGcScorePc pc1 = pc0;
+      pc1.mode = 1u;
+      const uint32_t gx1 = (old_len + 63u) / 64u;
+      if (!d.dispatch("kv_gc_score_old",
+                      {&gc_.obs_q[l], &ld.k_cache, &gc_.probs, &gc_.scores},
+                      &pc1, sizeof(pc1), gx1, 1u, 1u, 64u, 8u))
+        return false;
+      host_scores.resize(old_len);
+      if (!gc_.scores.download(host_scores.data(),
+                               size_t(old_len) * sizeof(float)))
+        return fail("KV GC score download failed: " + ctx_->last_error());
+      auto layer_keep = planner::kv_gc_select_keep_indices(
+          kv_len_,
+          std::span<const float>(host_scores.data(), host_scores.size()),
+          kv_gc_cfg_);
+      if (layer_keep.size() < 2)
+        return fail("KV GC could not select enough slots to keep");
+      if (!any) {
+        new_len = layer_keep.size();
+        any = true;
+      } else if (layer_keep.size() != new_len) {
+        return fail("KV GC keep length mismatch across layers");
+      }
+      if (!gc_.keep_map.upload(layer_keep.data(),
+                               layer_keep.size() * sizeof(uint32_t)))
+        return fail("KV GC keep map upload failed: " +
+                    ctx_->last_error());
+      const uint32_t row_floats = nkv * hd;
+      if (row_floats == 0) return fail("KV GC: zero KV row width");
+      if (new_len > 0xffffffffull)
+        return fail("KV GC new length exceeds shader range");
+      if (!compact_kv_buffer(d, ld.k_cache, static_cast<uint32_t>(new_len),
+                             row_floats))
+        return false;
+      if (!compact_kv_buffer(d, ld.v_cache, static_cast<uint32_t>(new_len),
+                             row_floats))
+        return false;
+    }
+    if (!any) return fail("KV GC: no global KV layers to collect");
+    kv_gc_stats_.gc_cycles += 1;
+    kv_gc_stats_.evicted_tokens += kv_len_ - new_len;
+    kv_len_ = new_len;
+    kv_gc_stats_.current_kv_len = kv_len_;
+    kv_gc_stats_.logical_pos = position_;
+    return true;
+  }
+
+  void set_kv_gc_impl(planner::KvGcConfig cfg) {
+    last_error_.clear();
+    planner::kv_gc_sanitize(cfg);
+    kv_gc_explicit_ = true;
+    if (!initialized_) {
+      kv_gc_cfg_ = cfg;
+      return;
+    }
+    if (cfg.enabled == kv_gc_cfg_.enabled && cfg.budget == kv_gc_cfg_.budget &&
+        cfg.n_sink == kv_gc_cfg_.n_sink &&
+        cfg.n_young == kv_gc_cfg_.n_young &&
+        cfg.obs_window == kv_gc_cfg_.obs_window &&
+        cfg.keep_old_ratio == kv_gc_cfg_.keep_old_ratio)
+      return;
+    const bool enabled = cfg.enabled;
+    const uint64_t new_slots =
+        enabled ? std::min<uint64_t>(n_ctx_, cfg.budget) : n_ctx_;
+    if (enabled) {
+      if (cfg.n_sink > 0xffffffffull || cfg.n_young > 0xffffffffull ||
+          cfg.n_sink + cfg.n_young > 0xffffffffull ||
+          cfg.obs_window > 4096u) {
+        fail("KV GC config exceeds 32-bit shader range");
+        return;
+      }
+      if (cfg.n_sink + cfg.n_young >= new_slots) {
+        fail("KV GC budget leaves no collectable generation");
+        return;
+      }
+    }
+    struct PendingCache {
+      uint32_t l;
+      VkDeviceBuffer k;
+      VkDeviceBuffer v;
+      uint64_t slots;
+    };
+    std::vector<PendingCache> pending;
+    for (uint32_t l = 0; l < layers_.size(); ++l) {
+      const LayerDevice& ld = layers_[l];
+      if (!ld.has_kv) continue;
+      const uint64_t target =
+          (enabled && ld.lc.sliding_window == 0) ? new_slots : n_ctx_;
+      if (ld.kv_alloc_slots == target) continue;
+      const uint64_t kv_width = uint64_t(ld.lc.n_heads_kv) * ld.lc.head_dim;
+      const uint64_t elems = target * kv_width;
+      if (elems > 0xffffffffull) {
+        fail("KV cache size exceeds 32-bit shader index range");
+        return;
+      }
+      PendingCache p;
+      p.l = l;
+      p.slots = target;
+      if (!make_f32(p.k, elems, "k_cache")) return;
+      if (!make_f32(p.v, elems, "v_cache")) return;
+      pending.push_back(std::move(p));
+    }
+    KvGcWorkspace new_ws;
+    if (enabled &&
+        !allocate_kv_gc_workspace(cfg, new_slots, new_ws))
+      return;
+    for (auto& p : pending) {
+      layers_[p.l].k_cache = std::move(p.k);
+      layers_[p.l].v_cache = std::move(p.v);
+      layers_[p.l].kv_alloc_slots = p.slots;
+    }
+    release_kv_gc_workspace(gc_);
+    gc_ = std::move(new_ws);
+    kv_gc_cfg_ = cfg;
+    kv_gc_enabled_ = enabled;
+    kv_slots_ = new_slots;
+    kv_len_ = 0;
+    obs_filled_ = 0;
+    kv_gc_stats_ = {};
+    position_ = 0;
+    logits_valid_ = false;
+    replay_valid_ = false;
+    pending_inputs_ = false;
+    (void)zero_gdn_states();
+  }
+
   bool forward_chunk(uint32_t M, bool want_logits, bool want_argmax = false,
                      uint32_t* argmax_token = nullptr) {
     if (!ctx_ || !ctx_->ok()) return fail("Vulkan context unavailable");
@@ -2679,6 +3060,16 @@ struct VkLlmSession::Impl {
     // Any previous batch has completed and its Dispatcher is gone, so retired
     // f16 scratch buffers can be released now.
     retired_scratch_.clear();
+    if (kv_gc_enabled_) {
+      if (kv_len_ + M > kv_slots_) {
+        if (!run_kv_gc_cycle()) return false;
+      }
+      if (kv_len_ + M > kv_slots_)
+        return fail("KV GC physical cache is full after collection");
+      kv_gc_pos_host_.resize(M);
+      for (uint32_t i = 0; i < M; ++i)
+        kv_gc_pos_host_[i] = static_cast<uint32_t>(kv_len_ + i);
+    }
     const bool use_batch =
         batch_submit_ && !(qwen35moe_ && expert_mode_ == ExpertMode::Stream);
     const bool mapped_inputs = ids_.mapped() && pos_buf_.mapped();
@@ -2687,8 +3078,8 @@ struct VkLlmSession::Impl {
     // push constant and buffer binding is fixed for M=1 argmax decode.
     const bool replay_mode =
         use_batch && !ctx_->profile_enabled() && !qwen35moe_ &&
-        replay_cmd_ != VK_NULL_HANDLE && M == 1u && !want_logits &&
-        want_argmax;
+        !kv_gc_enabled_ && replay_cmd_ != VK_NULL_HANDLE && M == 1u &&
+        !want_logits && want_argmax;
     if (!replay_mode) replay_valid_ = false;
     if (pending_inputs_ && (!use_batch || mapped_inputs)) {
       if (pending_ids_.size() != M || pending_positions_.size() != M)
@@ -2699,6 +3090,10 @@ struct VkLlmSession::Impl {
       if (!pos_buf_.upload(pending_positions_.data(),
                            pending_positions_.size() * sizeof(uint32_t)))
         return fail("position upload failed: " + ctx_->last_error());
+      if (kv_gc_enabled_ &&
+          !gc_.kv_pos.upload(kv_gc_pos_host_.data(),
+                             kv_gc_pos_host_.size() * sizeof(uint32_t)))
+        return fail("KV GC position upload failed: " + ctx_->last_error());
     }
     bool staged_logits = false;
     bool staged_argmax = false;
@@ -2733,6 +3128,11 @@ struct VkLlmSession::Impl {
           return false;
         if (!d.upload_device(pos_buf_, pending_positions_.data(),
                              pending_positions_.size() * sizeof(uint32_t)))
+          return false;
+      }
+      if (kv_gc_enabled_ && use_batch && !mapped_inputs) {
+        if (!d.upload_device(gc_.kv_pos, kv_gc_pos_host_.data(),
+                             kv_gc_pos_host_.size() * sizeof(uint32_t)))
           return false;
       }
       pending_inputs_ = false;
@@ -2786,6 +3186,13 @@ struct VkLlmSession::Impl {
       if (!argmax_token) return fail("argmax output pointer missing");
       *argmax_token = tok;
     }
+    if (kv_gc_enabled_) {
+      kv_len_ += M;
+      obs_filled_ = std::min<uint64_t>(kv_gc_cfg_.obs_window,
+                                       obs_filled_ + M);
+      kv_gc_stats_.current_kv_len = kv_len_;
+      kv_gc_stats_.logical_pos = position_ + M;
+    }
     return true;
   }
 
@@ -2805,8 +3212,14 @@ struct VkLlmSession::Impl {
     }
     size_t off = 0;
     while (off < tokens.size()) {
-      const uint32_t M =
+      uint32_t M =
           static_cast<uint32_t>(std::min<size_t>(chunk_, tokens.size() - off));
+      if (kv_gc_enabled_) {
+        const uint64_t limit =
+            planner::kv_gc_prefill_chunk_limit(kv_gc_cfg_, chunk_);
+        if (limit == 0) return fail("KV GC prefill chunk limit is zero");
+        if (M > limit) M = static_cast<uint32_t>(limit);
+      }
       pending_ids_.assign(tokens.begin() + off, tokens.begin() + off + M);
       pending_positions_.resize(M);
       for (uint32_t i = 0; i < M; ++i)
@@ -2903,13 +3316,28 @@ bool VkLlmSession::decode_step_argmax(uint32_t token, uint32_t* token_out) {
 void VkLlmSession::reset() {
   if (impl_ && impl_->initialized_) {
     impl_->position_ = 0;
+    impl_->kv_len_ = 0;
+    impl_->obs_filled_ = 0;
+    impl_->kv_gc_stats_ = {};
     impl_->logits_valid_ = false;
+    impl_->replay_valid_ = false;
+    impl_->pending_inputs_ = false;
     impl_->last_error_.clear();
     if (!impl_->zero_gdn_states()) {
       if (impl_->last_error_.empty())
         impl_->last_error_ = "failed to reset Gated DeltaNet state";
     }
   }
+}
+
+void VkLlmSession::set_kv_gc(const planner::KvGcConfig& cfg) {
+  if (!impl_) impl_ = std::make_unique<Impl>();
+  impl_->set_kv_gc_impl(cfg);
+}
+
+planner::KvGcStats VkLlmSession::kv_gc_stats() const {
+  if (!impl_) return {};
+  return impl_->kv_gc_stats_;
 }
 
 const std::vector<float>& VkLlmSession::logits() const noexcept {

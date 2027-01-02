@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+#include <sonicboom/planner/kv_gc.h>
+
 namespace sonicboom::model {
 struct Gemma4Model;
 }
@@ -75,6 +77,14 @@ class VkLlmSession {
   VkLlmMemoryStats memory_stats() const;
   uint64_t n_ctx() const noexcept;
   uint64_t position() const noexcept;
+
+  // Generational KV cache GC (gkvgc). Disabled by default: strict mode keeps
+  // the full-width KV cache and issues no extra dispatches. Enabling caps
+  // full-attention (non sliding-window) caches at min(n_ctx, budget) physical
+  // slots and compacts them with compute shaders when full. Changing the
+  // config resets the session position.
+  void set_kv_gc(const planner::KvGcConfig& cfg);
+  planner::KvGcStats kv_gc_stats() const;
 
  private:
   struct Impl;

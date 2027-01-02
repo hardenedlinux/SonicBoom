@@ -1,0 +1,31 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic. Two modes:
+//   mode 0: gather kept rows src[keep_map[i]] -> dst[i];
+//   mode 1: contiguous copy-back dst[idx] = src[idx].
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Src { float src[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst { float dst[]; };
+layout(set = 0, binding = 2) readonly buffer Keep { uint keep_map[]; };
+layout(push_constant) uniform PC {
+  uint new_kv_len;
+  uint row_floats;
+  uint mode;
+  uint pad;
+} pc;
+void main() {
+  uint total = pc.new_kv_len * pc.row_floats;
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  if (pc.mode == 0u) {
+    for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += stride) {
+      uint i = idx / pc.row_floats;
+      uint j = idx - i * pc.row_floats;
+      dst[idx] = src[keep_map[i] * pc.row_floats + j];
+    }
+  } else {
+    for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += stride)
+      dst[idx] = src[idx];
+  }
+}

@@ -4723,7 +4723,12 @@ boom_status boom_llm_session_set_kv_gc(boom_llm_session *session,
         if (!ref) return fail_freed(err_out);
         std::lock_guard<std::recursive_mutex> exec_lock(model::execution_mutex());
         const auto &m = session->bundle->model;
-        if (!session->use_cuda) {
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+        const bool has_vk = session->vk != nullptr;
+#else
+        const bool has_vk = false;
+#endif
+        if (!session->use_cuda && !has_vk) {
           set_error(err_out, BOOM_ERRKIND_RUNTIME,
                     "generational KV GC requires a device-backed session");
           return BOOM_ERR_UNSUPPORTED;
@@ -4751,6 +4756,24 @@ boom_status boom_llm_session_set_kv_gc(boom_llm_session *session,
             session->kv.kv_gc_cfg.keep_old_ratio == c.keep_old_ratio) {
           return BOOM_OK;
         }
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+        if (!session->use_cuda && session->vk) {
+          // Vulkan session: apply the config to the executor, which
+          // reallocates bounded global caches and resets the sequence when the
+          // config changes. A failure leaves the session's old config live.
+          session->vk->set_kv_gc(c);
+          const std::string &verr = session->vk->last_error();
+          if (!verr.empty()) {
+            set_error(err_out, BOOM_ERRKIND_INTERNAL, verr.c_str());
+            return BOOM_ERR_INTERNAL;
+          }
+          session->vk_logits.clear();
+          session->kv.kv_gc_cfg = c;
+          session->kv.kv_gc_cfg_explicit = true;
+          invalidate_session_prefix(*session);
+          return BOOM_OK;
+        }
+#endif
         session->kv.kv_gc_cfg = c;
         session->kv.kv_gc_cfg_explicit = true;
         // A GC change alters the cache's shape: the budget caps global slots at
@@ -4789,8 +4812,12 @@ boom_status boom_llm_session_kv_gc_stats(const boom_llm_session *session,
         std::lock_guard<std::recursive_mutex> exec_lock(model::execution_mutex());
         // The live counters live on the backend's shared GC state; the session
         // carries a copy published at the last request boundary. Reading the
-        // session's copy under the lock is a consistent snapshot.
-        const planner::KvGcStats &st = session->kv.kv_gc_stats;
+        // session's copy under the lock is a consistent snapshot. The Vulkan
+        // executor keeps its own synchronous counters.
+        planner::KvGcStats st = session->kv.kv_gc_stats;
+#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
+        if (session->vk) st = session->vk->kv_gc_stats();
+#endif
         stats_out->gc_cycles = st.gc_cycles;
         stats_out->evicted_tokens = st.evicted_tokens;
         stats_out->current_kv_len = st.current_kv_len;

@@ -828,6 +828,223 @@ void test_attention() {
   }
 }
 
+// --- Generational KV GC (gkvgc) shaders ------------------------------------
+
+struct KvGcRecordPC {
+  uint32_t n_heads_q, head_dim, obs_window, row_idx;
+};
+struct KvGcScorePC {
+  uint32_t mode, kv_len, n_sink, n_young;
+  uint32_t n_obs, n_heads_q, n_heads_kv, head_dim;
+  float scale;
+  uint32_t pad0, pad1, pad2;
+};
+static_assert(sizeof(KvGcScorePC) == 48, "KvGcScorePC size");
+struct KvGcCompactPC {
+  uint32_t new_kv_len, row_floats, mode, pad;
+};
+
+void test_kv_gc() {
+  // --- kv_gc_record_q: ring-slot copy of a query row ---
+  {
+    const uint32_t nq = 4, hd = 16, obs_window = 4;
+    const uint32_t width = nq * hd;
+    std::vector<float> q(3 * width);
+    for (size_t i = 0; i < q.size(); ++i)
+      q[i] = float(int(i % 97) - 48) * 0.25f;
+    std::vector<uint32_t> pos = {7u, 8u, 9u};
+    std::vector<float> obs(obs_window * width, -99.0f);
+    vk::VkDeviceBuffer Q, Obs, Pos;
+    check(upload(Q, q), "kv_gc_record_q upload Q");
+    check(upload(Obs, obs), "kv_gc_record_q upload Obs");
+    check(upload(Pos, pos), "kv_gc_record_q upload Pos");
+    auto run = [&]() {
+      auto b = ctx().begin_batch();
+      for (uint32_t r = 0; r < 3; ++r) {
+        KvGcRecordPC pc{nq, hd, obs_window, r};
+        b->dispatch("kv_gc_record_q", {&Q, &Obs, &Pos}, &pc, sizeof(pc), 1, 1,
+                    1, 64);
+      }
+      return b->submit();
+    };
+    check(run(), "kv_gc_record_q submit");
+    std::vector<float> r1, r2;
+    check(download(Obs, r1), "kv_gc_record_q download");
+    std::vector<float> ref(obs_window * width, -99.0f);
+    for (uint32_t r = 0; r < 3; ++r) {
+      const uint32_t slot = pos[r] % obs_window;
+      for (uint32_t i = 0; i < width; ++i)
+        ref[slot * width + i] = q[r * width + i];
+    }
+    // slots 3,0,1 receive rows 0,1,2; slot 2 stays at the sentinel.
+    OpStat& st = stat("kv_gc_record_q");
+    ++st.checks;
+    const bool ok = bits_equal(r1, ref);
+    if (!ok) ++st.failures;
+    check(ok, "kv_gc_record_q ring wrap bit-exact");
+    check(run(), "kv_gc_record_q submit 2");
+    check(download(Obs, r2), "kv_gc_record_q download 2");
+    check(bits_equal(r1, r2), "kv_gc_record_q determinism");
+  }
+
+  // --- kv_gc_score_old: softmax probabilities and old-slot scores ---
+  const uint32_t nq = 4, nkv = 2, hd = 16, obs_window = 4;
+  const uint32_t kv_len = 48, n_sink = 2, n_young = 8;
+  const uint32_t n_obs = obs_window;
+  const uint32_t old_len = kv_len - n_sink - n_young;
+  const uint32_t total_rows = n_obs * nq;
+  std::mt19937 rng(7171);
+  std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+  std::vector<float> obs(n_obs * nq * hd);
+  for (float& v : obs) v = dist(rng);
+  std::vector<float> kc(kv_len * nkv * hd);
+  for (float& v : kc) v = dist(rng);
+  const float scale = 1.0f / std::sqrt(float(hd));
+  vk::VkDeviceBuffer Obs, K, Probs, Scores;
+  check(upload(Obs, obs), "kv_gc_score_old upload Obs");
+  check(upload(K, kc), "kv_gc_score_old upload K");
+  std::vector<float> probs0(total_rows * old_len, -7.0f);
+  std::vector<float> scores0(old_len, -7.0f);
+  check(upload(Probs, probs0), "kv_gc_score_old upload Probs");
+  check(upload(Scores, scores0), "kv_gc_score_old upload Scores");
+  KvGcScorePC pc0{};
+  pc0.mode = 0;
+  pc0.kv_len = kv_len;
+  pc0.n_sink = n_sink;
+  pc0.n_young = n_young;
+  pc0.n_obs = n_obs;
+  pc0.n_heads_q = nq;
+  pc0.n_heads_kv = nkv;
+  pc0.head_dim = hd;
+  pc0.scale = scale;
+  auto run_score = [&]() {
+    {
+      auto b = ctx().begin_batch();
+      b->dispatch("kv_gc_score_old", {&Obs, &K, &Probs, &Scores}, &pc0,
+                  sizeof(pc0), total_rows, 1, 1, 256);
+      if (!b->submit()) return false;
+    }
+    KvGcScorePC pc1 = pc0;
+    pc1.mode = 1;
+    {
+      auto b = ctx().begin_batch();
+      b->dispatch("kv_gc_score_old", {&Obs, &K, &Probs, &Scores}, &pc1,
+                  sizeof(pc1), (old_len + 63u) / 64u, 1, 1, 64);
+      if (!b->submit()) return false;
+    }
+    return true;
+  };
+  std::vector<float> ref_probs(total_rows * old_len, 0.0f);
+  std::vector<float> ref_scores(old_len, 0.0f);
+  const uint32_t group = nq / nkv;
+  for (uint32_t w = 0; w < n_obs; ++w) {
+    for (uint32_t hq = 0; hq < nq; ++hq) {
+      const uint32_t hkv = std::min(hq / group, nkv - 1);
+      const float* qrow = obs.data() + (w * nq + hq) * hd;
+      std::vector<float> logits(kv_len);
+      float m = -std::numeric_limits<float>::infinity();
+      for (uint32_t s = 0; s < kv_len; ++s) {
+        const float* krow = kc.data() + (s * nkv + hkv) * hd;
+        float dot = 0.0f;
+        for (uint32_t d = 0; d < hd; ++d) dot += qrow[d] * krow[d];
+        logits[s] = dot * scale;
+        m = std::max(m, logits[s]);
+      }
+      float sum = 0.0f;
+      for (uint32_t s = 0; s < kv_len; ++s)
+        sum += std::exp(logits[s] - m);
+      const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+      const uint32_t row = w * nq + hq;
+      for (uint32_t s = n_sink; s < kv_len - n_young; ++s)
+        ref_probs[row * old_len + (s - n_sink)] =
+            std::exp(logits[s] - m) * inv;
+    }
+  }
+  for (uint32_t r = 0; r < total_rows; ++r)
+    for (uint32_t i = 0; i < old_len; ++i)
+      ref_scores[i] += ref_probs[r * old_len + i];
+
+  check(run_score(), "kv_gc_score_old submit");
+  std::vector<float> got_probs, got_scores;
+  check(download(Probs, got_probs), "kv_gc_score_old download Probs");
+  check(download(Scores, got_scores), "kv_gc_score_old download Scores");
+  compare_f32("kv_gc_score_old", "probs", got_probs, ref_probs, 1e-4, 0.0);
+  compare_f32("kv_gc_score_old", "scores", got_scores, ref_scores, 1e-4, 0.0);
+  {
+    double max_err = 0.0;
+    for (size_t i = 0; i < ref_scores.size(); ++i)
+      max_err = std::max(max_err,
+                         std::fabs(double(got_scores[i]) - double(ref_scores[i])));
+    check(max_err < 1e-4, "kv_gc_score_old scores max_abs_err < 1e-4");
+  }
+  std::vector<float> probs1 = got_probs, scores1 = got_scores;
+  check(run_score(), "kv_gc_score_old submit 2");
+  std::vector<float> probs2, scores2;
+  check(download(Probs, probs2), "kv_gc_score_old download Probs 2");
+  check(download(Scores, scores2), "kv_gc_score_old download Scores 2");
+  check(bits_equal(probs1, probs2) && bits_equal(scores1, scores2),
+        "kv_gc_score_old determinism");
+
+  // --- kv_gc_compact: gather + copy-back, bit-exact ---
+  {
+    const uint32_t row_floats = nkv * hd;
+    const uint32_t new_len = 19;
+    std::vector<float> src(kv_len * row_floats);
+    for (float& v : src) v = dist(rng);
+    std::vector<uint32_t> keep(new_len);
+    for (uint32_t i = 0; i < new_len; ++i) keep[i] = i * 2u;
+    std::vector<float> expected(size_t(new_len) * row_floats);
+    for (uint32_t i = 0; i < new_len; ++i)
+      for (uint32_t j = 0; j < row_floats; ++j)
+        expected[i * row_floats + j] = src[keep[i] * row_floats + j];
+    const uint32_t total = new_len * row_floats;
+    const uint32_t gx = (total + 63u) / 64u;
+    const std::vector<float> sentinel(kv_len * row_floats, 123.25f);
+    vk::VkDeviceBuffer C, S, Keep;
+    check(upload(Keep, keep), "kv_gc_compact upload Keep");
+    auto run_compact = [&](std::vector<float>& cache_out,
+                           std::vector<float>& scratch_out) {
+      check(upload(C, src), "kv_gc_compact upload C");
+      check(upload(S, sentinel), "kv_gc_compact upload S");
+      {
+        KvGcCompactPC pc{new_len, row_floats, 0u, 0u};
+        auto b = ctx().begin_batch();
+        b->dispatch("kv_gc_compact", {&C, &S, &Keep}, &pc, sizeof(pc), gx, 1,
+                    1, 64);
+        check(b->submit(), "kv_gc_compact gather submit");
+      }
+      {
+        KvGcCompactPC pc{new_len, row_floats, 1u, 0u};
+        auto b = ctx().begin_batch();
+        b->dispatch("kv_gc_compact", {&S, &C, &Keep}, &pc, sizeof(pc), gx, 1,
+                    1, 64);
+        check(b->submit(), "kv_gc_compact copyback submit");
+      }
+      check(download(C, cache_out), "kv_gc_compact download C");
+      check(download(S, scratch_out), "kv_gc_compact download S");
+    };
+    std::vector<float> c1, s1, c2, s2;
+    run_compact(c1, s1);
+    run_compact(c2, s2);
+    std::vector<float> cpref(c1.begin(), c1.begin() + total);
+    std::vector<float> spref(s1.begin(), s1.begin() + total);
+    OpStat& st = stat("kv_gc_compact");
+    ++st.checks;
+    const bool ok = bits_equal(cpref, expected) && bits_equal(spref, expected);
+    if (!ok) ++st.failures;
+    check(ok, "kv_gc_compact bit-exact");
+    check(bits_equal(c1, c2) && bits_equal(s1, s2),
+          "kv_gc_compact determinism");
+    bool tail_ok = true;
+    for (size_t i = total; i < s1.size(); ++i)
+      if (s1[i] != 123.25f) {
+        tail_ok = false;
+        break;
+      }
+    check(tail_ok, "kv_gc_compact leaves scratch tail untouched");
+  }
+}
+
 void test_argmax() {
   const uint32_t n = 513;
   std::mt19937 rng(777);
@@ -4881,6 +5098,7 @@ int main() {
     test_embed(fmt);
   test_kv_update();
   test_attention();
+  test_kv_gc();
   test_argmax();
   test_gdn_gdn();
   test_gdn_norm_gate();

@@ -1,0 +1,95 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic. Two modes, no float atomics:
+//   mode 0: per-observation exact stable softmax over the cached key slots;
+//   mode 1: deterministic per-slot sum of old-generation probabilities.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer ObsQ { float obs_q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float k_cache[]; };
+layout(set = 0, binding = 2) buffer Probs { float probs[]; };
+layout(set = 0, binding = 3) writeonly buffer Scores { float old_scores[]; };
+layout(push_constant) uniform PC {
+  uint mode;
+  uint kv_len;
+  uint n_sink;
+  uint n_young;
+  uint n_obs;
+  uint n_heads_q;
+  uint n_heads_kv;
+  uint head_dim;
+  float scale;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+} pc;
+shared float s_q[1024];
+shared float s_red[256];
+const float NEG_INF = -3.402823466e38;
+void main() {
+  uint old_len = (pc.kv_len > pc.n_sink + pc.n_young)
+                     ? pc.kv_len - pc.n_sink - pc.n_young
+                     : 0u;
+  if (pc.mode == 0u) {
+    uint row = gl_WorkGroupID.x;
+    uint n_rows = pc.n_obs * pc.n_heads_q;
+    if (row >= n_rows || pc.n_heads_kv == 0u || old_len == 0u) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint lsize = gl_WorkGroupSize.x;
+    uint obs = row / pc.n_heads_q;
+    uint hq = row % pc.n_heads_q;
+    uint group = pc.n_heads_q / pc.n_heads_kv;
+    if (group == 0u) group = 1u;
+    uint hkv = hq / group;
+    if (hkv >= pc.n_heads_kv) hkv = pc.n_heads_kv - 1u;
+    uint q_base = (obs * pc.n_heads_q + hq) * pc.head_dim;
+    for (uint d = tid; d < pc.head_dim; d += lsize)
+      s_q[d] = obs_q[q_base + d];
+    barrier();
+    uint row_floats = pc.n_heads_kv * pc.head_dim;
+    uint k_base = hkv * pc.head_dim;
+    float lmax = NEG_INF;
+    for (uint s = tid; s < pc.kv_len; s += lsize) {
+      float dot = 0.0;
+      uint koff = s * row_floats + k_base;
+      for (uint d = 0; d < pc.head_dim; ++d) dot += s_q[d] * k_cache[koff + d];
+      lmax = max(lmax, dot * pc.scale);
+    }
+    s_red[tid] = lmax;
+    barrier();
+    for (uint stride = lsize >> 1; stride > 0u; stride >>= 1) {
+      if (tid < stride) s_red[tid] = max(s_red[tid], s_red[tid + stride]);
+      barrier();
+    }
+    float m = s_red[0];
+    float lsum = 0.0;
+    for (uint s = tid; s < pc.kv_len; s += lsize) {
+      float dot = 0.0;
+      uint koff = s * row_floats + k_base;
+      for (uint d = 0; d < pc.head_dim; ++d) dot += s_q[d] * k_cache[koff + d];
+      lsum += exp(dot * pc.scale - m);
+    }
+    s_red[tid] = lsum;
+    barrier();
+    for (uint stride = lsize >> 1; stride > 0u; stride >>= 1) {
+      if (tid < stride) s_red[tid] += s_red[tid + stride];
+      barrier();
+    }
+    float inv = (s_red[0] > 0.0) ? (1.0 / s_red[0]) : 0.0;
+    uint old_base = row * old_len;
+    for (uint s = pc.n_sink + tid; s < pc.kv_len - pc.n_young; s += lsize) {
+      float dot = 0.0;
+      uint koff = s * row_floats + k_base;
+      for (uint d = 0; d < pc.head_dim; ++d) dot += s_q[d] * k_cache[koff + d];
+      probs[old_base + (s - pc.n_sink)] = exp(dot * pc.scale - m) * inv;
+    }
+    return;
+  }
+  uint idx = gl_GlobalInvocationID.x;
+  uint n_rows = pc.n_obs * pc.n_heads_q;
+  if (idx >= old_len) return;
+  float acc = 0.0;
+  for (uint r = 0; r < n_rows; ++r) acc += probs[r * old_len + idx];
+  old_scores[idx] = acc;
+}

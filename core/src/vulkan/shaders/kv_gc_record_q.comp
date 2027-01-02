@@ -1,0 +1,24 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Nala Ginrut <roy@hardenedlinux.org>
+// Portable Vulkan 1.2 compute shader (dynamic subgroup size, no device-specific
+// warp assumptions). FP32 arithmetic.
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) writeonly buffer ObsQ { float obs_q[]; };
+layout(set = 0, binding = 2) readonly buffer Pos { uint posv[]; };
+layout(push_constant) uniform PC {
+  uint n_heads_q;
+  uint head_dim;
+  uint obs_window;
+  uint row_idx;
+} pc;
+void main() {
+  uint width = pc.n_heads_q * pc.head_dim;
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  uint slot = posv[pc.row_idx] % pc.obs_window;
+  uint src_base = pc.row_idx * width;
+  uint dst_base = slot * width;
+  for (uint i = gl_GlobalInvocationID.x; i < width; i += stride)
+    obs_q[dst_base + i] = q[src_base + i];
+}
