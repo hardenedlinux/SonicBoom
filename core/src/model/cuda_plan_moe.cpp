@@ -77,7 +77,11 @@ uint64_t prefill_chunk_for_session(const Gemma4Config& cfg,
   } else if (session && session->prefill_chunk != 0) {
     chunk = session->prefill_chunk;
   }
-  const planner::KvGcConfig gc = planner::kv_gc_config_from_env();
+  // A session's explicit gkvgc config (C ABI / CLI) wins over the environment
+  // for its own segments; a session that never overrides stays on the env path.
+  const planner::KvGcConfig gc =
+      (session && session->kv_gc_cfg_explicit) ? session->kv_gc_cfg
+                                               : planner::kv_gc_config_from_env();
   if (gc.enabled) chunk = planner::kv_gc_prefill_chunk_limit(gc, chunk);
   return chunk;
 }
@@ -516,8 +520,11 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
   if (capacity == 0 || capacity > n_ctx) capacity = n_ctx;
   // gkvgc bounds the global KV cache to its fixed budget (allocate_cache_set
   // caps n_slots), so storage paging must not shrink the set below it: the
-  // session's capacity is the full logical context.
-  const planner::KvGcConfig gc_alloc = planner::kv_gc_config_from_env();
+  // session's capacity is the full logical context. A session's explicit
+  // gkvgc config (C ABI / CLI) wins over the environment for its own set.
+  const planner::KvGcConfig gc_alloc =
+      session.kv_gc_cfg_explicit ? session.kv_gc_cfg
+                                 : planner::kv_gc_config_from_env();
   if (gc_alloc.enabled) capacity = n_ctx;
   // Allocate first, assign only on success: a failure must not leave the
   // session with a cleared cache (or a new id pointing at nothing).
@@ -640,8 +647,9 @@ bool kv_session_allocate_capacity(const Gemma4Model& m,
   if (gc_alloc.enabled)
     chunk = planner::kv_gc_prefill_chunk_limit(gc_alloc, chunk);
   const planner::KvCacheSpec spec = kv_cache_spec(m.config, chunk);
-  auto caches = planner::SonicCudaBackend::allocate_cache_set(spec, n_ctx,
-                                                              capacity);
+  auto caches = planner::SonicCudaBackend::allocate_cache_set(
+      spec, n_ctx, capacity,
+      session.kv_gc_cfg_explicit ? &gc_alloc : nullptr);
   if (!caches) return false;
   // Growing a pruned set at a request boundary carries the rows it already
   // holds into the new one. Slot j is j for a global layer and a windowed

@@ -294,6 +294,16 @@ add_executable(test_capi_parameter_view test_capi_parameter_view.c)
 target_link_libraries(test_capi_parameter_view PRIVATE sonicboom)
 boom_add_cpp_test(test_capi_parameter_view)
 
+# Generational KV cache GC through the C ABI: argument validation and the CPU
+# boundary (a CPU-backed session refuses to opt in and reports the strict
+# all-zero stats). Compiled as C like test_capi; the device opt-in half lives
+# in the CUDA/Vulkan suites. Skips (77) without SONICBOOM_GEMMA_GGUF.
+add_executable(test_capi_kv_gc test_capi_kv_gc.c)
+target_link_libraries(test_capi_kv_gc PRIVATE sonicboom m)
+boom_add_cpp_test(test_capi_kv_gc)
+set_tests_properties(test_capi_kv_gc PROPERTIES
+  SKIP_RETURN_CODE 77 LABELS quick)
+
 # Deferred (:bound) parameters: compile without bytes, the binding contract,
 # per-executable binding state, and reuse through parameter views.
 add_executable(test_capi_binding test_capi_binding.c)

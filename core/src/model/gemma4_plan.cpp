@@ -68,8 +68,13 @@ planner::KvCacheSpec kv_cache_spec(const Gemma4Config& cfg, uint64_t chunk) {
   // this and rejects a segment larger than it.
   spec.chunk = chunk != 0 && cfg.sliding_window == 0 ? chunk : prefill_chunk_for(cfg);
   {
+    // The default (chunk == 0) path applies the env gkvgc limit to the segment
+    // it just chose. An explicit chunk is already final: the caller sized it
+    // against the session's config (prefill_chunk_for_session) or the memory
+    // planner, and re-limiting it here against the env would shrink a session
+    // segment below what the session will actually run.
     const planner::KvGcConfig gc = planner::kv_gc_config_from_env();
-    if (gc.enabled)
+    if (gc.enabled && chunk == 0)
       spec.chunk = planner::kv_gc_prefill_chunk_limit(gc, spec.chunk);
   }
   spec.layers.reserve(spec.n_layers);

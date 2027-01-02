@@ -152,6 +152,14 @@ struct KvCacheSession {
   // append kernels address. Published by the decode runtime when a call ends.
   uint64_t kv_len = 0;
   KvGcStats kv_gc_stats{};
+  // Explicit per-session gkvgc override (set through the C ABI / CLI, not the
+  // environment). When `kv_gc_cfg_explicit` is true the session's config wins
+  // over SONICBOOM_KV_GC* everywhere (backend init, prefill chunking, spec
+  // gating); strict mode (default, disabled) is both the field default and the
+  // empty environment, so a session that never overrides stays bit-identical
+  // to the env-driven path.
+  KvGcConfig kv_gc_cfg{};
+  bool kv_gc_cfg_explicit = false;
   // Opaque, backend-owned gkvgc runtime state (shared across the backends of
   // one request so the physical kv_pos and observation rings survive the
   // prefill -> decode handoff). Null in strict mode.

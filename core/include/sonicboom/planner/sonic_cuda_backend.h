@@ -147,6 +147,13 @@ public:
   // RoPE keeps reading the logical position slot. SWA layers are skipped.
   bool kv_gc_enabled() const noexcept { return static_cast<bool>(kv_gc_); }
   KvGcConfig kv_gc_config() const;
+  // Apply an explicit per-session gkvgc config (set through the C ABI / CLI,
+  // not the environment). The constructor's env-driven init already ran; this
+  // overrides it for a session that owns a config. Enabling allocates the
+  // physical-position slot and the runtime state; disabling releases them back
+  // to strict mode. Must run before bind_model (workspaces are sized from the
+  // config at first bind).
+  void apply_kv_gc_config(const KvGcConfig& cfg);
   KvGcStats kv_gc_stats() const;
   uint64_t kv_gc_kv_position() const noexcept;
   // Reset the physical length/counters for a new request starting at position 0.
@@ -345,7 +352,8 @@ public:
   // before any position reaches `capacity`.
   static std::shared_ptr<std::vector<KvCacheDev>>
   allocate_cache_set(const KvCacheSpec& spec, uint64_t n_ctx,
-                     uint64_t capacity = 0);
+                     uint64_t capacity = 0,
+                     const KvGcConfig* gc_override = nullptr);
 
   // The identity of the KV cache vector this backend currently shares. A
   // recorded step (record_step) bakes the cache's device pointers into the

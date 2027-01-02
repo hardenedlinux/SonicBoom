@@ -545,6 +545,13 @@ std::unique_ptr<DecodeRuntime> build_decode_runtime(
         kv_cache_spec(m.config, spec_chunk), rt->graph, n_ctx, session->caches,
         session->cache_id);
     if (!rt->cuda->has_caches()) return nullptr;
+    // An explicit per-session gkvgc config wins over the environment for this
+    // runtime (the cache set was allocated against it by
+    // kv_session_allocate_capacity). Must run before bind_model: workspaces
+    // are sized from the config at first bind, and the prefill segment
+    // backends inherit kv_gc_ through share_caches below.
+    if (session->kv_gc_cfg_explicit)
+      rt->cuda->apply_kv_gc_config(session->kv_gc_cfg);
   } else {
     rt->cuda = std::make_unique<planner::SonicCudaBackend>(
         kv_cache_spec(m.config), rt->graph, n_ctx);
@@ -618,6 +625,8 @@ std::unique_ptr<SampledRuntime> build_sampled_runtime(
       kv_cache_spec(m.config), rt->graph, n_ctx, session.caches,
       session.cache_id);
   if (!rt->cuda->has_caches()) return nullptr;
+  if (session.kv_gc_cfg_explicit)
+    rt->cuda->apply_kv_gc_config(session.kv_gc_cfg);
   rt->cuda->bind_model(m);
   // Adopt a session's published recurrent state set (see build_decode_runtime).
   if (session.states) rt->cuda->share_caches(session);
@@ -662,6 +671,8 @@ build_verify_runtime(const Gemma4Model& m, uint64_t n_ctx, int rows,
       kv_cache_spec(m.config, prefill_chunk_for_session(m.config, &session)),
       rt->graph, n_ctx, session.caches, session.cache_id);
   if (!rt->cuda->has_caches()) return nullptr;
+  if (session.kv_gc_cfg_explicit)
+    rt->cuda->apply_kv_gc_config(session.kv_gc_cfg);
   if ((session.states || session.mtp_hidden) && session.caches)
     rt->cuda->share_caches(session);
   rt->cuda->bind_model(m);
@@ -711,6 +722,8 @@ std::unique_ptr<RecklessVerifyRuntime> build_reckless_verify_runtime(
       kv_cache_spec(m.config), rt->graph, n_ctx, session.caches,
       session.cache_id);
   if (!rt->cuda->has_caches()) return nullptr;
+  if (session.kv_gc_cfg_explicit)
+    rt->cuda->apply_kv_gc_config(session.kv_gc_cfg);
   rt->cuda->bind_model(m);
   rt->cache = session.caches;
   rt->cache_id = session.cache_id;
@@ -745,6 +758,8 @@ std::unique_ptr<MtpStepRuntime> build_mtp_step_runtime(
       kv_cache_spec(m.config, prefill_chunk_for_session(m.config, &session)),
       rt->graph, n_ctx, session.caches, session.cache_id);
   if (!rt->cuda->has_caches()) return nullptr;
+  if (session.kv_gc_cfg_explicit)
+    rt->cuda->apply_kv_gc_config(session.kv_gc_cfg);
   if (session.states || session.mtp_hidden) rt->cuda->share_caches(session);
   rt->cuda->bind_model(m);
   rt->exec = std::make_unique<planner::RuntimeExecutor>(
@@ -808,6 +823,8 @@ std::unique_ptr<DecodeRuntime> build_eval_runtime(
         kv_cache_spec(m.config), rt->graph, n_ctx, session->caches,
         session->cache_id);
     if (!rt->cuda->has_caches()) return nullptr;
+    if (session->kv_gc_cfg_explicit)
+      rt->cuda->apply_kv_gc_config(session->kv_gc_cfg);
   } else {
     rt->cuda = std::make_unique<planner::SonicCudaBackend>(
         kv_cache_spec(m.config), rt->graph, n_ctx);

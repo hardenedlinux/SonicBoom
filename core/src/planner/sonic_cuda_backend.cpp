@@ -758,6 +758,55 @@ KvGcConfig SonicCudaBackend::kv_gc_config() const {
   return kv_gc_->cfg;
 }
 
+void SonicCudaBackend::apply_kv_gc_config(const KvGcConfig& cfg) {
+  KvGcConfig c = cfg;
+  kv_gc_sanitize(c);
+  if (!c.enabled) {
+    // Back to strict mode: release the physical-position slot and the runtime
+    // state. ensure_kv_gc_workspaces() never ran for a fresh state, so any
+    // workspaces still owned here are deallocated by the state's destructor.
+    if (kv_pos_buf_) {
+      g_alloc.deallocate(kv_pos_buf_);
+      kv_pos_buf_ = hal::Buffer{};
+    }
+    kv_gc_.reset();
+    return;
+  }
+  if (kv_gc_) {
+    // Already running (env or a previous session config): the config only
+    // changes tuning fields. The per-layer workspaces are sized from the
+    // config's budget/obs_window, so a changed config drops them and lets
+    // bind_model's ensure_kv_gc_workspaces() rebuild them at the next bind.
+    if (kv_gc_->ready) {
+      kv_gc_->obs_q.clear();
+      kv_gc_->obs_n_heads_q.clear();
+      if (kv_gc_->scratch) g_alloc.deallocate(kv_gc_->scratch);
+      if (kv_gc_->scores) g_alloc.deallocate(kv_gc_->scores);
+      if (kv_gc_->partial) g_alloc.deallocate(kv_gc_->partial);
+      if (kv_gc_->keep_dev) g_alloc.deallocate(kv_gc_->keep_dev);
+      kv_gc_->scratch = hal::Buffer{};
+      kv_gc_->scores = hal::Buffer{};
+      kv_gc_->partial = hal::Buffer{};
+      kv_gc_->keep_dev = hal::Buffer{};
+      kv_gc_->scratch_bytes = 0;
+      kv_gc_->scores_bytes = 0;
+      kv_gc_->partial_bytes = 0;
+      kv_gc_->keep_bytes = 0;
+      kv_gc_->ready = false;
+    }
+    kv_gc_->cfg = c;
+    return;
+  }
+  // Strict -> enabled: mirror init_staging's allocation block.
+  auto st = std::make_shared<KvGcState>();
+  st->cfg = c;
+  kv_pos_buf_ = g_alloc.allocate(kMaxVerifyRows * sizeof(uint64_t));
+  if (kv_pos_buf_) {
+    g_alloc.fill(kv_pos_buf_, 0, kMaxVerifyRows * sizeof(uint64_t));
+    kv_gc_ = std::move(st);
+  }
+}
+
 KvGcStats SonicCudaBackend::kv_gc_stats() const {
   if (!kv_gc_) return KvGcStats{};
   return kv_gc_->stats;
@@ -1336,7 +1385,8 @@ bool SonicCudaBackend::capture_resources_ok(
 
 std::shared_ptr<std::vector<KvCacheDev>>
 SonicCudaBackend::allocate_cache_set(const KvCacheSpec& spec, uint64_t n_ctx,
-                                     uint64_t capacity) {
+                                     uint64_t capacity,
+                                     const KvGcConfig* gc_override) {
   if (capacity == 0) capacity = n_ctx;
   const uint32_t n_kv = spec.n_layers;
   auto* raw = new std::vector<KvCacheDev>();
@@ -1363,7 +1413,12 @@ SonicCudaBackend::allocate_cache_set(const KvCacheSpec& spec, uint64_t n_ctx,
     // `window` resident slots.
     uint64_t global_slots = capacity;
     if (sl.window == 0) {
-      const KvGcConfig gc_cfg = kv_gc_config_from_env();
+      // A session's explicit gkvgc config (C ABI / CLI) caps the set's slots;
+      // otherwise the environment does. The override is authoritative whenever
+      // present — including an explicit "disabled" that must beat an env that
+      // enables GC — so only a null override falls back to env.
+      const KvGcConfig gc_cfg =
+          gc_override ? *gc_override : kv_gc_config_from_env();
       if (gc_cfg.enabled && global_slots > gc_cfg.budget)
         global_slots = gc_cfg.budget;
     }

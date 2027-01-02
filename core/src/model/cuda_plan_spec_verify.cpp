@@ -746,7 +746,13 @@ DecodeRuntime* spec_resolve_probe(
   // rather than into g_spec_mode keeps a dense model in the same process free
   // to probe.
   if (model_has_recurrent_state(m)) return rt;
-  if (planner::kv_gc_config_from_env().enabled) return rt;
+  // A session's explicit gkvgc config disables speculation for its own probe
+  // (dispatch also gates on the backend's kv_gc_ state); without one the env
+  // decides, so the session default stays bit-identical to the env path.
+  if ((session && session->kv_gc_cfg_explicit ? session->kv_gc_cfg.enabled
+                                              : planner::kv_gc_config_from_env()
+                                                    .enabled))
+    return rt;
   if (!rt || env_spec_mode() != SpecMode::Undecided ||
       g_spec_mode != SpecMode::Undecided)
     return rt;

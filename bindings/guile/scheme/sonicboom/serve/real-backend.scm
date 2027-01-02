@@ -24,14 +24,19 @@
   #:export (make-real-backend))
 
 (define-record-type <real-model>
-  (make-real-model id handle arch context-length family eos-tokens)
+  (make-real-model id handle arch context-length family eos-tokens kv-gc-cfg)
   real-model?
   (id real-model-id)
   (handle real-model-handle)
   (arch real-model-arch)
   (context-length real-model-context-length)
   (family real-model-family)
-  (eos-tokens real-model-eos-tokens))
+  (eos-tokens real-model-eos-tokens)
+  ;; The session's gkvgc config, as an alist (enabled budget n-sink n-young
+  ;; obs-window keep-ratio) or #f for "follow the environment". The entry's
+  ;; config carries it from app.scm so real-create-session can apply it to
+  ;; every session it makes.
+  (kv-gc-cfg real-model-kv-gc-cfg))
 
 ;; The held token sequence is kept newest-first: the decode callback appends
 ;; one token per step, and consing is O(1) where appending to a forward list
@@ -67,6 +72,7 @@
   (let* ((path (assq-ref config 'path))
          (id (or (assq-ref config 'id) path))
          (context-length (or (assq-ref config 'context-length) 8192))
+         (kv-gc-cfg (assq-ref config 'kv-gc))
          (handle (inference:load-model path)))
     ;; Everything after the load can throw (an architecture with no chat
     ;; template, a failed tokenizer call). The handle is not owned by a record
@@ -93,7 +99,7 @@
                                  (cdr (inference:tokenize handle s #:special? #t)))
                                (template-eos-strings family)))))
         (make-real-model id handle arch context-length family
-                         (delete-duplicates eos))))))
+                         (delete-duplicates eos) kv-gc-cfg)))))
 
 (define (real-model-info model)
   `((id . ,(real-model-id model))
@@ -170,10 +176,27 @@
   (inference:tokenize-segments (real-model-handle model) segments))
 
 (define (real-create-session model)
-  (make-real-session model
-                     (inference:make-session (real-model-handle model)
-                                             (real-model-context-length model))
-                     '()))
+  (let ((handle (inference:make-session (real-model-handle model)
+                                        (real-model-context-length model))))
+    ;; The server-wide --kv-gc* flags apply to every session: the entry config
+    ;; carried them through load-real-model. A session never configured follows
+    ;; the SONICBOOM_KV_GC* environment exactly.
+    (let ((cfg (real-model-kv-gc-cfg model)))
+      (when cfg
+        (inference:set-kv-gc! handle
+                              (apply inference:make-kv-gc-config-bv
+                                     (assq-ref cfg 'enabled)
+                                     (append
+                                      (if (assq-ref cfg 'budget)
+                                          (list #:budget (assq-ref cfg 'budget))
+                                          '())
+                                      (if (assq-ref cfg 'n-sink)
+                                          (list #:n-sink (assq-ref cfg 'n-sink))
+                                          '())
+                                      (if (assq-ref cfg 'n-young)
+                                          (list #:n-young (assq-ref cfg 'n-young))
+                                          '()))))))
+    (make-real-session model handle '())))
 
 (define (real-free-session session)
   (inference:free-session! (real-session-handle session)))

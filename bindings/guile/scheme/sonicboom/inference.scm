@@ -37,6 +37,7 @@
             session-last-seed
             json-schema->gbnf
             set-steering! clear-steering! residual-capture
+            set-kv-gc! session-kv-gc-stats make-kv-gc-config-bv
             prefill! tokenize tokenize-segments detokenize
             generate generate-tokens generate-stream make-sampling-bv
             make-token-batch-callback set-token-batch-callback!
@@ -607,6 +608,96 @@ Args:
 Returns: unspecified.
 PyTorch: none"
   ((proc 'boom_llm_session_clear_steering) session))
+
+;;; --- generational KV cache GC (gkvgc) ---------------------------------------
+
+;;; An opt-in, compacting mark-sweep for the session's KV cache (see
+;;; core/include/sonicboom/planner/kv_gc.h). Logical RoPE positions stay
+;;; monotonic; physical slots are bounded by `budget` and densely packed. The
+;;; session default is strict mode: disabled, no extra device memory, no extra
+;;; launches. `set-kv-gc!` opts one session in (or out) with its own config; a
+;;; session never configured follows SONICBOOM_KV_GC* exactly.
+
+;; boom_kv_gc_config as a native-layout bytevector (x86-64; see capi.h):
+;;   enabled int@0, (pad 4), budget u64@8, n_sink u64@16, n_young u64@24,
+;;   obs_window u32@32, (pad 4), keep_old_ratio f32@40  → 48 bytes.
+;; A 0 field keeps the policy default; the whole config is then clamped to its
+;; valid ranges.
+(define* (make-kv-gc-config-bv enabled
+                               #:key
+                              (budget 0)
+                              (n-sink 0)
+                              (n-young 0)
+                              (obs-window 0)
+                              (keep-old-ratio 0.0))
+  "Build the native gkvgc configuration structure for a session.
+
+A 0 field keeps the policy default; the whole config is then clamped to its
+valid ranges (budget >= n_sink + n_young + 16, obs_window [1, 4096],
+keep_old_ratio [0.1, 0.9]).
+Args:
+  enabled: #t to enable the compacting cache for the session, #f for strict.
+  budget: the max physical KV length before a GC cycle (0 = default 1024).
+  n-sink: attention-sink slots kept at the front (0 = default 4).
+  n-young: young-generation slots kept at the tail (0 = default 256).
+  obs-window: recent-query rows used to score old slots (0 = default 32).
+  keep-old-ratio: fraction of old-gen slots kept (0.0 = default 0.5).
+Returns: a bytevector holding the native structure.
+Example:
+  (use-modules (sonicboom inference))
+  (bytevector-length (make-kv-gc-config-bv #t))
+  => 48
+PyTorch: none
+Note: The bytevector is an internal representation; pass it to set-kv-gc!."
+  (let ((bv (make-bytevector 48 0)))
+    (bytevector-s32-native-set! bv 0 (if enabled 1 0))
+    (bytevector-u64-native-set! bv 8 budget)
+    (bytevector-u64-native-set! bv 16 n-sink)
+    (bytevector-u64-native-set! bv 24 n-young)
+    (bytevector-u32-native-set! bv 32 obs-window)
+    (bytevector-ieee-single-native-set! bv 40 (exact->inexact keep-old-ratio))
+    bv))
+
+(define (set-kv-gc! session cfg)
+  "Set a session's generational KV cache GC configuration.
+
+Opts the session in (or out) with its own config. A session never configured
+follows the SONICBOOM_KV_GC* environment exactly, so a process that sets
+neither stays strict. A change retires the prompt prefix (the KV rows were
+written without — or under another — GC config), so call it before prefill!:
+the next prefill re-prefills from position 0. Setting the exact config the
+session already holds is a no-op.
+Args:
+  session: a session handle.
+  cfg: a config bytevector from make-kv-gc-config-bv.
+Returns: unspecified.
+PyTorch: none
+Note: Requires a device-backed session; the CPU path errors. There is no
+Example: block: the call needs a loaded model and a live session."
+  (let ((err-slot (make-slot)))
+    (sb-check! ((proc 'boom_llm_session_set_kv_gc) session
+                (bytevector->pointer cfg) (slot-ptr err-slot))
+               err-slot "set-kv-gc!")))
+
+(define (session-kv-gc-stats session)
+  "A session's live generational KV GC counters.
+
+The counters are as of the last prefill/decode step; the backend publishes
+them at each request boundary. All zero under strict mode.
+Args:
+  session: a session handle.
+Returns: four values: gc-cycles, evicted-tokens, current-kv-len,
+logical-pos — all exact integers.
+PyTorch: none"
+  (let* ((bv (make-bytevector 32 0))        ; boom_kv_gc_stats
+         (err-slot (make-slot)))
+    (sb-check! ((proc 'boom_llm_session_kv_gc_stats) session
+                (bytevector->pointer bv) (slot-ptr err-slot))
+               err-slot "session-kv-gc-stats")
+    (values (bytevector-u64-native-ref bv 0)
+            (bytevector-u64-native-ref bv 8)
+            (bytevector-u64-native-ref bv 16)
+            (bytevector-u64-native-ref bv 24))))
 
 (define (residual-capture model tokens layer)
   "The residual stream after one block, for every position of a text.

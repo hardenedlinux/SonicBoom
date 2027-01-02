@@ -134,7 +134,9 @@
                  (image-only (value #t)) (models-dir (value #t))
                  (request-log (value #t))
                  (replay-store (value #t))
-                 (runtime-dir (value #t)))))
+                 (runtime-dir (value #t))
+                 (kv-gc (value #t)) (kv-gc-budget (value #t))
+                 (kv-gc-sink (value #t)) (kv-gc-young (value #t)))))
 
 (define (option key default)
   (match (option-ref options key #f)
@@ -194,6 +196,25 @@
 (define model-path (option 'model "models/qwen2.5-7b-instruct-1m-q4_k_m.gguf"))
 (define model-id (option 'model-id "qwen2.5-7b"))
 
+;; The server-wide generational KV GC (gkvgc) config, from --kv-gc[=on|off] and
+;; its tuning knobs; #f when no flag was passed (sessions then follow the
+;; SONICBOOM_KV_GC* environment exactly).
+(define kv-gc-config
+  (let ((v (option 'kv-gc #f)))
+    (and v
+         (cons (cons 'enabled
+                     (not (or (equal? v "off") (equal? v "false"))))
+               (append
+                (if (option 'kv-gc-budget #f)
+                    (list (cons 'budget (option 'kv-gc-budget 0)))
+                    '())
+                (if (option 'kv-gc-sink #f)
+                    (list (cons 'n-sink (option 'kv-gc-sink 0)))
+                    '())
+                (if (option 'kv-gc-young #f)
+                    (list (cons 'n-young (option 'kv-gc-young 0)))
+                    '()))))))
+
 (define image-model-path (option 'image-model "models/MOSS-Image-SFT"))
 (define image-model-id "moss-image")
 ;; Image-only catalog: no chat model is served or loaded at startup (--model
@@ -221,7 +242,8 @@
            (make-residency-entry
             id 'chat
             `((id . ,id) (path . ,path)
-              (context-length . ,(option 'context-length 16384)))
+              (context-length . ,(option 'context-length 16384))
+              ,@(if kv-gc-config (list (cons 'kv-gc kv-gc-config)) '()))
             #:arch arch)))
       ((image) (make-residency-entry id 'image path #:arch "moss-image"))
       (else (make-residency-entry id kind path #:arch arch)))))
@@ -245,7 +267,8 @@
               (list (make-residency-entry
                      model-id 'chat
                      `((id . ,model-id) (path . ,model-path)
-                       (context-length . ,(option 'context-length 16384))))))))
+                       (context-length . ,(option 'context-length 16384))
+                       ,@(if kv-gc-config (list (cons 'kv-gc kv-gc-config)) '())))))))
        (list (make-residency-entry image-model-id 'image image-model-path
                                    #:arch "moss-image")))))
 

@@ -507,6 +507,11 @@ PyTorch: none"
                                                             int (list '* int '* size_t '*)))
                (boom_llm_session_clear_steering . ,(foreign-proc "boom_llm_session_clear_steering"
                                                               void (list '*)))
+               ;; generational KV cache GC (gkvgc) — see capi.h
+               (boom_llm_session_set_kv_gc . ,(foreign-proc "boom_llm_session_set_kv_gc"
+                                                         int (list '* '* '*)))
+               (boom_llm_session_kv_gc_stats . ,(foreign-proc "boom_llm_session_kv_gc_stats"
+                                                           int (list '* '* '*)))
                (boom_llm_residual_capture . ,(foreign-proc "boom_llm_residual_capture"
                                                         int (list '* '* size_t int '* size_t
                                                                   '* '*)))

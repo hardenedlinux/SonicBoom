@@ -4713,6 +4713,93 @@ void boom_llm_session_clear_steering(boom_llm_session *session) {
   invalidate_session_prefix(*session);
 }
 
+boom_status boom_llm_session_set_kv_gc(boom_llm_session *session,
+                                       const boom_kv_gc_config *cfg,
+                                       boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!session || !cfg) return fail_arg(err_out);
+        SessionRef ref(session);
+        if (!ref) return fail_freed(err_out);
+        std::lock_guard<std::recursive_mutex> exec_lock(model::execution_mutex());
+        const auto &m = session->bundle->model;
+        if (!session->use_cuda) {
+          set_error(err_out, BOOM_ERRKIND_RUNTIME,
+                    "generational KV GC requires a device-backed session");
+          return BOOM_ERR_UNSUPPORTED;
+        }
+        // Compose the explicit config from the caller's fields. A 0 field keeps
+        // the policy default, then the whole config is clamped to its valid
+        // ranges (the same clamps the environment parser applies).
+        planner::KvGcConfig c;
+        c.enabled = cfg->enabled != 0;
+        if (cfg->budget != 0) c.budget = cfg->budget;
+        if (cfg->n_sink != 0) c.n_sink = cfg->n_sink;
+        if (cfg->n_young != 0) c.n_young = cfg->n_young;
+        if (cfg->obs_window != 0) c.obs_window = cfg->obs_window;
+        if (cfg->keep_old_ratio != 0.0f) c.keep_old_ratio = cfg->keep_old_ratio;
+        planner::kv_gc_sanitize(c);
+        // The exact config the session already holds changes nothing: the
+        // prompt prefix it computed stays valid (repeated calls under one
+        // config keep their reuse).
+        if (session->kv.kv_gc_cfg_explicit &&
+            session->kv.kv_gc_cfg.enabled == c.enabled &&
+            session->kv.kv_gc_cfg.budget == c.budget &&
+            session->kv.kv_gc_cfg.n_sink == c.n_sink &&
+            session->kv.kv_gc_cfg.n_young == c.n_young &&
+            session->kv.kv_gc_cfg.obs_window == c.obs_window &&
+            session->kv.kv_gc_cfg.keep_old_ratio == c.keep_old_ratio) {
+          return BOOM_OK;
+        }
+        session->kv.kv_gc_cfg = c;
+        session->kv.kv_gc_cfg_explicit = true;
+        // A GC change alters the cache's shape: the budget caps global slots at
+        // allocation, so toggling (or re-budgeting) must reallocate the set.
+        // Drop the runtimes bound to the old identity (their captures bake the
+        // old set's pointers), then allocate the new set against this config;
+        // the old set stays live until the allocation succeeds, so a failure
+        // leaves the session unchanged.
+        model::release_session_runtimes(m, 0, session->kv.cache_id);
+        session->kv.runtime_owner.reset();
+        if (!model::kv_session_allocate_capacity(
+                m, session->kv, session->kv.n_ctx != 0 ? session->kv.n_ctx
+                                                       : m.config.context_length,
+                /*capacity=*/0)) {
+          // Restore the previous explicit config: the session still owns its
+          // old set, and nothing about its behavior changed.
+          session->kv.kv_gc_cfg_explicit = false;
+          set_error(err_out, BOOM_ERRKIND_INTERNAL,
+                    "cannot reallocate the session KV cache under the GC config");
+          return BOOM_ERR_INTERNAL;
+        }
+        invalidate_session_prefix(*session);
+        return BOOM_OK;
+      },
+      err_out);
+}
+
+boom_status boom_llm_session_kv_gc_stats(const boom_llm_session *session,
+                                         boom_kv_gc_stats *stats_out,
+                                         boom_error **err_out) {
+  return guard(
+      [&]() -> boom_status {
+        if (!session || !stats_out) return fail_arg(err_out);
+        SessionRef ref(const_cast<boom_llm_session *>(session));
+        if (!ref) return fail_freed(err_out);
+        std::lock_guard<std::recursive_mutex> exec_lock(model::execution_mutex());
+        // The live counters live on the backend's shared GC state; the session
+        // carries a copy published at the last request boundary. Reading the
+        // session's copy under the lock is a consistent snapshot.
+        const planner::KvGcStats &st = session->kv.kv_gc_stats;
+        stats_out->gc_cycles = st.gc_cycles;
+        stats_out->evicted_tokens = st.evicted_tokens;
+        stats_out->current_kv_len = st.current_kv_len;
+        stats_out->logical_pos = st.logical_pos;
+        return BOOM_OK;
+      },
+      err_out);
+}
+
 boom_status boom_llm_residual_capture(const boom_llm_model *model,
                                       const boom_token *tokens, size_t n,
                                       int32_t layer, float *out, size_t cap,

@@ -44,6 +44,11 @@ Options:
   --seed N         sampling seed (default 0)
   --max-tokens N   maximum tokens per reply (default 512)
   --system TEXT    system message for the conversation
+  --kv-gc[=ON]     generational KV cache GC for this session: on (default when
+                   passed, or an explicit value), or off to pin strict mode
+  --kv-gc-budget N max physical KV length before a GC cycle (default 1024)
+  --kv-gc-sink N   attention-sink slots kept at the front (default 4)
+  --kv-gc-young N  young-generation slots kept at the tail (default 256)
   -h, --help       show this help
 
 A merged safetensors model is converted once to a q8_0 GGUF cached under
@@ -57,7 +62,9 @@ Commands while chatting: /exit or /quit ends the session.
 (define %spec
   '(("model" #t) ("tokenizer" #t) ("engine" #t) ("n-ctx" #t) ("temp" #t)
     ("temperature" #t) ("min-p" #t) ("seed" #t) ("max-tokens" #t)
-    ("system" #t)))
+    ("system" #t)
+    ("kv-gc" 'optional) ("kv-gc-budget" #t) ("kv-gc-sink" #t)
+    ("kv-gc-young" #t)))
 
 (define (engine-mode opts)
   (let ((v (opt-value opts "engine")))
@@ -183,6 +190,19 @@ PyTorch: none"
                (family (template-family arch))
                (session (make-session model n-ctx))
                (interactive (interactive?)))
+          ;; Apply the session's gkvgc config (if any) before the first turn:
+          ;; --kv-gc[=on|off] with optional tuning knobs. A session never given
+          ;; a flag follows the SONICBOOM_KV_GC* environment exactly.
+          (let ((gc-on (opt-value opts "kv-gc")))
+            (when gc-on
+              (set-kv-gc! session
+                          (make-kv-gc-config-bv
+                           (not (and (string? gc-on)
+                                     (or (string=? gc-on "off")
+                                         (string=? gc-on "false"))))
+                           #:budget (opt-integer opts "kv-gc-budget" 0)
+                           #:n-sink (opt-integer opts "kv-gc-sink" 0)
+                           #:n-young (opt-integer opts "kv-gc-young" 0)))))
           (format #t "~a (~a, ~a template, context ~a)~%"
                   (path-basename model-path) arch family n-ctx)
           (let loop ((messages (if system-text

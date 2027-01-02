@@ -1316,6 +1316,62 @@ boom_status boom_llm_session_set_steering(boom_llm_session *session, int32_t lay
                                       boom_error **err_out);
 void boom_llm_session_clear_steering(boom_llm_session *session);
 
+/* --- Generational KV cache GC (gkvgc) --------------------------------------
+ *
+ * An opt-in, compacting mark-sweep for the session's KV cache (see
+ * core/include/sonicboom/planner/kv_gc.h for the policy). Logical RoPE
+ * positions stay monotonic; physical slots are densely packed and bounded by
+ * `budget`. When the cache fills, a minor GC keeps the attention sinks, the
+ * highest-scoring old slots by recent-query attention mass, and the young
+ * generation, and compacts the survivors.
+ *
+ * The session default is strict mode: gkvgc disabled, no extra device memory,
+ * no extra launches — byte-for-byte the same numbers as a build without the
+ * feature. `boom_llm_session_set_kv_gc` opts one session in (or out) with its
+ * own config; a session that never calls it follows the SONICBOOM_KV_GC*
+ * environment exactly, so a process that sets neither stays strict.
+ *
+ * Fields follow the policy's defaults and clamps:
+ *   enabled         0/1; 1 selects the compacting cache for this session.
+ *   budget          max physical KV length before a GC cycle (>= n_sink +
+ *                   n_young + 16; 0 keeps the policy default 1024).
+ *   n_sink          attention-sink slots kept at the front (default 4).
+ *   n_young         young-generation slots kept at the tail (default 256).
+ *   obs_window      recent-query rows used to score old slots [1, 4096].
+ *   keep_old_ratio  fraction of old-gen slots kept [0.1, 0.9].
+ *
+ * A change invalidates the session's prompt prefix (the KV rows were written
+ * without — or under another — GC config), so the next boom_llm_prefill
+ * re-prefills from position 0; boom_llm_decode before a new prefill fails as it
+ * does for a fresh session. Setting the exact config the session already holds
+ * is a no-op. Requires a device-backed build; the CPU path answers
+ * BOOM_ERR_UNSUPPORTED. */
+typedef struct boom_kv_gc_config {
+  int enabled;              /* 0 (strict, default) or 1 */
+  uint64_t budget;          /* 0 = policy default */
+  uint64_t n_sink;          /* attention sinks */
+  uint64_t n_young;         /* young generation */
+  uint32_t obs_window;      /* scoring window [1, 4096] */
+  float keep_old_ratio;     /* old-gen keep fraction [0.1, 0.9] */
+} boom_kv_gc_config;
+
+/* Live gkvgc counters for the session's cache, as of the last prefill/decode
+ * step (the backend publishes them at each request boundary). All zero under
+ * strict mode. */
+typedef struct boom_kv_gc_stats {
+  uint64_t gc_cycles;       /* GC cycles run */
+  uint64_t evicted_tokens;  /* tokens evicted by compaction */
+  uint64_t current_kv_len;  /* physical KV length now */
+  uint64_t logical_pos;     /* logical position the cache has reached */
+} boom_kv_gc_stats;
+
+boom_status boom_llm_session_set_kv_gc(boom_llm_session *session,
+                                   const boom_kv_gc_config *cfg,
+                                   boom_error **err_out);
+boom_status boom_llm_session_kv_gc_stats(const boom_llm_session *session,
+                                     boom_kv_gc_stats *stats_out,
+                                     boom_error **err_out);
+
 /* The residual stream after block `layer`, for every position of `tokens`, as
  * one prefill pass on a throwaway KV cache (this is measurement/tooling, not a
  * serving path; it does not touch any session). `out` receives n (tokens) *

@@ -44,6 +44,11 @@ Options:
   --n-ctx N        context length in tokens (default 16384)
   --model-id ID    the model name clients ask for (default: the file name)
   --backend NAME   real (default) or mock
+  --kv-gc[=ON]     generational KV cache GC for every served session: on
+                   (default when passed), or off to pin strict mode
+  --kv-gc-budget N max physical KV length before a GC cycle (default 1024)
+  --kv-gc-sink N   attention-sink slots kept at the front (default 4)
+  --kv-gc-young N  young-generation slots kept at the tail (default 256)
   -h, --help       show this help
 
 Endpoints: /v1/chat/completions, /v1/completions, /v1/images/generations,
@@ -54,7 +59,9 @@ Endpoints: /v1/chat/completions, /v1/completions, /v1/images/generations,
 
 (define %spec
   '(("model" #t) ("image-model" #t) ("models-dir" #t) ("host" #t)
-    ("port" #t) ("n-ctx" #t) ("model-id" #t) ("backend" #t)))
+    ("port" #t) ("n-ctx" #t) ("model-id" #t) ("backend" #t)
+    ("kv-gc" 'optional) ("kv-gc-budget" #t) ("kv-gc-sink" #t)
+    ("kv-gc-young" #t)))
 
 (define (find-load-path-file rel)
   (let ((hits (filter (lambda (d)
@@ -127,10 +134,32 @@ model directory), --image-model or --models-dir"))
                          (if image-arg
                              (list "--image-model" image-arg)
                              '()))))
+                   (kv-gc-args
+                    (if (opt-value opts "kv-gc")
+                        (append
+                         (let ((v (opt-value opts "kv-gc")))
+                           (list "--kv-gc"
+                                 (if (and (string? v)
+                                          (or (string=? v "off")
+                                              (string=? v "false")))
+                                     "off" "on")))
+                         (if (opt-value opts "kv-gc-budget")
+                             (list "--kv-gc-budget"
+                                   (opt-value opts "kv-gc-budget"))
+                             '())
+                         (if (opt-value opts "kv-gc-sink")
+                             (list "--kv-gc-sink" (opt-value opts "kv-gc-sink"))
+                             '())
+                         (if (opt-value opts "kv-gc-young")
+                             (list "--kv-gc-young"
+                                   (opt-value opts "kv-gc-young"))
+                             '()))
+                        '()))
                    (args (append (list "--host" host
                                        "--port" (number->string port)
                                        "--backend" backend)
                                  mode-args
+                                 kv-gc-args
                                  (if models-dir
                                      (list "--models-dir" models-dir)
                                      '()))))

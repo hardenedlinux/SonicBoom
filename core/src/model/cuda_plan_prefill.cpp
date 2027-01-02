@@ -657,6 +657,15 @@ static uint64_t prefill_decode_cuda_impl(
       seg->cuda = std::make_unique<planner::SonicCudaBackend>(
           kv_cache_spec(m.config, chunk), seg->graph, n_ctx,
           std::move(seg_caches), rt->cuda->cache_id());
+      // A session's explicit gkvgc config must land on the segment backend too:
+      // share_caches below only adopts the decode runtime's kv_gc_ when both
+      // backends have one, so an env/session mismatch (session on while env is
+      // off, or off while env is on) would otherwise leave the segment with the
+      // wrong GC state and a wrong physical position. Applying first makes both
+      // consistent; share_caches then folds the segment onto the decode
+      // runtime's shared state.
+      if (session && session->kv_gc_cfg_explicit)
+        seg->cuda->apply_kv_gc_config(session->kv_gc_cfg);
       // A segment is one more backend of the sequence: it shares the decode
       // runtime's cache set and its recurrent state set, so the scans it
       // commits are the positions the decode steps continue from. The state
@@ -1935,8 +1944,12 @@ uint64_t generate_prefill_spine_cuda_prefix(const Gemma4Model& m,
   // Prefix reuse only anchors at position 0 (the session's token history is a
   // contiguous run from 0); a non-zero start_pos disables reuse. Common is the
   // session's recorded history's match with this request; the existing rule
-  // then yields the reuse length R.
-  const bool gc_enabled = planner::kv_gc_config_from_env().enabled;
+  // then yields the reuse length R. A session's explicit gkvgc config (C ABI /
+  // CLI) wins over the environment; both disable reuse, because compaction
+  // invalidates the "rows at token positions" identity prefix reuse depends on.
+  const bool gc_enabled =
+      session.kv_gc_cfg_explicit ? session.kv_gc_cfg.enabled
+                                 : planner::kv_gc_config_from_env().enabled;
   const uint64_t common =
       (start_pos == 0 && !gc_enabled) ? session.common_prefix_len(prompt) : 0;
 
