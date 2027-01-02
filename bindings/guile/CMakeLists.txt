@@ -791,7 +791,7 @@ if(GUILE_EXECUTABLE)
     LABELS quick
     PASS_REGULAR_EXPRESSION "Usage: boom music"
     ENVIRONMENT_MODIFICATION
-      "LD_LIBRARY_PATH=unset:;GUILE_LOAD_PATH=unset:;GUILE_LOAD_COMPILED_PATH=unset:")
+      "LD_LIBRARY_PATH=unset:")
 
   add_test(
     NAME boom-cli-help-lists-music
