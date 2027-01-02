@@ -22,8 +22,13 @@
 // to it, which is what makes the 4K/16K/32K tiers affordable. This matches
 // llama-bench `-d <depth>`, which also prefills the depth.
 //
+// --cpu runs the same depth/step measurement on the native CPU spine:
+// prefill-to-depth through generate_prefill_spine, then wall-timed decode steps,
+// reporting KV RAM (MiB), gkvgc counters and gc pause. It never touches CUDA.
+//
 // Usage: longctx_bench [--depth N] [--steps N] [--token id] [--n-ctx N]
-//                      [--prefill] [--no-legacy]
+//                      [--prefill] [--no-legacy] [--model PATH] [--cpu]
+//                      [--cpu-per-token]
 // Build: tools/baseline/build_longctx_bench.sh
 
 #include <sonicboom/gguf/reader.h>
@@ -60,6 +65,9 @@ int main(int argc, char** argv) {
   bool prefill_mode = false;
   bool legacy = true;
   bool kv_gc = false;
+  bool cpu_mode = false;
+  bool cpu_per_token = false;
+  std::string model_path;
   uint64_t kv_gc_budget = 1024;
   uint64_t kv_gc_sink = 4;
   uint64_t kv_gc_young = 256;
@@ -74,6 +82,9 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--kv-gc-budget")) kv_gc_budget = atoll(argv[++i]);
     else if (!strcmp(argv[i], "--kv-gc-sink")) kv_gc_sink = atoll(argv[++i]);
     else if (!strcmp(argv[i], "--kv-gc-young")) kv_gc_young = atoll(argv[++i]);
+    else if (!strcmp(argv[i], "--model")) model_path = argv[++i];
+    else if (!strcmp(argv[i], "--cpu")) cpu_mode = true;
+    else if (!strcmp(argv[i], "--cpu-per-token")) cpu_per_token = true;
   }
   if (kv_gc) {
     setenv("SONICBOOM_KV_GC", "1", 1);
@@ -82,8 +93,10 @@ int main(int argc, char** argv) {
     setenv("SONICBOOM_KV_GC_YOUNG", std::to_string(kv_gc_young).c_str(), 1);
   }
 
-  std::string path;
-  if (const char* env = std::getenv("SONICBOOM_GEMMA_GGUF")) path = env;
+  std::string path = model_path;
+  if (path.empty()) {
+    if (const char* env = std::getenv("SONICBOOM_GEMMA_GGUF")) path = env;
+  }
   if (path.empty()) {
     const char* root = std::getenv("SONICBOOM_ROOT");
     std::string base = root ? std::string(root) : std::string(".");
@@ -108,6 +121,85 @@ int main(int argc, char** argv) {
   // when the step count is the whole budget. --n-ctx overrides to probe the
   // chunk-size dependence at a fixed depth (the n_ctx sensitivity sweep).
   const uint64_t ctx = n_ctx ? n_ctx : (depth + steps + kMaxLookahead);
+
+  if (cpu_mode) {
+    // Pure-CPU measurement: prefills the depth through the native CPU spine
+    // (chunked under gkvgc, one pass in strict mode) and times the `steps`
+    // decode tokens that follow. No CUDA API is touched on this path.
+    sbplanner::KvGcConfig gc_cfg{};
+    gc_cfg.enabled = kv_gc;
+    gc_cfg.budget = kv_gc_budget;
+    gc_cfg.n_sink = kv_gc_sink;
+    gc_cfg.n_young = kv_gc_young;
+    sbplanner::kv_gc_sanitize(gc_cfg);
+
+    std::vector<uint64_t> prompt(depth);
+    for (uint64_t i = 0; i < depth; ++i) prompt[i] = seed + (i % 500);
+    std::vector<int64_t> toks(steps + 1, -1);
+    sbmodel::CpuSpineReport rep;
+    // The batched prefill graph materializes every intermediate [n, dim]
+    // activation at once (~3 KB per (n, dim) element on the current planner),
+    // so a large strict prompt (e.g. a 7B model at depth 2048) can exceed host
+    // RAM. Fall back to the per-token reference prompt feed, which is documented
+    // to produce the identical token stream with a one-token working set. gkvgc
+    // already chunks its prefill below the GC budget.
+    const uint64_t act_elems = depth * uint64_t(m->config.embedding_length);
+    const bool use_prefill =
+        kv_gc ? true : (!cpu_per_token && act_elems <= 4000000ull);
+    const auto wall0 = std::chrono::steady_clock::now();
+    const uint64_t got = sbmodel::generate_prefill_spine(
+        *m, prompt, 0, toks, ctx, use_prefill, {}, nullptr, &gc_cfg, &rep);
+    const auto wall1 = std::chrono::steady_clock::now();
+    const double wall_ms =
+        std::chrono::duration<double, std::milli>(wall1 - wall0).count();
+    if (got < steps + 1) {
+      fprintf(stderr,
+              "cpu decode completed %llu of %llu tokens at depth %llu "
+              "(session capacity %llu)\n",
+              (unsigned long long)got, (unsigned long long)(steps + 1),
+              (unsigned long long)depth, (unsigned long long)ctx);
+      return 1;
+    }
+    const uint64_t decoded = got - 1;
+    const double decode_s = rep.decode_ms / 1000.0;
+    const double tok_s = decode_s > 0.0 ? double(decoded) / decode_s : 0.0;
+    const double ms_per_tok = decoded > 0 ? rep.decode_ms / double(decoded) : 0.0;
+    const double kv_ram_mib =
+        double(rep.kv_cache_bytes) / (1024.0 * 1024.0);
+
+    // FNV-1a over the produced token ids, plus the raw ids so strict vs GC
+    // streams can be compared outside the tool.
+    uint64_t digest = 1469598103934665603ull;
+    for (uint64_t i = 0; i < got; ++i) {
+      const uint64_t v = static_cast<uint64_t>(toks[i]);
+      digest ^= v;
+      digest *= 1099511628211ull;
+    }
+    printf("longctx depth=%llu: %llu decode tokens in %.3f ms = %.3f tok/s "
+           "(CPU, seed %llu, prefill %.3f ms, wall %.3f ms, %.3f ms/tok)\n",
+           (unsigned long long)depth, (unsigned long long)decoded,
+           rep.decode_ms, tok_s, (unsigned long long)seed, rep.prefill_ms,
+           wall_ms, ms_per_tok);
+    printf("RESULT longctx depth=%llu steps=%llu tok_s=%.3f mode=cpu%s "
+           "kv_ram_mib=%.3f\n",
+           (unsigned long long)depth, (unsigned long long)decoded, tok_s,
+           kv_gc ? "_kv_gc" : "", kv_ram_mib);
+    printf("cpu token_digest=%016llx tokens=",
+           (unsigned long long)digest);
+    for (uint64_t i = 0; i < got; ++i)
+      printf("%s%lld", i ? "," : "", (long long)toks[i]);
+    printf("\n");
+    if (kv_gc) {
+      printf("[gkvgc] cycles=%llu evicted=%llu kv_len=%llu logical_pos=%llu "
+             "kv_ram_mib=%.3f gc_ms=%.3f\n",
+             (unsigned long long)rep.kv_gc_stats.gc_cycles,
+             (unsigned long long)rep.kv_gc_stats.evicted_tokens,
+             (unsigned long long)rep.kv_len,
+             (unsigned long long)rep.kv_gc_stats.logical_pos,
+             kv_ram_mib, rep.kv_gc_ms);
+    }
+    return 0;
+  }
 
   // Direct measurement: bring a session cache to `depth`, warm a few steps, then
   // time exactly `steps` decode steps with events on the stream boundary. The
