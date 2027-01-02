@@ -63,6 +63,7 @@ void main() {
       barrier();
     }
     float m = s_red[0];
+    barrier();
     float lsum = 0.0;
     for (uint s = tid; s < pc.kv_len; s += lsize) {
       float dot = 0.0;
