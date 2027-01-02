@@ -251,7 +251,8 @@ void set_repro_continue_replay(bool on) {
 uint64_t generate_spine(const Gemma4Model&, uint64_t, uint64_t,
                         std::span<int64_t>, uint64_t,
                         std::span<const uint8_t>,
-                        const nn::SamplingParams*) {
+                        const nn::SamplingParams*, const planner::KvGcConfig*,
+                        CpuSpineReport*) {
   return 0;  // embedded runtime: no MLIR-planned CPU spine
 }
 
@@ -259,7 +260,8 @@ uint64_t generate_prefill_spine(const Gemma4Model&,
                                 std::span<const uint64_t>, uint64_t,
                                 std::span<int64_t>, uint64_t, bool,
                                 std::span<const uint8_t>,
-                                const nn::SamplingParams*) {
+                                const nn::SamplingParams*,
+                                const planner::KvGcConfig*, CpuSpineReport*) {
   return 0;  // embedded runtime: no MLIR-planned CPU spine
 }
 

@@ -17,6 +17,9 @@
 
 #include "cuda_plan_internal.h"
 
+#include <chrono>
+#include <memory>
+
 namespace sonicboom::model {
 
 
@@ -140,7 +143,10 @@ bool capture_residual_spine(const Gemma4Model& m,
 uint64_t generate_spine(const Gemma4Model& m, uint64_t start_token,
                         uint64_t start_pos, std::span<int64_t> tokens,
                         uint64_t n_ctx, std::span<const uint8_t> sample_mask,
-                        const nn::SamplingParams* sampling) {
+                        const nn::SamplingParams* sampling,
+                        const planner::KvGcConfig* kv_gc,
+                        CpuSpineReport* report) {
+  if (report) *report = CpuSpineReport{};
   if (m.weights.blocks.empty() || start_token >= m.config.vocab_size) return 0;
   if (n_ctx == 0) n_ctx = start_pos + tokens.size();
   const bool masked = !sample_mask.empty();
@@ -149,6 +155,11 @@ uint64_t generate_spine(const Gemma4Model& m, uint64_t start_token,
               << " bytes < " << (m.config.vocab_size + 7) / 8 << "\n";
     return 0;
   }
+
+  planner::KvGcConfig gc_cfg =
+      kv_gc ? *kv_gc : planner::kv_gc_config_from_env();
+  planner::kv_gc_sanitize(gc_cfg);
+  const bool gc_on = gc_cfg.enabled;
 
   planner::Graph graph = build_gemma4_graph(m, /*greedy=*/false);
 
@@ -164,7 +175,7 @@ uint64_t generate_spine(const Gemma4Model& m, uint64_t start_token,
     return 0;
   }
 
-  planner::SonicBackend backend(m, graph, n_ctx);
+  planner::SonicBackend backend(m, graph, n_ctx, &gc_cfg);
   planner::RuntimeExecutor exec(
       std::map<planner::BackendTag, planner::Backend*>{
           {planner::BackendTag::Sonic, &backend}});
@@ -178,12 +189,19 @@ uint64_t generate_spine(const Gemma4Model& m, uint64_t start_token,
   uint64_t token = start_token;
   uint64_t pos = start_pos;
   uint64_t step = 0;
+  const auto t_decode0 = std::chrono::steady_clock::now();
   for (; step < tokens.size(); ++step) {
+    if (gc_on && !backend.kv_gc_begin(pos, 1)) {
+      std::cerr << "[spine] gkvgc begin failed at pos " << pos << "\n";
+      break;
+    }
     std::vector<sx::Bytes> in;
     in.push_back(encode_i64(token));
     in.push_back(encode_i64(pos));
 
     auto res = exec.execute(*plan, *snap, in);
+    if (res && !res->outputs.empty() && gc_on)
+      backend.kv_gc_commit_rows(1, pos + 1);
     if (!res || res->outputs.empty()) {
       if (!res)
         std::cerr << "[spine] step " << step << " execute failed: "
@@ -213,6 +231,16 @@ uint64_t generate_spine(const Gemma4Model& m, uint64_t start_token,
     // and recomputes the mask before the next call.
     if (masked) { ++step; break; }
   }
+  if (report) {
+    report->decode_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_decode0)
+                            .count();
+    report->kv_gc_cfg = backend.kv_gc_config();
+    report->kv_gc_stats = backend.kv_gc_stats();
+    report->kv_gc_ms = backend.kv_gc_total_ms();
+    report->kv_cache_bytes = backend.kv_cache_bytes();
+    report->kv_len = backend.kv_gc_kv_len();
+  }
   return step;
 }
 
@@ -225,7 +253,10 @@ uint64_t generate_prefill_spine(const Gemma4Model& m,
                                 uint64_t start_pos, std::span<int64_t> tokens,
                                 uint64_t n_ctx, bool use_prefill,
                                 std::span<const uint8_t> sample_mask,
-                                const nn::SamplingParams* sampling) {
+                                const nn::SamplingParams* sampling,
+                                const planner::KvGcConfig* kv_gc,
+                                CpuSpineReport* report) {
+  if (report) *report = CpuSpineReport{};
   if (m.weights.blocks.empty() || prompt.empty() || tokens.empty()) return 0;
   if (n_ctx == 0) n_ctx = start_pos + prompt.size() + tokens.size();
   const bool masked = !sample_mask.empty();
@@ -235,6 +266,11 @@ uint64_t generate_prefill_spine(const Gemma4Model& m,
     return 0;
   }
 
+  planner::KvGcConfig gc_cfg =
+      kv_gc ? *kv_gc : planner::kv_gc_config_from_env();
+  planner::kv_gc_sanitize(gc_cfg);
+  const bool gc_on = gc_cfg.enabled;
+
   planner::Graph graph = build_gemma4_graph(m, /*greedy=*/false);
   auto snap = planner::CpuResourceProvider::snapshot({.enumerate_cuda = false});
   if (!snap) return 0;
@@ -242,7 +278,7 @@ uint64_t generate_prefill_spine(const Gemma4Model& m,
   auto plan = planner::plan_execution(graph, *snap, cost);
   if (!plan) return 0;
 
-  planner::SonicBackend backend(m, graph, n_ctx);
+  planner::SonicBackend backend(m, graph, n_ctx, &gc_cfg);
   planner::RuntimeExecutor exec(
       std::map<planner::BackendTag, planner::Backend*>{
           {planner::BackendTag::Sonic, &backend}});
@@ -260,60 +296,163 @@ uint64_t generate_prefill_spine(const Gemma4Model& m,
   uint64_t pos = start_pos;
   uint64_t step = 0;
 
+  auto fill_report = [&](double decode_ms) {
+    if (!report) return;
+    report->decode_ms = decode_ms;
+    report->kv_gc_cfg = backend.kv_gc_config();
+    report->kv_gc_stats = backend.kv_gc_stats();
+    report->kv_gc_ms = backend.kv_gc_total_ms();
+    report->kv_cache_bytes = backend.kv_cache_bytes();
+    report->kv_len = backend.kv_gc_kv_len();
+  };
+
+  const auto t_prefill0 = std::chrono::steady_clock::now();
   if (use_prefill) {
     // One batched graph pass over the prompt through the spine, then sample
     // tokens[0] from the final hidden column's lm-head logits (the same lm_head
     // arithmetic the per-token spine's tail reproduces).
     const uint64_t n = prompt.size();
-    // The prompt must land in a straight, wrap-free run of each KV cache (SWA
-    // ring n_slots == sliding_window, global n_slots == n_ctx).
-    for (uint32_t l = 0; l < m.config.n_layer_kv(); ++l) {
-      const LayerConfig& lc = m.config.layer_config(l);
-      const uint64_t n_slots = (lc.sliding_window > 0) ? lc.sliding_window : n_ctx;
-      if (n_slots == 0 || (start_pos % n_slots) + n > n_slots) return 0;
+    if (!gc_on) {
+      // The prompt must land in a straight, wrap-free run of each KV cache (SWA
+      // ring n_slots == sliding_window, global n_slots == n_ctx).
+      for (uint32_t l = 0; l < m.config.n_layer_kv(); ++l) {
+        const LayerConfig& lc = m.config.layer_config(l);
+        const uint64_t n_slots =
+            (lc.sliding_window > 0) ? lc.sliding_window : n_ctx;
+        if (n_slots == 0 || (start_pos % n_slots) + n > n_slots) return 0;
+      }
+
+      planner::Graph pgraph = build_gemma4_prefill_graph(m, n);
+      auto pplan = planner::plan_execution(pgraph, *snap, cost);
+      if (!pplan) { std::cerr << "[prefill-spine] plan failed: " << pplan.error().message << "\n"; return 0; }
+
+      // The prefill backend is bound to the prefill graph (for node lookup) but
+      // shares the decode backend's KV cache: FlashAttention fills it, and the
+      // decode loop below reads it.
+      planner::SonicBackend prefill_backend(m, pgraph, n_ctx);
+      prefill_backend.share_caches(backend);
+      planner::RuntimeExecutor prefill_exec(
+          std::map<planner::BackendTag, planner::Backend*>{
+              {planner::BackendTag::Sonic, &prefill_backend}});
+
+      std::vector<sx::Bytes> in;
+      in.push_back(encode_tokens(prompt));
+      in.push_back(encode_i64(start_pos));
+      auto res = prefill_exec.execute(*pplan, *snap, in);
+      if (!res) { std::cerr << "[prefill-spine] execute failed: " << res.error().message << "\n"; return 0; }
+      if (res->outputs.empty()) { std::cerr << "[prefill-spine] no outputs\n"; return 0; }
+      const sx::Bytes& hidden_b = res->outputs[0];
+      if (hidden_b.size() < uint64_t(d) * n * sizeof(float)) { std::cerr << "[prefill-spine] hidden too small: " << hidden_b.size() << " < " << uint64_t(d)*n*sizeof(float) << "\n"; return 0; }
+      std::span<const float> hf(reinterpret_cast<const float*>(hidden_b.data()),
+                                uint64_t(d) * n);
+      std::vector<float> hidden(d);
+      for (uint32_t k = 0; k < d; ++k) hidden[k] = hf[(n - 1) * d + k];
+      if (!lm_head(m, hidden, logits, quant::MatmulBackend::CpuQ8K)) return 0;
+    } else {
+      // gkvgc: chunk the prompt below the GC budget and run each chunk over the
+      // packed prior cache plus the chunk, compacting between chunks when the
+      // bounded cache fills.
+      const uint64_t preferred =
+          m.config.sliding_window > 0 ? m.config.sliding_window
+                                      : kDefaultPrefillChunk;
+      uint64_t chunk_limit =
+          planner::kv_gc_prefill_chunk_limit(gc_cfg, preferred);
+      if (chunk_limit == 0) chunk_limit = 1;
+      struct ChunkRuntime {
+        uint64_t n = 0;
+        planner::Graph graph;
+        planner::ExecutionPlan plan;
+        std::unique_ptr<planner::SonicBackend> backend;
+        std::unique_ptr<planner::RuntimeExecutor> exec;
+      };
+      auto build_chunk_runtime =
+          [&](uint64_t n_chunk) -> std::unique_ptr<ChunkRuntime> {
+        auto rt = std::make_unique<ChunkRuntime>();
+        rt->n = n_chunk;
+        rt->graph = build_gemma4_prefill_graph(m, n_chunk);
+        auto pp = planner::plan_execution(rt->graph, *snap, cost);
+        if (!pp) {
+          std::cerr << "[prefill-spine] plan failed: " << pp.error().message
+                    << "\n";
+          return nullptr;
+        }
+        rt->plan = std::move(*pp);
+        // The prefill backend binds its graph and shares the decode backend's
+        // KV cache and GC state.
+        rt->backend =
+            std::make_unique<planner::SonicBackend>(m, rt->graph, 0);
+        rt->backend->share_caches(backend);
+        rt->exec = std::make_unique<planner::RuntimeExecutor>(
+            std::map<planner::BackendTag, planner::Backend*>{
+                {planner::BackendTag::Sonic, rt->backend.get()}});
+        return rt;
+      };
+      std::vector<std::unique_ptr<ChunkRuntime>> runtimes;
+      std::vector<float> hidden(d, 0.0f);
+      uint64_t processed = 0;
+      while (processed < n) {
+        const uint64_t m_chunk = std::min(chunk_limit, n - processed);
+        const uint64_t chunk_logical = start_pos + processed;
+        if (!backend.kv_gc_begin(chunk_logical, m_chunk)) {
+          std::cerr << "[prefill-spine] gkvgc begin failed at logical "
+                    << chunk_logical << " rows " << m_chunk << "\n";
+          return 0;
+        }
+        ChunkRuntime* rt = nullptr;
+        for (auto& r : runtimes)
+          if (r->n == m_chunk) { rt = r.get(); break; }
+        if (!rt) {
+          auto built = build_chunk_runtime(m_chunk);
+          if (!built) return 0;
+          rt = built.get();
+          runtimes.push_back(std::move(built));
+        }
+        std::vector<sx::Bytes> in;
+        in.push_back(encode_tokens(prompt.subspan(processed, m_chunk)));
+        in.push_back(encode_i64(chunk_logical));
+        auto res = rt->exec->execute(rt->plan, *snap, in);
+        if (!res) { std::cerr << "[prefill-spine] execute failed: " << res.error().message << "\n"; return 0; }
+        if (res->outputs.empty()) { std::cerr << "[prefill-spine] no outputs\n"; return 0; }
+        const sx::Bytes& hidden_b = res->outputs[0];
+        if (hidden_b.size() < uint64_t(d) * m_chunk * sizeof(float)) {
+          std::cerr << "[prefill-spine] hidden too small: " << hidden_b.size()
+                    << " < " << uint64_t(d) * m_chunk * sizeof(float) << "\n";
+          return 0;
+        }
+        const std::span<const float> hf(
+            reinterpret_cast<const float*>(hidden_b.data()),
+            uint64_t(d) * m_chunk);
+        for (uint32_t k = 0; k < d; ++k)
+          hidden[k] = hf[(m_chunk - 1) * d + k];
+        backend.kv_gc_commit_rows(m_chunk, chunk_logical + m_chunk);
+        processed += m_chunk;
+      }
+      if (!lm_head(m, hidden, logits, quant::MatmulBackend::CpuQ8K)) return 0;
     }
-
-    planner::Graph pgraph = build_gemma4_prefill_graph(m, n);
-    auto pplan = planner::plan_execution(pgraph, *snap, cost);
-    if (!pplan) { std::cerr << "[prefill-spine] plan failed: " << pplan.error().message << "\n"; return 0; }
-
-    // The prefill backend is bound to the prefill graph (for node lookup) but
-    // shares the decode backend's KV cache: FlashAttention fills it, and the
-    // decode loop below reads it.
-    planner::SonicBackend prefill_backend(m, pgraph, n_ctx);
-    prefill_backend.share_caches(backend);
-    planner::RuntimeExecutor prefill_exec(
-        std::map<planner::BackendTag, planner::Backend*>{
-            {planner::BackendTag::Sonic, &prefill_backend}});
-
-    std::vector<sx::Bytes> in;
-    in.push_back(encode_tokens(prompt));
-    in.push_back(encode_i64(start_pos));
-    auto res = prefill_exec.execute(*pplan, *snap, in);
-    if (!res) { std::cerr << "[prefill-spine] execute failed: " << res.error().message << "\n"; return 0; }
-    if (res->outputs.empty()) { std::cerr << "[prefill-spine] no outputs\n"; return 0; }
-    const sx::Bytes& hidden_b = res->outputs[0];
-    if (hidden_b.size() < uint64_t(d) * n * sizeof(float)) { std::cerr << "[prefill-spine] hidden too small: " << hidden_b.size() << " < " << uint64_t(d)*n*sizeof(float) << "\n"; return 0; }
-    std::span<const float> hf(reinterpret_cast<const float*>(hidden_b.data()),
-                              uint64_t(d) * n);
-    std::vector<float> hidden(d);
-    for (uint32_t k = 0; k < d; ++k) hidden[k] = hf[(n - 1) * d + k];
-    if (!lm_head(m, hidden, logits, quant::MatmulBackend::CpuQ8K)) return 0;
   } else {
     // Reference: feed the prompt one token at a time through the per-token
     // spine, keeping only the final logits.
     for (uint64_t p : prompt) {
+      if (gc_on && !backend.kv_gc_begin(pos, 1)) {
+        std::cerr << "[prefill-spine] gkvgc begin failed at pos " << pos << "\n";
+        return 0;
+      }
       std::vector<sx::Bytes> in;
       in.push_back(encode_i64(p));
       in.push_back(encode_i64(pos));
       auto res = exec.execute(*plan, *snap, in);
       if (!res || res->outputs.empty()) return 0;
+      if (gc_on) backend.kv_gc_commit_rows(1, pos + 1);
       const sx::Bytes& lo = res->outputs[0];
       if (lo.size() < vocab * sizeof(float)) return 0;
       std::memcpy(logits.data(), lo.data(), vocab * sizeof(float));
       ++pos;
     }
   }
+  if (report)
+    report->prefill_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t_prefill0)
+                             .count();
 
   const uint64_t first_pos = start_pos + prompt.size();
   int64_t first;
@@ -337,14 +476,21 @@ uint64_t generate_prefill_spine(const Gemma4Model& m,
   if (do_sample) history.push_back(first);
   pos = first_pos;
   // A mask constrains this one position (see plan.h): one token per call.
-  if (masked) return 1;
+  if (masked) { fill_report(0.0); return 1; }
 
   // Decode the remaining tokens with the same planner/backend/cache.
+  const auto t_decode0 = std::chrono::steady_clock::now();
   for (step = 1; step < tokens.size(); ++step) {
+    if (gc_on && !backend.kv_gc_begin(pos, 1)) {
+      std::cerr << "[prefill-spine] gkvgc begin failed at pos " << pos << "\n";
+      break;
+    }
     std::vector<sx::Bytes> in;
     in.push_back(encode_i64(token));
     in.push_back(encode_i64(pos));
     auto res = exec.execute(*plan, *snap, in);
+    if (res && !res->outputs.empty() && gc_on)
+      backend.kv_gc_commit_rows(1, pos + 1);
     if (!res || res->outputs.empty()) {
       if (!res)
         std::cerr << "[prefill-spine] step " << step << " execute failed: "
@@ -375,6 +521,9 @@ uint64_t generate_prefill_spine(const Gemma4Model& m,
     if (do_sample) history.push_back(next);
     ++pos;
   }
+  fill_report(std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - t_decode0)
+                  .count());
   return step;
 }
 

@@ -30,15 +30,18 @@
 #include <sonicboom/nn/sampling.h>
 #include <sonicboom/quant/dequant.h>
 #include <sonicboom/quant/quantized_matmul.h>
+#include <sonicboom/thread_pool.h>
 
 #include "async_prefetch.h"
 #include "calibration.h"
 #include "node_dump.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -106,11 +109,178 @@ bool attr_s(const GraphNodeDesc& n, std::string_view name,
   return false;
 }
 
+// Prefill attention over a dense prior cache plus the incoming chunk. The
+// arithmetic (score order, max/softmax, output accumulation) matches
+// nn::scaled_dot_product_attention with a causal mask over the concatenated
+// sequence, so a single-chunk call is bit-identical to it.
+bool prefill_attention_global(std::span<const float> q, uint64_t n,
+                              std::span<const float> prior_k,
+                              std::span<const float> prior_v,
+                              uint64_t prior_len,
+                              std::span<const float> chunk_k,
+                              std::span<const float> chunk_v,
+                              uint64_t n_heads_q, uint64_t n_heads_kv,
+                              uint64_t head_dim, float scale,
+                              std::span<float> out) {
+  if (head_dim == 0 || n_heads_q == 0 || n_heads_kv == 0) return false;
+  if (n_heads_q % n_heads_kv != 0) return false;
+  const uint64_t group = n_heads_q / n_heads_kv;
+  const uint64_t row = n_heads_kv * head_dim;
+  const uint64_t n_k = prior_len + n;
+  if (q.size() != n * n_heads_q * head_dim) return false;
+  if (out.size() != n * n_heads_q * head_dim) return false;
+  if (prior_k.size() < prior_len * row || prior_v.size() < prior_len * row)
+    return false;
+  if (chunk_k.size() != n * row || chunk_v.size() != n * row) return false;
+
+  std::vector<float> scores(n_k);
+  for (uint64_t i = 0; i < n; ++i) {
+    const uint64_t limit = prior_len + i;  // last valid key (inclusive)
+    for (uint64_t h = 0; h < n_heads_q; ++h) {
+      const uint64_t kv_h = h / group;
+      const float* qrow = q.data() + (i * n_heads_q + h) * head_dim;
+      for (uint64_t j = 0; j < n_k; ++j) {
+        const float* krow =
+            j < prior_len
+                ? prior_k.data() + j * row + kv_h * head_dim
+                : chunk_k.data() + (j - prior_len) * row + kv_h * head_dim;
+        float dot = 0.0f;
+        for (uint64_t d = 0; d < head_dim; ++d) dot += qrow[d] * krow[d];
+        scores[j] = dot * scale;
+      }
+      float max_score = -std::numeric_limits<float>::infinity();
+      for (uint64_t j = 0; j <= limit; ++j)
+        max_score = std::max(max_score, scores[j]);
+      float* orow = out.data() + (i * n_heads_q + h) * head_dim;
+      if (max_score == -std::numeric_limits<float>::infinity()) {
+        for (uint64_t d = 0; d < head_dim; ++d) orow[d] = 0.0f;
+        continue;
+      }
+      float sum = 0.0f;
+      for (uint64_t j = 0; j <= limit; ++j) {
+        const float e = std::exp(scores[j] - max_score);
+        scores[j] = e;
+        sum += e;
+      }
+      const float inv = 1.0f / sum;
+      for (uint64_t d = 0; d < head_dim; ++d) orow[d] = 0.0f;
+      for (uint64_t j = 0; j <= limit; ++j) {
+        const float prob = scores[j] * inv;
+        const float* vrow =
+            j < prior_len
+                ? prior_v.data() + j * row + kv_h * head_dim
+                : chunk_v.data() + (j - prior_len) * row + kv_h * head_dim;
+        for (uint64_t d = 0; d < head_dim; ++d) orow[d] += prob * vrow[d];
+      }
+    }
+  }
+  return true;
+}
+
+// Prefill attention for a sliding-window ring layer: prior keys live in the
+// ring at `pos % n_slots`, chunk keys come from the incoming tensors. Keys
+// before `prior_floor` are not part of this request's history.
+bool prefill_attention_swa(std::span<const float> q, uint64_t n,
+                           std::span<const float> cache_k,
+                           std::span<const float> cache_v, uint64_t n_slots,
+                           uint64_t start_logical, uint64_t prior_floor,
+                           std::span<const float> chunk_k,
+                           std::span<const float> chunk_v, uint64_t n_heads_q,
+                           uint64_t n_heads_kv, uint64_t head_dim,
+                           uint64_t window, float scale, std::span<float> out) {
+  if (head_dim == 0 || n_heads_q == 0 || n_heads_kv == 0 || n_slots == 0)
+    return false;
+  if (n_heads_q % n_heads_kv != 0) return false;
+  if (window == 0) return false;
+  const uint64_t group = n_heads_q / n_heads_kv;
+  const uint64_t row = n_heads_kv * head_dim;
+  if (q.size() != n * n_heads_q * head_dim) return false;
+  if (out.size() != n * n_heads_q * head_dim) return false;
+  if (cache_k.size() != n_slots * row || cache_v.size() != n_slots * row)
+    return false;
+  if (chunk_k.size() != n * row || chunk_v.size() != n * row) return false;
+
+  std::vector<float> scores(std::max<uint64_t>(window, n));
+  for (uint64_t i = 0; i < n; ++i) {
+    const uint64_t t = start_logical + i;
+    uint64_t lo = (t >= window) ? t - window + 1 : 0;
+    if (lo < prior_floor) lo = prior_floor;
+    if (lo > t) lo = t;
+    const uint64_t kcount = t - lo + 1;
+    if (kcount > scores.size()) return false;
+    for (uint64_t h = 0; h < n_heads_q; ++h) {
+      const uint64_t kv_h = h / group;
+      const float* qrow = q.data() + (i * n_heads_q + h) * head_dim;
+      for (uint64_t kk = 0; kk < kcount; ++kk) {
+        const uint64_t pos = lo + kk;
+        const float* krow;
+        if (pos < start_logical)
+          krow = cache_k.data() +
+                 (pos % n_slots) * row + kv_h * head_dim;
+        else
+          krow = chunk_k.data() + (pos - start_logical) * row +
+                 kv_h * head_dim;
+        float dot = 0.0f;
+        for (uint64_t d = 0; d < head_dim; ++d) dot += qrow[d] * krow[d];
+        scores[kk] = dot * scale;
+      }
+      float max_score = -std::numeric_limits<float>::infinity();
+      for (uint64_t kk = 0; kk < kcount; ++kk)
+        max_score = std::max(max_score, scores[kk]);
+      float* orow = out.data() + (i * n_heads_q + h) * head_dim;
+      if (max_score == -std::numeric_limits<float>::infinity()) {
+        for (uint64_t d = 0; d < head_dim; ++d) orow[d] = 0.0f;
+        continue;
+      }
+      float sum = 0.0f;
+      for (uint64_t kk = 0; kk < kcount; ++kk) {
+        const float e = std::exp(scores[kk] - max_score);
+        scores[kk] = e;
+        sum += e;
+      }
+      const float inv = 1.0f / sum;
+      for (uint64_t d = 0; d < head_dim; ++d) orow[d] = 0.0f;
+      for (uint64_t kk = 0; kk < kcount; ++kk) {
+        const uint64_t pos = lo + kk;
+        const float prob = scores[kk] * inv;
+        const float* vrow;
+        if (pos < start_logical)
+          vrow = cache_v.data() +
+                 (pos % n_slots) * row + kv_h * head_dim;
+        else
+          vrow = chunk_v.data() + (pos - start_logical) * row +
+                 kv_h * head_dim;
+        for (uint64_t d = 0; d < head_dim; ++d) orow[d] += prob * vrow[d];
+      }
+    }
+  }
+  return true;
+}
+
 } // namespace
 
+struct SonicBackend::KvGcHostState {
+  struct ObsRing {
+    uint32_t n_heads_q = 0;
+    uint64_t head_dim = 0;
+    std::vector<float> q;
+  };
+  KvGcConfig cfg;
+  KvGcStats stats;
+  double total_gc_ms = 0.0;
+  uint64_t kv_len = 0;       // physical packed length
+  uint64_t logical_pos = 0;  // monotonic logical position
+  std::vector<ObsRing> obs;  // per KV layer; empty for SWA layers
+  uint32_t obs_filled = 0;   // capped at obs_window
+  bool have_first = false;
+  uint64_t first_logical = 0;
+};
+
 SonicBackend::SonicBackend(const model::Gemma4Model& model, const Graph& graph,
-                           uint64_t n_ctx)
+                           uint64_t n_ctx, const KvGcConfig* kv_gc_cfg)
     : model_(model), graph_(graph), dump_(NodeDump::create()) {
+  const KvGcConfig cfg = kv_gc_cfg ? *kv_gc_cfg : kv_gc_config_from_env();
+  apply_kv_gc_config(cfg);
   ensure_caches(n_ctx);
 }
 
@@ -125,9 +295,272 @@ void SonicBackend::share_caches(const SonicBackend& other) {
   caches_ = other.caches_;
   states_ = other.states_;
   mtp_hidden_ = other.mtp_hidden_;
+  kv_gc_ = other.kv_gc_;
+  n_ctx_ = other.n_ctx_;
+}
+
+void SonicBackend::apply_kv_gc_config(const KvGcConfig& raw) {
+  KvGcConfig cfg = raw;
+  kv_gc_sanitize(cfg);
+  if (!cfg.enabled) {
+    kv_gc_.reset();
+    return;
+  }
+  auto g = std::make_shared<KvGcHostState>();
+  g->cfg = cfg;
+  const uint32_t n_kv = model_.config.n_layer_kv();
+  g->obs.resize(n_kv);
+  for (uint32_t l = 0; l < n_kv; ++l) {
+    const model::LayerConfig& lc = model_.config.layer_config(l);
+    if (lc.sliding_window != 0) continue;  // SWA ring: not collected
+    KvGcHostState::ObsRing& r = g->obs[l];
+    r.n_heads_q = lc.n_heads_q;
+    r.head_dim = lc.head_dim;
+    r.q.assign(size_t(cfg.obs_window) * r.n_heads_q * r.head_dim, 0.0f);
+  }
+  kv_gc_ = std::move(g);
+}
+
+void SonicBackend::set_kv_gc(const KvGcConfig& cfg) {
+  apply_kv_gc_config(cfg);
+  ensure_caches(n_ctx_);
+}
+
+KvGcConfig SonicBackend::kv_gc_config() const noexcept {
+  if (!kv_gc_) return KvGcConfig{};
+  return kv_gc_->cfg;
+}
+
+KvGcStats SonicBackend::kv_gc_stats() const noexcept {
+  if (!kv_gc_) return KvGcStats{};
+  return kv_gc_->stats;
+}
+
+double SonicBackend::kv_gc_total_ms() const noexcept {
+  return kv_gc_ ? kv_gc_->total_gc_ms : 0.0;
+}
+
+uint64_t SonicBackend::kv_gc_kv_len() const noexcept {
+  return kv_gc_ ? kv_gc_->kv_len : 0;
+}
+
+void SonicBackend::kv_gc_reset_request() noexcept {
+  if (!kv_gc_) return;
+  KvGcHostState& g = *kv_gc_;
+  g.kv_len = 0;
+  g.logical_pos = 0;
+  g.stats = KvGcStats{};
+  g.total_gc_ms = 0.0;
+  g.obs_filled = 0;
+  g.have_first = false;
+  g.first_logical = 0;
+  for (auto& r : g.obs) std::fill(r.q.begin(), r.q.end(), 0.0f);
+}
+
+void SonicBackend::kv_gc_commit_rows(uint64_t rows,
+                                     uint64_t logical_pos) noexcept {
+  if (!kv_gc_) return;
+  KvGcHostState& g = *kv_gc_;
+  g.kv_len += rows;
+  g.logical_pos = logical_pos;
+  g.stats.current_kv_len = g.kv_len;
+  g.stats.logical_pos = logical_pos;
+  if (g.cfg.obs_window > 0) {
+    const uint64_t filled = uint64_t(g.obs_filled) + rows;
+    g.obs_filled =
+        uint32_t(std::min<uint64_t>(uint64_t(g.cfg.obs_window), filled));
+  }
+}
+
+void SonicBackend::kv_gc_record_q(uint32_t cache_layer,
+                                  std::span<const float> q, uint64_t rows,
+                                  uint64_t logical_start) {
+  if (!kv_gc_ || rows == 0 || cache_layer >= kv_gc_->obs.size()) return;
+  KvGcHostState& g = *kv_gc_;
+  if (g.cfg.obs_window == 0) return;
+  KvGcHostState::ObsRing& r = g.obs[cache_layer];
+  const uint64_t width = uint64_t(r.n_heads_q) * r.head_dim;
+  if (width == 0) return;
+  if (r.q.size() < size_t(g.cfg.obs_window) * width) return;
+  if (q.size() < rows * width) return;
+  for (uint64_t row = 0; row < rows; ++row) {
+    const uint64_t slot = (logical_start + row) % g.cfg.obs_window;
+    std::copy_n(q.data() + row * width, width,
+                r.q.begin() + size_t(slot) * width);
+  }
+}
+
+uint64_t SonicBackend::kv_cache_bytes() const noexcept {
+  if (!caches_) return 0;
+  uint64_t bytes = 0;
+  for (const KvCache& c : *caches_)
+    bytes += uint64_t(c.k.size() + c.v.size()) * sizeof(float);
+  return bytes;
+}
+
+uint64_t SonicBackend::kv_cache_slots(uint32_t cache_layer) const noexcept {
+  if (!caches_ || cache_layer >= caches_->size()) return 0;
+  return (*caches_)[cache_layer].n_slots;
+}
+
+std::span<const float> SonicBackend::kv_cache_k(
+    uint32_t cache_layer) const noexcept {
+  if (!caches_ || cache_layer >= caches_->size()) return {};
+  return (*caches_)[cache_layer].k;
+}
+
+std::span<const float> SonicBackend::kv_cache_v(
+    uint32_t cache_layer) const noexcept {
+  if (!caches_ || cache_layer >= caches_->size()) return {};
+  return (*caches_)[cache_layer].v;
+}
+
+bool SonicBackend::kv_gc_begin(uint64_t logical_pos, uint64_t incoming_rows) {
+  if (!kv_gc_) return true;  // strict mode: zero overhead
+  KvGcHostState& g = *kv_gc_;
+  g.logical_pos = logical_pos;
+  if (!g.have_first) {
+    g.first_logical = logical_pos;
+    g.have_first = true;
+  }
+  if (!caches_) return false;
+  uint64_t cap = g.cfg.budget;
+  bool any_global = false;
+  const size_t n_kv = caches_->size();
+  for (size_t l = 0; l < n_kv; ++l) {
+    const model::LayerConfig& lc = model_.config.layer_config(uint32_t(l));
+    if (lc.sliding_window != 0) continue;
+    const KvCache& c = (*caches_)[l];
+    if (c.n_slots == 0) continue;
+    any_global = true;
+    if (c.n_slots < cap) cap = c.n_slots;
+  }
+  if (!any_global) return true;
+  if (incoming_rows > cap) return false;
+  if (g.kv_len + incoming_rows <= cap && g.kv_len < cap) return true;
+  const uint64_t used = g.cfg.n_sink + g.cfg.n_young;
+  if (g.kv_len <= used + 1) return g.kv_len + incoming_rows <= cap;
+  const uint64_t old_kv_len = g.kv_len;
+  const uint64_t old_len = old_kv_len - used;
+  if (old_len > g.cfg.budget) return false;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<std::vector<uint32_t>> keeps(n_kv);
+  uint64_t new_len = 0;
+  bool any = false;
+  for (size_t l = 0; l < n_kv; ++l) {
+    const model::LayerConfig& lc = model_.config.layer_config(uint32_t(l));
+    if (lc.sliding_window != 0) continue;  // SWA ring: untouched
+    KvCache& c = (*caches_)[l];
+    if (c.n_slots == 0) continue;
+    KvGcHostState::ObsRing& obs = g.obs[l];
+    const uint32_t nq = obs.n_heads_q;
+    const uint32_t hd = uint32_t(obs.head_dim);
+    const uint32_t nkv = uint32_t(c.n_heads_kv);
+    if (nq == 0 || hd == 0 || nkv == 0 || nq % nkv != 0) return false;
+    if (hd != c.head_dim) return false;
+    if (obs.q.size() <
+        size_t(g.cfg.obs_window) * size_t(nq) * size_t(hd))
+      return false;
+    const uint64_t row = uint64_t(nkv) * hd;
+    if (c.k.size() < old_kv_len * row || c.v.size() < old_kv_len * row)
+      return false;
+    const uint32_t n_obs =
+        std::min<uint32_t>(g.cfg.obs_window, g.obs_filled);
+    const uint64_t n_rows = uint64_t(n_obs) * nq;
+    const float scale = 1.0f / std::sqrt(float(hd));
+    std::vector<float> old_scores(old_len, 0.0f);
+    if (n_rows > 0) {
+      const uint64_t group = nq / nkv;
+      const uint64_t old_base = g.cfg.n_sink;
+      const uint64_t old_end = old_kv_len - g.cfg.n_young;
+      std::vector<float> partial(size_t(n_rows) * size_t(old_len), 0.0f);
+      const float* obs_q = obs.q.data();
+      const float* kbase = c.k.data();
+      ThreadPool::instance().parallel_for(
+          0, n_rows, [&](uint64_t rb, uint64_t re) {
+            std::vector<float> logits(old_kv_len);
+            for (uint64_t r = rb; r < re; ++r) {
+              const uint64_t o = r / nq;
+              const uint64_t hq = r % nq;
+              uint64_t hkv = hq / group;
+              if (hkv >= nkv) hkv = nkv - 1;
+              const float* qrow = obs_q + (o * nq + hq) * hd;
+              for (uint64_t s = 0; s < old_kv_len; ++s) {
+                const float* krow = kbase + s * row + hkv * hd;
+                float dot = 0.0f;
+                for (uint64_t d = 0; d < hd; ++d) dot += qrow[d] * krow[d];
+                logits[s] = dot * scale;
+              }
+              float lmax = -std::numeric_limits<float>::infinity();
+              for (uint64_t s = 0; s < old_kv_len; ++s)
+                lmax = std::max(lmax, logits[s]);
+              float* prow = partial.data() + r * old_len;
+              if (lmax == -std::numeric_limits<float>::infinity()) {
+                std::fill_n(prow, old_len, 0.0f);
+                continue;
+              }
+              float denom = 0.0f;
+              for (uint64_t s = 0; s < old_kv_len; ++s)
+                denom += std::exp(logits[s] - lmax);
+              const float inv = denom > 0.0f ? (1.0f / denom) : 0.0f;
+              for (uint64_t s = old_base; s < old_end; ++s)
+                prow[s - old_base] = std::exp(logits[s] - lmax) * inv;
+            }
+          });
+      ThreadPool::instance().parallel_for(
+          0, old_len, [&](uint64_t ib, uint64_t ie) {
+            for (uint64_t idx = ib; idx < ie; ++idx) {
+              float acc = 0.0f;
+              for (uint64_t r = 0; r < n_rows; ++r)
+                acc += partial[r * old_len + idx];
+              old_scores[idx] = acc;
+            }
+          });
+    }
+    std::vector<uint32_t> keep = kv_gc_select_keep_indices(
+        old_kv_len, std::span<const float>(old_scores), g.cfg);
+    if (keep.size() < 2) return old_kv_len + incoming_rows <= cap;
+    if (!any) {
+      new_len = keep.size();
+      any = true;
+    } else if (keep.size() != new_len) {
+      return false;
+    }
+    keeps[l] = std::move(keep);
+  }
+  if (!any) return old_kv_len + incoming_rows <= cap;
+  // Compact surviving rows in place, ascending keep order (keep[i] >= i, so
+  // each source row is read before any later write can touch it).
+  for (size_t l = 0; l < n_kv; ++l) {
+    const model::LayerConfig& lc = model_.config.layer_config(uint32_t(l));
+    if (lc.sliding_window != 0) continue;
+    KvCache& c = (*caches_)[l];
+    if (c.n_slots == 0) continue;
+    const std::vector<uint32_t>& keep = keeps[l];
+    const size_t row = size_t(c.n_heads_kv) * c.head_dim;
+    for (size_t i = 0; i < keep.size(); ++i) {
+      const size_t src = keep[i];
+      if (src == i) continue;
+      std::copy_n(c.k.begin() + src * row, row, c.k.begin() + i * row);
+      std::copy_n(c.v.begin() + src * row, row, c.v.begin() + i * row);
+    }
+  }
+  const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+  g.total_gc_ms += ms;
+  g.stats.gc_cycles += 1;
+  g.stats.evicted_tokens += old_kv_len - new_len;
+  g.kv_len = new_len;
+  g.stats.current_kv_len = new_len;
+  g.stats.logical_pos = logical_pos;
+  g.logical_pos = logical_pos;
+  return new_len + incoming_rows <= cap;
 }
 
 void SonicBackend::ensure_caches(uint64_t n_ctx) {
+  n_ctx_ = n_ctx;
   const uint32_t n_kv = model_.config.n_layer_kv();
   caches_ = std::make_shared<std::vector<KvCache>>();
   caches_->resize(n_kv);
@@ -137,8 +570,13 @@ void SonicBackend::ensure_caches(uint64_t n_ctx) {
     c.n_heads_kv = lc.n_heads_kv;
     c.head_dim = lc.head_dim;
     // SWA layers are a fixed-size ring (sliding_window slots); global layers are
-    // the full decode length (n_ctx slots, no wrap).
-    c.n_slots = (lc.sliding_window > 0) ? lc.sliding_window : n_ctx;
+    // the full decode length (n_ctx slots, no wrap), or in GC mode capped to
+    // the GC budget (the compacting store never packs past it).
+    c.n_slots =
+        (lc.sliding_window > 0)
+            ? lc.sliding_window
+            : (kv_gc_ ? std::min<uint64_t>(n_ctx, kv_gc_->cfg.budget)
+                      : n_ctx);
     const size_t total = (size_t)c.n_slots * c.n_heads_kv * c.head_dim;
     c.k.assign(total, 0.0f);
     c.v.assign(total, 0.0f);
@@ -414,17 +852,23 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
       const bool append = inputs.size() >= 4;
       const uint64_t pos = read_i64(append ? inputs[3] : inputs[1]);
       KvCache& cache = (*caches_)[cache_layer];
+      // Under gkvgc, global layers index the cache by physical packed length;
+      // the logical position stays with Rope and the node input.
+      const bool gc_layer = kv_gc_ && lc.sliding_window == 0;
+      const uint64_t phys_pos = gc_layer ? kv_gc_->kv_len : pos;
       if (append) {
         const size_t row = (size_t)cache.n_heads_kv * cache.head_dim;
-        const size_t slot = (size_t)(pos % cache.n_slots) * row;
+        const size_t slot = (size_t)(phys_pos % cache.n_slots) * row;
         std::span<const float> kc = f32(inputs[1]);
         std::span<const float> vc = f32(inputs[2]);
         std::copy_n(kc.begin(), row, cache.k.begin() + slot);
         std::copy_n(vc.begin(), row, cache.v.begin() + slot);
       }
+      if (gc_layer && cache_layer == uint32_t(layer))
+        kv_gc_record_q(cache_layer, f32(inputs[0]), 1, pos);
       double attn_scale = 1.0;
       attr_f(*node, "scale", attn_scale);
-      ok = nn::decode_attention(f32(inputs[0]), cache.k, cache.v, pos,
+      ok = nn::decode_attention(f32(inputs[0]), cache.k, cache.v, phys_pos,
                                 cache.n_slots, lc.n_heads_q, cache.n_heads_kv,
                                 cache.head_dim, lc.sliding_window, float(attn_scale),
                                 f32_mut(out));
@@ -582,29 +1026,58 @@ std::expected<std::vector<TensorValue>, RuntimeError> SonicBackend::execute(
     }
     case OpKind::FlashAttention: {
       // Full-sequence causal SDPA over this chunk's fp16-rounded K/V (no append
-      // — the append is the deferred KvAppend node). For a shared-KV layer the
-      // graph passes the donor layer's K/V tensors (the `kv_source_layer`
-      // attribute is unused here because the CPU prefill never reads the cache).
-      // The CPU prefill runs a single wrap-free chunk (start_pos == 0, n <=
-      // ring), so there is no prior cache to attend over.
-      // inputs: {q, kc/dk, vc/dv, start_pos}.
+      // — the append is the deferred KvAppend node). In strict mode the CPU
+      // prefill runs a single wrap-free chunk (start_pos == 0, n <= ring), so
+      // there is no prior cache to attend over; gkvgc mode attends over the
+      // packed prior cache plus this chunk, exactly mirroring the CUDA/Vulkan
+      // chunked prefill.
+      // inputs: {q, kc/dk, vc/dv, start_pos, kv_dummy}.
       const model::LayerConfig& lc = cfg.layer_config(uint32_t(layer));
+      int64_t ksrc = layer;
+      attr_i(*node, "kv_source_layer", ksrc);
+      const uint32_t cache_layer = ksrc >= 0 ? uint32_t(ksrc) : uint32_t(layer);
       int64_t nb = 0;
       batch_attr(nb);
       const uint64_t n = uint64_t(nb);
       double attn_scale = 1.0;
       attr_f(*node, "scale", attn_scale);
-      ok = nn::scaled_dot_product_attention(f32(inputs[0]), n, f32(inputs[1]),
-                                            f32(inputs[2]), n,
-                                            lc.n_heads_q, lc.n_heads_kv,
-                                            lc.head_dim, true, lc.sliding_window,
-                                            0.0f, float(attn_scale), f32_mut(out));
+      if (kv_gc_) {
+        KvCache& cache = (*caches_)[cache_layer];
+        const uint64_t start_logical =
+            inputs.size() > 3 ? read_i64(inputs[3]) : 0;
+        if (lc.sliding_window == 0) {
+          if (cache_layer == uint32_t(layer))
+            kv_gc_record_q(cache_layer, f32(inputs[0]), n, start_logical);
+          ok = prefill_attention_global(
+              f32(inputs[0]), n, cache.k, cache.v, kv_gc_->kv_len,
+              f32(inputs[1]), f32(inputs[2]), lc.n_heads_q, cache.n_heads_kv,
+              cache.head_dim, float(attn_scale), f32_mut(out));
+        } else {
+          const uint64_t prior_floor =
+              kv_gc_->have_first ? kv_gc_->first_logical : start_logical;
+          ok = prefill_attention_swa(
+              f32(inputs[0]), n, cache.k, cache.v, cache.n_slots,
+              start_logical, prior_floor, f32(inputs[1]), f32(inputs[2]),
+              lc.n_heads_q, cache.n_heads_kv, cache.head_dim,
+              lc.sliding_window, float(attn_scale), f32_mut(out));
+        }
+      } else {
+        ok = nn::scaled_dot_product_attention(
+            f32(inputs[0]), n, f32(inputs[1]), f32(inputs[2]), n,
+            lc.n_heads_q, lc.n_heads_kv, lc.head_dim, true,
+            lc.sliding_window, 0.0f, float(attn_scale), f32_mut(out));
+      }
       break;
     }
     case OpKind::KvAppend: {
       // Deferred cache append: copy the chunk's n fp16-rounded K/V rows into the
-      // layer's cache at slots (start_pos + c) % n_slots. inputs: {kc, vc, start_pos}.
-      const uint64_t start = read_i64(inputs[2]);
+      // layer's cache at slots (start_pos + c) % n_slots. Under gkvgc a global
+      // layer appends at its physical packed base instead of the logical start.
+      // inputs: {kc, vc, start_pos}.
+      const uint64_t logical_start = read_i64(inputs[2]);
+      const model::LayerConfig& lc = cfg.layer_config(uint32_t(layer));
+      const uint64_t start =
+          (kv_gc_ && lc.sliding_window == 0) ? kv_gc_->kv_len : logical_start;
       int64_t nb = 0;
       batch_attr(nb);
       const uint64_t n = uint64_t(nb);

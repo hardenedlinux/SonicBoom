@@ -21,7 +21,11 @@
 // device.
 
 #include <sonicboom/nn/cuda_kv_gc.h>
+#include <sonicboom/planner/graph.h>
 #include <sonicboom/planner/kv_gc.h>
+#include <sonicboom/planner/sonic_backend.h>
+#include <sonicboom/planner/task.h>
+#include <sonicboom/sx/exec.h>
 
 #ifdef BOOM_TEST_CUDA
 #include <cuda_runtime.h>
@@ -270,6 +274,498 @@ void test_sanitize_and_env() {
        {"SONICBOOM_KV_GC", "SONICBOOM_KV_GC_BUDGET", "SONICBOOM_KV_GC_SINK",
         "SONICBOOM_KV_GC_YOUNG", "SONICBOOM_KV_GC_OBS", "SONICBOOM_KV_GC_KEEP"})
     unsetenv(n);
+}
+
+// ---------------------------------------------------------------------------
+// CPU SonicBackend gkvgc tests
+// ---------------------------------------------------------------------------
+namespace sbplanner = sonicboom::planner;
+namespace sbmodel = sonicboom::model;
+namespace sx = sonicboom::sx;
+
+sbmodel::Gemma4Model make_cpu_model(uint32_t layers, uint32_t nq, uint32_t nkv,
+                                    uint32_t hd, uint64_t swa,
+                                    float rope_base,
+                                    std::vector<bool> pattern = {}) {
+  sbmodel::Gemma4Model m;
+  m.config.block_count = layers;
+  m.config.shared_kv_layers = 0;
+  m.config.head_count = nq;
+  m.config.head_count_kv = nkv;
+  m.config.head_dim_global = hd;
+  m.config.head_dim_swa = hd;
+  m.config.sliding_window = swa;
+  m.config.rope_base = rope_base;
+  m.config.rope_base_swa = rope_base;
+  m.config.sliding_window_pattern = std::move(pattern);
+  return m;
+}
+
+sx::Attribute attr_i(const char* name, int64_t v) {
+  return sx::Attribute{name, v};
+}
+
+sx::Bytes fbytes(const std::vector<float>& v) {
+  sx::Bytes b(v.size() * sizeof(float));
+  if (!v.empty()) std::memcpy(b.data(), v.data(), b.size());
+  return b;
+}
+
+sx::Bytes i64bytes(int64_t v) {
+  sx::Bytes b(sizeof(int64_t));
+  std::memcpy(b.data(), &v, sizeof(int64_t));
+  return b;
+}
+
+std::vector<float> read_floats(const sx::Bytes& b) {
+  std::vector<float> v(b.size() / sizeof(float));
+  if (!v.empty()) std::memcpy(v.data(), b.data(), v.size() * sizeof(float));
+  return v;
+}
+
+bool run_node_bytes(sbplanner::SonicBackend& backend,
+                    const sbplanner::Graph& g, uint32_t node_index,
+                    const std::vector<sx::Bytes>& ins,
+                    std::vector<sx::Bytes>& outs, const std::string& label) {
+  const auto& node = g.nodes[node_index];
+  sbplanner::TaskDesc task;
+  task.id = sbplanner::TaskId{node_index};
+  task.kind = sbplanner::TaskKind::Compute;
+  task.inputs = node.inputs;
+  const bool is_append = node.op == sbplanner::OpKind::KvAppend;
+  if (!is_append) task.outputs = node.outputs;
+  sbplanner::ComputeTaskDesc compute;
+  compute.op = node.op;
+  compute.graph_nodes = {node.id};
+  task.payload = compute;
+  std::vector<sbplanner::TensorValue> in;
+  in.reserve(ins.size());
+  for (const auto& b : ins) in.push_back(sbplanner::TensorValue::from_host(b));
+  auto res = backend.execute(task, in);
+  if (!res) {
+    check(false, label + ": execute failed: " + res.error().message);
+    return false;
+  }
+  outs.clear();
+  if (is_append) {
+    if (!res->empty()) {
+      check(false, label + ": KvAppend returned outputs");
+      return false;
+    }
+    return true;
+  }
+  if (res->empty()) {
+    check(false, label + ": no output");
+    return false;
+  }
+  for (const auto& v : *res) outs.push_back(v.host);
+  return true;
+}
+
+sbplanner::Graph make_decode_graph(uint32_t nq, uint32_t nkv, uint32_t hd) {
+  const uint64_t width = uint64_t(nq) * hd;
+  const uint64_t row = uint64_t(nkv) * hd;
+  sbplanner::Graph g;
+  g.name = "cpu-gc-decode";
+  auto tensor = [&](uint32_t id, std::vector<int64_t> shape, sx::DType dt,
+                    uint64_t bytes, bool input, bool output,
+                    const char* name) {
+    sbplanner::TensorDesc t;
+    t.id = sbplanner::TensorId{id};
+    t.shape = std::move(shape);
+    t.dtype = dt;
+    t.size_bytes = bytes;
+    t.is_graph_input = input;
+    t.is_graph_output = output;
+    t.name = name;
+    g.tensors.push_back(std::move(t));
+  };
+  tensor(0, {int64_t(width)}, sx::DType::Float32, width * 4, true, false, "q");
+  tensor(1, {int64_t(row)}, sx::DType::Float32, row * 4, true, false, "kc");
+  tensor(2, {int64_t(row)}, sx::DType::Float32, row * 4, true, false, "vc");
+  tensor(3, {1}, sx::DType::Int64, 8, true, false, "pos");
+  tensor(4, {int64_t(width)}, sx::DType::Float32, width * 4, false, true,
+         "qout");
+  tensor(5, {int64_t(width)}, sx::DType::Float32, width * 4, true, false,
+         "rope_x");
+  tensor(6, {int64_t(width)}, sx::DType::Float32, width * 4, false, true,
+         "rope_out");
+  g.inputs = {sbplanner::TensorId{0}, sbplanner::TensorId{1},
+              sbplanner::TensorId{2}, sbplanner::TensorId{3},
+              sbplanner::TensorId{5}};
+  g.outputs = {sbplanner::TensorId{4}, sbplanner::TensorId{6}};
+
+  auto node = [&](uint32_t id, sbplanner::OpKind op, std::vector<uint32_t> in,
+                  uint32_t out, std::vector<sx::Attribute> attrs,
+                  const char* name) {
+    sbplanner::GraphNodeDesc n;
+    n.id = sbplanner::GraphNodeId{id};
+    n.op = op;
+    for (uint32_t i : in) n.inputs.push_back(sbplanner::TensorId{i});
+    n.outputs.push_back(sbplanner::TensorId{out});
+    n.attributes = std::move(attrs);
+    n.name = name;
+    g.nodes.push_back(std::move(n));
+  };
+  node(0, sbplanner::OpKind::Rope, {5, 3}, 6, {attr_i("layer", 0)}, "rope0");
+  node(1, sbplanner::OpKind::Attention, {0, 1, 2, 3}, 4,
+       {attr_i("layer", 0)}, "attn0");
+  return g;
+}
+
+sbplanner::Graph make_prefill_graph(uint32_t nq, uint32_t nkv, uint32_t hd,
+                                    uint64_t n) {
+  const uint64_t width = uint64_t(nq) * hd;
+  const uint64_t row = uint64_t(nkv) * hd;
+  sbplanner::Graph g;
+  g.name = "cpu-gc-prefill";
+  auto tensor = [&](uint32_t id, std::vector<int64_t> shape, sx::DType dt,
+                    uint64_t bytes, bool input, bool output,
+                    const char* name) {
+    sbplanner::TensorDesc t;
+    t.id = sbplanner::TensorId{id};
+    t.shape = std::move(shape);
+    t.dtype = dt;
+    t.size_bytes = bytes;
+    t.is_graph_input = input;
+    t.is_graph_output = output;
+    t.name = name;
+    g.tensors.push_back(std::move(t));
+  };
+  tensor(0, {int64_t(n), int64_t(width)}, sx::DType::Float32, n * width * 4,
+         true, false, "fq");
+  tensor(1, {int64_t(n), int64_t(row)}, sx::DType::Float32, n * row * 4, true,
+         false, "fk");
+  tensor(2, {int64_t(n), int64_t(row)}, sx::DType::Float32, n * row * 4, true,
+         false, "fv");
+  tensor(3, {1}, sx::DType::Int64, 8, true, false, "start");
+  tensor(4, {int64_t(n), int64_t(width)}, sx::DType::Float32, n * width * 4,
+         false, true, "fout");
+  tensor(5, {1}, sx::DType::Float32, 4, false, true, "kv_dummy");
+  g.inputs = {sbplanner::TensorId{0}, sbplanner::TensorId{1},
+              sbplanner::TensorId{2}, sbplanner::TensorId{3}};
+  g.outputs = {sbplanner::TensorId{4}};
+
+  auto node = [&](uint32_t id, sbplanner::OpKind op, std::vector<uint32_t> in,
+                  uint32_t out, std::vector<sx::Attribute> attrs,
+                  const char* name) {
+    sbplanner::GraphNodeDesc n;
+    n.id = sbplanner::GraphNodeId{id};
+    n.op = op;
+    for (uint32_t i : in) n.inputs.push_back(sbplanner::TensorId{i});
+    n.outputs.push_back(sbplanner::TensorId{out});
+    n.attributes = std::move(attrs);
+    n.name = name;
+    g.nodes.push_back(std::move(n));
+  };
+  node(0, sbplanner::OpKind::FlashAttention, {0, 1, 2, 3}, 4,
+       {attr_i("layer", 0), attr_i("batch", int64_t(n)),
+        attr_i("kv_source_layer", 0)},
+       "fattn0");
+  node(1, sbplanner::OpKind::KvAppend, {1, 2, 3}, 5,
+       {attr_i("layer", 0), attr_i("batch", int64_t(n))}, "kv_append0");
+  return g;
+}
+
+void test_cpu_backend_gc_cache_bounds_and_strict() {
+  auto m = make_cpu_model(2, 2, 1, 4, 8, 10000.0f, {false, true});
+  sbplanner::Graph g;
+  KvGcConfig strict_cfg;  // enabled == false: strict mode
+  sbplanner::SonicBackend strict(m, g, 64, &strict_cfg);
+  check(!strict.kv_gc_enabled(), "cpu strict: disabled");
+  check(strict.kv_cache_slots(0) == 64, "cpu strict: global slots = n_ctx");
+  check(strict.kv_cache_slots(1) == 8, "cpu strict: swa slots = window");
+  const uint64_t strict_bytes = (64 + 8) * 2 * 1 * 4 * sizeof(float);
+  check(strict.kv_cache_bytes() == strict_bytes,
+        "cpu strict: cache bytes exact");
+  check(strict.kv_gc_stats().gc_cycles == 0 &&
+            strict.kv_gc_stats().current_kv_len == 0 &&
+            strict.kv_gc_kv_len() == 0 && strict.kv_gc_total_ms() == 0.0,
+        "cpu strict: zero gc stats");
+  check(strict.kv_gc_begin(123, 1), "cpu strict: begin is no-op true");
+  strict.kv_gc_commit_rows(1, 124);
+  check(strict.kv_gc_kv_len() == 0 &&
+            strict.kv_gc_stats().logical_pos == 0,
+        "cpu strict: commit is no-op");
+
+  KvGcConfig gc;
+  gc.enabled = true;
+  gc.budget = 32;
+  gc.n_sink = 4;
+  gc.n_young = 4;
+  gc.obs_window = 2;
+  gc.keep_old_ratio = 0.5f;
+  sbplanner::SonicBackend bounded(m, g, 64, &gc);
+  check(bounded.kv_gc_enabled(), "cpu gc: enabled");
+  check(bounded.kv_cache_slots(0) == 32,
+        "cpu gc: global slots capped to budget");
+  check(bounded.kv_cache_slots(1) == 8, "cpu gc: swa slots unchanged");
+  check(bounded.kv_gc_config().enabled && bounded.kv_gc_config().budget == 32,
+        "cpu gc: sanitized config reported");
+  const uint64_t gc_bytes = (32 + 8) * 2 * 1 * 4 * sizeof(float);
+  check(bounded.kv_cache_bytes() == gc_bytes,
+        "cpu gc: bounded cache bytes");
+  check(bounded.kv_cache_bytes() < strict.kv_cache_bytes(),
+        "cpu gc: cache smaller than strict");
+
+  sbplanner::SonicBackend small(m, g, 16, &gc);
+  check(small.kv_cache_slots(0) == 16,
+        "cpu gc: n_ctx below budget bounds slots");
+
+  bounded.set_kv_gc(strict_cfg);
+  check(!bounded.kv_gc_enabled(), "cpu set_kv_gc: disabled clears state");
+  check(bounded.kv_cache_slots(0) == 64,
+        "cpu set_kv_gc: strict rebuilds n_ctx slots");
+}
+
+void test_cpu_backend_gc_compaction_and_rope() {
+  const uint32_t nq = 2, nkv = 1, hd = 4;
+  const uint64_t width = uint64_t(nq) * hd;
+  const uint64_t row = uint64_t(nkv) * hd;
+  auto m = make_cpu_model(1, nq, nkv, hd, 0, 10000.0f);
+  auto g = make_decode_graph(nq, nkv, hd);
+  KvGcConfig cfg;
+  cfg.enabled = true;
+  cfg.budget = 32;
+  cfg.n_sink = 4;
+  cfg.n_young = 4;
+  cfg.obs_window = 2;
+  cfg.keep_old_ratio = 0.5f;
+  sbplanner::SonicBackend b(m, g, 64, &cfg);
+  check(b.kv_cache_slots(0) == 32, "cpu gc decode: bounded slots");
+
+  std::vector<sx::Bytes> outs;
+  bool all_ok = true;
+  auto make_q = [&]() {
+    std::vector<float> q(width, 0.0f);
+    q[0] = 1.0f;  // head 0 e0; head 1 zero
+    return q;
+  };
+  for (int t = 0; t < 32; ++t) {
+    if (!b.kv_gc_begin(uint64_t(t), 1)) {
+      check(false, "cpu gc decode: begin before budget");
+      all_ok = false;
+      break;
+    }
+    std::vector<float> kv(row, 0.0f), vv(row, 0.0f);
+    kv[0] = float(t);
+    for (uint32_t d = 0; d < row; ++d) vv[d] = float(100 * (d + 1) + t);
+    if (!run_node_bytes(b, g, 1,
+                        {fbytes(make_q()), fbytes(kv), fbytes(vv),
+                         i64bytes(t)},
+                        outs, "cpu gc decode step")) {
+      all_ok = false;
+      break;
+    }
+    b.kv_gc_commit_rows(1, uint64_t(t) + 1);
+  }
+  check(all_ok, "cpu gc decode: 32 steps executed");
+  check(b.kv_gc_stats().gc_cycles == 0, "cpu gc decode: no GC before budget");
+  check(b.kv_gc_kv_len() == 32 && b.kv_gc_stats().current_kv_len == 32 &&
+            b.kv_gc_stats().logical_pos == 32,
+        "cpu gc decode: kv_len 32 logical 32");
+
+  const auto pre_k =
+      std::vector<float>(b.kv_cache_k(0).begin(), b.kv_cache_k(0).end());
+  const auto pre_v =
+      std::vector<float>(b.kv_cache_v(0).begin(), b.kv_cache_v(0).end());
+  check(pre_k.size() == 32 * row && pre_v.size() == 32 * row,
+        "cpu gc decode: cache size");
+  bool pre_exact = true;
+  for (int t = 0; t < 32; ++t) {
+    for (uint32_t d = 0; d < row; ++d) {
+      if (pre_k[size_t(t) * row + d] != (d == 0 ? float(t) : 0.0f))
+        pre_exact = false;
+      if (pre_v[size_t(t) * row + d] != float(100 * (d + 1) + t))
+        pre_exact = false;
+    }
+  }
+  check(pre_exact, "cpu gc decode: appended rows match inputs");
+
+  // Step 32 fills the budget: collection runs before the step, keeping sinks
+  // 0..3, top-12 old slots 16..27 (monotonic recent-query attention mass) and
+  // young 28..31.
+  check(b.kv_gc_begin(32, 1), "cpu gc decode: begin at budget triggers GC");
+  check(b.kv_gc_stats().gc_cycles == 1, "cpu gc decode: one gc cycle");
+  check(b.kv_gc_stats().evicted_tokens == 12,
+        "cpu gc decode: evicted 12 tokens");
+  check(b.kv_gc_kv_len() == 20 && b.kv_gc_stats().current_kv_len == 20,
+        "cpu gc decode: compacted kv_len 20");
+  check(b.kv_gc_stats().logical_pos == 32,
+        "cpu gc decode: logical pos stays 32");
+  std::vector<uint32_t> keep = {0, 1, 2, 3};
+  for (uint32_t i = 16; i <= 27; ++i) keep.push_back(i);
+  for (uint32_t i = 28; i < 32; ++i) keep.push_back(i);
+  check(keep.size() == 20, "cpu gc decode: expected keep map size");
+  const auto post_k = b.kv_cache_k(0);
+  const auto post_v = b.kv_cache_v(0);
+  bool compact_exact = true;
+  for (size_t i = 0; i < keep.size(); ++i) {
+    for (uint32_t d = 0; d < row; ++d) {
+      if (post_k[i * row + d] != pre_k[size_t(keep[i]) * row + d])
+        compact_exact = false;
+      if (post_v[i * row + d] != pre_v[size_t(keep[i]) * row + d])
+        compact_exact = false;
+    }
+  }
+  check(compact_exact, "cpu gc decode: in-place compaction exact");
+  check(std::isfinite(b.kv_gc_total_ms()) && b.kv_gc_total_ms() >= 0.0,
+        "cpu gc decode: gc timing recorded");
+
+  // Logical position 32 while kv_len is 20: append lands at physical row 20,
+  // not at 32 % 32 == 0 (the sink row).
+  {
+    std::vector<float> kv(row, 0.0f), vv(row, 0.0f);
+    kv[0] = 32.0f;
+    for (uint32_t d = 0; d < row; ++d) vv[d] = float(100 * (d + 1) + 32);
+    check(run_node_bytes(b, g, 1,
+                         {fbytes(make_q()), fbytes(kv), fbytes(vv),
+                          i64bytes(32)},
+                         outs, "cpu gc decode step32"),
+          "cpu gc decode: step 32 executes");
+    b.kv_gc_commit_rows(1, 33);
+  }
+  check(b.kv_gc_kv_len() == 21 &&
+            b.kv_gc_stats().current_kv_len == 21 &&
+            b.kv_gc_stats().logical_pos == 33,
+        "cpu gc decode: commit advances physical kv_len to 21");
+  bool slot_ok = true;
+  for (uint32_t d = 0; d < row; ++d) {
+    if (b.kv_cache_k(0)[d] != (d == 0 ? 0.0f : 0.0f)) slot_ok = false;
+    if (b.kv_cache_v(0)[d] != float(100 * (d + 1) + 0)) slot_ok = false;
+    if (b.kv_cache_k(0)[20 * row + d] != (d == 0 ? 32.0f : 0.0f))
+      slot_ok = false;
+    if (b.kv_cache_v(0)[20 * row + d] != float(100 * (d + 1) + 32))
+      slot_ok = false;
+  }
+  check(slot_ok, "cpu gc decode: physical append preserves sink row");
+
+  // RoPE still rotates by the logical position (33), independent of kv_len.
+  {
+    std::vector<float> rx(width, 0.0f);
+    for (uint32_t h = 0; h < nq; ++h) {
+      rx[h * hd + 0] = 1.0f;
+      rx[h * hd + 1] = 1.0f;
+    }
+    check(run_node_bytes(b, g, 0, {fbytes(rx), i64bytes(33)}, outs,
+                         "cpu gc rope"),
+          "cpu gc: rope node executes");
+    const auto r = read_floats(outs[0]);
+    const double th0 = 33.0;
+    const double th1 = 33.0 * std::exp(-0.5 * std::log(10000.0));
+    bool rope_ok = r.size() == width;
+    for (uint32_t h = 0; h < nq && rope_ok; ++h) {
+      rope_ok = rope_ok &&
+                std::fabs(r[h * hd + 0] - float(std::cos(th0))) < 1e-5f &&
+                std::fabs(r[h * hd + 1] - float(std::cos(th1))) < 1e-5f &&
+                std::fabs(r[h * hd + 2] - float(std::sin(th0))) < 1e-5f &&
+                std::fabs(r[h * hd + 3] - float(std::sin(th1))) < 1e-5f;
+    }
+    check(rope_ok, "cpu gc: RoPE uses logical pos independent of kv_len");
+  }
+
+  b.kv_gc_reset_request();
+  check(b.kv_gc_kv_len() == 0 && b.kv_gc_stats().gc_cycles == 0 &&
+            b.kv_gc_stats().evicted_tokens == 0 &&
+            b.kv_gc_stats().logical_pos == 0 && b.kv_gc_total_ms() == 0.0,
+        "cpu gc: reset_request clears state");
+}
+
+void test_cpu_backend_gc_prefill_chunks() {
+  const uint32_t nq = 2, nkv = 1, hd = 4;
+  const uint64_t width = uint64_t(nq) * hd;
+  const uint64_t row = uint64_t(nkv) * hd;
+  auto m = make_cpu_model(1, nq, nkv, hd, 0, 10000.0f);
+
+  auto make_inputs = [&](uint64_t first, uint64_t n,
+                         std::vector<sx::Bytes>& in) {
+    std::vector<float> q(n * width, 0.0f), k(n * row, 0.0f),
+        v(n * row, 0.0f);
+    for (uint64_t r = 0; r < n; ++r) {
+      const uint64_t pos = first + r;
+      for (uint32_t h = 0; h < nq; ++h)
+        for (uint32_t d = 0; d < hd; ++d)
+          q[r * width + h * hd + d] = 0.2f * float((pos + 1) * (h + 1)) -
+                                      0.05f * float(d);
+      for (uint32_t d = 0; d < row; ++d) {
+        k[r * row + d] = 0.1f * float((pos + 2) * (d + 1)) - 0.2f;
+        v[r * row + d] = 0.3f * float((pos + 1) * (d + 2)) - 0.1f;
+      }
+    }
+    in.clear();
+    in.push_back(fbytes(q));
+    in.push_back(fbytes(k));
+    in.push_back(fbytes(v));
+  };
+
+  // Strict reference: one 4-row FlashAttention over the full prompt.
+  std::vector<sx::Bytes> full_in;
+  make_inputs(0, 4, full_in);
+  sbplanner::Graph gfull = make_prefill_graph(nq, nkv, hd, 4);
+  KvGcConfig strict_cfg;
+  sbplanner::SonicBackend strict(m, gfull, 64, &strict_cfg);
+  std::vector<sx::Bytes> outs;
+  check(run_node_bytes(strict, gfull, 0,
+                       {full_in[0], full_in[1], full_in[2], i64bytes(0)},
+                       outs, "cpu gc prefill strict reference"),
+        "cpu gc prefill: strict reference executes");
+  const auto ref = read_floats(outs[0]);
+  check(ref.size() == 4 * width, "cpu gc prefill: reference size");
+
+  // GC backend: two 2-row chunks with deferred KvAppend between them.
+  KvGcConfig cfg;
+  cfg.enabled = true;
+  cfg.budget = 32;
+  cfg.n_sink = 4;
+  cfg.n_young = 4;
+  cfg.obs_window = 2;
+  cfg.keep_old_ratio = 0.5f;
+  sbplanner::Graph g2 = make_prefill_graph(nq, nkv, hd, 2);
+  sbplanner::SonicBackend gc(m, g2, 64, &cfg);
+  std::vector<float> got(4 * width, 0.0f);
+  bool ok = true;
+  for (uint64_t chunk = 0; chunk < 2 && ok; ++chunk) {
+    const uint64_t first = chunk * 2;
+    std::vector<sx::Bytes> in;
+    make_inputs(first, 2, in);
+    if (!gc.kv_gc_begin(first, 2)) {
+      check(false, "cpu gc prefill: begin");
+      ok = false;
+      break;
+    }
+    std::vector<sx::Bytes> fo;
+    if (!run_node_bytes(gc, g2, 0,
+                        {in[0], in[1], in[2], i64bytes(int64_t(first))}, fo,
+                        "cpu gc prefill flash")) {
+      ok = false;
+      break;
+    }
+    const auto part = read_floats(fo[0]);
+    if (part.size() != 2 * width) {
+      check(false, "cpu gc prefill: chunk output size");
+      ok = false;
+      break;
+    }
+    std::copy(part.begin(), part.end(), got.begin() + first * width);
+    if (!run_node_bytes(gc, g2, 1,
+                        {in[1], in[2], i64bytes(int64_t(first))}, outs,
+                        "cpu gc prefill append")) {
+      ok = false;
+      break;
+    }
+    gc.kv_gc_commit_rows(2, first + 2);
+  }
+  check(ok, "cpu gc prefill: chunked execution succeeds");
+  check(gc.kv_gc_kv_len() == 4 && gc.kv_gc_stats().logical_pos == 4 &&
+            gc.kv_gc_stats().gc_cycles == 0,
+        "cpu gc prefill: packed cache and logical pos");
+  float max_err = 0.0f;
+  for (size_t i = 0; i < got.size() && i < ref.size(); ++i)
+    max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
+  check(max_err < 1e-6f,
+        "cpu gc prefill: prior-cache + chunk attention matches full SDPA "
+        "(max_err " +
+            std::to_string(max_err) + ")");
 }
 
 #ifdef BOOM_TEST_CUDA
@@ -586,6 +1082,9 @@ int main() {
   test_keep_selection_ties_and_determinism();
   test_keep_selection_edges();
   test_sanitize_and_env();
+  test_cpu_backend_gc_cache_bounds_and_strict();
+  test_cpu_backend_gc_compaction_and_rope();
+  test_cpu_backend_gc_prefill_chunks();
 #ifdef BOOM_TEST_CUDA
   test_cuda_kernels();
 #else

@@ -4402,6 +4402,9 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
 
         // CPU fallback (no CUDA device, or a prefill that did not run the CUDA
         // path): the original full-generation loop over the CPU spine.
+        const planner::KvGcConfig* cpu_gc_cfg =
+            session->kv.kv_gc_cfg_explicit ? &session->kv.kv_gc_cfg : nullptr;
+        model::CpuSpineReport cpu_report;
         std::vector<int64_t> tokens(max_tokens);
         uint64_t produced = 0;
         if (session->grammar) {
@@ -4418,7 +4421,8 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
             if (n_ctx < hist.size() + 1) n_ctx = hist.size() + 1;
             const uint64_t got = model::generate_prefill_spine(
                 m, hist, 0, std::span<int64_t>(one, 1), n_ctx, true,
-                session->grammar_mask, sampling_mode ? &sp : nullptr);
+                session->grammar_mask, sampling_mode ? &sp : nullptr,
+                cpu_gc_cfg, &cpu_report);
             if (got == 0 || one[0] < 0) break;
             if (!session->grammar->accept(int32_t(one[0]))) break;
             if (session->grammar->finished()) {
@@ -4433,14 +4437,16 @@ boom_status boom_llm_decode(boom_llm_session *session, const boom_llm_sampling *
           // golden-token test exercises).
           produced = model::generate_spine(
               m, uint64_t(session->prompt[0]), 0, tokens, session->n_ctx, {},
-              sampling_mode ? &sp : nullptr);
+              sampling_mode ? &sp : nullptr, cpu_gc_cfg, &cpu_report);
         } else {
           std::vector<uint64_t> prompt(session->prompt.begin(),
                                        session->prompt.end());
           produced = model::generate_prefill_spine(
               m, prompt, 0, tokens, session->n_ctx, true, {},
-              sampling_mode ? &sp : nullptr);
+              sampling_mode ? &sp : nullptr, cpu_gc_cfg, &cpu_report);
         }
+        session->kv.kv_gc_stats = cpu_report.kv_gc_stats;
+        session->kv.kv_len = cpu_report.kv_len;
 
         uint32_t n = static_cast<uint32_t>(produced);
         if (n > max_tokens)
@@ -4723,16 +4729,6 @@ boom_status boom_llm_session_set_kv_gc(boom_llm_session *session,
         if (!ref) return fail_freed(err_out);
         std::lock_guard<std::recursive_mutex> exec_lock(model::execution_mutex());
         const auto &m = session->bundle->model;
-#if defined(SONICBOOM_USE_VULKAN) && SONICBOOM_USE_VULKAN
-        const bool has_vk = session->vk != nullptr;
-#else
-        const bool has_vk = false;
-#endif
-        if (!session->use_cuda && !has_vk) {
-          set_error(err_out, BOOM_ERRKIND_RUNTIME,
-                    "generational KV GC requires a device-backed session");
-          return BOOM_ERR_UNSUPPORTED;
-        }
         // Compose the explicit config from the caller's fields. A 0 field keeps
         // the policy default, then the whole config is clamped to its valid
         // ranges (the same clamps the environment parser applies).
@@ -4774,6 +4770,18 @@ boom_status boom_llm_session_set_kv_gc(boom_llm_session *session,
           return BOOM_OK;
         }
 #endif
+        if (!session->use_cuda) {
+          // Native CPU session: the spine rebuilds its SonicBackend per
+          // request and reads the explicit config from the session, so no
+          // device cache needs reallocating. Drop the cached prefix so the
+          // next request runs under the new config.
+          session->kv.kv_gc_cfg = c;
+          session->kv.kv_gc_cfg_explicit = true;
+          session->kv.kv_gc_stats = planner::KvGcStats{};
+          session->kv.kv_len = 0;
+          invalidate_session_prefix(*session);
+          return BOOM_OK;
+        }
         session->kv.kv_gc_cfg = c;
         session->kv.kv_gc_cfg_explicit = true;
         // A GC change alters the cache's shape: the budget caps global slots at

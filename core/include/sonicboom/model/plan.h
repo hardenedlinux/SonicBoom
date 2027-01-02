@@ -196,11 +196,27 @@ bool capture_residual_spine(const Gemma4Model& m,
 // token — the mask is the allowed set for the next position, which the caller
 // recomputes after accepting the token it gets back. An empty mask is the
 // plain greedy path, byte for byte.
+//
+// `kv_gc` (optional): explicit generational KV GC config; null resolves
+// SONICBOOM_KV_GC* from the environment. A disabled config is strict mode.
+// `report` (optional): CPU spine diagnostics filled on return (GC config and
+// counters, GC pause total, KV cache bytes, wire/prefill/decode timings).
+struct CpuSpineReport {
+  planner::KvGcConfig kv_gc_cfg{};
+  planner::KvGcStats kv_gc_stats{};
+  double kv_gc_ms = 0.0;
+  uint64_t kv_cache_bytes = 0;
+  uint64_t kv_len = 0;
+  double prefill_ms = 0.0;
+  double decode_ms = 0.0;
+};
 uint64_t generate_spine(const Gemma4Model& m, uint64_t start_token,
                         uint64_t start_pos, std::span<int64_t> tokens,
                         uint64_t n_ctx = 0,
                         std::span<const uint8_t> sample_mask = {},
-                        const nn::SamplingParams* sampling = nullptr);
+                        const nn::SamplingParams* sampling = nullptr,
+                        const planner::KvGcConfig* kv_gc = nullptr,
+                        CpuSpineReport* report = nullptr);
 
 // CUDA spine: the same greedy decode as generate_spine, but planned against a
 // CUDA-aware snapshot so Sonic nodes with *_dev kernels run on the GPU and only
@@ -904,7 +920,9 @@ uint64_t generate_prefill_spine(const Gemma4Model& m,
                                 uint64_t start_pos, std::span<int64_t> tokens,
                                 uint64_t n_ctx = 0, bool use_prefill = true,
                                 std::span<const uint8_t> sample_mask = {},
-                                const nn::SamplingParams* sampling = nullptr);
+                                const nn::SamplingParams* sampling = nullptr,
+                                const planner::KvGcConfig* kv_gc = nullptr,
+                                CpuSpineReport* report = nullptr);
 
 // CUDA prefill + decode: the same prompt-prefill contract as
 // generate_prefill_spine, but on the device — SonicCudaBackend::prefill (batched

@@ -32,8 +32,10 @@
 #include <sonicboom/planner/backend.h>
 #include <sonicboom/planner/gdn_state.h>
 #include <sonicboom/planner/graph.h>
+#include <sonicboom/planner/kv_gc.h>
 
 #include <memory>
+#include <span>
 
 namespace sonicboom::planner {
 
@@ -47,8 +49,12 @@ public:
   // slots, sliding-window layers a `sliding_window` ring); 0 allocates empty
   // caches — used by the CPU backend in the CUDA spine, which never sees an
   // Attention task.
+  // `kv_gc_cfg`, when non-null, is the explicit generational KV GC config;
+  // null resolves SONICBOOM_KV_GC* from the environment. A disabled config is
+  // the strict mode: no extra state, no branches on the hot path.
   SonicBackend(const model::Gemma4Model& model, const Graph& graph,
-               uint64_t n_ctx = 0);
+               uint64_t n_ctx = 0,
+               const KvGcConfig* kv_gc_cfg = nullptr);
   // Out of line: the node dump is an incomplete type here.
   ~SonicBackend() override;
 
@@ -95,6 +101,28 @@ public:
     return mtp_hidden_;
   }
 
+  // Generational KV GC (gkvgc): opt-in compacting mark-sweep over the global
+  // KV layers' host caches. Logical positions (`pos` fed to Rope and the
+  // Attention node) stay monotonic; physical cache slots are dense and bounded
+  // by `budget`, compacted in place when the cache fills.
+  void set_kv_gc(const KvGcConfig& cfg);
+  bool kv_gc_enabled() const noexcept { return kv_gc_ != nullptr; }
+  KvGcConfig kv_gc_config() const noexcept;
+  KvGcStats kv_gc_stats() const noexcept;
+  double kv_gc_total_ms() const noexcept;
+  uint64_t kv_gc_kv_len() const noexcept;
+  // Driver hooks: call before executing `incoming_rows` at `logical_pos`
+  // (may collect and compact), after executing (advance the physical length),
+  // and between requests to reset the per-request state.
+  bool kv_gc_begin(uint64_t logical_pos, uint64_t incoming_rows);
+  void kv_gc_commit_rows(uint64_t rows, uint64_t logical_pos) noexcept;
+  void kv_gc_reset_request() noexcept;
+  // Cache diagnostics: total K+V bytes across layers and per-layer views.
+  uint64_t kv_cache_bytes() const noexcept;
+  uint64_t kv_cache_slots(uint32_t cache_layer) const noexcept;
+  std::span<const float> kv_cache_k(uint32_t cache_layer) const noexcept;
+  std::span<const float> kv_cache_v(uint32_t cache_layer) const noexcept;
+
 private:
   // One KV layer's persistent decode cache (K is RoPE'd + per-head-normed then
   // fp16-rounded; V is per-head-normed then fp16-rounded — the llama.cpp
@@ -108,6 +136,11 @@ private:
     uint64_t head_dim = 0;
   };
 
+  // Host twin of the CUDA/Vulkan generational GC state: config, counters,
+  // per-global-layer recent-query observation rings and the physical length.
+  // Null in strict mode.
+  struct KvGcHostState;
+
   const model::Gemma4Model& model_;
   const Graph& graph_;
   std::shared_ptr<std::vector<KvCache>> caches_;  // index == KV layer
@@ -118,8 +151,13 @@ private:
   std::shared_ptr<MtpHiddenHost> mtp_hidden_;
   uint64_t segment_extent_ = 0;  // bound prefill segment length (0: static)
   std::unique_ptr<NodeDump> dump_;  // null unless the debug dump is on
+  std::shared_ptr<KvGcHostState> kv_gc_;  // null in strict mode
+  uint64_t n_ctx_ = 0;
 
   void ensure_caches(uint64_t n_ctx);
+  void apply_kv_gc_config(const KvGcConfig& cfg);
+  void kv_gc_record_q(uint32_t cache_layer, std::span<const float> q,
+                      uint64_t rows, uint64_t logical_start);
 };
 
 } // namespace sonicboom::planner
